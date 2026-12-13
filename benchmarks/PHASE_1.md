@@ -4,6 +4,8 @@
 
 Startup to first UI evaluation took 0.043 seconds.
 
+![Quel desktop frontend benchmark: PSS and CPU by UI state](phase-1-frontend-benchmark.png)
+
 | View | Median PSS (MiB) | Median RSS (MiB) | CPU (% of one core) |
 |---|---:|---:|---:|
 | Rail | 38.43 | 75.64 | 0.00 |
