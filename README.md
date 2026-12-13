@@ -2,6 +2,32 @@
 
 Phase 1 brings the web demo onto the desktop. The desktop UI runs offline. Plugin approval can open a local page in your browser. Chat replies, activity, provider usage and plugin connections are simulated. No external commands are executed by the agents.
 
+## UI screenshots
+
+| Team chat | Agent bar |
+|---|---|
+| <img src="screenshots/team-chat.png" alt="Quel team chat" width="320"> | <img src="screenshots/agent-bar.png" alt="Quel agent bar" width="320"> |
+
+| Plugins | Skills |
+|---|---|
+| <img src="screenshots/plugins.png" alt="Quel plugins screen" width="320"> | <img src="screenshots/skills.png" alt="Quel skills screen" width="320"> |
+
+| Providers and quota | Social Hub |
+|---|---|
+| <img src="screenshots/providers-and-quota.png" alt="Quel providers and quota screen" width="320"> | <img src="screenshots/social-hub.png" alt="Quel Social Hub" width="440"> |
+
+| Org Board | Channels |
+|---|---|
+| <img src="screenshots/org-board.png" alt="Quel Org Board" width="440"> | <img src="screenshots/channels.png" alt="Quel channels screen" width="440"> |
+
+| Mind & Taste | Settings |
+|---|---|
+| <img src="screenshots/mind-and-taste.png" alt="Quel Mind and Taste screen" width="440"> | <img src="screenshots/settings.png" alt="Quel settings screen" width="440"> |
+
+| About | Desktop overlay |
+|---|---|
+| <img src="screenshots/about.png" alt="Quel About screen" width="320"> | <img src="screenshots/desktop-overlay.png" alt="Quel desktop mascot overlay" width="220"> |
+
 ## Build and install on Omarchy
 
 Use stable Rust with a C linker and the system Wayland, EGL/OpenGL and xkbcommon libraries. From this directory run
