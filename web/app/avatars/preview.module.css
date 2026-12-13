@@ -1,0 +1,89 @@
+.preview {
+  min-height: 100svh;
+  padding-block: clamp(32px, 6vw, 92px);
+}
+
+.inner {
+  max-width: 1040px;
+  margin: 0 auto;
+  text-align: center;
+}
+
+.back {
+  display: block;
+  width: fit-content;
+  margin-bottom: clamp(28px, 5vw, 64px);
+  color: var(--muted);
+  font-size: 0.86rem;
+}
+
+.back:hover {
+  color: var(--ink);
+}
+
+.logo {
+  display: inline-block;
+  margin-bottom: 15px;
+}
+
+.inner h1 {
+  margin: 0;
+  font-size: clamp(2.8rem, 8vw, 6rem);
+  line-height: 1;
+  letter-spacing: -0.075em;
+}
+
+.description {
+  max-width: 440px;
+  margin: 20px auto 0;
+  color: var(--muted);
+  line-height: 1.6;
+  text-wrap: balance;
+}
+
+.cast {
+  width: 100%;
+  gap: clamp(8px, 1.6vw, 18px);
+  margin-top: 40px;
+}
+
+.character {
+  min-width: 0;
+  padding: 12px 10px 22px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: linear-gradient(150deg, #211e19, #141412);
+}
+
+.character :global(.ghost-avatar) {
+  width: min(100%, 176px);
+}
+
+.character h2 {
+  margin: 0;
+  font-size: 1.15rem;
+}
+
+.character p {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.8rem;
+  line-height: 1.45;
+  text-wrap: balance;
+}
+
+.character .role {
+  margin-bottom: 7px;
+  color: #f5af71;
+}
+
+@media (max-width: 720px) {
+  .cast {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.character .thumbnail {
+  width: 24px;
+  margin-top: 8px;
+}

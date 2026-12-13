@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 128 128" role="img" aria-label="Quel">
+  <defs>
+    <radialGradient id="wool" cx=".32" cy=".14" r=".91">
+      <stop stop-color="#ffdf91"/>
+      <stop offset=".57" stop-color="#ffbd4e"/>
+      <stop offset="1" stop-color="#f79a32"/>
+    </radialGradient>
+    <linearGradient id="fold" x1="0" y1="0" x2=".85" y2=".75">
+      <stop stop-color="#d56a20"/>
+      <stop offset="1" stop-color="#f99a34"/>
+    </linearGradient>
+    <filter id="nap" color-interpolation-filters="sRGB">
+      <feTurbulence baseFrequency=".72" numOctaves="3" stitchTiles="stitch"/>
+      <feColorMatrix values="0 0 0 0 .46 0 0 0 0 .19 0 0 0 0 .03 .55 0 0 0 -.21"/>
+      <feComposite in2="SourceGraphic" operator="in"/>
+      <feMerge><feMergeNode in="SourceGraphic"/><feMergeNode/></feMerge>
+    </filter>
+  </defs>
+  <path fill="url(#wool)" filter="url(#nap)" d="M61 6C24 6 7 24 7 60c0 37 18 54 53 54 11 0 19-2 27-5 8 8 18 12 29 12 4 0 6-4 3-7-7-8-10-15-10-23 6-8 9-19 9-32C118 24 99 6 61 6Z"/>
+  <path fill="url(#fold)" d="M87 109c-5-6-8-13-8-21 9 6 20 7 30 3 0 8 3 15 10 23 3 3 1 7-3 7-11 0-21-4-29-12Z"/>
+  <g fill="#2b211e" transform="rotate(8 62 58)">
+    <rect x="34" y="39" width="20" height="37" rx="10"/>
+    <rect x="71" y="39" width="20" height="37" rx="10"/>
+  </g>
+</svg>
