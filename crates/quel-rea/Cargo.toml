@@ -1,0 +1,16 @@
+[package]
+name = "quel-rea"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Evidence-locked Observed/Inferred/Unknown reverse-engineering graph & v1->v2 structural diff engine"
+
+[dependencies]
+anyhow = { workspace = true }
+chrono = { workspace = true }
+rusqlite = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+uuid = { workspace = true }

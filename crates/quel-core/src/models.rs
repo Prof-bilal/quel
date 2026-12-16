@@ -1,0 +1,929 @@
+use quel_mux::PtySessionSnapshot;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Screen {
+    Entry,
+    TeamChat,
+    DirectChat { bot_handle: String },
+    Approve,
+    Pty { bot_handle: String },
+    Board,
+    Vault,
+    Plugins,
+    Skills,
+    Workflows,
+    MarketYourself,
+    DevStudio,
+    Lab,
+    Providers,
+    Settings,
+    Connect,
+    Lessons,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ComputeTarget {
+    Local,
+    VpsQuelBox,
+    ColabBurst,
+    AutoOffload,
+}
+
+impl ComputeTarget {
+    pub const ALL: &'static [ComputeTarget] = &[
+        ComputeTarget::Local,
+        ComputeTarget::VpsQuelBox,
+        ComputeTarget::ColabBurst,
+        ComputeTarget::AutoOffload,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ComputeTarget::Local => "Local (Warden)",
+            ComputeTarget::VpsQuelBox => "VPS (quel-box · 24/7)",
+            ComputeTarget::ColabBurst => "Colab (GPU Burst · 5m auto-stop)",
+            ComputeTarget::AutoOffload => "Auto (Local -> VPS / Colab)",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            ComputeTarget::Local => ComputeTarget::VpsQuelBox,
+            ComputeTarget::VpsQuelBox => ComputeTarget::ColabBurst,
+            ComputeTarget::ColabBurst => ComputeTarget::AutoOffload,
+            ComputeTarget::AutoOffload => ComputeTarget::Local,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PoolState {
+    Hot,
+    Warm,
+    Cold,
+    Tier1,
+}
+
+impl PoolState {
+    pub fn label(self) -> &'static str {
+        match self {
+            PoolState::Hot => "Hot",
+            PoolState::Warm => "Warm",
+            PoolState::Cold => "Cold",
+            PoolState::Tier1 => "Tier-1",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BotRole {
+    CodingBuilder,
+    Reviewer,
+    ResearchRea,
+    GrowthBot,
+    Custom,
+}
+
+impl BotRole {
+    pub const ALL: &'static [BotRole] = &[
+        BotRole::CodingBuilder,
+        BotRole::Reviewer,
+        BotRole::ResearchRea,
+        BotRole::GrowthBot,
+        BotRole::Custom,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            BotRole::CodingBuilder => "Coding Builder",
+            BotRole::Reviewer => "Reviewer & Security",
+            BotRole::ResearchRea => "Research / REA",
+            BotRole::GrowthBot => "/market-yourself Growth Bot",
+            BotRole::Custom => "Custom Specialist",
+        }
+    }
+
+    pub fn default_rules(self) -> &'static str {
+        match self {
+            BotRole::CodingBuilder => {
+                "Keep diffs minimal, run cargo check + tests before reporting done.\nFollow taste.rs: flat crisp UI, zero idle CPU, no telemetry."
+            }
+            BotRole::Reviewer => {
+                "Audit diffs for correctness, license compliance (MIT/Apache-2.0 only), and Warden policy violations."
+            }
+            BotRole::ResearchRea => {
+                "Tag every finding as Observed, Inferred, or Unknown with exact file/line or source citations."
+            }
+            BotRole::GrowthBot => {
+                "Draft crisp developer-first posts from real shipped diffs. Never invent metrics. Respect daily drip cap."
+            }
+            BotRole::Custom => "Follow project conventions and ask before destructive actions.",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BrainTier {
+    Tier1Native,
+    Tier2Claude,
+    Tier2Codex,
+    Tier2Devin,
+    Tier2Gemini,
+}
+
+impl BrainTier {
+    pub const ALL: &'static [BrainTier] = &[
+        BrainTier::Tier1Native,
+        BrainTier::Tier2Claude,
+        BrainTier::Tier2Codex,
+        BrainTier::Tier2Devin,
+        BrainTier::Tier2Gemini,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            BrainTier::Tier1Native => "Tier-1 Native Rust API / Ollama (~4 MiB)",
+            BrainTier::Tier2Claude => "Tier-2 External PTY: claude (Hot/Warm/Cold pool)",
+            BrainTier::Tier2Codex => "Tier-2 External PTY: codex (Hot/Warm/Cold pool)",
+            BrainTier::Tier2Devin => "Tier-2 External ACP: devin acp",
+            BrainTier::Tier2Gemini => "Tier-2 External PTY: gemini",
+        }
+    }
+
+    pub fn short_runtime(self) -> &'static str {
+        match self {
+            BrainTier::Tier1Native => "ollama/native",
+            BrainTier::Tier2Claude => "claude",
+            BrainTier::Tier2Codex => "codex",
+            BrainTier::Tier2Devin => "devin acp",
+            BrainTier::Tier2Gemini => "gemini",
+        }
+    }
+
+    pub fn default_pool(self) -> PoolState {
+        match self {
+            BrainTier::Tier1Native => PoolState::Tier1,
+            _ => PoolState::Hot,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SocialPublishMode {
+    ReadOnly,
+    DraftAndApprove,
+    ScopedAuto,
+}
+
+impl SocialPublishMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            SocialPublishMode::ReadOnly => "ReadOnly",
+            SocialPublishMode::DraftAndApprove => "Draft & Approve",
+            SocialPublishMode::ScopedAuto => "Scoped Auto (cap: 3/day)",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            SocialPublishMode::ReadOnly => SocialPublishMode::DraftAndApprove,
+            SocialPublishMode::DraftAndApprove => SocialPublishMode::ScopedAuto,
+            SocialPublishMode::ScopedAuto => SocialPublishMode::ReadOnly,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BotPowers {
+    pub read_repo: bool,
+    pub edit_worktree: bool,
+    pub run_shell: bool,
+    pub shared_mcp: bool,
+    pub web_trend_radar: bool,
+    pub social_mode: SocialPublishMode,
+    pub daily_publish_cap: u8,
+    #[serde(default)]
+    pub imagegen: bool,
+    #[serde(default)]
+    pub videogen: bool,
+    #[serde(default)]
+    pub videocreator: bool,
+}
+
+impl Default for BotPowers {
+    fn default() -> Self {
+        Self {
+            read_repo: true,
+            edit_worktree: true,
+            run_shell: true,
+            shared_mcp: true,
+            web_trend_radar: false,
+            social_mode: SocialPublishMode::DraftAndApprove,
+            daily_publish_cap: 3,
+            imagegen: false,
+            videogen: false,
+            videocreator: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Bot {
+    pub name: String,
+    pub handle: String,
+    pub role: BotRole,
+    pub pool: PoolState,
+    pub runtime: String,
+    pub worktree: String,
+    pub rss_mib: f32,
+    pub status_text: String,
+    pub instructions: String,
+    pub powers: BotPowers,
+}
+
+#[derive(Debug, Clone)]
+pub struct Project {
+    pub name: String,
+    pub path: String,
+    pub branch: String,
+    pub active_bots: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct RuntimeStatus {
+    pub name: String,
+    pub version: String,
+    pub detected: bool,
+    pub latency_ms: u32,
+    pub tier: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct AskQuestionCard {
+    pub id: String,
+    pub prompt: String,
+    pub options: Vec<String>,
+    pub selected: usize,
+    pub answered: Option<usize>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ChatMessage {
+    pub sender: String,
+    pub handle: String,
+    pub timestamp: String,
+    pub body: String,
+    pub thinking: Option<String>,
+    pub thinking_expanded: bool,
+    pub ask_card: Option<AskQuestionCard>,
+    pub is_user: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalStatus {
+    Pending,
+    Approved,
+    Rejected,
+}
+
+#[derive(Debug, Clone)]
+pub struct ApprovalItem {
+    pub id: String,
+    pub bot_handle: String,
+    pub kind: String,
+    pub title: String,
+    pub summary: String,
+    pub command_or_path: String,
+    pub diff_lines: Vec<String>,
+    pub warden_policy: Vec<String>,
+    pub status: ApprovalStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KanbanLane {
+    Backlog,
+    InProgress,
+    Review,
+    Done,
+}
+
+#[derive(Debug, Clone)]
+pub struct KanbanTask {
+    pub id: String,
+    pub title: String,
+    pub owner: String,
+    pub lane: KanbanLane,
+    pub wip_lease: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct VaultDoc {
+    pub path: String,
+    pub chunks: usize,
+    pub indexed: bool,
+    pub updated: String,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct McpPlugin {
+    pub name: String,
+    pub transport: String,
+    pub tools_count: usize,
+    pub enabled: bool,
+    pub memory_mib: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct SkillItem {
+    pub name: String,
+    pub pack: String,
+    pub tokens_on_load: usize,
+    pub enabled: bool,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecutionBackend {
+    Local,
+    ByoColabCli,
+    SshRemote,
+}
+
+impl ExecutionBackend {
+    pub fn label(self) -> &'static str {
+        match self {
+            ExecutionBackend::Local => "Local (Direct OS / Warden)",
+            ExecutionBackend::ByoColabCli => "BYO Colab CLI (GPU Offload)",
+            ExecutionBackend::SshRemote => "SSH Remote Host",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            ExecutionBackend::Local => ExecutionBackend::ByoColabCli,
+            ExecutionBackend::ByoColabCli => ExecutionBackend::SshRemote,
+            ExecutionBackend::SshRemote => ExecutionBackend::Local,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ProviderEntry {
+    pub name: String,
+    pub key_status: String,
+    pub storage: String,
+    pub default_model: String,
+    pub healthy: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkflowLoop {
+    pub name: String,
+    pub schedule: String,
+    pub owner: String,
+    pub active: bool,
+    pub last_run: String,
+    pub objective: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct TrendHit {
+    pub source: String,
+    pub topic: String,
+    pub score: u8,
+    pub angle: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct TasteRule {
+    pub rule: String,
+    pub confidence: u8,
+    pub source: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct PublishSlot {
+    pub channel: String,
+    pub time: String,
+    pub title: String,
+    pub status: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct StudioAsset {
+    pub id: String,
+    pub title: String,
+    pub kind: String,
+    pub resolution: String,
+    pub protocol: String,
+    pub preview_art: Vec<String>,
+    pub metadata: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ArenaMatch {
+    pub prompt: String,
+    pub model_a: String,
+    pub model_b: String,
+    pub cost_a: String,
+    pub cost_b: String,
+    pub latency_a_ms: u32,
+    pub latency_b_ms: u32,
+    pub verdict: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReaCertainty {
+    Observed,
+    Inferred,
+    Unknown,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReaNode {
+    pub subject: String,
+    pub certainty: ReaCertainty,
+    pub evidence: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct CreateBotWizard {
+    pub step: usize, // 0..=6 (Role, Identity, Rules, Brain, Skills, Warden, Spawn)
+    pub role_idx: usize,
+    pub name: String,
+    pub handle: String,
+    pub worktree: String,
+    pub instructions: String,
+    pub available_runtimes: Vec<String>,
+    pub brain_idx: usize,
+    pub available_skills: Vec<String>,
+    pub selected_skills: Vec<String>,
+    pub skill_cursor: usize,
+    pub powers: BotPowers,
+    pub power_cursor: usize,
+    pub compute_target: ComputeTarget,
+    pub field_focus: usize, // used on step 1 (name/handle/worktree)
+    pub spawned_handle: Option<String>,
+}
+
+impl CreateBotWizard {
+    pub fn new(prefill_handle: Option<&str>) -> Self {
+        Self::new_with_catalog(
+            prefill_handle,
+            vec![
+                "ollama/native".into(),
+                "claude".into(),
+                "codex".into(),
+                "devin acp".into(),
+                "gemini".into(),
+            ],
+            vec![
+                "rust-tui-perf".into(),
+                "warden-sandbox-audit".into(),
+                "market-yourself-drip".into(),
+            ],
+        )
+    }
+
+    pub fn new_with_catalog(
+        prefill_handle: Option<&str>,
+        mut available_runtimes: Vec<String>,
+        available_skills: Vec<String>,
+    ) -> Self {
+        if available_runtimes.is_empty() {
+            available_runtimes = vec![
+                "ollama/native".into(),
+                "claude".into(),
+                "codex".into(),
+                "gemini".into(),
+                "devin acp".into(),
+            ];
+        }
+        let raw = prefill_handle
+            .unwrap_or("@builder-2")
+            .trim()
+            .trim_start_matches('@');
+        let handle = if raw.is_empty() {
+            "@builder-2".to_string()
+        } else {
+            format!("@{raw}")
+        };
+        let mut chars = raw.chars();
+        let name = match chars.next() {
+            Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+            None => "Builder-2".to_string(),
+        };
+        let role_idx = if raw.contains("growth") || raw.contains("market") {
+            3
+        } else if raw.contains("rev") {
+            1
+        } else if raw.contains("rea") || raw.contains("res") {
+            2
+        } else {
+            0
+        };
+        let role = BotRole::ALL[role_idx];
+
+        Self {
+            step: 0,
+            role_idx,
+            name,
+            handle,
+            worktree: std::env::current_dir()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|_| ".".into()),
+            instructions: role.default_rules().to_string(),
+            available_runtimes,
+            brain_idx: 0,
+            available_skills,
+            selected_skills: Vec::new(),
+            skill_cursor: 0,
+            powers: BotPowers::default(),
+            power_cursor: 0,
+            compute_target: ComputeTarget::Local,
+            field_focus: 0,
+            spawned_handle: None,
+        }
+    }
+
+    pub fn role(&self) -> BotRole {
+        BotRole::ALL[self.role_idx]
+    }
+
+    pub fn selected_runtime(&self) -> String {
+        self.available_runtimes
+            .get(self.brain_idx)
+            .cloned()
+            .unwrap_or_else(|| "ollama/native".into())
+    }
+
+    pub fn generate_warden_yaml(&self) -> String {
+        format!(
+            "bot: {}\nworktree: {}\nruntime: {}\nskills: [{}]\ndeny_paths:\n  - \"**/.env*\"\n  - \"~/.ssh/**\"\n  - \"~/.gnupg/**\"\nallow:\n  repo_spine_read: {}\n  worktree_edit: {}\n  shell_semaphore: {}\n  mcp_mux: {}\n  trend_radar: {}\n  social_publish: \"{}\"\n  daily_cap: {}",
+            self.handle,
+            self.worktree,
+            self.selected_runtime(),
+            self.selected_skills.join(", "),
+            self.powers.read_repo,
+            self.powers.edit_worktree,
+            self.powers.run_shell,
+            self.powers.shared_mcp,
+            self.powers.web_trend_radar,
+            self.powers.social_mode.label(),
+            self.powers.daily_publish_cap,
+        )
+    }
+
+    pub fn to_bot(&self) -> Bot {
+        let rt = self.selected_runtime();
+        let is_tier1 = rt.contains("ollama");
+        let mut instructions = self.instructions.clone();
+        if !self.selected_skills.is_empty() {
+            instructions.push_str(&format!(
+                "\nEnabled skills: {}",
+                self.selected_skills
+                    .iter()
+                    .map(|s| format!("${s}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ));
+        }
+        Bot {
+            name: self.name.clone(),
+            handle: self.handle.clone(),
+            role: self.role(),
+            pool: if is_tier1 {
+                PoolState::Tier1
+            } else {
+                PoolState::Hot
+            },
+            runtime: rt.clone(),
+            worktree: self.worktree.clone(),
+            rss_mib: 0.0,
+            status_text: format!("Ready ({rt} · {})", self.compute_target.label()),
+            instructions,
+            powers: self.powers.clone(),
+        }
+    }
+}
+
+/// Interactive 4-step `/create-skill` modal state.
+#[derive(Debug, Clone)]
+pub struct CreateSkillWizard {
+    pub step: usize, // 0: Name & Goal, 1: Triggers & Tools, 2: Steps & Check, 3: Preview & Save
+    pub field_focus: usize,
+    pub name: String,
+    pub description: String,
+    pub triggers: String,
+    pub tools: String,
+    pub steps_text: String,
+    pub verification_check: String,
+    pub save_global: bool,
+    pub created_path: Option<String>,
+    pub created_sha256: Option<String>,
+}
+
+impl CreateSkillWizard {
+    pub fn new(prefill_name: Option<&str>) -> Self {
+        let name = prefill_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("my-new-skill")
+            .to_string();
+        Self {
+            step: 0,
+            field_focus: 0,
+            name,
+            description: "Repeatable workflow with deterministic verification.".into(),
+            triggers: "when asked to run this workflow".into(),
+            tools: "read_file, run_command".into(),
+            steps_text: "Inspect context; Apply minimal change; Run verification check".into(),
+            verification_check: "cargo test passes with zero errors".into(),
+            save_global: true,
+            created_path: None,
+            created_sha256: None,
+        }
+    }
+
+    pub fn to_draft(&self) -> crate::skills::SkillDraft {
+        let steps = self
+            .steps_text
+            .split(';')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>();
+        crate::skills::SkillDraft {
+            name: self.name.clone(),
+            description: self.description.clone(),
+            triggers: self.triggers.clone(),
+            tools: self.tools.clone(),
+            steps: if steps.is_empty() {
+                vec!["Execute task and verify output.".into()]
+            } else {
+                steps
+            },
+            verification_check: self.verification_check.clone(),
+            save_global: self.save_global,
+        }
+    }
+}
+
+/// Interactive `/schedule` modal state (natural language -> systemd / VPS timer).
+#[derive(Debug, Clone)]
+pub struct ScheduleWizard {
+    pub field_focus: usize, // 0: bot, 1: when, 2: prompt, 3: target
+    pub bot_handle: String,
+    pub when_text: String,
+    pub prompt: String,
+    pub target: ComputeTarget,
+    pub persistent: bool,
+    pub saved_summary: Option<String>,
+}
+
+impl ScheduleWizard {
+    pub fn new(bot: Option<&str>, when: Option<&str>) -> Self {
+        Self {
+            field_focus: 0,
+            bot_handle: bot.unwrap_or("@growth").to_string(),
+            when_text: when.unwrap_or("every weekday at 9am").to_string(),
+            prompt: "Scan project updates and draft a concise status report.".into(),
+            target: ComputeTarget::Local,
+            persistent: true,
+            saved_summary: None,
+        }
+    }
+}
+
+/// Interactive `/connect` screen state (BYO Colab, VPS/Quel Box, MCP Marketplace).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectTab {
+    Colab,
+    VpsQuelBox,
+    McpMarketplace,
+}
+
+#[derive(Debug, Clone)]
+pub struct ConnectState {
+    pub tab: ConnectTab,
+    pub colab_gpu_idx: usize, // 0: T4, 1: L4, 2: A100, 3: CPU
+    pub colab_oneshot: bool,
+    pub colab_status: crate::exec::colab::ColabStatus,
+    pub vps_mode: usize, // 0: Auto-Discover Tailnet, 1: Fresh cloud-init, 2: Existing user@ip
+    pub vps_user_host: String,
+    pub vps_hostname: String,
+    pub vps_authkey: String,
+    pub tailscale_peers: Vec<crate::exec::box_init::TailscalePeer>,
+    pub mcp_category_filter: Option<crate::mcp_mux::McpCatalogCategory>,
+    pub mcp_search: String,
+    pub mcp_search_active: bool,
+    pub mcp_cursor: usize,
+    pub connected_mcps: Vec<String>,
+}
+
+/// Interactive floating modal to really connect an MCP server (URL/Cmd + Keychain secret -> quel.db).
+#[derive(Debug, Clone)]
+pub struct McpConnectModal {
+    pub id: String,
+    pub name: String,
+    pub category: String,
+    pub transport: String,
+    pub command_or_url: String,
+    pub secret_env_hint: String,
+    pub requires_secret: bool,
+    pub secret_input: String,
+    pub field_focus: usize, // 0: command_or_url, 1: secret_input
+    pub already_connected: bool,
+}
+
+impl McpConnectModal {
+    pub fn from_entry(entry: &crate::mcp_mux::McpCatalogEntry, already_connected: bool) -> Self {
+        Self {
+            id: entry.id.to_string(),
+            name: entry.name.to_string(),
+            category: entry.category.label().to_string(),
+            transport: entry.transport.to_string(),
+            command_or_url: entry.command_or_url.to_string(),
+            secret_env_hint: entry.secret_env_hint.to_string(),
+            requires_secret: entry.requires_secret,
+            secret_input: String::new(),
+            field_focus: if entry.requires_secret { 1 } else { 0 },
+            already_connected,
+        }
+    }
+}
+
+impl Default for ConnectState {
+    fn default() -> Self {
+        Self {
+            tab: ConnectTab::Colab,
+            colab_gpu_idx: 0,
+            colab_oneshot: false,
+            colab_status: crate::exec::colab::ColabStatus::default(),
+            vps_mode: 0,
+            vps_user_host: "ubuntu@quel-box".into(),
+            vps_hostname: "quel-box".into(),
+            vps_authkey: "tskey-auth-REPLACE_WITH_EPHEMERAL_KEY".into(),
+            tailscale_peers: Vec::new(),
+            mcp_category_filter: None,
+            mcp_search: String::new(),
+            mcp_search_active: false,
+            mcp_cursor: 0,
+            connected_mcps: Vec::new(),
+        }
+    }
+}
+
+/// Target that receives the selected folder from the `[+]` Folder Picker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FolderPickerTarget {
+    CreateBotWorktree,
+    AddProject,
+}
+
+/// Fast keyboard-driven `[+]` Folder Picker modal state.
+#[derive(Debug, Clone)]
+pub struct FolderPickerState {
+    pub target: FolderPickerTarget,
+    pub current_dir: std::path::PathBuf,
+    pub entries: Vec<std::path::PathBuf>,
+    pub cursor: usize,
+    pub filter: String,
+}
+
+impl FolderPickerState {
+    pub fn open(target: FolderPickerTarget, start_dir: std::path::PathBuf) -> Self {
+        let dir = if start_dir.is_dir() {
+            start_dir
+        } else {
+            dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("."))
+        };
+        let mut s = Self {
+            target,
+            current_dir: dir,
+            entries: Vec::new(),
+            cursor: 0,
+            filter: String::new(),
+        };
+        s.refresh();
+        s
+    }
+
+    pub fn refresh(&mut self) {
+        let needle = self.filter.trim().to_lowercase();
+        let mut dirs_found = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(&self.current_dir) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    let name = p
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    if name.starts_with('.') && needle.is_empty() {
+                        continue;
+                    }
+                    if needle.is_empty() || name.to_lowercase().contains(&needle) {
+                        dirs_found.push(p);
+                    }
+                }
+            }
+        }
+        dirs_found.sort();
+        self.entries = dirs_found;
+        self.cursor = 0;
+    }
+
+    pub fn go_parent(&mut self) {
+        if let Some(parent) = self.current_dir.parent() {
+            self.current_dir = parent.to_path_buf();
+            self.filter.clear();
+            self.refresh();
+        }
+    }
+
+    pub fn enter_selected(&mut self) {
+        if let Some(next) = self.entries.get(self.cursor).cloned() {
+            self.current_dir = next;
+            self.filter.clear();
+            self.refresh();
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct QuelState {
+    pub screen: Screen,
+    pub projects: Vec<Project>,
+    pub runtimes: Vec<RuntimeStatus>,
+    pub bots: Vec<Bot>,
+    pub team_messages: Vec<ChatMessage>,
+    pub direct_messages: Vec<ChatMessage>,
+    pub approvals: Vec<ApprovalItem>,
+    pub selected_approval: usize,
+    pub pty_sessions: Vec<PtySessionSnapshot>,
+    pub kanban_tasks: Vec<KanbanTask>,
+    pub vault_docs: Vec<VaultDoc>,
+    pub plugins: Vec<McpPlugin>,
+    pub skills: Vec<SkillItem>,
+    pub providers: Vec<ProviderEntry>,
+    pub execution_backend: ExecutionBackend,
+    pub workflows: Vec<WorkflowLoop>,
+    pub trend_hits: Vec<TrendHit>,
+    pub taste_rules: Vec<TasteRule>,
+    pub publish_slots: Vec<PublishSlot>,
+    pub studio_assets: Vec<StudioAsset>,
+    pub selected_studio_asset: usize,
+    pub arena_matches: Vec<ArenaMatch>,
+    pub rea_nodes: Vec<ReaNode>,
+    pub osc_log: Vec<String>,
+    pub status_toast: Option<String>,
+}
+
+impl QuelState {
+    /// Honest empty state for Live Mode (zero fake bots, zero fake chats, zero fake approvals).
+    /// Populated strictly from `quel.db` and real host probes.
+    pub fn empty_live() -> Self {
+        let cwd = std::env::current_dir()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|_| ".".into());
+        let proj_name = std::path::Path::new(&cwd)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "workspace".into());
+
+        Self {
+            screen: Screen::Entry,
+            projects: vec![Project {
+                name: proj_name,
+                path: cwd,
+                branch: "main".into(),
+                active_bots: 0,
+            }],
+            runtimes: Vec::new(),
+            bots: Vec::new(),
+            team_messages: Vec::new(),
+            direct_messages: Vec::new(),
+            approvals: Vec::new(),
+            selected_approval: 0,
+            pty_sessions: Vec::new(),
+            kanban_tasks: Vec::new(),
+            vault_docs: Vec::new(),
+            plugins: Vec::new(),
+            skills: Vec::new(),
+            providers: Vec::new(),
+            execution_backend: ExecutionBackend::Local,
+            workflows: Vec::new(),
+            trend_hits: Vec::new(),
+            taste_rules: Vec::new(),
+            publish_slots: Vec::new(),
+            studio_assets: Vec::new(),
+            selected_studio_asset: 0,
+            arena_matches: Vec::new(),
+            rea_nodes: Vec::new(),
+            osc_log: vec!["OSC 7501: {\"idle\":null}".into()],
+            status_toast: Some("Live mode (quel.db) · Run /create-bot to create your first bot".into()),
+        }
+    }
+}

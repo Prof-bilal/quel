@@ -1,0 +1,139 @@
+use crate::traits::TurnEvent;
+use anyhow::Result;
+use serde::Deserialize;
+use serde_json::json;
+use std::time::Duration;
+use tokio::sync::mpsc;
+
+/// Native Rust Tier-1 HTTP runtime (Ollama `/api/tags` + `/api/chat` streaming, ~4 MiB RSS).
+#[derive(Clone)]
+pub struct Tier1OllamaClient {
+    http: reqwest::Client,
+    base_url: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct OllamaTagsResp {
+    models: Vec<OllamaModel>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OllamaModel {
+    name: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct OllamaChatChunk {
+    message: Option<OllamaChunkMsg>,
+    done: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OllamaChunkMsg {
+    content: Option<String>,
+}
+
+impl Tier1OllamaClient {
+    pub fn new(base_url: impl Into<String>) -> Self {
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(3))
+            .timeout(Duration::from_secs(120))
+            .build()
+            .expect("reqwest client");
+        Self {
+            http,
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+        }
+    }
+
+    pub fn localhost() -> Self {
+        Self::new("http://127.0.0.1:11434")
+    }
+
+    /// Probe local Ollama with `GET /api/tags` and return available model IDs.
+    pub async fn list_models(&self) -> Result<Vec<String>> {
+        let url = format!("{}/api/tags", self.base_url);
+        let resp: OllamaTagsResp = self.http.get(url).send().await?.error_for_status()?.json().await?;
+        Ok(resp.models.into_iter().map(|m| m.name).collect())
+    }
+
+    /// Stream a chat turn from `POST /api/chat`, emitting `TurnEvent::Delta` and `TurnEvent::Finished`.
+    pub async fn stream_chat(
+        &self,
+        model: &str,
+        system_prompt: &str,
+        user_prompt: &str,
+        tx: mpsc::Sender<TurnEvent>,
+    ) -> Result<String> {
+        let url = format!("{}/api/chat", self.base_url);
+        let body = json!({
+            "model": model,
+            "stream": true,
+            "messages": [
+                { "role": "system", "content": system_prompt },
+                { "role": "user", "content": user_prompt }
+            ]
+        });
+
+        let mut resp = self
+            .http
+            .post(url)
+            .json(&body)
+            .send()
+            .await?
+            .error_for_status()?;
+
+        let mut full_text = String::new();
+        let mut byte_buf: Vec<u8> = Vec::new();
+
+        while let Some(chunk) = resp.chunk().await? {
+            byte_buf.extend_from_slice(&chunk);
+            while let Some(nl) = byte_buf.iter().position(|&b| b == b'\n') {
+                let raw_bytes: Vec<u8> = byte_buf.drain(..=nl).collect();
+                let raw_line = String::from_utf8_lossy(&raw_bytes);
+                let trimmed = raw_line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Ok(parsed) = serde_json::from_str::<OllamaChatChunk>(trimmed) {
+                    if let Some(delta) = parsed.message.and_then(|m| m.content) {
+                        if !delta.is_empty() {
+                            full_text.push_str(&delta);
+                            let _ = tx.send(TurnEvent::Delta(delta)).await;
+                        }
+                    }
+                    if parsed.done == Some(true) {
+                        let _ = tx
+                            .send(TurnEvent::Finished {
+                                full_text: full_text.clone(),
+                                model: model.to_string(),
+                            })
+                            .await;
+                        return Ok(full_text);
+                    }
+                }
+            }
+        }
+
+        if !byte_buf.is_empty() {
+            let raw_line = String::from_utf8_lossy(&byte_buf);
+            let trimmed = raw_line.trim();
+            if let Ok(parsed) = serde_json::from_str::<OllamaChatChunk>(trimmed) {
+                if let Some(delta) = parsed.message.and_then(|m| m.content) {
+                    if !delta.is_empty() {
+                        full_text.push_str(&delta);
+                        let _ = tx.send(TurnEvent::Delta(delta)).await;
+                    }
+                }
+            }
+        }
+
+        let _ = tx
+            .send(TurnEvent::Finished {
+                full_text: full_text.clone(),
+                model: model.to_string(),
+            })
+            .await;
+        Ok(full_text)
+    }
+}

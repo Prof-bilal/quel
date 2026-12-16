@@ -1,0 +1,343 @@
+pub mod catalog;
+
+pub use catalog::{
+    CURATED_MCP_CATALOG, McpCatalogCategory, McpCatalogEntry, RECOMMENDED_MAX_ACTIVE_MCPS,
+    catalog_entry_to_plugin, check_mcp_bloat_warning, filter_mcp_catalog, find_mcp_catalog_entry,
+};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+
+/// Compact capability metadata (~25-40 tokens per entry) matching `Prof-bilal/aisskills`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CapabilityMeta {
+    pub id: String,
+    pub kind: String, // "skill" | "mcp_tool"
+    pub summary: String,
+    pub sha256: Option<String>,
+    pub content: Option<String>,
+    pub server_id: Option<String>,
+}
+
+/// Shared Unix-socket MCP & `aisskills` 4-tool Progressive-Disclosure Multiplexer:
+/// 1. `discover_capabilities`
+/// 2. `load_skill` (SHA-256 verified)
+/// 3. `search_tools` (names + 1-line summaries, no full schema dump)
+/// 4. `call_capability` (default-deny per-bot allowlist)
+#[derive(Clone)]
+pub struct QuelMcpMux {
+    catalog: Arc<RwLock<Vec<CapabilityMeta>>>,
+    bot_allowlist: Arc<RwLock<HashMap<String, Vec<String>>>>,
+}
+
+impl Default for QuelMcpMux {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl QuelMcpMux {
+    pub fn new() -> Self {
+        Self {
+            catalog: Arc::new(RwLock::new(Vec::new())),
+            bot_allowlist: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+
+    pub fn default_socket_path() -> PathBuf {
+        if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR") {
+            return PathBuf::from(runtime_dir).join("quel").join("mcp-mux.sock");
+        }
+        dirs::data_local_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("quel")
+            .join("mcp-mux.sock")
+    }
+
+    pub fn register_capability(&self, cap: CapabilityMeta) {
+        self.catalog.write().expect("catalog lock").push(cap);
+    }
+
+    pub fn allow_bot_capability(&self, bot_handle: &str, capability_id: &str) {
+        self.bot_allowlist
+            .write()
+            .expect("allowlist lock")
+            .entry(bot_handle.to_string())
+            .or_default()
+            .push(capability_id.to_string());
+    }
+
+    /// Handle a single JSON-RPC 2.0 request using the 4-tool progressive-disclosure contract.
+    pub fn handle_rpc(&self, req: &Value) -> Value {
+        let id = req.get("id").cloned().unwrap_or(Value::Null);
+        let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+        let params = req.get("params").unwrap_or(&Value::Null);
+
+        match method {
+            "tools/list" => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "tools": [
+                        { "name": "discover_capabilities", "description": "Compact lookup of installed aisskills & approved MCP tools" },
+                        { "name": "load_skill", "description": "SHA-256 verified on-demand skill hydration" },
+                        { "name": "search_tools", "description": "Search approved MCP tool names before hydrating schemas" },
+                        { "name": "call_capability", "description": "Execute an allowlisted, Warden-gated tool call" }
+                    ]
+                }
+            }),
+            "tools/call" => {
+                let tool = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let args = params.get("arguments").unwrap_or(&Value::Null);
+                let result = self.dispatch_tool(tool, args);
+                json!({ "jsonrpc": "2.0", "id": id, "result": result })
+            }
+            _ => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32601, "message": format!("Method not found: {method}") }
+            }),
+        }
+    }
+
+    fn dispatch_tool(&self, tool: &str, args: &Value) -> Value {
+        let query = args
+            .get("query")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_lowercase();
+        let catalog = self.catalog.read().expect("catalog lock");
+
+        match tool {
+            "discover_capabilities" => {
+                let hits: Vec<Value> = catalog
+                    .iter()
+                    .filter(|c| {
+                        query.is_empty()
+                            || c.id.to_lowercase().contains(&query)
+                            || c.summary.to_lowercase().contains(&query)
+                    })
+                    .take(12)
+                    .map(|c| json!({ "id": c.id, "kind": c.kind, "summary": c.summary }))
+                    .collect();
+                json!({ "matches": hits })
+            }
+            "load_skill" => {
+                let skill_id = args.get("skill_id").and_then(|v| v.as_str()).unwrap_or("");
+                if let Some(cap) = catalog.iter().find(|c| c.kind == "skill" && c.id == skill_id) {
+                    let content = cap.content.as_deref().unwrap_or("");
+                    if let Some(expected_sha) = &cap.sha256 {
+                        let actual = format!("{:x}", Sha256::digest(content.as_bytes()));
+                        if &actual != expected_sha {
+                            return json!({
+                                "error": "sha256_mismatch",
+                                "quarantined": true,
+                                "skill_id": skill_id
+                            });
+                        }
+                    }
+                    json!({ "skill_id": cap.id, "content": content, "verified": true })
+                } else {
+                    json!({ "error": "skill_not_found", "skill_id": skill_id })
+                }
+            }
+            "search_tools" => {
+                let hits: Vec<Value> = catalog
+                    .iter()
+                    .filter(|c| c.kind == "mcp_tool")
+                    .filter(|c| {
+                        query.is_empty()
+                            || c.id.to_lowercase().contains(&query)
+                            || c.summary.to_lowercase().contains(&query)
+                    })
+                    .take(12)
+                    .map(|c| {
+                        json!({
+                            "tool": c.id,
+                            "server": c.server_id,
+                            "summary": c.summary
+                        })
+                    })
+                    .collect();
+                json!({ "tools": hits })
+            }
+            "call_capability" => {
+                let bot = args.get("bot_handle").and_then(|v| v.as_str()).unwrap_or("");
+                let cap_id = args.get("capability_id").and_then(|v| v.as_str()).unwrap_or("");
+                let allowed = self
+                    .bot_allowlist
+                    .read()
+                    .expect("allowlist lock")
+                    .get(bot)
+                    .is_some_and(|list| list.iter().any(|x| x == cap_id || x == "*"));
+                if !allowed {
+                    return json!({
+                        "error": "warden_default_deny",
+                        "message": format!("Bot `{bot}` is not allowlisted for `{cap_id}`")
+                    });
+                }
+                json!({ "ok": true, "capability_id": cap_id, "bot_handle": bot })
+            }
+            _ => json!({ "error": format!("unknown_tool: {tool}") }),
+        }
+    }
+
+    /// Bind the Unix domain socket with `0700` dir, `0600` socket, stale-symlink check,
+    /// and `SO_PEERCRED` UID verification on every accepted peer.
+    pub async fn bind_listener(socket_path: &Path) -> Result<UnixListener> {
+        if let Some(parent) = socket_path.parent() {
+            std::fs::create_dir_all(parent)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(socket_path) {
+            if meta.file_type().is_symlink() {
+                anyhow::bail!("refusing to follow symlink at {}", socket_path.display());
+            }
+            let _ = std::fs::remove_file(socket_path);
+        }
+        let listener = UnixListener::bind(socket_path)
+            .with_context(|| format!("failed to bind {}", socket_path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600));
+        }
+        Ok(listener)
+    }
+
+    /// Verify peer UID matches current process UID (`SO_PEERCRED`) and serve NDJSON RPC.
+    pub async fn serve_connection(self, stream: UnixStream) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            let cred = stream.peer_cred()?;
+            let my_uid = current_euid();
+            if let Some(uid) = my_uid {
+                if cred.uid() != uid {
+                    anyhow::bail!("rejected peer with uid {} (expected {})", cred.uid(), uid);
+                }
+            }
+        }
+
+        let (reader, mut writer) = stream.into_split();
+        let mut lines = BufReader::new(reader).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if line.len() > 256 * 1024 {
+                break;
+            }
+            if let Ok(req) = serde_json::from_str::<Value>(&line) {
+                let resp = self.handle_rpc(&req);
+                let mut out = serde_json::to_string(&resp)?;
+                out.push('\n');
+                writer.write_all(out.as_bytes()).await?;
+                writer.flush().await?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn current_euid() -> Option<u32> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            // Format: Real Effective Saved FS
+            return rest.split_whitespace().nth(1)?.parse::<u32>().ok();
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn four_tool_progressive_disclosure_and_default_deny() {
+        let mux = QuelMcpMux::new();
+        let skill_body = "# Rust TUI Perf\nZero idle CPU.";
+        let sha = format!("{:x}", Sha256::digest(skill_body.as_bytes()));
+        mux.register_capability(CapabilityMeta {
+            id: "rust-tui-perf".into(),
+            kind: "skill".into(),
+            summary: "Zero-idle ratatui guide".into(),
+            sha256: Some(sha),
+            content: Some(skill_body.into()),
+            server_id: None,
+        });
+        mux.register_capability(CapabilityMeta {
+            id: "repo.outline".into(),
+            kind: "mcp_tool".into(),
+            summary: "Skeleton-first AST outline".into(),
+            sha256: None,
+            content: None,
+            server_id: Some("repo-spine".into()),
+        });
+
+        // 1. tools/list returns ONLY the 4 progressive-disclosure tools
+        let list = mux.handle_rpc(&json!({"id": 1, "method": "tools/list"}));
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 4);
+
+        // 2. load_skill verifies SHA-256
+        let loaded = mux.handle_rpc(&json!({
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "load_skill", "arguments": { "skill_id": "rust-tui-perf" } }
+        }));
+        assert_eq!(loaded["result"]["verified"], true);
+
+        // 3. call_capability is default-deny until explicitly allowlisted
+        let denied = mux.handle_rpc(&json!({
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "call_capability", "arguments": { "bot_handle": "@builder", "capability_id": "repo.outline" } }
+        }));
+        assert_eq!(denied["result"]["error"], "warden_default_deny");
+
+        mux.allow_bot_capability("@builder", "repo.outline");
+        let allowed = mux.handle_rpc(&json!({
+            "id": 4,
+            "method": "tools/call",
+            "params": { "name": "call_capability", "arguments": { "bot_handle": "@builder", "capability_id": "repo.outline" } }
+        }));
+        assert_eq!(allowed["result"]["ok"], true);
+    }
+
+    #[tokio::test]
+    async fn unix_socket_peercred_roundtrip() {
+        let mux = QuelMcpMux::new();
+        let sock = std::env::temp_dir().join(format!("quel-mux-{}.sock", uuid::Uuid::new_v4()));
+        let listener = QuelMcpMux::bind_listener(&sock).await.unwrap();
+
+        let srv_mux = mux.clone();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            srv_mux.serve_connection(stream).await.unwrap();
+        });
+
+        let mut client = UnixStream::connect(&sock).await.unwrap();
+        client
+            .write_all(b"{\"id\":1,\"method\":\"tools/list\"}\n")
+            .await
+            .unwrap();
+        let mut reader = BufReader::new(client);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        assert!(line.contains("discover_capabilities"));
+
+        drop(reader);
+        let _ = server.await;
+        let _ = std::fs::remove_file(&sock);
+    }
+}

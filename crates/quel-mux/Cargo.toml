@@ -1,0 +1,17 @@
+[package]
+name = "quel-mux"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Session/PTY/ACP multiplexer, Hot/Warm/Cold pool, cgroup v2 governor, and OSC 7501 emitter for Quel (Apache-2.0)"
+
+[dependencies]
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = { workspace = true }

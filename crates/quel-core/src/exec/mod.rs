@@ -1,0 +1,84 @@
+pub mod box_init;
+pub mod colab;
+pub mod local;
+pub mod offload;
+pub mod ssh_box;
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::time::Duration;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExecPolicy {
+    pub worktree: PathBuf,
+    pub read_only_paths: Vec<PathBuf>,
+    pub allow_hosts: Vec<String>, // empty => total egress block
+    pub allow_env: Vec<String>,   // never includes secrets
+    pub memory_mb: u32,
+    pub timeout_secs: u64,
+}
+
+impl ExecPolicy {
+    pub fn for_worktree(worktree: PathBuf) -> Self {
+        Self {
+            worktree,
+            read_only_paths: vec![
+                PathBuf::from("/usr"),
+                PathBuf::from("/lib"),
+                PathBuf::from("/lib64"),
+                PathBuf::from("/etc/ssl/certs"),
+            ],
+            allow_hosts: Vec::new(),
+            allow_env: vec!["PATH".into(), "HOME".into(), "TERM".into()],
+            memory_mb: 1024,
+            timeout_secs: 300,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ExecRequest {
+    pub run_id: String,
+    pub command: Vec<String>,
+    pub policy: ExecPolicy,
+    pub requires_gpu: bool,
+    pub heavy_burst: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExecOutput {
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+    pub duration: Duration,
+    pub backend_id: &'static str,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum BackendError {
+    #[error("sandbox unavailable (fail-closed): {0}")]
+    SandboxUnavailable(String),
+    #[error("auth required (BYO user action): {0}")]
+    AuthRequired(String),
+    #[error("quota/concurrency exhausted: {0}")]
+    QuotaExhausted(String),
+    #[error("timeout after {0:?}")]
+    Timeout(Duration),
+    #[error("execution failed: {0}")]
+    ExecFailed(String),
+}
+
+#[async_trait]
+pub trait ExecutionBackend: Send + Sync {
+    fn id(&self) -> &'static str;
+    async fn preflight(&self) -> Result<(), BackendError>;
+    async fn execute(&self, req: ExecRequest) -> Result<ExecOutput, BackendError>;
+    async fn shutdown(&self) -> Result<(), BackendError>;
+}
+
+pub use box_init::{QuelBoxSpec, generate_oracle_cloud_init, generate_ssh_bootstrap_cmd};
+pub use colab::{COLAB_IDLE_STOP_SECS, ColabBurst};
+pub use local::WardenLocal;
+pub use offload::{OffloadPolicy, PlacementDecision, PlacementRequest, route_placement};
+pub use ssh_box::SshQuelBox;

@@ -1,0 +1,524 @@
+use crate::studio::{ThumbnailSpec, build_reel_ffmpeg_args, generate_brand_svg};
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ImageGenProvider {
+    PollinationsFluxFree,
+    NanoBananaFlash,
+    NanoBananaLite,
+    NanoBananaPro,
+    HuggingFaceFluxFree,
+    CloudflareFluxFree,
+    FluxKontext,
+    LocalBrandSvg,
+}
+
+impl ImageGenProvider {
+    pub const ALL: &'static [ImageGenProvider] = &[
+        ImageGenProvider::PollinationsFluxFree,
+        ImageGenProvider::NanoBananaFlash,
+        ImageGenProvider::NanoBananaLite,
+        ImageGenProvider::NanoBananaPro,
+        ImageGenProvider::HuggingFaceFluxFree,
+        ImageGenProvider::CloudflareFluxFree,
+        ImageGenProvider::FluxKontext,
+        ImageGenProvider::LocalBrandSvg,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::PollinationsFluxFree => "Pollinations FLUX ($0 · No API Key!)",
+            Self::NanoBananaFlash => "Nano Banana 3 Flash (gemini-3.1-flash-image)",
+            Self::NanoBananaLite => "Nano Banana 2 Lite (gemini-3.1-flash-lite-image)",
+            Self::NanoBananaPro => "Nano Banana Pro (gemini-3-pro-image)",
+            Self::HuggingFaceFluxFree => "Hugging Face FLUX.1-schnell ($0 Free)",
+            Self::CloudflareFluxFree => "Cloudflare Workers AI FLUX ($0 Free)",
+            Self::FluxKontext => "FLUX.2 / Kontext (fal.ai / Colab GPU)",
+            Self::LocalBrandSvg => "Local Brand SVG ($0 Offline · Pure Rust)",
+        }
+    }
+
+    pub fn est_cost_usd(self) -> f64 {
+        match self {
+            Self::PollinationsFluxFree
+            | Self::HuggingFaceFluxFree
+            | Self::CloudflareFluxFree
+            | Self::LocalBrandSvg => 0.0,
+            Self::NanoBananaLite => 0.034,
+            Self::NanoBananaFlash => 0.067,
+            Self::NanoBananaPro => 0.134,
+            Self::FluxKontext => 0.025,
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::PollinationsFluxFree => Self::NanoBananaFlash,
+            Self::NanoBananaFlash => Self::NanoBananaLite,
+            Self::NanoBananaLite => Self::NanoBananaPro,
+            Self::NanoBananaPro => Self::HuggingFaceFluxFree,
+            Self::HuggingFaceFluxFree => Self::CloudflareFluxFree,
+            Self::CloudflareFluxFree => Self::FluxKontext,
+            Self::FluxKontext => Self::LocalBrandSvg,
+            Self::LocalBrandSvg => Self::PollinationsFluxFree,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VideoGenProvider {
+    HyperFrames,
+    Remotion,
+    SeedanceWan,
+    Kling,
+    GoogleVeo,
+}
+
+impl VideoGenProvider {
+    pub const ALL: &'static [VideoGenProvider] = &[
+        VideoGenProvider::HyperFrames,
+        VideoGenProvider::Remotion,
+        VideoGenProvider::SeedanceWan,
+        VideoGenProvider::Kling,
+        VideoGenProvider::GoogleVeo,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::HyperFrames => "HyperFrames ($0 · Apache-2.0 HTML/CSS/GSAP · npx hyperframes)",
+            Self::Remotion => "Remotion ($0 local · React/TS composition)",
+            Self::SeedanceWan => "Seedance / Wan (Fast I2V/T2V via fal.ai)",
+            Self::Kling => "Kling 3.0/4.0 (Motion & Physics)",
+            Self::GoogleVeo => "Google Veo (Vertex AI)",
+        }
+    }
+
+    pub fn est_cost_per_5s_usd(self) -> f64 {
+        match self {
+            Self::HyperFrames | Self::Remotion => 0.0,
+            Self::SeedanceWan => 0.12,
+            Self::Kling => 0.28,
+            Self::GoogleVeo => 0.35,
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::HyperFrames => Self::Remotion,
+            Self::Remotion => Self::SeedanceWan,
+            Self::SeedanceWan => Self::Kling,
+            Self::Kling => Self::GoogleVeo,
+            Self::GoogleVeo => Self::HyperFrames,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AspectPreset {
+    Landscape16x9,
+    Portrait9x16,
+    Square1x1,
+}
+
+impl AspectPreset {
+    pub fn dimensions(self) -> (u32, u32) {
+        match self {
+            Self::Landscape16x9 => (1280, 720),
+            Self::Portrait9x16 => (1080, 1920),
+            Self::Square1x1 => (1080, 1080),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Landscape16x9 => "16:9 YouTube (1280x720)",
+            Self::Portrait9x16 => "9:16 Reels/Shorts (1080x1920)",
+            Self::Square1x1 => "1:1 Carousel (1080x1080)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreativePowerKind {
+    ImageGen,
+    VideoGen,
+    VideoCreator,
+}
+
+impl CreativePowerKind {
+    pub fn command(self) -> &'static str {
+        match self {
+            Self::ImageGen => "/imagegen",
+            Self::VideoGen => "/videogen",
+            Self::VideoCreator => "/videocreator",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoStylePreset {
+    Explainer,
+    MarketingLaunch,
+    YouTubeVideo,
+    XShortForm,
+    TechnicalDemo,
+}
+
+impl VideoStylePreset {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Explainer => "Explainer / Editorial (Warm Paper #FAF7F2 or Deep Indigo #111827 · Character Art · Clear Diagrams)",
+            Self::MarketingLaunch => "Marketing / Launch (Apple/Linear Kinetic Lighting · Rich Brand Gradients · Bold Display Type)",
+            Self::YouTubeVideo => "YouTube 16:9 (Chapter Title Cards · Nano Banana B-Roll · Lower-Thirds · 8s Pattern Interrupts)",
+            Self::XShortForm => "X / Reels Short-Form (Instant 2s Hook · Bold Bouncy Word-Synced Captions · High-Contrast)",
+            Self::TechnicalDemo => "Technical / Code Demo (Clean IDE & Architecture Visuals · Zero Cluttered Gray Grids)",
+        }
+    }
+}
+
+/// Automatically select a rich, tailored visual style preset from the user's prompt
+/// (NEVER repeats a boring generic gray-grid template!).
+pub fn detect_video_style_preset(user_idea: &str) -> VideoStylePreset {
+    let s = user_idea.to_lowercase();
+    if s.contains("youtube") || s.contains("yt ") || s.contains("chapter") {
+        VideoStylePreset::YouTubeVideo
+    } else if s.contains("x video") || s.contains("twitter") || s.contains("reel") || s.contains("short") || s.contains("tiktok") {
+        VideoStylePreset::XShortForm
+    } else if s.contains("marketing") || s.contains("launch") || s.contains("promo") || s.contains("ad ") || s.contains("product") {
+        VideoStylePreset::MarketingLaunch
+    } else if s.contains("explain") || s.contains("character") || s.contains("story") || s.contains("non-tech") || s.contains("tutorial") {
+        VideoStylePreset::Explainer
+    } else {
+        VideoStylePreset::TechnicalDemo
+    }
+}
+
+/// Build the 4-Stage Research-First Art-Director prompt so bots NEVER generate generic AI slop
+/// or repeat the same gray-grid look. Includes Nano Banana 3 image strategy, automatic TTS voiceover,
+/// word-synced captions, and mandatory HyperFrames pre-render visual QA (`lint` + `snapshot`).
+pub fn build_creative_director_prompt(
+    kind: CreativePowerKind,
+    user_idea: &str,
+    provider_label: &str,
+) -> String {
+    let style = detect_video_style_preset(user_idea);
+    let tts = crate::studio::tts::detect_best_tts_engine();
+    let deliverable = match kind {
+        CreativePowerKind::ImageGen => "a studio-grade raster PNG image via Gemini Nano Banana 3 (`agy` subscription $0 first, or `gemini-3.1-flash-image` / `gemini-3-pro-image` API; saved to `.quel/media/images/`)",
+        CreativePowerKind::VideoGen => "a deterministic, voiced video clip using HyperFrames (`npx hyperframes`) + Nano Banana 3 raster visuals + auto-TTS voiceover (saved to `.quel/media/clips/`)",
+        CreativePowerKind::VideoCreator => "a complete voiced, captioned multi-scene video using HyperFrames (`npx hyperframes`) + Nano Banana 3 visuals + auto-TTS + pre-render QA (saved to `.quel/media/clips/`)",
+    };
+
+    let audio_and_qa = if matches!(kind, CreativePowerKind::VideoGen | CreativePowerKind::VideoCreator) {
+        format!(
+            "\n5. [AUTO-VOICEOVER & CAPTIONS (MANDATORY — NEVER SILENT)]:\n\
+             - Generate natural voiceover audio using `{tts_label}`:\n\
+               `{tts_cmd}`\n\
+             - Run `npx hyperframes normalize-audio` and `npx hyperframes transcribe` for word-level timestamps.\n\
+             - Sync every HyperFrames scene `data-duration` to exact voiceover duration so speech is NEVER cut off, and render synced captions.\n\
+             6. [MANDATORY HYPERFRAMES VISUAL QA BEFORE FINAL RENDER]:\n\
+             - Run `npx hyperframes lint --json` (fix ALL layout overflow, contrast & timeline errors).\n\
+             - Run `npx hyperframes snapshot --range 0,10` and `npx hyperframes measure frames --every 30` to catch overlapping text or clipped frames BEFORE running `npx hyperframes render --quality high --fps 30`.",
+            tts_label = tts.label(),
+            tts_cmd = tts.cli_recipe(),
+        )
+    } else {
+        String::new()
+    };
+
+    format!(
+        "=== QUEL STUDIO CREATIVE DIRECTOR PROTOCOL ({}) ===\n\
+         Target Deliverable: {deliverable}\n\
+         Selected Engine: {provider_label}\n\
+         Auto-Matched Visual Style: {}\n\
+         User Request: \"{idea}\"\n\n\
+         CRITICAL RULES:\n\
+         - NEVER repeat a boring default gray background with grid lines unless explicitly requested.\n\
+         - NEVER jump straight into generic AI slop. Follow these stages strictly:\n\
+         1. [UNDERSTAND]: Identify purpose, audience, mood, aspect ratio (16:9 / 9:16 / 1:1), and bespoke palette. Ask 1-2 crisp questions only if critical info is missing.\n\
+         2. [RESEARCH]: Research real visual references, motion/typography patterns, and editorial layouts tailored to this exact format.\n\
+         3. [ART DIRECTION PLAN]: Write a crisp Creative Brief (Concept, Bespoke Palette hex codes, Visual Assets to generate via Gemini Nano Banana 3, Typography, Negative Constraints).\n\
+         4. [GENERATE REAL VISUAL ASSETS]: Generate crisp raster PNG visuals/characters via Gemini Nano Banana 3 (`agy` subscription $0 or `gemini-3.1-flash-image` / `gemini-3-pro-image`) and save to `.quel/media/images/` (embed real PNGs inside HyperFrames HTML — avoid crude placeholder boxes).{audio_and_qa}\n\
+         Save final output in `.quel/media/` so the user can press `[o]` in `/dev-studio` immediately.",
+        kind.command(),
+        style.label(),
+        idea = user_idea.trim(),
+    )
+}
+
+/// Mandatory dry-run cost estimate evaluated before spending any paid media API credits.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediaCostEstimate {
+    pub power: String,
+    pub provider: String,
+    pub est_usd: f64,
+    pub requires_approval: bool,
+    pub note: String,
+}
+
+pub fn estimate_imagegen_cost(provider: ImageGenProvider, count: u32) -> MediaCostEstimate {
+    let est_usd = provider.est_cost_usd() * (count.max(1) as f64);
+    MediaCostEstimate {
+        power: "imagegen".into(),
+        provider: provider.label().into(),
+        est_usd,
+        requires_approval: est_usd > 0.0,
+        note: match provider {
+            ImageGenProvider::LocalBrandSvg => "Pure-Rust local SVG ($0.00, 0.00 MiB idle)".into(),
+            ImageGenProvider::PollinationsFluxFree => "Free zero-API-key FLUX raster generation ($0.00)".into(),
+            ImageGenProvider::HuggingFaceFluxFree => "Free tier FLUX.1-schnell via HF_TOKEN ($0.00)".into(),
+            ImageGenProvider::CloudflareFluxFree => "Free tier FLUX.1-schnell via Cloudflare Workers AI ($0.00)".into(),
+            _ => "Paid API call — gated by Warden /approve before spending credits".into(),
+        },
+    }
+}
+
+pub fn estimate_videogen_cost(provider: VideoGenProvider, duration_secs: u32) -> MediaCostEstimate {
+    let blocks = duration_secs.max(5).div_ceil(5) as f64;
+    let est_usd = provider.est_cost_per_5s_usd() * blocks;
+    let is_free_local = est_usd == 0.0;
+    MediaCostEstimate {
+        power: "videogen".into(),
+        provider: provider.label().into(),
+        est_usd,
+        requires_approval: !is_free_local,
+        note: if is_free_local {
+            "Deterministic local render ($0.00 · 0.00 MiB idle · Apache-2.0 HyperFrames default)".into()
+        } else {
+            "Async paid clip generation — mandatory /approve cost gate before API dispatch".into()
+        },
+    }
+}
+
+/// Scene step inside a `videocreator` programmatic video storyboard.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoryboardScene {
+    pub index: usize,
+    pub duration_secs: u32,
+    pub visual_prompt: String,
+    pub caption: String,
+    pub tool: String, // "imagegen" | "videogen" | "remotion" | "typst"
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VideoCreatorPlan {
+    pub title: String,
+    pub aspect: AspectPreset,
+    pub scenes: Vec<StoryboardScene>,
+    pub ffmpeg_args: Vec<String>,
+    pub total_est_usd: f64,
+}
+
+/// Build an end-to-end `videocreator` storyboard + FFmpeg assembly plan from a topic.
+pub fn build_videocreator_plan(
+    title: &str,
+    aspect: AspectPreset,
+    image_provider: ImageGenProvider,
+    video_provider: VideoGenProvider,
+    output_mp4: &Path,
+) -> VideoCreatorPlan {
+    let scenes = vec![
+        StoryboardScene {
+            index: 1,
+            duration_secs: 3,
+            visual_prompt: format!("Crisp title card: {title}"),
+            caption: format!("{title} — measured in production"),
+            tool: "imagegen".into(),
+        },
+        StoryboardScene {
+            index: 2,
+            duration_secs: 5,
+            visual_prompt: format!("Animated HTML/CSS/GSAP terminal demo & code diff for {title}"),
+            caption: "3.76 MiB idle RAM · 0.0% idle CPU · Warden sandboxed".into(),
+            tool: match video_provider {
+                VideoGenProvider::HyperFrames => "hyperframes".into(),
+                VideoGenProvider::Remotion => "remotion".into(),
+                _ => "videogen".into(),
+            },
+        },
+        StoryboardScene {
+            index: 3,
+            duration_secs: 5,
+            visual_prompt: format!("Cinematic B-roll motion clip illustrating {title}"),
+            caption: "Local + VPS + Colab GPU burst in one binary".into(),
+            tool: "videogen".into(),
+        },
+        StoryboardScene {
+            index: 4,
+            duration_secs: 2,
+            visual_prompt: "Clean CTA slide with repo link".into(),
+            caption: "Try Quel today — MIT/Apache-2.0".into(),
+            tool: "typst".into(),
+        },
+    ];
+
+    let total_est_usd = image_provider.est_cost_usd() + video_provider.est_cost_per_5s_usd();
+    let ffmpeg_args = build_reel_ffmpeg_args(Path::new("stitched_raw.mp4"), output_mp4, false);
+
+    VideoCreatorPlan {
+        title: title.trim().to_string(),
+        aspect,
+        scenes,
+        ffmpeg_args,
+        total_est_usd,
+    }
+}
+
+/// Scan `.quel/media/images/` and `.quel/media/clips/` on disk so `/dev-studio` always shows
+/// real generated SVGs, PNGs, JPGs, WebPs, and MP4s created by bots in any chat!
+pub fn scan_local_media_assets(workspace_root: &Path) -> Vec<crate::models::StudioAsset> {
+    let dirs = [
+        workspace_root.join(".quel/media/images"),
+        workspace_root.join(".quel/media/clips"),
+        workspace_root.join(".quel/media"),
+    ];
+    let mut found: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    for dir in dirs {
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if !p.is_file() {
+                    continue;
+                }
+                let ext = p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_lowercase())
+                    .unwrap_or_default();
+                if !matches!(
+                    ext.as_str(),
+                    "svg" | "png" | "jpg" | "jpeg" | "webp" | "mp4" | "webm" | "mov"
+                ) {
+                    continue;
+                }
+                if seen.insert(p.clone()) {
+                    let mtime = entry
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                    found.push((mtime, p));
+                }
+            }
+        }
+    }
+
+    // Newest first
+    found.sort_by(|a, b| b.0.cmp(&a.0));
+
+    found
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (_, path))| {
+            let fname = path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "asset".into());
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("file")
+                .to_uppercase();
+            let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            let kb = (bytes as f64) / 1024.0;
+            let rel_or_abs = path.to_string_lossy().to_string();
+
+            let mut preview = vec![
+                "┏━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓".into(),
+                format!("┃  [{}]  {:<41}┃", ext, fname.chars().take(41).collect::<String>()),
+                format!("┃  Size: {:<8.1} KiB                              ┃", kb),
+                "┃  Press [o] to open in system viewer (xdg-open)   ┃".into(),
+                "┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛".into(),
+            ];
+            if ext == "SVG" {
+                if let Ok(raw) = std::fs::read_to_string(&path) {
+                    preview.push(String::new());
+                    preview.push("SVG Source Preview:".into());
+                    for line in raw.lines().take(8) {
+                        preview.push(line.chars().take(72).collect());
+                    }
+                }
+            }
+
+            crate::models::StudioAsset {
+                id: format!("M-{:02}", idx + 1),
+                title: fname,
+                kind: format!("{ext} ({kb:.1} KiB)"),
+                resolution: if matches!(ext.as_str(), "MP4" | "WEBM" | "MOV") { "Video".into() } else { "Image".into() },
+                protocol: format!("Press [o] -> xdg-open {rel_or_abs}"),
+                preview_art: preview,
+                metadata: rel_or_abs,
+            }
+        })
+        .collect()
+}
+
+/// Execute `$0` local `imagegen` (pure-Rust SVG) and save to `<out_dir>/<slug>.svg`.
+pub fn render_local_imagegen_svg(
+    title: &str,
+    subtitle: &str,
+    aspect: AspectPreset,
+    out_dir: &Path,
+) -> Result<PathBuf> {
+    let (width, height) = aspect.dimensions();
+    let svg = generate_brand_svg(&ThumbnailSpec {
+        title: title.to_string(),
+        subtitle: subtitle.to_string(),
+        badge: "QUEL STUDIO".into(),
+        width,
+        height,
+    });
+    std::fs::create_dir_all(out_dir)
+        .with_context(|| format!("failed creating media dir {}", out_dir.display()))?;
+    let slug = crate::skills::slugify_skill_name(title);
+    let path = out_dir.join(format!("{slug}.svg"));
+    std::fs::write(&path, svg).with_context(|| format!("failed writing {}", path.display()))?;
+    Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paid_media_requires_approval_and_local_svg_is_zero_cost() {
+        let free = estimate_imagegen_cost(ImageGenProvider::LocalBrandSvg, 1);
+        assert_eq!(free.est_usd, 0.0);
+        assert!(!free.requires_approval);
+
+        let paid_img = estimate_imagegen_cost(ImageGenProvider::FluxKontext, 2);
+        assert!(paid_img.requires_approval);
+        assert!(paid_img.est_usd > 0.0);
+
+        let paid_vid = estimate_videogen_cost(VideoGenProvider::GoogleVeo, 10);
+        assert!(paid_vid.requires_approval);
+        assert!(paid_vid.est_usd >= 0.70);
+    }
+
+    #[test]
+    fn builds_videocreator_storyboard_and_writes_local_svg() {
+        let plan = build_videocreator_plan(
+            "Quel v0.1 Launch",
+            AspectPreset::Portrait9x16,
+            ImageGenProvider::LocalBrandSvg,
+            VideoGenProvider::SeedanceWan,
+            Path::new("launch_reel.mp4"),
+        );
+        assert_eq!(plan.scenes.len(), 4);
+        assert!(plan.ffmpeg_args.contains(&"+faststart".to_string()));
+
+        let tmp = std::env::temp_dir().join(format!("quel-media-test-{}", uuid::Uuid::new_v4()));
+        let svg_path = render_local_imagegen_svg(
+            "Quel Launch",
+            "3.76 MiB Idle RAM",
+            AspectPreset::Landscape16x9,
+            &tmp,
+        )
+        .unwrap();
+        assert!(svg_path.exists());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

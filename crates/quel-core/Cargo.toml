@@ -1,0 +1,23 @@
+[package]
+name = "quel-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "UI-agnostic core engine, SQLite WAL store, OS keychain secrets, Tier-1 runtime, quel-mcp-mux, and scheduler for Quel"
+
+[dependencies]
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+chrono = { workspace = true }
+dirs = { workspace = true }
+keyring = { workspace = true }
+quel-mux = { path = "../quel-mux" }
+reqwest = { workspace = true }
+rusqlite = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+uuid = { workspace = true }
+zeroize = { workspace = true }
