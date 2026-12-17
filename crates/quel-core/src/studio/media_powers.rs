@@ -417,44 +417,20 @@ pub fn build_videocreator_plan(
     }
 }
 
-/// Scan `.quel/media/images/` and `.quel/media/clips/` on disk so `/dev-studio` always shows
-/// real generated SVGs, PNGs, JPGs, WebPs, and MP4s created by bots in any chat!
+/// Scan `.quel/media/images/`, `.quel/media/clips/`, `.quel/media/`, and `studio/**` on disk
+/// so `/dev-studio` always shows real generated SVGs, PNGs, JPGs, WebPs, and MP4s!
 pub fn scan_local_media_assets(workspace_root: &Path) -> Vec<crate::models::StudioAsset> {
     let dirs = [
         workspace_root.join(".quel/media/images"),
         workspace_root.join(".quel/media/clips"),
         workspace_root.join(".quel/media"),
+        workspace_root.join("studio"),
     ];
     let mut found: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
     let mut seen = std::collections::HashSet::new();
 
     for dir in dirs {
-        if let Ok(rd) = std::fs::read_dir(&dir) {
-            for entry in rd.flatten() {
-                let p = entry.path();
-                if !p.is_file() {
-                    continue;
-                }
-                let ext = p
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .map(|e| e.to_lowercase())
-                    .unwrap_or_default();
-                if !matches!(
-                    ext.as_str(),
-                    "svg" | "png" | "jpg" | "jpeg" | "webp" | "mp4" | "webm" | "mov"
-                ) {
-                    continue;
-                }
-                if seen.insert(p.clone()) {
-                    let mtime = entry
-                        .metadata()
-                        .and_then(|m| m.modified())
-                        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-                    found.push((mtime, p));
-                }
-            }
-        }
+        scan_media_dir_bounded(&dir, 4, &mut seen, &mut found);
     }
 
     // Newest first
@@ -463,56 +439,101 @@ pub fn scan_local_media_assets(workspace_root: &Path) -> Vec<crate::models::Stud
     found
         .into_iter()
         .enumerate()
-        .map(|(idx, (_, path))| {
-            let fname = path
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| "asset".into());
-            let ext = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("file")
-                .to_uppercase();
-            let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-            let kb = (bytes as f64) / 1024.0;
-            let rel_or_abs = path.to_string_lossy().to_string();
-
-            let mut preview = vec![
-                "┏━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓".into(),
-                format!(
-                    "┃  [{}]  {:<41}┃",
-                    ext,
-                    fname.chars().take(41).collect::<String>()
-                ),
-                format!("┃  Size: {:<8.1} KiB                              ┃", kb),
-                "┃  Press [o] to open in system viewer (xdg-open)   ┃".into(),
-                "┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛".into(),
-            ];
-            if ext == "SVG"
-                && let Ok(raw) = std::fs::read_to_string(&path)
-            {
-                preview.push(String::new());
-                preview.push("SVG Source Preview:".into());
-                for line in raw.lines().take(8) {
-                    preview.push(line.chars().take(72).collect());
-                }
-            }
-
-            crate::models::StudioAsset {
-                id: format!("M-{:02}", idx + 1),
-                title: fname,
-                kind: format!("{ext} ({kb:.1} KiB)"),
-                resolution: if matches!(ext.as_str(), "MP4" | "WEBM" | "MOV") {
-                    "Video".into()
-                } else {
-                    "Image".into()
-                },
-                protocol: format!("Press [o] -> xdg-open {rel_or_abs}"),
-                preview_art: preview,
-                metadata: rel_or_abs,
-            }
-        })
+        .map(|(idx, (_, path))| studio_asset_from_path(idx, path))
         .collect()
+}
+
+fn scan_media_dir_bounded(
+    dir: &Path,
+    depth: u8,
+    seen: &mut std::collections::HashSet<PathBuf>,
+    found: &mut Vec<(std::time::SystemTime, PathBuf)>,
+) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            if depth > 0 {
+                scan_media_dir_bounded(&p, depth - 1, seen, found);
+            }
+            continue;
+        }
+        if !p.is_file() {
+            continue;
+        }
+        let ext = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_lowercase())
+            .unwrap_or_default();
+        if !matches!(
+            ext.as_str(),
+            "svg" | "png" | "jpg" | "jpeg" | "webp" | "mp4" | "webm" | "mov"
+        ) {
+            continue;
+        }
+        let dedup_key = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+        if seen.insert(dedup_key) {
+            let mtime = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            found.push((mtime, p));
+        }
+    }
+}
+
+pub fn studio_asset_from_path(idx: usize, path: PathBuf) -> crate::models::StudioAsset {
+    let fname = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "asset".into());
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("file")
+        .to_uppercase();
+    let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    let kb = (bytes as f64) / 1024.0;
+    let rel_or_abs = path.to_string_lossy().to_string();
+
+    let mut preview = vec![
+        "┏━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓".into(),
+        format!(
+            "┃  [{}]  {:<41}┃",
+            ext,
+            fname.chars().take(41).collect::<String>()
+        ),
+        format!("┃  Size: {:<8.1} KiB                              ┃", kb),
+        "┃  Press [o] to open in system viewer (xdg-open)   ┃".into(),
+        "┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛".into(),
+    ];
+    if ext == "SVG"
+        && let Ok(raw) = std::fs::read_to_string(&path)
+    {
+        preview.push(String::new());
+        preview.push("SVG Source Preview:".into());
+        for line in raw.lines().take(8) {
+            preview.push(line.chars().take(72).collect());
+        }
+    }
+
+    crate::models::StudioAsset {
+        id: format!("M-{:02}", idx + 1),
+        title: fname,
+        kind: format!("{ext} ({kb:.1} KiB)"),
+        resolution: if matches!(ext.as_str(), "MP4" | "WEBM" | "MOV") {
+            "Video".into()
+        } else {
+            "Image".into()
+        },
+        protocol: format!("Press [o] -> xdg-open {rel_or_abs}"),
+        preview_art: preview,
+        metadata: rel_or_abs.clone(),
+        path: Some(std::path::PathBuf::from(rel_or_abs)),
+    }
 }
 
 /// Execute `$0` local `imagegen` (pure-Rust SVG) and save to `<out_dir>/<slug>.svg`.

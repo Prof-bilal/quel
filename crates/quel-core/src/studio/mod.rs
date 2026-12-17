@@ -1,8 +1,39 @@
+pub mod backend;
 pub mod drivers;
 pub mod gemini_image;
 pub mod media_powers;
+pub mod project;
+pub mod providers;
+pub mod router;
+pub mod runner;
 pub mod storyboard;
 pub mod tts;
+
+pub use project::{
+    ExportArtifact, PositioningBrief, SafeZone, ShotKind, StoryboardShot, StudioBible,
+    StudioProject, VisualAnchor, VoiceProfile, sanitize_segment, studio_project_root,
+    validate_studio_path,
+};
+pub use runner::{
+    CaptionBeat, HostStudioRunner, build_dual_export_ffmpeg_args, build_keyframe_ffmpeg_args,
+    compile_karaoke_ass, format_ass_time, parse_vtt_to_beats,
+};
+
+pub use backend::{
+    LicenseClass, MediaBackend, MediaBackendError, MediaKind, MediaOutput, MediaRequest,
+    ResolutionPreset, StudioModelEntry, StudioTier,
+};
+pub use providers::{
+    CLOUDFLARE_STUDIO_CATALOG, COLAB_STUDIO_CATALOG, CloudflareStudioBackend,
+    ColabCliStudioBackend, DEFAULT_HIGGSFIELD_REFERRAL_URL, GEMINI_NANO_BANANA_3_ID,
+    GEMINI_STUDIO_CATALOG, GeminiStudioBackend, HIGGSFIELD_CATALOG, HIGGSFIELD_CLI_PACKAGE,
+    HIGGSFIELD_KEYCHAIN_ALIAS, HIGGSFIELD_MCP_URL, HiggsfieldAuthMode, HiggsfieldBackend,
+    LOCAL_STUDIO_CATALOG, LocalStudioBackend, full_studio_catalog, higgsfield_referral_url,
+};
+pub use router::{
+    CONDITIONAL_COMMERCIAL_PATTERNS, NON_COMMERCIAL_WEIGHT_TRAPS, StudioRouter,
+    StudioRouterConfig, classify_model_license,
+};
 
 pub use drivers::{
     AGNES_IMAGE_20_FLASH, AGNES_IMAGE_21_FLASH, AgnesAiDriver, CLOUDFLARE_FREE_NEURONS_PER_DAY,

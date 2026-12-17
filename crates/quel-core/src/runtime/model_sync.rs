@@ -1,10 +1,13 @@
 use crate::runtime::{find_in_path, models_for_provider, tier1_http};
+use crate::traits::SecretStore;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
+
+const REMOTE_SYNC_TIMEOUT: Duration = Duration::from_secs(6);
 
 /// Normalize provider aliases so cache keys and lookups never mismatch.
 pub fn canonical_provider_key(provider: &str) -> String {
@@ -15,63 +18,398 @@ pub fn canonical_provider_key(provider: &str) -> String {
         "ollama/native" | "ollama" => "ollama".into(),
         "gh-copilot" | "copilot" => "copilot".into(),
         "dsh" | "deepseek" => "deepseek".into(),
+        "google-ai-studio" | "google" | "gemini" => "gemini".into(),
+        "cloudflare-workers-ai" | "cloudflare" => "cloudflare".into(),
+        "openrouter" => "openrouter".into(),
+        "openai" => "openai".into(),
+        "anthropic" => "anthropic".into(),
+        "groq" => "groq".into(),
+        "higgsfield" => "higgsfield".into(),
         other => other.to_string(),
     }
 }
 
-/// T3 Code-style 100% Local Installed-Provider Model Discovery (ZERO remote internet API calls):
-/// 1. Local CLI config/cache files on this PC (`~/.codex/models_cache.json`, `~/.codex/config.toml`,
-///    `~/.claude/settings.json`, `~/.gemini/settings.json`, `~/.config/opencode/opencode.json`)
+/// Hybrid Remote + Local Provider Model Discovery:
+/// 1. Local CLI config/cache files on this PC
 /// 2. Direct local CLI / daemon model query (`ollama /api/tags`, `opencode models`, `agy models`, `kiro-cli models`)
-/// 3. Local ACP stdio handshake (`initialize` -> `session/new`) for ACP-native CLIs (`gemini --acp`, `devin acp`)
-///    and `codex app-server` JSON-RPC `model/list`
-/// 4. Local per-provider snapshot cache (`~/.local/share/quel/provider-models/<key>.json`)
-/// 5. Built-in manifest fallback only if the installed CLI exposes no local model list
+/// 3. Local ACP stdio handshake (`gemini --acp`, `devin acp`) & `codex app-server` `model/list`
+/// 4. Remote official provider models API (6s timeout) whenever a key/token exists in `keyring` or env
+/// 5. Disk cache fallback if all live sources were empty
+/// 6. Built-in fallback catalog always merged (deduplicated, preserving order)
+/// 7. Persisted to `~/.local/share/quel/provider-models/<key>.json`
 pub async fn sync_models_for_provider_live(provider: &str) -> Vec<String> {
+    sync_models_for_provider_with_secrets(provider, None).await
+}
+
+pub async fn sync_models_for_provider_with_secrets(
+    provider: &str,
+    secrets: Option<&dyn SecretStore>,
+) -> Vec<String> {
     let key = canonical_provider_key(provider);
-    let mut models: Vec<String> = Vec::new();
 
-    // 1. Read local installed CLI config & cache files on the user's PC
     let local_cfg_models = read_local_provider_config_models(&key);
-    merge_unique(&mut models, local_cfg_models);
-
-    // 2. Query installed local CLI / daemon directly (never hits external internet)
     let cli_models = query_local_cli_models(&key).await;
-    if !cli_models.is_empty() {
-        merge_unique(&mut models, cli_models);
-        save_local_provider_cache(&key, &models);
-        return models;
-    }
-
-    // 3. Local ACP stdio handshake (`initialize` -> `session/new`) or `codex app-server` `model/list`
     let proto_models = query_local_protocol_models(&key).await;
-    if !proto_models.is_empty() {
-        merge_unique(&mut models, proto_models);
-        save_local_provider_cache(&key, &models);
-        return models;
-    }
-
-    // 4. If we already found real models in local CLI config/cache files, persist & return them
-    if !models.is_empty() {
-        save_local_provider_cache(&key, &models);
-        return models;
-    }
-
-    // 5. Try previously scanned local provider snapshot cache on disk
-    if let Some(cached) = load_local_provider_cache(&key) {
-        merge_unique(&mut models, cached);
-        if !models.is_empty() {
-            return models;
-        }
-    }
-
-    // 6. Final built-in manifest fallback (only when installed CLI exposes no queryable list)
+    let remote_models = query_remote_api_models(&key, secrets).await;
+    let cached = load_local_provider_cache(&key).unwrap_or_default();
     let fallback: Vec<String> = models_for_provider(&key)
         .into_iter()
         .map(str::to_string)
         .collect();
+
+    let models = merge_provider_model_sources(
+        local_cfg_models,
+        cli_models,
+        proto_models,
+        remote_models,
+        cached,
+        fallback,
+    );
+
+    if !models.is_empty() {
+        save_local_provider_cache(&key, &models);
+    }
+    models
+}
+
+/// Deterministic merge of all model sources (deduplicated, preserving priority order).
+/// Never truncates early when local config has only 1 model.
+pub fn merge_provider_model_sources(
+    local_cfg: Vec<String>,
+    local_cli: Vec<String>,
+    local_proto: Vec<String>,
+    remote_api: Vec<String>,
+    cached: Vec<String>,
+    fallback: Vec<String>,
+) -> Vec<String> {
+    let mut models = Vec::new();
+    merge_unique(&mut models, local_cfg);
+    merge_unique(&mut models, local_cli);
+    merge_unique(&mut models, local_proto);
+    merge_unique(&mut models, remote_api);
+    if models.is_empty() {
+        merge_unique(&mut models, cached);
+    }
     merge_unique(&mut models, fallback);
     models
+}
+
+async fn resolve_secret(
+    secrets: Option<&dyn SecretStore>,
+    keychain_alias: &str,
+    env_vars: &[&str],
+) -> Option<String> {
+    if let Some(store) = secrets
+        && let Ok(Some(val)) = store.get(keychain_alias).await
+    {
+        let trimmed = val.trim().to_string();
+        if !trimmed.is_empty() {
+            return Some(trimmed);
+        }
+    }
+    for var in env_vars {
+        if let Ok(val) = std::env::var(var) {
+            let trimmed = val.trim().to_string();
+            if !trimmed.is_empty() {
+                return Some(trimmed);
+            }
+        }
+    }
+    None
+}
+
+async fn query_remote_api_models(key: &str, secrets: Option<&dyn SecretStore>) -> Vec<String> {
+    match key {
+        "openrouter" => {
+            let Some(token) = resolve_secret(
+                secrets,
+                crate::auth::OPENROUTER_KEYCHAIN_ALIAS,
+                &["OPENROUTER_API_KEY"],
+            )
+            .await
+            else {
+                return Vec::new();
+            };
+            fetch_remote_models_from_endpoint(
+                key,
+                "https://openrouter.ai",
+                Some(&token),
+                None,
+            )
+            .await
+        }
+        "openai" | "codex" => {
+            let Some(token) =
+                resolve_secret(secrets, "openai_api_key", &["OPENAI_API_KEY"]).await
+            else {
+                return Vec::new();
+            };
+            fetch_remote_models_from_endpoint(
+                "openai",
+                "https://api.openai.com",
+                Some(&token),
+                None,
+            )
+            .await
+        }
+        "anthropic" | "claude" => {
+            let Some(token) =
+                resolve_secret(secrets, "anthropic_api_key", &["ANTHROPIC_API_KEY"]).await
+            else {
+                return Vec::new();
+            };
+            fetch_remote_models_from_endpoint(
+                "anthropic",
+                "https://api.anthropic.com",
+                Some(&token),
+                None,
+            )
+            .await
+        }
+        "gemini" => {
+            let Some(token) = resolve_secret(
+                secrets,
+                "gemini_api_key",
+                &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+            )
+            .await
+            else {
+                return Vec::new();
+            };
+            fetch_remote_models_from_endpoint(
+                "gemini",
+                "https://generativelanguage.googleapis.com",
+                Some(&token),
+                None,
+            )
+            .await
+        }
+        "groq" => {
+            let Some(token) = resolve_secret(secrets, "groq_api_key", &["GROQ_API_KEY"]).await
+            else {
+                return Vec::new();
+            };
+            fetch_remote_models_from_endpoint(
+                "groq",
+                "https://api.groq.com",
+                Some(&token),
+                None,
+            )
+            .await
+        }
+        "cloudflare" => {
+            let Some(token) = resolve_secret(
+                secrets,
+                "cloudflare_api_token",
+                &["CLOUDFLARE_API_TOKEN", "CF_API_TOKEN"],
+            )
+            .await
+            else {
+                return Vec::new();
+            };
+            let Some(account_id) = resolve_secret(
+                secrets,
+                "cloudflare_account_id",
+                &["CLOUDFLARE_ACCOUNT_ID", "CF_ACCOUNT_ID"],
+            )
+            .await
+            else {
+                return Vec::new();
+            };
+            fetch_remote_models_from_endpoint(
+                "cloudflare",
+                "https://api.cloudflare.com",
+                Some(&token),
+                Some(&account_id),
+            )
+            .await
+        }
+        "higgsfield" => {
+            let Some(token) =
+                resolve_secret(secrets, "higgsfield_api_key", &["HIGGSFIELD_API_KEY"]).await
+            else {
+                return Vec::new();
+            };
+            fetch_remote_models_from_endpoint(
+                "higgsfield",
+                "https://platform.higgsfield.ai",
+                Some(&token),
+                None,
+            )
+            .await
+        }
+        "ollama" => {
+            let base = std::env::var("OLLAMA_HOST")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "http://127.0.0.1:11434".to_string());
+            fetch_remote_models_from_endpoint("ollama", &base, None, None).await
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Fetch and parse models from a provider's official models endpoint (with a 6s timeout).
+/// Exposed for unit testing against mocked local HTTP servers.
+pub async fn fetch_remote_models_from_endpoint(
+    provider_key: &str,
+    base_url: &str,
+    token: Option<&str>,
+    account_id: Option<&str>,
+) -> Vec<String> {
+    let base = base_url.trim_end_matches('/');
+    let Ok(client) = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(3))
+        .timeout(REMOTE_SYNC_TIMEOUT)
+        .build()
+    else {
+        return Vec::new();
+    };
+
+    let req = match provider_key {
+        "openrouter" => {
+            let mut r = client.get(format!("{base}/api/v1/models"));
+            if let Some(t) = token {
+                r = r.bearer_auth(t);
+            }
+            r
+        }
+        "openai" | "codex" => {
+            let mut r = client.get(format!("{base}/v1/models"));
+            if let Some(t) = token {
+                r = r.bearer_auth(t);
+            }
+            r
+        }
+        "anthropic" | "claude" => {
+            let mut r = client
+                .get(format!("{base}/v1/models"))
+                .header("anthropic-version", "2023-06-01");
+            if let Some(t) = token {
+                r = r.header("x-api-key", t);
+            }
+            r
+        }
+        "gemini" => {
+            let url = match token {
+                Some(t) => format!("{base}/v1beta/models?key={t}&pageSize=100"),
+                None => format!("{base}/v1beta/models?pageSize=100"),
+            };
+            client.get(url)
+        }
+        "groq" => {
+            let mut r = client.get(format!("{base}/openai/v1/models"));
+            if let Some(t) = token {
+                r = r.bearer_auth(t);
+            }
+            r
+        }
+        "cloudflare" => {
+            let Some(acct) = account_id else {
+                return Vec::new();
+            };
+            let mut r = client.get(format!(
+                "{base}/client/v4/accounts/{acct}/ai/models/search?per_page=100"
+            ));
+            if let Some(t) = token {
+                r = r.bearer_auth(t);
+            }
+            r
+        }
+        "higgsfield" => {
+            let mut r = client.get(format!("{base}/v1/models"));
+            if let Some(t) = token {
+                r = r.bearer_auth(t);
+            }
+            r
+        }
+        "ollama" => client.get(format!("{base}/api/tags")),
+        _ => return Vec::new(),
+    };
+
+    let Ok(resp) = tokio::time::timeout(REMOTE_SYNC_TIMEOUT, req.send()).await else {
+        return Vec::new();
+    };
+    let Ok(resp) = resp else {
+        return Vec::new();
+    };
+    if !resp.status().is_success() {
+        return Vec::new();
+    }
+    let Ok(payload) = resp.json::<Value>().await else {
+        return Vec::new();
+    };
+    parse_remote_models_payload(provider_key, &payload)
+}
+
+/// Parse provider-specific JSON model catalog payloads into canonical model IDs.
+pub fn parse_remote_models_payload(provider_key: &str, payload: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    match provider_key {
+        "openrouter" | "openai" | "codex" | "anthropic" | "claude" | "groq" => {
+            if let Some(arr) = payload.get("data").and_then(|v| v.as_array()) {
+                for item in arr {
+                    if let Some(id) = item.get("id").and_then(|s| s.as_str()) {
+                        out.push(id.to_string());
+                    }
+                }
+            }
+        }
+        "gemini" => {
+            if let Some(arr) = payload.get("models").and_then(|v| v.as_array()) {
+                for item in arr {
+                    if let Some(name) = item.get("name").and_then(|s| s.as_str()) {
+                        let clean = name.strip_prefix("models/").unwrap_or(name);
+                        out.push(clean.to_string());
+                    }
+                }
+            }
+        }
+        "cloudflare" => {
+            if let Some(arr) = payload.get("result").and_then(|v| v.as_array()) {
+                for item in arr {
+                    if let Some(name) = item
+                        .get("name")
+                        .or_else(|| item.get("id"))
+                        .and_then(|s| s.as_str())
+                    {
+                        out.push(name.to_string());
+                    }
+                }
+            }
+        }
+        "higgsfield" => {
+            let arr = payload
+                .get("data")
+                .or_else(|| payload.get("models"))
+                .and_then(|v| v.as_array());
+            if let Some(arr) = arr {
+                for item in arr {
+                    if let Some(id) = item
+                        .get("id")
+                        .or_else(|| item.get("slug"))
+                        .or_else(|| item.get("name"))
+                        .and_then(|s| s.as_str())
+                    {
+                        out.push(id.to_string());
+                    }
+                }
+            }
+        }
+        "ollama" => {
+            if let Some(arr) = payload.get("models").and_then(|v| v.as_array()) {
+                for item in arr {
+                    if let Some(name) = item.get("name").and_then(|s| s.as_str()) {
+                        out.push(name.to_string());
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    let mut dedup = Vec::new();
+    merge_unique(&mut dedup, out);
+    dedup
 }
 
 fn merge_unique(target: &mut Vec<String>, incoming: Vec<String>) {
@@ -565,5 +903,134 @@ mod tests {
         let cli = "Available models:\n  • gemini-4-neon (default)\n  • claude-sonnet-4-6\n";
         let cli_parsed = parse_cli_model_lines(cli);
         assert_eq!(cli_parsed, vec!["gemini-4-neon", "claude-sonnet-4-6"]);
+    }
+
+    #[test]
+    fn merges_local_remote_and_fallback_without_early_truncation() {
+        let local_cfg = vec!["gpt-5-codex".to_string()];
+        let remote = vec![
+            "gpt-5-codex".to_string(),
+            "gpt-5.4".to_string(),
+            "o4-mini".to_string(),
+            "gpt-4.1".to_string(),
+        ];
+        let fallback = vec!["o3".to_string(), "default".to_string()];
+
+        let merged = merge_provider_model_sources(
+            local_cfg,
+            vec![],
+            vec![],
+            remote,
+            vec!["stale-cached".to_string()],
+            fallback,
+        );
+
+        assert_eq!(
+            merged,
+            vec![
+                "gpt-5-codex",
+                "gpt-5.4",
+                "o4-mini",
+                "gpt-4.1",
+                "o3",
+                "default"
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_all_remote_provider_payloads() {
+        let openrouter = json!({
+            "data": [
+                { "id": "anthropic/claude-sonnet-4" },
+                { "id": "google/gemini-2.5-flash" }
+            ]
+        });
+        assert_eq!(
+            parse_remote_models_payload("openrouter", &openrouter),
+            vec!["anthropic/claude-sonnet-4", "google/gemini-2.5-flash"]
+        );
+
+        let gemini = json!({
+            "models": [
+                { "name": "models/gemini-2.5-pro" },
+                { "name": "models/gemini-2.5-flash" }
+            ]
+        });
+        assert_eq!(
+            parse_remote_models_payload("gemini", &gemini),
+            vec!["gemini-2.5-pro", "gemini-2.5-flash"]
+        );
+
+        let cloudflare = json!({
+            "result": [
+                { "name": "@cf/black-forest-labs/flux-2-klein-4b" },
+                { "name": "@cf/myshell-ai/melotts" }
+            ]
+        });
+        assert_eq!(
+            parse_remote_models_payload("cloudflare", &cloudflare),
+            vec![
+                "@cf/black-forest-labs/flux-2-klein-4b",
+                "@cf/myshell-ai/melotts"
+            ]
+        );
+
+        let higgsfield = json!({
+            "models": [
+                { "id": "soul-2.0" },
+                { "slug": "cinema-studio" }
+            ]
+        });
+        assert_eq!(
+            parse_remote_models_payload("higgsfield", &higgsfield),
+            vec!["soul-2.0", "cinema-studio"]
+        );
+    }
+
+    #[tokio::test]
+    async fn fetches_mocked_remote_v1_models_and_merges_with_single_local_model() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock server");
+        let addr = listener.local_addr().expect("local addr");
+
+        let server = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await;
+                let body = r#"{"data":[{"id":"gpt-5.4"},{"id":"gpt-5"},{"id":"o4-mini"}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let remote = fetch_remote_models_from_endpoint(
+            "openai",
+            &format!("http://{addr}"),
+            Some("sk-test-token"),
+            None,
+        )
+        .await;
+        let _ = server.await;
+
+        assert_eq!(remote, vec!["gpt-5.4", "gpt-5", "o4-mini"]);
+
+        let merged = merge_provider_model_sources(
+            vec!["gpt-5-codex".to_string()],
+            vec![],
+            vec![],
+            remote,
+            vec![],
+            vec!["default".to_string()],
+        );
+        assert_eq!(
+            merged,
+            vec!["gpt-5-codex", "gpt-5.4", "gpt-5", "o4-mini", "default"]
+        );
     }
 }

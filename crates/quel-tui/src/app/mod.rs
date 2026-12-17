@@ -36,9 +36,41 @@ impl MouseTextSelection {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DevStudioTab {
-    Gallery,
+    Brief,
+    Bible,
     Storyboard,
-    KeysAndModels,
+    Render,
+    Publish,
+}
+
+/// Lazy single-frame `ratatui-image` preview cache (max 960x540, dropped on screen leave).
+pub struct StudioPreviewCache {
+    pub source_path: std::path::PathBuf,
+    pub protocol: ratatui_image::protocol::StatefulProtocol,
+}
+
+impl StudioPreviewCache {
+    pub fn load_capped(path: &std::path::Path) -> Option<Self> {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())?;
+        if !matches!(ext.as_str(), "png" | "jpg" | "jpeg") {
+            return None;
+        }
+        let img = image::open(path).ok()?;
+        let capped = if img.width() > 960 || img.height() > 540 {
+            img.thumbnail(960, 540)
+        } else {
+            img
+        };
+        let picker = ratatui_image::picker::Picker::halfblocks();
+        let protocol = picker.new_resize_protocol(capped);
+        Some(Self {
+            source_path: path.to_path_buf(),
+            protocol,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -272,6 +304,12 @@ pub enum SidebarNode {
         handle: String,
         pool: PoolState,
     },
+    Playground {
+        session_id: String,
+        title: String,
+        alive: bool,
+        unread: bool,
+    },
 }
 
 /// Visible marker appended to a partial reply when the user cancels a running turn.
@@ -315,8 +353,8 @@ pub struct App {
     pub synced_models: std::collections::HashMap<String, Vec<String>>,
     pub sidebar_open: bool,
 
-    // Interactive TTY handoff (e.g. `freebuff` running in its own native terminal)
-    pub pending_tty_handoff: Option<(String, Vec<String>)>,
+    // Multi-session concurrent background PTY playground manager (replaces blocking TTY handoff)
+    pub pty_manager: crate::pty_manager::PtyManager,
 
     // Modals & split pane
     pub help_open: bool,
@@ -334,6 +372,10 @@ pub struct App {
     pub studio_tab: DevStudioTab,
     pub studio_asset_filter: DevStudioAssetFilter,
     pub studio_key_cursor: usize,
+    pub studio_project: quel_core::StudioProject,
+    pub studio_aspect_9x16: bool,
+    pub studio_selected_shot: usize,
+    pub studio_preview_cache: std::cell::RefCell<Option<StudioPreviewCache>>,
     pub connected_cloud_providers: std::collections::HashSet<CloudProviderId>,
     pub split_pty_open: bool,
     pub active_pty_idx: usize,
@@ -372,6 +414,7 @@ pub struct App {
     pub thread_messages_cache: std::collections::HashMap<String, Vec<ChatMessage>>,
     pub unread_threads: std::collections::HashSet<String>,
     pub last_delegation_target: Option<String>,
+    pub pending_image_gen_queue: std::collections::VecDeque<(String, QuelImageGenRequest)>,
 
     // Mouse drag selection, Alt+M / F2 toggle & 3-layer clipboard copy
     pub mouse_capture_enabled: bool,
@@ -415,7 +458,7 @@ impl App {
             pending_exec_approval: None,
             synced_models: std::collections::HashMap::new(),
             sidebar_open: true,
-            pending_tty_handoff: None,
+            pty_manager: crate::pty_manager::PtyManager::default(),
             help_open: false,
             wizard: None,
             skill_wizard: None,
@@ -428,9 +471,13 @@ impl App {
             lesson_domain_idx: 0,
             studio_image_provider: ImageGenProvider::PollinationsFluxFree,
             studio_video_provider: VideoGenProvider::HyperFrames,
-            studio_tab: DevStudioTab::Gallery,
+            studio_tab: DevStudioTab::Render,
             studio_asset_filter: DevStudioAssetFilter::All,
             studio_key_cursor: 0,
+            studio_project: quel_core::StudioProject::new("@marketing", "launch-reel"),
+            studio_aspect_9x16: false,
+            studio_selected_shot: 0,
+            studio_preview_cache: std::cell::RefCell::new(None),
             connected_cloud_providers: std::collections::HashSet::new(),
             split_pty_open: false,
             active_pty_idx: 0,
@@ -459,6 +506,7 @@ impl App {
             thread_messages_cache: std::collections::HashMap::new(),
             unread_threads: std::collections::HashSet::new(),
             last_delegation_target: None,
+            pending_image_gen_queue: std::collections::VecDeque::new(),
             mouse_capture_enabled: true,
             pending_mouse_capture_toggle: None,
             pending_clipboard_copy: None,
@@ -604,7 +652,7 @@ impl App {
             pending_exec_approval: None,
             synced_models: std::collections::HashMap::new(),
             sidebar_open: true,
-            pending_tty_handoff: None,
+            pty_manager: crate::pty_manager::PtyManager::default(),
             help_open: false,
             wizard: None,
             skill_wizard: None,
@@ -617,9 +665,13 @@ impl App {
             lesson_domain_idx: 0,
             studio_image_provider: ImageGenProvider::PollinationsFluxFree,
             studio_video_provider: VideoGenProvider::HyperFrames,
-            studio_tab: DevStudioTab::Gallery,
+            studio_tab: DevStudioTab::Render,
             studio_asset_filter: DevStudioAssetFilter::All,
             studio_key_cursor: 0,
+            studio_project: quel_core::StudioProject::new("@marketing", "launch-reel"),
+            studio_aspect_9x16: false,
+            studio_selected_shot: 0,
+            studio_preview_cache: std::cell::RefCell::new(None),
             connected_cloud_providers: std::collections::HashSet::new(),
             split_pty_open: false,
             active_pty_idx: 0,
@@ -648,6 +700,7 @@ impl App {
             thread_messages_cache: std::collections::HashMap::new(),
             unread_threads: std::collections::HashSet::new(),
             last_delegation_target: None,
+            pending_image_gen_queue: std::collections::VecDeque::new(),
             mouse_capture_enabled: true,
             pending_mouse_capture_toggle: None,
             pending_clipboard_copy: None,
@@ -706,11 +759,8 @@ impl App {
                 let plan = ColabBootstrapPlan::detect();
                 if plan.has_colab {
                     let (bin, args) = colab_auth_command();
-                    self.pending_tty_handoff = Some((
-                        bin.to_string(),
-                        args.into_iter().map(String::from).collect(),
-                    ));
-                    self.state.status_toast = Some("Launching `colab login` OAuth2...".into());
+                    let args_vec: Vec<String> = args.into_iter().map(String::from).collect();
+                    self.spawn_playground("colab", bin, args_vec);
                 } else if let Some(tx) = self.dispatch_tx.clone() {
                     let (_tid, cancel) = self.allocate_turn_token();
                     let _ = tx.send(BackendDispatch::BootstrapColabCli { cancel });
@@ -1076,7 +1126,123 @@ impl App {
             }
         }
 
+        if !self.pty_manager.is_empty() {
+            nodes.push(SidebarNode::Section {
+                id: "playgrounds",
+                label: "PLAYGROUNDS",
+            });
+            if !self.collapsed_sections.contains(&"playgrounds") {
+                for sess in self.pty_manager.ordered_sessions() {
+                    nodes.push(SidebarNode::Playground {
+                        session_id: sess.id.clone(),
+                        title: sess.title.clone(),
+                        alive: sess.is_alive(),
+                        unread: sess.is_unread(),
+                    });
+                }
+            }
+        }
         nodes
+    }
+
+    /// Spawn a concurrent background PTY playground and switch focus into it without blocking Quel.
+    pub fn spawn_playground(
+        &mut self,
+        title: impl Into<String>,
+        bin: &str,
+        args: Vec<String>,
+    ) -> Option<String> {
+        let title_str = title.into();
+        let cwd = self.active_project_dir();
+        let rect = self.main_rect.get();
+        let rows = rect.map_or(24, |r| r.height.saturating_sub(2).max(8));
+        let cols = rect.map_or(100, |r| r.width.saturating_sub(2).max(40));
+        match self
+            .pty_manager
+            .spawn_session(title_str.clone(), bin, &args, Some(&cwd), rows, cols)
+        {
+            Ok(session_id) => {
+                self.state.screen = Screen::Playground {
+                    session_id: session_id.clone(),
+                };
+                self.focus = FocusPane::Main;
+                self.pty_manager.set_focused(Some(&session_id));
+                self.state.status_toast = Some(format!(
+                    "Playground `{title_str}` running · Ctrl+G / F2 to detach · Ctrl+Shift+W to close"
+                ));
+                Some(session_id)
+            }
+            Err(e) => {
+                self.state.status_toast = Some(format!("Failed to start `{bin}` playground: {e}"));
+                None
+            }
+        }
+    }
+
+    pub fn focus_playground(&mut self, session_id: &str) {
+        if self.pty_manager.get(session_id).is_some() {
+            self.state.screen = Screen::Playground {
+                session_id: session_id.to_string(),
+            };
+            self.focus = FocusPane::Main;
+            self.pty_manager.set_focused(Some(session_id));
+        }
+    }
+
+    pub fn close_playground(&mut self, session_id: &str) {
+        let next_id = self
+            .pty_manager
+            .next_session_id(session_id)
+            .filter(|id| id != session_id);
+        let closed = self.pty_manager.close_session(session_id);
+        if closed {
+            if let Some(next) = next_id {
+                self.state.screen = Screen::Playground {
+                    session_id: next.clone(),
+                };
+                self.focus = FocusPane::Main;
+                self.pty_manager.set_focused(Some(&next));
+            } else {
+                self.state.screen = Screen::TeamChat;
+                self.focus = FocusPane::Composer;
+                self.pty_manager.set_focused(None);
+            }
+            self.state.status_toast = Some(format!("Closed playground `{session_id}`"));
+        }
+    }
+
+    pub fn active_playground_id(&self) -> Option<&str> {
+        match &self.state.screen {
+            Screen::Playground { session_id } => Some(session_id.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn sync_pty_focus(&self) {
+        if self.focus == FocusPane::Main {
+            self.pty_manager.set_focused(self.active_playground_id());
+        } else {
+            self.pty_manager.set_focused(None);
+        }
+    }
+
+    /// Drop the decoded keyframe preview whenever leaving `/dev-studio` so idle RAM stays `<50 MiB`.
+    pub fn evict_studio_preview_if_needed(&self) {
+        if self.state.screen != Screen::DevStudio {
+            *self.studio_preview_cache.borrow_mut() = None;
+        }
+    }
+
+    /// Lazily load or reuse the single cached 960x540 keyframe for the selected studio asset.
+    pub fn ensure_studio_preview_loaded(&self, path: &std::path::Path) {
+        let needs_load = self
+            .studio_preview_cache
+            .borrow()
+            .as_ref()
+            .is_none_or(|c| c.source_path != path);
+        if needs_load {
+            *self.studio_preview_cache.borrow_mut() = StudioPreviewCache::load_capped(path);
+        }
     }
 
     pub fn refresh_studio_assets(&mut self) {
@@ -1088,6 +1254,58 @@ impl App {
                 self.state.selected_studio_asset = 0;
             }
         }
+    }
+
+    /// Guarantee a newly generated image/video is immediately visible and selected in `/dev-studio`
+    /// even if the user switched active projects while generation ran in the background.
+    pub fn register_generated_studio_asset(&mut self, path: &str, model: &str, bytes: usize) {
+        self.refresh_studio_assets();
+        let target = std::path::PathBuf::from(path);
+        let target_canon = std::fs::canonicalize(&target).unwrap_or_else(|_| target.clone());
+        let existing_idx = self.state.studio_assets.iter().position(|a| {
+            a.resolved_path().is_some_and(|p| {
+                let pb = std::path::PathBuf::from(p);
+                pb == target || std::fs::canonicalize(&pb).ok().as_ref() == Some(&target_canon)
+            })
+        });
+        if let Some(idx) = existing_idx {
+            self.state.selected_studio_asset = idx;
+            return;
+        }
+        let kb = (bytes as f64) / 1024.0;
+        let fname = target
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "generated.png".into());
+        let ext = target
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("PNG")
+            .to_uppercase();
+        self.state.studio_assets.insert(
+            0,
+            StudioAsset {
+                id: format!("M-{:02}", self.state.studio_assets.len() + 1),
+                title: fname,
+                kind: format!("{ext} · {model} ({kb:.1} KiB)"),
+                resolution: if matches!(ext.as_str(), "MP4" | "WEBM" | "MOV") {
+                    "Video".into()
+                } else {
+                    "Image".into()
+                },
+                protocol: format!("Press [o] -> open {path}"),
+                preview_art: vec![
+                    "┏━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓".into(),
+                    format!("┃  [{}] {:<31}┃", ext, model.chars().take(31).collect::<String>()),
+                    format!("┃  Size: {:<8.1} KiB                  ┃", kb),
+                    "┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛".into(),
+                ],
+                metadata: format!("Saved to {path}"),
+                path: Some(target),
+            },
+        );
+        self.state.selected_studio_asset = 0;
+        *self.studio_preview_cache.borrow_mut() = None;
     }
 }
 
@@ -1362,19 +1580,24 @@ mod tests {
     }
 
     #[test]
-    fn dev_studio_three_tabs_and_agnes_ai_mapping() {
+    fn dev_studio_five_stage_pipeline_aspect_toggle_and_asset_path_separation() {
         let mut app = App::new();
         app.execute_slash_command("/dev-studio");
-        assert_eq!(app.studio_tab, DevStudioTab::Gallery);
+        assert_eq!(app.studio_tab, DevStudioTab::Render);
 
-        // Switch tabs 1 -> 2 -> 3 cleanly
+        // Switch through all 5 stages: [1]Brief [2]Bible [3]Storyboard [4]Render [5]Publish
+        app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
+        assert_eq!(app.studio_tab, DevStudioTab::Brief);
         app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
-        assert_eq!(app.studio_tab, DevStudioTab::Storyboard);
-
+        assert_eq!(app.studio_tab, DevStudioTab::Bible);
         app.handle_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE));
-        assert_eq!(app.studio_tab, DevStudioTab::KeysAndModels);
+        assert_eq!(app.studio_tab, DevStudioTab::Storyboard);
+        app.handle_key(KeyEvent::new(KeyCode::Char('4'), KeyModifiers::NONE));
+        assert_eq!(app.studio_tab, DevStudioTab::Render);
+        app.handle_key(KeyEvent::new(KeyCode::Char('5'), KeyModifiers::NONE));
+        assert_eq!(app.studio_tab, DevStudioTab::Publish);
 
-        // Navigate provider list in Tab 3 (includes Agnes AI)
+        // Navigate provider list in Tab 5 (Publish / Keys)
         app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
         app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
         assert_eq!(
@@ -1392,16 +1615,56 @@ mod tests {
             Some(CloudProviderId::AgnesAi)
         );
 
-        // Switch back to Tab 1 and cycle asset filter
-        app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
-        assert_eq!(app.studio_tab, DevStudioTab::Gallery);
+        // Toggle 16:9 <-> 9:16 aspect ratio with `a`
+        assert!(!app.studio_aspect_9x16);
         app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
-        assert_eq!(app.studio_asset_filter, DevStudioAssetFilter::Video);
+        assert!(app.studio_aspect_9x16);
 
-        // Pressing `k` in Gallery must open API key prompt / Keys tab (NOT move asset cursor up!)
+        // Queue drip with `d`
+        let drafts_before = app.state.publish_slots.len();
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        assert_eq!(app.state.publish_slots.len(), drafts_before + 1);
+
+        // Asset `path` is stored separately from `"Saved to ..."` metadata so `[o]` resolves cleanly
+        let asset = StudioAsset {
+            id: "IMG-99".into(),
+            title: "Hero".into(),
+            kind: "imagegen (Local SVG $0)".into(),
+            resolution: "1280x720".into(),
+            protocol: "SVG".into(),
+            preview_art: vec![],
+            metadata: "Saved to .quel/media/images/hero.svg".into(),
+            path: Some(std::path::PathBuf::from(".quel/media/images/hero.svg")),
+        };
+        assert_eq!(
+            asset.resolved_path().as_deref(),
+            Some(".quel/media/images/hero.svg")
+        );
+
+        // Pressing `k` with keyless provider switches to Publish/Keys tab
+        app.studio_tab = DevStudioTab::Render;
         app.studio_image_provider = ImageGenProvider::PollinationsFluxFree;
         app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE));
-        assert_eq!(app.studio_tab, DevStudioTab::KeysAndModels);
+        assert_eq!(app.studio_tab, DevStudioTab::Publish);
+
+        // Registering a newly generated image always adds & selects it in /dev-studio (no duplicates)
+        app.register_generated_studio_asset(
+            "/tmp/quel-generated-hero.png",
+            "gemini-nano-banana-3",
+            42_000,
+        );
+        assert_eq!(app.state.selected_studio_asset, 0);
+        assert_eq!(
+            app.state.studio_assets[0].resolved_path().as_deref(),
+            Some("/tmp/quel-generated-hero.png")
+        );
+        let count_after_first = app.state.studio_assets.len();
+        app.register_generated_studio_asset(
+            "/tmp/quel-generated-hero.png",
+            "gemini-nano-banana-3",
+            42_000,
+        );
+        assert_eq!(app.state.studio_assets.len(), count_after_first);
     }
 
     #[test]
@@ -1962,6 +2225,211 @@ mod tests {
         let yaml = warden_policy.to_yaml();
         assert!(!yaml.contains(".ssh") && !yaml.contains(".aws") && !yaml.contains(".gnupg"));
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn model_popup_live_filters_and_scrolls_large_catalog() {
+        let mut app = App::new();
+        app.active_provider = "openrouter".into();
+        let mut catalog: Vec<String> = (0..180).map(|i| format!("vendor/model-{i}")).collect();
+        catalog.push("google/gemini-2.5-flash".into());
+        catalog.push("google/gemini-2.5-flash-lite".into());
+        catalog.push("anthropic/claude-sonnet-4".into());
+        catalog.push("anthropic/claude-opus-4".into());
+        app.update_synced_models("openrouter".into(), catalog);
+
+        app.focus = FocusPane::Composer;
+        app.composer_lines = vec!["@model ".into()];
+        app.composer_row = 0;
+        app.sync_slash_popup();
+        assert!(app.slash_popup_open);
+        assert_eq!(app.popup_kind, ComposerPopupKind::Model);
+        assert_eq!(app.model_popup_counts(), (184, 184));
+
+        // PageDown / PageUp scrolling on large catalog
+        app.handle_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+        assert_eq!(app.slash_selected, 10);
+        app.handle_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+        assert_eq!(app.slash_selected, 20);
+        app.handle_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
+        assert_eq!(app.slash_selected, 10);
+
+        // Live substring filtering: `@model flash`
+        app.composer_lines = vec!["@model flash".into()];
+        app.sync_slash_popup();
+        assert!(app.slash_popup_open);
+        assert_eq!(app.model_popup_counts(), (2, 184));
+        let opts = app.active_popup_options();
+        assert_eq!(opts.len(), 2);
+        assert_eq!(opts[0].value, "google/gemini-2.5-flash");
+
+        // Selecting a filtered model strips `@model flash` cleanly and updates active_model
+        app.apply_inline_popup_selection(opts[0].value.clone());
+        assert_eq!(app.active_model, "google/gemini-2.5-flash");
+        assert!(app.composer_text().trim().is_empty());
+        assert!(!app.slash_popup_open);
+    }
+
+    #[test]
+    fn playground_multi_session_detach_ctrl_g_and_close_ctrl_shift_w() {
+        let mut app = App::new();
+        let id1 = app
+            .spawn_playground("sh-one", "/bin/sh", vec![])
+            .expect("spawn first playground");
+        let id2 = app
+            .spawn_playground("sh-two", "/bin/sh", vec![])
+            .expect("spawn second playground");
+        assert_eq!(app.pty_manager.len(), 2);
+        assert_eq!(
+            app.state.screen,
+            Screen::Playground {
+                session_id: id2.clone()
+            }
+        );
+        assert_eq!(app.focus, FocusPane::Main);
+
+        // Ctrl+G detaches focus to Sidebar without killing either playground
+        app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
+        assert_eq!(app.focus, FocusPane::Sidebar);
+        assert_eq!(app.pty_manager.len(), 2);
+
+        // Ctrl+G again re-enters the playground
+        app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
+        assert_eq!(app.focus, FocusPane::Main);
+
+        // Alt+1 switches to first playground tab
+        app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::ALT));
+        assert_eq!(
+            app.state.screen,
+            Screen::Playground {
+                session_id: id1.clone()
+            }
+        );
+
+        // Ctrl+Shift+W closes active playground and switches to remaining session
+        app.handle_key(KeyEvent::new(
+            KeyCode::Char('W'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ));
+        assert_eq!(app.pty_manager.len(), 1);
+        assert_eq!(
+            app.state.screen,
+            Screen::Playground {
+                session_id: id2.clone()
+            }
+        );
+
+        // Close second playground -> returns to TeamChat cleanly
+        app.handle_key(KeyEvent::new(
+            KeyCode::Char('W'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ));
+        assert!(app.pty_manager.is_empty());
+        assert_eq!(app.state.screen, Screen::TeamChat);
+    }
+
+    #[test]
+    fn finish_stream_turn_extracts_quel_image_gen_and_dispatches_engineered_prompt() {
+        let mut app = App::new_demo();
+        let (tx, mut rx) = mpsc::unbounded_channel::<BackendDispatch>();
+        app.dispatch_tx = Some(tx);
+        app.open_direct_chat("@builder");
+        let tid = "direct:@builder";
+
+        // Seed assistant placeholder and active run
+        app.push_message_to_thread(
+            tid,
+            ChatMessage {
+                sender: "Builder".into(),
+                handle: "@builder".into(),
+                timestamp: "now".into(),
+                body: String::new(),
+                thinking: None,
+                thinking_expanded: false,
+                tool_calls: Vec::new(),
+                duration_ms: None,
+                ask_card: None,
+                is_user: false,
+            },
+        );
+        app.active_turns = 1;
+        app.thread_runs
+            .insert(tid.into(), ThreadRunState::new("claude/sonnet".into(), None, false));
+
+        let reply = "Checked studio-bible.json and locked the palette.\n\n\
+<quel_image_gen>\n\
+{\n\
+  \"image_type\": \"x_launch_card\",\n\
+  \"aspect_ratio\": \"16:9\",\n\
+  \"rationale\": \"Editorial dark slate hero with amber accent\",\n\
+  \"prompt\": \"Studio-lit dark slate launch card with crisp amber accents and Swiss grid\"\n\
+}\n\
+</quel_image_gen>";
+
+        app.finish_stream_turn(tid, reply.into(), "claude/sonnet");
+
+        // Displayed prose must strip XML tags and show image_type + rationale
+        let last_msg = app.state.direct_messages.last().expect("bot message");
+        assert!(!last_msg.body.contains("<quel_image_gen>"));
+        assert!(!last_msg.body.contains("</quel_image_gen>"));
+        assert!(last_msg.body.contains("x_launch_card"));
+        assert!(last_msg.body.contains("Editorial dark slate hero with amber accent"));
+        assert!(
+            last_msg
+                .tool_calls
+                .iter()
+                .any(|tc| tc.name == "generate_image" && tc.summary.contains("x_launch_card"))
+        );
+
+        // Live tool showcase for the dispatched imagegen run must record ToolStarted("generate_image", ...)
+        let run = app.thread_runs.get(tid).expect("imagegen run active");
+        assert!(
+            run.tool_calls
+                .iter()
+                .any(|tc| tc.name == "generate_image" && tc.ok.is_none())
+        );
+
+        // Dispatched BackendDispatch::GenerateImage must use the bot's engineered prompt
+        let dispatched = rx.try_recv().expect("dispatched GenerateImage");
+        match dispatched {
+            BackendDispatch::GenerateImage {
+                thread_id, prompt, ..
+            } => {
+                assert_eq!(thread_id, tid);
+                assert_eq!(
+                    prompt,
+                    "Studio-lit dark slate launch card with crisp amber accents and Swiss grid"
+                );
+            }
+            other => panic!("expected GenerateImage, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn imagegen_routes_through_llm_while_raw_img_bypasses_directly() {
+        let mut app = App::new_demo();
+        let (tx, mut rx) = mpsc::unbounded_channel::<BackendDispatch>();
+        app.dispatch_tx = Some(tx);
+        app.open_direct_chat("@builder");
+        app.permission_mode = PermissionMode::Full;
+
+        // `/imagegen <idea>` must NOT short-circuit to GenerateImage; it routes to ChatTurn (LLM)
+        app.execute_slash_command("/imagegen launch hero for quel");
+        let first = rx.try_recv().expect("expected ChatTurn dispatch");
+        assert!(
+            matches!(first, BackendDispatch::ChatTurn { .. }),
+            "expected /imagegen to route through ChatTurn, got {first:?}"
+        );
+
+        // `/raw-img <prompt>` explicitly dispatches GenerateImage with the raw prompt
+        app.execute_slash_command("/raw-img minimalist amber cube on black");
+        let second = rx.try_recv().expect("expected GenerateImage dispatch");
+        match second {
+            BackendDispatch::GenerateImage { prompt, .. } => {
+                assert_eq!(prompt, "minimalist amber cube on black");
+            }
+            other => panic!("expected GenerateImage for /raw-img, got {other:?}"),
+        }
     }
 
     fn uuid_like() -> String {

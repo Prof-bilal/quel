@@ -163,6 +163,29 @@ pub fn read_clipboard_text() -> Option<String> {
     None
 }
 
+/// Open `path` with `mpv` (for video files if installed) or `xdg-open`, without blocking the event loop.
+pub fn open_media_detached(path: &str) -> std::io::Result<&'static str> {
+    let lower = path.to_lowercase();
+    let is_video = lower.ends_with(".mp4")
+        || lower.ends_with(".webm")
+        || lower.ends_with(".mkv")
+        || lower.ends_with(".mov");
+    if is_video && quel_core::find_in_path("mpv").is_some() {
+        let mut child = std::process::Command::new("mpv")
+            .arg(path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()?;
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        return Ok("mpv");
+    }
+    open_path_detached(path)?;
+    Ok("xdg-open")
+}
+
 /// Open `path` with `xdg-open` without blocking the event loop: the child is reaped (or killed
 /// after a timeout) on a background thread. Returns an error only if spawning fails.
 pub fn open_path_detached(path: &str) -> std::io::Result<()> {

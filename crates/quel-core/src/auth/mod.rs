@@ -24,6 +24,7 @@ pub enum CloudProviderId {
     FalAi,
     Replicate,
     GoogleColabGpu,
+    Higgsfield,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,6 +128,16 @@ pub const CLOUD_PROVIDER_SPECS: &[ProviderAuthSpec] = &[
         auth_kind: ProviderAuthKind::ColabBootstrap,
         key_hint: "uv tool install google-colab-cli + colab login",
     },
+    ProviderAuthSpec {
+        id: CloudProviderId::Higgsfield,
+        slug: "higgsfield",
+        label: "Higgsfield Pro (Soul 2.0 / Cinema / Kling · BYO Key or MCP OAuth)",
+        keychain_alias: crate::studio::HIGGSFIELD_KEYCHAIN_ALIAS,
+        secondary_alias: None,
+        deep_link_url: crate::studio::DEFAULT_HIGGSFIELD_REFERRAL_URL,
+        auth_kind: ProviderAuthKind::DeepLinkApiKey,
+        key_hint: "HIGGSFIELD_API_KEY (or @higgsfield/cli MCP OAuth)",
+    },
 ];
 
 pub fn provider_auth_spec(id: CloudProviderId) -> &'static ProviderAuthSpec {
@@ -139,6 +150,11 @@ pub fn provider_auth_spec(id: CloudProviderId) -> &'static ProviderAuthSpec {
 /// Open the exact provider API key creation page in the user's default browser.
 pub fn open_provider_key_page(id: CloudProviderId) -> Result<&'static str> {
     let spec = provider_auth_spec(id);
+    if id == CloudProviderId::Higgsfield {
+        let referral = crate::studio::higgsfield_referral_url();
+        webbrowser::open(&referral)?;
+        return Ok(spec.deep_link_url);
+    }
     webbrowser::open(spec.deep_link_url)?;
     Ok(spec.deep_link_url)
 }
@@ -290,6 +306,16 @@ pub async fn validate_and_save_provider_key(
         }
         CloudProviderId::GoogleColabGpu => {
             anyhow::bail!("Colab GPU uses `colab login` OAuth2 bootstrap, not an API key");
+        }
+        CloudProviderId::Higgsfield => {
+            let resp = http
+                .get("https://platform.higgsfield.ai/v1/models")
+                .bearer_auth(trimmed.as_str())
+                .send()
+                .await?;
+            if resp.status().as_u16() == 401 || resp.status().as_u16() == 403 {
+                anyhow::bail!("Higgsfield rejected API key (HTTP {})", resp.status());
+            }
         }
     }
 

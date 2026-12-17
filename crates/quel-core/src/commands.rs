@@ -135,6 +135,13 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         category: "Media",
     },
     SlashCommand {
+        name: "/raw-img",
+        aliases: &[],
+        args_hint: "<prompt>",
+        description: "Direct raw-prompt image generation bypassing the Creative Director bot",
+        category: "Media",
+    },
+    SlashCommand {
         name: "/videogen",
         aliases: &["/vid"],
         args_hint: "<prompt>",

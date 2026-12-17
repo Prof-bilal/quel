@@ -287,17 +287,36 @@ pub async fn generate_huggingface_flux_image_with_token(
     })
 }
 
+/// Build the Cloudflare Workers AI `@cf/black-forest-labs/flux-1-schnell` JSON payload.
+/// Uses `"steps": 4` (Cloudflare rejects `"num_steps"` with HTTP 400 code 5006).
+pub fn build_cloudflare_flux_request_body(prompt: &str) -> Value {
+    json!({
+        "prompt": prompt.trim(),
+        "steps": 4
+    })
+}
+
 /// Generate a FREE FLUX.1-schnell raster image via Cloudflare Workers AI.
 pub async fn generate_cloudflare_flux_image(
     prompt: &str,
     out_dir: &Path,
 ) -> Result<NanoBananaResult> {
-    let account = std::env::var("CF_ACCOUNT_ID").context(
-        "Cloudflare Account ID & API Token not saved yet. Press [k] in /dev-studio or open https://dash.cloudflare.com/profile/api-tokens",
-    )?;
-    let token = std::env::var("CF_API_TOKEN").context(
-        "Cloudflare API Token not saved yet. Press [k] in /dev-studio or open https://dash.cloudflare.com/profile/api-tokens",
-    )?;
+    let account = std::env::var("CF_ACCOUNT_ID")
+        .or_else(|_| std::env::var("CLOUDFLARE_ACCOUNT_ID"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .context(
+            "Cloudflare Account ID & API Token not saved yet. Press [k] in /dev-studio or open https://dash.cloudflare.com/profile/api-tokens",
+        )?;
+    let token = std::env::var("CF_API_TOKEN")
+        .or_else(|_| std::env::var("CLOUDFLARE_API_TOKEN"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .context(
+            "Cloudflare API Token not saved yet. Press [k] in /dev-studio or open https://dash.cloudflare.com/profile/api-tokens",
+        )?;
     generate_cloudflare_flux_image_with_creds(prompt, &account, &token, out_dir).await
 }
 
@@ -317,7 +336,7 @@ pub async fn generate_cloudflare_flux_image_with_creds(
     let resp = client
         .post(&url)
         .bearer_auth(token.trim())
-        .json(&json!({ "prompt": prompt.trim(), "num_steps": 4 }))
+        .json(&build_cloudflare_flux_request_body(prompt))
         .send()
         .await
         .context("failed calling Cloudflare Workers AI FLUX")?;
@@ -467,5 +486,19 @@ mod tests {
         assert_eq!(mime, "image/png");
         assert_eq!(bytes, b"PNGDATA");
         assert_eq!(caption.as_deref(), Some("Generated editorial hero"));
+    }
+
+    #[test]
+    fn cloudflare_flux_request_body_uses_steps_never_num_steps() {
+        let body = build_cloudflare_flux_request_body("  minimalist dark graphite hero card  ");
+        assert_eq!(
+            body.get("prompt").and_then(|v| v.as_str()),
+            Some("minimalist dark graphite hero card")
+        );
+        assert_eq!(body.get("steps").and_then(|v| v.as_u64()), Some(4));
+        assert!(body.get("num_steps").is_none());
+        let raw = serde_json::to_string(&body).unwrap();
+        assert!(raw.contains("\"steps\":4"));
+        assert!(!raw.contains("num_steps"));
     }
 }

@@ -25,9 +25,11 @@ impl ExecPolicy {
             worktree,
             read_only_paths: vec![
                 PathBuf::from("/usr"),
+                PathBuf::from("/bin"),
                 PathBuf::from("/lib"),
                 PathBuf::from("/lib64"),
                 PathBuf::from("/etc/ssl/certs"),
+                PathBuf::from("/etc/ca-certificates"),
             ],
             allow_hosts: Vec::new(),
             allow_env: vec!["PATH".into(), "HOME".into(), "TERM".into()],

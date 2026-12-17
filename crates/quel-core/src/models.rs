@@ -52,6 +52,7 @@ pub enum Screen {
     DirectChat { bot_handle: String },
     Approve,
     Pty { bot_handle: String },
+    Playground { session_id: String },
     Board,
     Vault,
     Plugins,
@@ -538,6 +539,27 @@ pub struct StudioAsset {
     pub protocol: String,
     pub preview_art: Vec<String>,
     pub metadata: String,
+    pub path: Option<std::path::PathBuf>,
+}
+
+impl StudioAsset {
+    /// Return the real filesystem path for this asset (never `"Saved to ..."`).
+    pub fn resolved_path(&self) -> Option<String> {
+        if let Some(p) = &self.path {
+            return Some(p.to_string_lossy().into_owned());
+        }
+        let trimmed = self.metadata.trim();
+        if let Some(rest) = trimmed.strip_prefix("Saved to ") {
+            let clean = rest.trim();
+            if !clean.is_empty() {
+                return Some(clean.to_string());
+            }
+        }
+        if trimmed.contains('/') || trimmed.ends_with(".png") || trimmed.ends_with(".svg") || trimmed.ends_with(".mp4") {
+            return Some(trimmed.to_string());
+        }
+        None
+    }
 }
 
 #[derive(Debug, Clone)]

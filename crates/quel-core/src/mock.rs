@@ -557,6 +557,7 @@ impl QuelState {
                     resolution: "1280x720".into(),
                     protocol: "Ghostty / Kitty · Half-block fallback".into(),
                     metadata: "Palette: #141518 + #FFBD4E · Contrast 11.4:1 · Ready".into(),
+                    path: None,
                     preview_art: vec![
                         "╔══════════════════════════════════════════════╗".into(),
                         "║ ▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄ ║".into(),
@@ -575,6 +576,7 @@ impl QuelState {
                     resolution: "1080x1350".into(),
                     protocol: "Sixel / Kitty · Half-block fallback".into(),
                     metadata: "Font: JetBrains Mono · Safe margin 64px · Approved".into(),
+                    path: None,
                     preview_art: vec![
                         "┌──────────────────────────────────────────────┐".into(),
                         "│  WHY YOUR AGENT ORCHESTRATOR EATS 4 GB RAM   │".into(),
@@ -593,6 +595,7 @@ impl QuelState {
                     resolution: "1920x1080 @ 60fps".into(),
                     protocol: "Kitty Graphics · Half-block fallback".into(),
                     metadata: "Frame 720 / 1800 · Codec H.264 · Audio synced".into(),
+                    path: None,
                     preview_art: vec![
                         "┏━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓".into(),
                         "┃ ▶ 00:12 / 00:30   [████████░░░░░░░░░░░░]     ┃".into(),

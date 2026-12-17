@@ -1,6 +1,7 @@
 mod app;
 mod clipboard;
 mod pool_tracker;
+mod pty_manager;
 mod theme;
 mod ui;
 
@@ -17,7 +18,7 @@ use crossterm::terminal::{
 use quel_core::{
     CliSandbox, ColabStatus, QuelStore, TailscalePeer, Tier1OllamaClient, TurnEvent, WardenRunner,
     discover_tailscale_linux_peers, dispatch_cli_turn_with_mode, probe_colab_status,
-    sync_models_for_provider,
+    sync_models_for_provider_with_secrets,
 };
 use quel_mux::{CgroupCaps, MemoryPressure, OmarchyStatus, Osc7501State, WorkerPool};
 use ratatui::Terminal;
@@ -242,6 +243,9 @@ async fn main() -> Result<()> {
         app.reconcile_pool();
     }
 
+    let (pty_tx, mut pty_rx) = mpsc::unbounded_channel::<String>();
+    app.pty_manager.set_redraw_tx(pty_tx);
+
     // Kick off initial async live model sync + OS Keychain cloud key status probe!
     if !demo_mode {
         app.sync_all_detected_providers();
@@ -262,9 +266,12 @@ async fn main() -> Result<()> {
                     handle_cancel_turn(&mut active_jobs, thread_id, &worker_core_tx);
                 }
                 BackendDispatch::SyncModels { provider } => {
+                    let ks = secret_store.clone();
                     let tx_out = worker_core_tx.clone();
                     tokio::spawn(async move {
-                        let models = sync_models_for_provider(&provider).await;
+                        let models =
+                            sync_models_for_provider_with_secrets(&provider, Some(ks.as_ref()))
+                                .await;
                         let _ = tx_out.send(CoreEvent::ModelsSynced { provider, models });
                     });
                 }
@@ -293,6 +300,17 @@ async fn main() -> Result<()> {
                                     "Saved secret `{alias}` ({:?})",
                                     ks.backend_kind()
                                 )));
+                                if let Some(sync_key) = provider_key_for_secret_alias(&alias) {
+                                    let models = sync_models_for_provider_with_secrets(
+                                        sync_key,
+                                        Some(ks.as_ref()),
+                                    )
+                                    .await;
+                                    let _ = tx_out.send(CoreEvent::ModelsSynced {
+                                        provider: sync_key.to_string(),
+                                        models,
+                                    });
+                                }
                             }
                             Err(e) => {
                                 let _ = tx_out.send(CoreEvent::StatusToast(format!(
@@ -313,6 +331,15 @@ async fn main() -> Result<()> {
                                 let _ = tx_out.send(CoreEvent::StatusToast(format!(
                                     "✓ OpenRouter connected ({key_prefix}...) & saved to OS keychain"
                                 )));
+                                let models = sync_models_for_provider_with_secrets(
+                                    "openrouter",
+                                    Some(ks.as_ref()),
+                                )
+                                .await;
+                                let _ = tx_out.send(CoreEvent::ModelsSynced {
+                                    provider: "openrouter".into(),
+                                    models,
+                                });
                             }
                             Ok(quel_core::OpenRouterAuthOutcome::HeadlessFallback {
                                 auth_url,
@@ -354,6 +381,15 @@ async fn main() -> Result<()> {
                                 let _ = tx_out.send(CoreEvent::StatusToast(format!(
                                     "✓ OpenRouter connected ({prefix}...) & saved to OS keychain"
                                 )));
+                                let models = sync_models_for_provider_with_secrets(
+                                    "openrouter",
+                                    Some(ks.as_ref()),
+                                )
+                                .await;
+                                let _ = tx_out.send(CoreEvent::ModelsSynced {
+                                    provider: "openrouter".into(),
+                                    models,
+                                });
                             }
                             Err(e) => {
                                 let _ = tx_out.send(CoreEvent::StatusToast(format!(
@@ -385,6 +421,17 @@ async fn main() -> Result<()> {
                                 let connected = probe_connected_cloud_providers(ks.as_ref()).await;
                                 let _ = tx_out.send(CoreEvent::CloudKeyStatuses(connected));
                                 let _ = tx_out.send(CoreEvent::StatusToast(format!("✓ {msg}")));
+                                if let Some(sync_key) = provider_key_for_cloud_provider(provider) {
+                                    let models = sync_models_for_provider_with_secrets(
+                                        sync_key,
+                                        Some(ks.as_ref()),
+                                    )
+                                    .await;
+                                    let _ = tx_out.send(CoreEvent::ModelsSynced {
+                                        provider: sync_key.to_string(),
+                                        models,
+                                    });
+                                }
                             }
                             Err(e) => {
                                 let _ = tx_out.send(CoreEvent::StatusToast(format!(
@@ -831,36 +878,8 @@ async fn main() -> Result<()> {
                         if app.reconcile_pool() {
                             run_pool_sweep(&mut app, &core_tx);
                         }
-                        if let Some((bin, cmd_args)) = app.pending_tty_handoff.take() {
-                            // Cleanly hand off native terminal to interactive TUI agent (e.g. freebuff)
-                            disable_raw_mode()?;
-                            execute!(
-                                terminal.backend_mut(),
-                                LeaveAlternateScreen,
-                                DisableMouseCapture,
-                                DisableBracketedPaste
-                            )?;
-                            terminal.show_cursor()?;
-
-                            let status = std::process::Command::new(&bin)
-                                .args(&cmd_args)
-                                .status();
-
-                            enable_raw_mode()?;
-                            execute!(
-                                terminal.backend_mut(),
-                                EnterAlternateScreen,
-                                EnableBracketedPaste
-                            )?;
-                            if app.mouse_capture_enabled {
-                                let _ = execute!(terminal.backend_mut(), EnableMouseCapture);
-                            }
-                            terminal.clear()?;
-                            app.state.status_toast = Some(match status {
-                                Ok(st) => format!("Returned from `{bin}` (exit {:?})", st.code()),
-                                Err(e) => format!("Failed to launch `{bin}`: {e}"),
-                            });
-                        }
+                        app.sync_pty_focus();
+                        app.evict_studio_preview_if_needed();
                         terminal.draw(|f| ui::render(f, &app))?;
                     }
                     Event::Paste(text) => {
@@ -898,9 +917,19 @@ async fn main() -> Result<()> {
                     },
                     Event::Resize(_, _) => {
                         terminal.draw(|f| ui::render(f, &app))?;
+                        if let Some(r) = app.main_rect.get() {
+                            let rows = r.height.saturating_sub(2).max(8);
+                            let cols = r.width.saturating_sub(2).max(40);
+                            app.pty_manager.resize_all(rows, cols);
+                        }
                     }
                     _ => {}
                 }
+            }
+            Some(_pty_id) = pty_rx.recv() => {
+                // Drain burst PTY redraw pings before a single frame draw
+                while pty_rx.try_recv().is_ok() {}
+                terminal.draw(|f| ui::render(f, &app))?;
             }
             Some(first_ev) = core_rx.recv() => {
                 // Coalesce burst streaming deltas before a single terminal.draw()
@@ -965,7 +994,7 @@ async fn main() -> Result<()> {
                             };
                             // Only the focused thread's visible list is touched; always persisted per thread.
                             app.complete_image_turn(&thread_id, msg);
-                            app.refresh_studio_assets();
+                            app.register_generated_studio_asset(&path, &model, bytes);
                             app.state.status_toast = Some(format!("✓ {model} saved {path} — open /dev-studio & press [o]"));
                         }
                         CoreEvent::ImageError { turn_id, thread_id, message } => {
@@ -1062,7 +1091,17 @@ async fn main() -> Result<()> {
                             app.start_cloud_provider_auth(provider);
                         }
                         CoreEvent::CloudKeyStatuses(connected) => {
+                            let newly_connected: Vec<quel_core::CloudProviderId> = connected
+                                .iter()
+                                .copied()
+                                .filter(|id| !app.connected_cloud_providers.contains(id))
+                                .collect();
                             app.connected_cloud_providers = connected.into_iter().collect();
+                            for id in newly_connected {
+                                if let Some(sync_key) = provider_key_for_cloud_provider(id) {
+                                    app.request_model_sync(sync_key);
+                                }
+                            }
                         }
                         CoreEvent::StatusToast(msg) => {
                             app.state.status_toast = Some(msg);
@@ -1203,6 +1242,29 @@ fn run_headless_render_check() -> Result<()> {
         commands.len()
     );
     Ok(())
+}
+
+fn provider_key_for_cloud_provider(provider: quel_core::CloudProviderId) -> Option<&'static str> {
+    match provider {
+        quel_core::CloudProviderId::OpenRouter => Some("openrouter"),
+        quel_core::CloudProviderId::GoogleAiStudio => Some("gemini"),
+        quel_core::CloudProviderId::CloudflareWorkersAi => Some("cloudflare"),
+        quel_core::CloudProviderId::Higgsfield => Some("higgsfield"),
+        _ => None,
+    }
+}
+
+fn provider_key_for_secret_alias(alias: &str) -> Option<&'static str> {
+    match alias.trim().to_lowercase().as_str() {
+        "openrouter_api_key" => Some("openrouter"),
+        "openai_api_key" => Some("openai"),
+        "anthropic_api_key" => Some("anthropic"),
+        "gemini_api_key" => Some("gemini"),
+        "groq_api_key" => Some("groq"),
+        "cloudflare_api_token" | "cloudflare_account_id" => Some("cloudflare"),
+        "higgsfield_api_key" => Some("higgsfield"),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

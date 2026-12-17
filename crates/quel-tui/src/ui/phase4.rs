@@ -157,30 +157,166 @@ pub fn render_market_yourself(frame: &mut Frame, app: &App, area: Rect, focused:
     );
 }
 
-/// Clean 3-tab `/dev-studio` UI: `[1] Gallery` · `[2] Storyboard` · `[3] Keys & Models`
-/// Zero nested box-soup: quiet top tab bar + single subtle hairline divider.
+/// 5-Stage Marketing Studio `/dev-studio` UI:
+/// `[1]Brief [2]Bible [3]Storyboard [4]Render [5]Publish`
 pub fn render_dev_studio(frame: &mut Frame, app: &App, area: Rect, focused: bool) {
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(2), // Quiet tab strip + bottom hairline
-            Constraint::Min(10),   // Active tab content
+            Constraint::Length(2), // 5-stage tab strip + bottom hairline
+            Constraint::Min(10),   // Active stage content
         ])
         .split(area);
 
     render_studio_tab_bar(frame, app, rows[0]);
 
     match app.studio_tab {
-        DevStudioTab::Gallery => render_studio_gallery(frame, app, rows[1], focused),
+        DevStudioTab::Brief => render_studio_brief(frame, app, rows[1]),
+        DevStudioTab::Bible => render_studio_bible(frame, app, rows[1]),
         DevStudioTab::Storyboard => render_studio_storyboard(frame, app, rows[1]),
-        DevStudioTab::KeysAndModels => render_studio_keys_and_models(frame, app, rows[1], focused),
+        DevStudioTab::Render => render_studio_gallery(frame, app, rows[1], focused),
+        DevStudioTab::Publish => render_studio_keys_and_models(frame, app, rows[1], focused),
     }
+}
+
+fn render_studio_brief(frame: &mut Frame, app: &App, area: Rect) {
+    let b = &app.studio_project.brief;
+    let lines = vec![
+        Line::from(Span::styled(
+            format!(
+                "  STAGE 1: POSITIONING BRIEF (brief.json) · worktree/studio/{}/{}/",
+                app.studio_project.bot_handle, app.studio_project.slug
+            ),
+            theme::amber_bold(),
+        )),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("  Product:   ", theme::muted_style()),
+            Span::styled(&b.product_name, Style::default().fg(theme::PRIMARY).add_modifier(Modifier::BOLD)),
+        ]),
+        Line::from(vec![
+            Span::styled("  Tagline:   ", theme::muted_style()),
+            Span::styled(&b.tagline, Style::default().fg(theme::PRIMARY)),
+        ]),
+        Line::from(vec![
+            Span::styled("  Audience:  ", theme::muted_style()),
+            Span::styled(&b.target_audience, Style::default().fg(theme::PRIMARY)),
+        ]),
+        Line::from(vec![
+            Span::styled("  Pain:      ", theme::muted_style()),
+            Span::styled(&b.pain_point, Style::default().fg(theme::PRIMARY)),
+        ]),
+        Line::from(vec![
+            Span::styled("  Proof:     ", theme::muted_style()),
+            Span::styled(&b.key_proof, theme::emerald_style()),
+        ]),
+        Line::from(vec![
+            Span::styled("  CTA:       ", theme::muted_style()),
+            Span::styled(&b.cta, theme::amber_bold()),
+        ]),
+        Line::from(vec![
+            Span::styled("  Channels:  ", theme::muted_style()),
+            Span::styled(b.channels.join(" · "), Style::default().fg(theme::PRIMARY)),
+        ]),
+        Line::from(""),
+        Line::from(Span::styled(
+            "  [r] Save brief.json & studio-bible.json · [R] Full dual 16:9 + 9:16 build · [a] Toggle aspect · [d] Queue drip",
+            theme::muted_style(),
+        )),
+    ];
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .block(Block::default().padding(Padding::new(0, 1, 1, 0)).style(Style::default().bg(theme::BG))),
+        area,
+    );
+}
+
+fn render_studio_bible(frame: &mut Frame, app: &App, area: Rect) {
+    let sb = &app.studio_project.bible;
+    let mut lines = vec![
+        Line::from(Span::styled(
+            "  STAGE 2: VISUAL & AUDIO BIBLE (studio-bible.json)",
+            theme::amber_bold(),
+        )),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("  Palette:       ", theme::muted_style()),
+            Span::styled(sb.palette_hex.join("  "), Style::default().fg(theme::PRIMARY)),
+        ]),
+        Line::from(vec![
+            Span::styled("  Fonts:         ", theme::muted_style()),
+            Span::styled(sb.fonts.join(" · "), Style::default().fg(theme::PRIMARY)),
+        ]),
+        Line::from(vec![
+            Span::styled("  9:16 SafeZone: ", theme::muted_style()),
+            Span::styled(
+                format!(
+                    "top {}px · bottom {}px (Reels/Shorts caption clearance) · left {}px · right {}px",
+                    sb.safe_zone_9x16.top_px,
+                    sb.safe_zone_9x16.bottom_px,
+                    sb.safe_zone_9x16.left_px,
+                    sb.safe_zone_9x16.right_px
+                ),
+                theme::emerald_style(),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("  16:9 SafeZone: ", theme::muted_style()),
+            Span::styled(
+                format!(
+                    "top {}px · bottom {}px · left {}px · right {}px",
+                    sb.safe_zone_16x9.top_px,
+                    sb.safe_zone_16x9.bottom_px,
+                    sb.safe_zone_16x9.left_px,
+                    sb.safe_zone_16x9.right_px
+                ),
+                Style::default().fg(theme::PRIMARY),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("  Voice Profile: ", theme::muted_style()),
+            Span::styled(
+                format!(
+                    "{} ({} · {:.1}x)",
+                    sb.voice_profile.engine, sb.voice_profile.voice_id, sb.voice_profile.speed
+                ),
+                Style::default().fg(theme::PRIMARY),
+            ),
+        ]),
+        Line::from(""),
+        Line::from(Span::styled(
+            format!("  LOCKED VISUAL ANCHORS ({}):", sb.anchors.len()),
+            theme::muted_style(),
+        )),
+    ];
+    if sb.anchors.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "    (none locked yet — FLUX.2-klein-4B / Soul ID seeds & reference PNGs persist here)",
+            theme::muted_style(),
+        )));
+    } else {
+        for a in &sb.anchors {
+            lines.push(Line::from(format!(
+                "    • {} [seed={}] -> {}",
+                a.label,
+                a.locked_seed,
+                a.reference_png.display()
+            )));
+        }
+    }
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .block(Block::default().padding(Padding::new(0, 1, 1, 0)).style(Style::default().bg(theme::BG))),
+        area,
+    );
 }
 
 fn render_studio_tab_bar(frame: &mut Frame, app: &App, area: Rect) {
     let cols = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(56), Constraint::Percentage(44)])
+        .constraints([Constraint::Percentage(68), Constraint::Percentage(32)])
         .split(area);
 
     let pill = |active: bool| {
@@ -195,45 +331,41 @@ fn render_studio_tab_bar(frame: &mut Frame, app: &App, area: Rect) {
     };
 
     let tabs = Line::from(vec![
-        Span::raw("  "),
+        Span::raw(" "),
+        Span::styled(" [1]Brief ", pill(app.studio_tab == DevStudioTab::Brief)),
+        Span::raw(" "),
+        Span::styled(" [2]Bible ", pill(app.studio_tab == DevStudioTab::Bible)),
+        Span::raw(" "),
         Span::styled(
-            format!(" [1] Gallery ({}) ", app.state.studio_assets.len()),
-            pill(app.studio_tab == DevStudioTab::Gallery),
-        ),
-        Span::raw("  "),
-        Span::styled(
-            " [2] Storyboard ",
+            " [3]Storyboard ",
             pill(app.studio_tab == DevStudioTab::Storyboard),
         ),
-        Span::raw("  "),
+        Span::raw(" "),
         Span::styled(
-            " [3] Keys & Models ",
-            pill(app.studio_tab == DevStudioTab::KeysAndModels),
+            format!(" [4]Render ({}) ", app.state.studio_assets.len()),
+            pill(app.studio_tab == DevStudioTab::Render),
         ),
+        Span::raw(" "),
+        Span::styled(" [5]Publish ", pill(app.studio_tab == DevStudioTab::Publish)),
     ]);
 
+    let aspect_badge = Span::styled(
+        if app.studio_aspect_9x16 {
+            "[9:16]  "
+        } else {
+            "[16:9]  "
+        },
+        theme::amber_bold(),
+    );
     let key_badge = match crate::app::cloud_provider_for_image_provider(app.studio_image_provider) {
         Some(cid) if app.connected_cloud_providers.contains(&cid) => Span::styled(
-            "● Key Ready  ",
+            "● Key Ready ",
             theme::emerald_style().add_modifier(Modifier::BOLD),
         ),
-        Some(_) => Span::styled("○ No Key [k]  ", theme::amber_bold()),
-        None => Span::styled("● $0 No Key  ", theme::emerald_style()),
+        Some(_) => Span::styled("○ No Key [k] ", theme::amber_bold()),
+        None => Span::styled("● $0 Free ", theme::emerald_style()),
     };
-    let short_img = app
-        .studio_image_provider
-        .label()
-        .split(" (")
-        .next()
-        .unwrap_or(app.studio_image_provider.label());
-    let right_status = Line::from(vec![
-        Span::styled(
-            format!("{short_img}  "),
-            Style::default().fg(theme::PRIMARY),
-        ),
-        key_badge,
-    ])
-    .right_aligned();
+    let right_status = Line::from(vec![aspect_badge, key_badge]).right_aligned();
 
     let bar_block = Block::default()
         .borders(Borders::BOTTOM)
@@ -332,6 +464,7 @@ fn render_studio_gallery(frame: &mut Frame, app: &App, area: Rect, focused: bool
 
     // Right column: clean Preview card + Engine status + concise Action bar
     let mut right_lines = Vec::new();
+    let mut pending_raster_rect: Option<Rect> = None;
     if let Some(asset) = filtered.get(sel_idx) {
         right_lines.push(Line::from(vec![
             Span::styled(
@@ -352,14 +485,44 @@ fn render_studio_gallery(frame: &mut Frame, app: &App, area: Rect, focused: bool
         ]));
         right_lines.push(Line::from(vec![
             Span::styled("  Path:  ", theme::muted_style()),
-            Span::styled(&asset.metadata, theme::muted_style()),
+            Span::styled(
+                asset
+                    .resolved_path()
+                    .unwrap_or_else(|| asset.metadata.clone()),
+                theme::muted_style(),
+            ),
         ]));
         right_lines.push(Line::from(""));
-        for row in asset.preview_art.iter().take(6) {
-            right_lines.push(Line::from(Span::styled(
-                format!("  {row}"),
-                Style::default().fg(theme::AMBER),
-            )));
+
+        // Lazy `ratatui-image` keyframe preview (max 960x540, dropped on screen leave)
+        if let Some(p_str) = asset.resolved_path() {
+            let p = std::path::Path::new(&p_str);
+            app.ensure_studio_preview_loaded(p);
+            if let Some(cache) = app.studio_preview_cache.borrow().as_ref()
+                && cache.source_path == p
+                && cols[1].height > 14
+            {
+                let img_area = Rect::new(
+                    cols[1].x.saturating_add(3),
+                    cols[1].y.saturating_add(6),
+                    cols[1].width.saturating_sub(6).min(56),
+                    8.min(cols[1].height.saturating_sub(12)),
+                );
+                if img_area.width >= 8 && img_area.height >= 4 {
+                    for _ in 0..img_area.height {
+                        right_lines.push(Line::from(""));
+                    }
+                    pending_raster_rect = Some(img_area);
+                }
+            }
+        }
+        if pending_raster_rect.is_none() {
+            for row in asset.preview_art.iter().take(6) {
+                right_lines.push(Line::from(Span::styled(
+                    format!("  {row}"),
+                    Style::default().fg(theme::AMBER),
+                )));
+            }
         }
     } else {
         right_lines.push(Line::from(Span::styled(
@@ -424,13 +587,14 @@ fn render_studio_gallery(frame: &mut Frame, app: &App, area: Rect, focused: bool
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            "[g] Generate  ",
+            "[g] Gen  ",
             theme::emerald_style().add_modifier(Modifier::BOLD),
         ),
-        Span::styled("[o] Open  ", theme::amber_bold()),
-        Span::styled("[k] Connect Key  ", theme::amber_bold()),
-        Span::styled("[p] Plan Video  ", Style::default().fg(theme::PRIMARY)),
-        Span::styled("[r] Rescan", theme::muted_style()),
+        Span::styled("[r] Shot  ", Style::default().fg(theme::PRIMARY)),
+        Span::styled("[R] Build  ", theme::amber_bold()),
+        Span::styled("[a] 16:9/9:16  ", Style::default().fg(theme::PRIMARY)),
+        Span::styled("[d] Drip  ", theme::emerald_style()),
+        Span::styled("[o] Open", theme::amber_bold()),
     ]));
 
     let right_block = Block::default()
@@ -443,6 +607,15 @@ fn render_studio_gallery(frame: &mut Frame, app: &App, area: Rect, focused: bool
             .wrap(Wrap { trim: false }),
         cols[1],
     );
+    if let Some(img_area) = pending_raster_rect
+        && let Some(cache) = app.studio_preview_cache.borrow_mut().as_mut()
+    {
+        frame.render_stateful_widget(
+            ratatui_image::StatefulImage::default(),
+            img_area,
+            &mut cache.protocol,
+        );
+    }
 }
 
 fn render_studio_storyboard(frame: &mut Frame, app: &App, area: Rect) {

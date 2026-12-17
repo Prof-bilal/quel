@@ -55,7 +55,12 @@ pub fn render(frame: &mut Frame, app: &App) {
     app.main_rect.set(Some(right_rows[0]));
     app.composer_rect.set(Some(right_rows[1]));
 
-    if app.split_pty_open && !matches!(app.state.screen, Screen::Pty { .. }) {
+    if app.split_pty_open
+        && !matches!(
+            app.state.screen,
+            Screen::Pty { .. } | Screen::Playground { .. }
+        )
+    {
         let split = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
@@ -154,6 +159,7 @@ fn render_top_bar(frame: &mut Frame, app: &App, area: Rect) {
         Screen::DirectChat { bot_handle } => bot_handle.as_str(),
         Screen::Approve => "approvals",
         Screen::Pty { .. } => "pty",
+        Screen::Playground { .. } => "playground",
         Screen::Board => "board",
         Screen::Vault => "vault",
         Screen::Plugins => "mcp",
@@ -331,6 +337,32 @@ fn render_sidebar(frame: &mut Frame, app: &App, area: Rect) {
                     }
                     Line::from(spans)
                 }
+                SidebarNode::Playground {
+                    session_id,
+                    title,
+                    alive,
+                    unread,
+                } => {
+                    let is_active = app.active_playground_id() == Some(session_id.as_str());
+                    let dot_style = if *alive {
+                        theme::emerald_style()
+                    } else {
+                        theme::muted_style()
+                    };
+                    let title_style = if selected || is_active {
+                        theme::amber_bold()
+                    } else {
+                        Style::default().fg(theme::PRIMARY)
+                    };
+                    let mut spans = vec![
+                        Span::styled(if *alive { "   ● " } else { "   ○ " }, dot_style),
+                        Span::styled(title.clone(), title_style),
+                    ];
+                    if *unread {
+                        spans.push(Span::styled(" •", theme::amber_bold()));
+                    }
+                    Line::from(spans)
+                }
             };
             ListItem::new(line)
         })
@@ -372,6 +404,9 @@ fn render_main_stage(frame: &mut Frame, app: &App, area: Rect) {
         }
         Screen::Approve => phase3::render_approve(frame, app, area, focused),
         Screen::Pty { .. } => phase3::render_pty_pane(frame, app, area, focused),
+        Screen::Playground { session_id } => {
+            render_playground_stage(frame, app, session_id, area, focused)
+        }
         Screen::Board => phase3::render_board(frame, app, area, focused),
         Screen::Vault => phase3::render_vault(frame, app, area, focused),
         Screen::Plugins => phase3::render_plugins(frame, app, area, focused),
@@ -536,13 +571,21 @@ fn render_slash_popup(frame: &mut Frame, app: &App, composer_area: Rect) {
     let y = composer_area.y.saturating_sub(height).max(1);
     let popup_area = Rect::new(composer_area.x + 2, y, width, height);
 
-    let popup_title = match app.popup_kind {
-        ComposerPopupKind::Slash => "Commands",
-        ComposerPopupKind::AtTrigger => "Select Bot or Control (@)",
-        ComposerPopupKind::Skill => "Attach Skill ($)",
-        ComposerPopupKind::Provider => "Provider",
-        ComposerPopupKind::Model => "Model",
-        ComposerPopupKind::Effort => "Effort",
+    let popup_title: String = match app.popup_kind {
+        ComposerPopupKind::Slash => "Commands".into(),
+        ComposerPopupKind::AtTrigger => "Select Bot or Control (@)".into(),
+        ComposerPopupKind::Skill => "Attach Skill ($)".into(),
+        ComposerPopupKind::Provider => "Provider".into(),
+        ComposerPopupKind::Model => {
+            let (matched, total) = app.model_popup_counts();
+            match app.model_popup_query() {
+                Some(q) if !q.is_empty() => {
+                    format!("Model · \"{q}\" ({matched} / {total} models · ↑↓ PgUp/PgDn)")
+                }
+                _ => format!("Model ({matched} / {total} models · type to filter · ↑↓ PgUp/PgDn)"),
+            }
+        }
+        ComposerPopupKind::Effort => "Effort".into(),
     };
 
     frame.render_widget(Clear, popup_area);
@@ -575,7 +618,7 @@ fn render_slash_popup(frame: &mut Frame, app: &App, composer_area: Rect) {
             .collect()
     };
 
-    let list = List::new(items).block(theme::modal_block(popup_title));
+    let list = List::new(items).block(theme::modal_block(&popup_title));
     frame.render_widget(list, popup_area);
 }
 
@@ -866,6 +909,105 @@ pub fn word_wrapped_line_count(lines: &[Line<'_>], width: u16) -> usize {
         total += row_count;
     }
     total
+}
+
+fn render_playground_stage(
+    frame: &mut Frame,
+    app: &App,
+    session_id: &str,
+    area: Rect,
+    focused: bool,
+) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Min(3)])
+        .split(area);
+
+    // Top Playground Tab Strip: `[1] freebuff ●  [2] shell ●  [+ New]`
+    let sessions = app.pty_manager.ordered_sessions();
+    let mut tab_spans: Vec<Span> = vec![Span::raw(" ")];
+    for (idx, sess) in sessions.iter().enumerate() {
+        let is_active = sess.id == session_id;
+        let dot = if sess.is_alive() { "●" } else { "○" };
+        let label = format!("[{}] {} ", idx + 1, sess.title);
+        let style = if is_active {
+            theme::amber_bold()
+        } else {
+            Style::default().fg(theme::PRIMARY)
+        };
+        tab_spans.push(Span::styled(label, style));
+        tab_spans.push(Span::styled(
+            dot,
+            if sess.is_alive() {
+                theme::emerald_style()
+            } else {
+                theme::muted_style()
+            },
+        ));
+        if sess.is_unread() && !is_active {
+            tab_spans.push(Span::styled("•", theme::amber_bold()));
+        }
+        tab_spans.push(Span::raw("  "));
+    }
+    tab_spans.push(Span::styled("[+ New: Alt+N]", theme::muted_style()));
+
+    let tab_cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
+        .split(chunks[0]);
+    frame.render_widget(
+        Paragraph::new(Line::from(tab_spans)).style(Style::default().bg(theme::SURFACE)),
+        tab_cols[0],
+    );
+    let hint = if focused {
+        "PTY FOCUSED · Ctrl+G/F2 detach · Ctrl+Shift+W close · Alt+1-9 tabs "
+    } else {
+        "DETACHED (running) · Ctrl+G/F2 focus PTY · Alt+1-9 tabs "
+    };
+    frame.render_widget(
+        Paragraph::new(
+            Line::from(Span::styled(
+                hint,
+                if focused {
+                    theme::emerald_style()
+                } else {
+                    theme::amber_bold()
+                },
+            ))
+            .right_aligned(),
+        )
+        .style(Style::default().bg(theme::SURFACE)),
+        tab_cols[1],
+    );
+
+    let border_style = Style::default().fg(if focused {
+        theme::AMBER
+    } else {
+        theme::BORDER
+    });
+    if let Some(sess) = app.pty_manager.get(session_id) {
+        let title = format!(
+            " {} ({}) · {} ",
+            sess.title,
+            sess.command,
+            if sess.is_alive() { "running" } else { "exited" }
+        );
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(border_style)
+            .title(title);
+        if let Ok(parser) = sess.parser.lock() {
+            let pseudo_term = tui_term::widget::PseudoTerminal::new(parser.screen()).block(block);
+            frame.render_widget(pseudo_term, chunks[1]);
+        }
+    } else {
+        let empty = Paragraph::new(
+            "  No active playground session. Press Alt+N or run `/pty shell` / `/pty freebuff`.",
+        )
+        .style(theme::muted_style())
+        .block(Block::default().borders(Borders::ALL).border_style(border_style));
+        frame.render_widget(empty, chunks[1]);
+    }
 }
 
 pub fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {

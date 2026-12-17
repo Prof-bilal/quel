@@ -86,18 +86,21 @@ impl App {
                 items
             }
             ComposerPopupKind::Model => {
-                let key = canonical_provider_key(&self.active_provider);
-                let (list, is_live): (Vec<String>, bool) = match self.synced_models.get(&key) {
-                    Some(v) if !v.is_empty() => (v.clone(), true),
-                    _ => (
-                        models_for_provider(&self.active_provider)
-                            .into_iter()
-                            .map(|s| s.to_string())
-                            .collect(),
-                        false,
-                    ),
-                };
+                let (list, is_live) = self.all_models_for_active_provider();
+                let query = self.model_popup_query().unwrap_or_default();
+                let tokens: Vec<String> = query
+                    .split_whitespace()
+                    .map(|t| t.to_lowercase())
+                    .collect();
                 list.into_iter()
+                    .filter(|m| {
+                        if tokens.is_empty() {
+                            true
+                        } else {
+                            let lower = m.to_lowercase();
+                            tokens.iter().all(|tok| lower.contains(tok))
+                        }
+                    })
                     .map(|m| PopupOption {
                         value: m,
                         hint: if is_live {
@@ -123,6 +126,62 @@ impl App {
         }
     }
 
+    fn all_models_for_active_provider(&self) -> (Vec<String>, bool) {
+        let key = canonical_provider_key(&self.active_provider);
+        match self.synced_models.get(&key) {
+            Some(v) if !v.is_empty() => (v.clone(), true),
+            _ => (
+                models_for_provider(&self.active_provider)
+                    .into_iter()
+                    .map(|s| s.to_string())
+                    .collect(),
+                false,
+            ),
+        }
+    }
+
+    /// Extract the live search filter after `@model` in the active composer line
+    /// (e.g., `@model flash` -> `Some("flash")`, `@model` -> `Some("")`).
+    pub fn model_popup_query(&self) -> Option<String> {
+        let line = self.composer_lines.get(self.composer_row)?;
+        let lower = line.to_lowercase();
+        let idx = lower.rfind("@model")?;
+        // Ensure `@model` starts at line start or after whitespace
+        if idx > 0 && !line[..idx].chars().last().is_some_and(char::is_whitespace) {
+            return None;
+        }
+        let rest = &line[idx + "@model".len()..];
+        if rest.is_empty() {
+            return Some(String::new());
+        }
+        if rest.starts_with(char::is_whitespace) {
+            return Some(rest.trim_start().to_string());
+        }
+        None
+    }
+
+    /// Return `(matching_count, total_count)` for the active provider's model picker.
+    pub fn model_popup_counts(&self) -> (usize, usize) {
+        let (all, _) = self.all_models_for_active_provider();
+        let total = all.len();
+        let query = self.model_popup_query().unwrap_or_default();
+        let tokens: Vec<String> = query
+            .split_whitespace()
+            .map(|t| t.to_lowercase())
+            .collect();
+        if tokens.is_empty() {
+            return (total, total);
+        }
+        let matched = all
+            .iter()
+            .filter(|m| {
+                let lower = m.to_lowercase();
+                tokens.iter().all(|tok| lower.contains(tok))
+            })
+            .count();
+        (matched, total)
+    }
+
     pub fn filtered_slash_commands(&self) -> Vec<&'static SlashCommand> {
         let text = self.composer_text();
         let first_token = text.split_whitespace().next().unwrap_or("");
@@ -142,6 +201,14 @@ impl App {
                     return;
                 }
                 "@model" => {
+                    if let Some(line) = self.composer_lines.get_mut(self.composer_row) {
+                        if let Some(pos) = line.rfind(|c: char| c.is_whitespace()) {
+                            line.truncate(pos + 1);
+                            line.push_str("@model ");
+                        } else {
+                            *line = "@model ".to_string();
+                        }
+                    }
                     self.request_model_sync(&self.active_provider.clone());
                     self.popup_kind = ComposerPopupKind::Model;
                     self.slash_popup_open = true;
@@ -178,7 +245,16 @@ impl App {
         }
 
         if let Some(line) = self.composer_lines.get_mut(self.composer_row) {
-            if let Some(pos) = line.rfind(|c: char| c.is_whitespace()) {
+            if kind == ComposerPopupKind::Model {
+                let lower = line.to_lowercase();
+                if let Some(idx) = lower.rfind("@model") {
+                    line.truncate(idx);
+                } else if let Some(pos) = line.rfind(|c: char| c.is_whitespace()) {
+                    line.truncate(pos + 1);
+                } else {
+                    line.clear();
+                }
+            } else if let Some(pos) = line.rfind(|c: char| c.is_whitespace()) {
                 line.truncate(pos + 1);
             } else {
                 line.clear();
@@ -271,8 +347,10 @@ impl App {
         } else if !trailing_space && last_tok.eq_ignore_ascii_case("@provider") {
             self.popup_kind = ComposerPopupKind::Provider;
             self.slash_popup_open = true;
-        } else if !trailing_space && last_tok.eq_ignore_ascii_case("@model") {
-            self.request_model_sync(&self.active_provider.clone());
+        } else if self.model_popup_query().is_some() {
+            if self.popup_kind != ComposerPopupKind::Model || !self.slash_popup_open {
+                self.request_model_sync(&self.active_provider.clone());
+            }
             self.popup_kind = ComposerPopupKind::Model;
             self.slash_popup_open = true;
         } else if !trailing_space
@@ -359,16 +437,31 @@ impl App {
                 self.state.status_toast =
                     Some("Approval & Diff Inspector · y=Approve n=Reject".into());
             }
-            "/pty" | "/term" => {
-                if arg.is_some_and(|a| a.eq_ignore_ascii_case("freebuff")) {
-                    self.pending_tty_handoff = Some(("freebuff".into(), vec![]));
-                    self.state.status_toast = Some("Handing off terminal to freebuff...".into());
+            "/pty" | "/term" | "/playground" => {
+                if let Some(a) = arg {
+                    if a.eq_ignore_ascii_case("freebuff") {
+                        self.spawn_playground("freebuff", "freebuff", vec![]);
+                    } else if a.eq_ignore_ascii_case("shell") || a.eq_ignore_ascii_case("sh") {
+                        let sh = crate::pty_manager::PtyManager::default_shell();
+                        self.spawn_playground("shell", &sh, vec![]);
+                    } else if a.starts_with('@') {
+                        self.state.screen = Screen::Pty {
+                            bot_handle: a.to_string(),
+                        };
+                        self.focus = FocusPane::Main;
+                        self.state.status_toast = Some(
+                            "Live Agent PTY Pane · Space to switch session · /pty shell or /pty freebuff for background playground".into(),
+                        );
+                    } else {
+                        let extra_args: Vec<String> = parts.map(str::to_string).collect();
+                        self.spawn_playground(a, a, extra_args);
+                    }
+                } else if let Some(first) = self.pty_manager.session_by_index(0).map(str::to_string)
+                {
+                    self.focus_playground(&first);
                 } else {
-                    let handle = arg.unwrap_or("@builder").to_string();
-                    self.state.screen = Screen::Pty { bot_handle: handle };
-                    self.focus = FocusPane::Main;
-                    self.state.status_toast =
-                        Some("Live Agent PTY Pane · Space to switch session · /pty freebuff for interactive Freebuff".into());
+                    let sh = crate::pty_manager::PtyManager::default_shell();
+                    self.spawn_playground("shell", &sh, vec![]);
                 }
             }
             "/board" | "/kanban" => {
@@ -410,6 +503,10 @@ impl App {
             "/connect" | "/box" | "/remote" => {
                 self.connect.mcp_search_active = false;
                 match arg.map(|s| s.to_lowercase()).as_deref() {
+                    Some("higgsfield") => {
+                        self.start_cloud_provider_auth(CloudProviderId::Higgsfield);
+                        return;
+                    }
                     Some("vps") | Some("box") => self.connect.tab = ConnectTab::VpsQuelBox,
                     Some("mcp") | Some("market") => self.connect.tab = ConnectTab::McpMarketplace,
                     Some("colab") | Some("gpu") => self.connect.tab = ConnectTab::Colab,
@@ -450,9 +547,92 @@ impl App {
                     let _ = tx.send(BackendDispatch::ProbeCloudKeyStatuses);
                 }
                 self.state.status_toast = Some(format!(
-                    "Dev Studio ({} assets) · [1] Gallery · [2] Storyboard · [3] Keys & Models",
+                    "Dev Studio ({} assets) · [1]Brief [2]Bible [3]Storyboard [4]Render [5]Publish",
                     self.state.studio_assets.len()
                 ));
+            }
+            "/raw-img" => {
+                let mut idea_parts: Vec<&str> = Vec::new();
+                if let Some(first) = arg {
+                    idea_parts.push(first);
+                }
+                idea_parts.extend(parts);
+                let idea = idea_parts.join(" ").trim().to_string();
+
+                if idea.is_empty() {
+                    self.focus = FocusPane::Composer;
+                    self.composer_lines = vec!["/raw-img ".into()];
+                    self.composer_row = 0;
+                    self.slash_popup_open = false;
+                    self.state.status_toast = Some(
+                        "Type a raw image prompt after `/raw-img ` and press Enter to bypass Creative Director.".into(),
+                    );
+                } else {
+                    if !matches!(
+                        self.state.screen,
+                        Screen::DirectChat { .. } | Screen::TeamChat
+                    ) {
+                        if let Some(bh) = self.resolved_active_bot() {
+                            self.load_direct_history(&bh);
+                            self.state.screen = Screen::DirectChat { bot_handle: bh };
+                        } else {
+                            self.state.screen = Screen::TeamChat;
+                        }
+                    }
+                    let tid = match &self.state.screen {
+                        Screen::DirectChat { bot_handle } => format!("direct:{bot_handle}"),
+                        _ => "team".into(),
+                    };
+                    let user_msg = ChatMessage {
+                        sender: "You".into(),
+                        handle: "@you".into(),
+                        timestamp: "just now".into(),
+                        body: format!("/raw-img {idea}"),
+                        thinking: None,
+                        thinking_expanded: false,
+                        tool_calls: Vec::new(),
+                        duration_ms: None,
+                        ask_card: None,
+                        is_user: true,
+                    };
+                    self.push_message_to_thread(&tid, user_msg);
+                    self.auto_follow = true;
+                    if let Some(tx) = self.dispatch_tx.clone() {
+                        let (turn_id, cancel) = self.allocate_turn_token();
+                        let out_dir = self.active_project_dir().join(".quel/media/images");
+                        let cancel_for_run = cancel.clone();
+                        let _ = tx.send(BackendDispatch::GenerateImage {
+                            turn_id,
+                            cancel,
+                            thread_id: tid.clone(),
+                            prompt: idea.clone(),
+                            provider: self.studio_image_provider,
+                            out_dir,
+                        });
+                        self.active_turns += 1;
+                        self.thread_runs.insert(
+                            tid.clone(),
+                            ThreadRunState::new(
+                                self.studio_image_provider.label().into(),
+                                None,
+                                false,
+                            )
+                            .bind_turn(turn_id, cancel_for_run),
+                        );
+                        self.record_tool_started(
+                            &tid,
+                            "generate_image".into(),
+                            format!("raw-img · {}", self.studio_image_provider.label()),
+                        );
+                        self.state.status_toast = Some(format!(
+                            "Generating raw raster image via {}...",
+                            self.studio_image_provider.label()
+                        ));
+                    } else {
+                        self.state.status_toast =
+                            Some("Connect live mode to run `/raw-img` image generation.".into());
+                    }
+                }
             }
             "/imagegen" | "/img" | "/videogen" | "/vid" | "/videocreator" | "/reel" => {
                 let kind = match cmd.as_str() {
@@ -483,78 +663,6 @@ impl App {
                         CreativePowerKind::VideoGen => self.studio_video_provider.label(),
                         CreativePowerKind::VideoCreator => self.studio_video_provider.label(),
                     };
-                    let direct_native = kind == CreativePowerKind::ImageGen
-                        && matches!(
-                            self.studio_image_provider,
-                            ImageGenProvider::PollinationsFluxFree
-                                | ImageGenProvider::HuggingFaceFluxFree
-                                | ImageGenProvider::CloudflareFluxFree
-                                | ImageGenProvider::NanoBananaFlash
-                                | ImageGenProvider::NanoBananaLite
-                                | ImageGenProvider::NanoBananaPro
-                                | ImageGenProvider::AgnesImage21Flash
-                                | ImageGenProvider::AgnesImage20Flash
-                        );
-
-                    if direct_native {
-                        if !matches!(
-                            self.state.screen,
-                            Screen::DirectChat { .. } | Screen::TeamChat
-                        ) {
-                            if let Some(bh) = self.resolved_active_bot() {
-                                self.load_direct_history(&bh);
-                                self.state.screen = Screen::DirectChat { bot_handle: bh };
-                            } else {
-                                self.state.screen = Screen::TeamChat;
-                            }
-                        }
-                        let tid = match &self.state.screen {
-                            Screen::DirectChat { bot_handle } => format!("direct:{bot_handle}"),
-                            _ => "team".into(),
-                        };
-                        let user_msg = ChatMessage {
-                            sender: "You".into(),
-                            handle: "@you".into(),
-                            timestamp: "just now".into(),
-                            body: format!("/imagegen {idea}"),
-                            thinking: None,
-                            thinking_expanded: false,
-                            tool_calls: Vec::new(),
-                            duration_ms: None,
-                            ask_card: None,
-                            is_user: true,
-                        };
-                        self.push_message_to_thread(&tid, user_msg);
-                        self.auto_follow = true;
-                        if let Some(tx) = self.dispatch_tx.clone() {
-                            let (turn_id, cancel) = self.allocate_turn_token();
-                            let out_dir = self.active_project_dir().join(".quel/media/images");
-                            let cancel_for_run = cancel.clone();
-                            let _ = tx.send(BackendDispatch::GenerateImage {
-                                turn_id,
-                                cancel,
-                                thread_id: tid.clone(),
-                                prompt: idea.clone(),
-                                provider: self.studio_image_provider,
-                                out_dir,
-                            });
-                            self.active_turns += 1;
-                            self.thread_runs.insert(
-                                tid,
-                                ThreadRunState::new(
-                                    self.studio_image_provider.label().into(),
-                                    None,
-                                    false,
-                                )
-                                .bind_turn(turn_id, cancel_for_run),
-                            );
-                            self.state.status_toast = Some(format!(
-                                "Generating raster image via {}...",
-                                self.studio_image_provider.label()
-                            ));
-                            return;
-                        }
-                    }
                     let director_prompt =
                         build_creative_director_prompt(kind, &idea, provider_label);
                     // Works in 1-on-1 DirectChat, TeamChat, or switches to active bot / TeamChat

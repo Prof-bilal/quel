@@ -49,7 +49,11 @@ impl WardenLocal {
         };
 
         let mut spec = WardenPolicySpec::for_worktree(req.command, req.policy.worktree);
-        spec.read_paths = req.policy.read_only_paths;
+        for p in req.policy.read_only_paths {
+            if !spec.read_paths.contains(&p) {
+                spec.read_paths.push(p);
+            }
+        }
         spec.allow_hosts = req.policy.allow_hosts;
         spec.allow_env = req.policy.allow_env;
         spec.memory_mb = req.policy.memory_mb;
@@ -97,7 +101,11 @@ impl ExecutionBackend for WardenLocal {
         };
 
         let mut spec = WardenPolicySpec::for_worktree(req.command, req.policy.worktree);
-        spec.read_paths = req.policy.read_only_paths;
+        for p in req.policy.read_only_paths {
+            if !spec.read_paths.contains(&p) {
+                spec.read_paths.push(p);
+            }
+        }
         spec.allow_hosts = req.policy.allow_hosts;
         spec.allow_env = req.policy.allow_env;
         spec.memory_mb = req.policy.memory_mb;

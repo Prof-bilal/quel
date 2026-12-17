@@ -234,9 +234,62 @@ impl App {
             self.unread_threads.insert(thread_id.to_string());
         }
         self.auto_follow = true;
+        if let Some((next_tid, next_req)) = self.pending_image_gen_queue.pop_front() {
+            let _ = self.dispatch_engineered_image_gen(&next_tid, next_req);
+        }
         if !self.is_busy() {
             self.emit_osc(Osc7501State::Idle);
         }
+    }
+
+    fn format_image_gen_summary(req: &QuelImageGenRequest) -> String {
+        let kind = if req.image_type.is_empty() {
+            "image".to_string()
+        } else if req.aspect_ratio.is_empty() {
+            req.image_type.clone()
+        } else {
+            format!("{} ({})", req.image_type, req.aspect_ratio)
+        };
+        if req.rationale.is_empty() {
+            kind
+        } else {
+            format!("{kind} — {}", req.rationale)
+        }
+    }
+
+    fn dispatch_engineered_image_gen(&mut self, thread_id: &str, req: QuelImageGenRequest) -> bool {
+        let Some(tx) = self.dispatch_tx.clone() else {
+            return false;
+        };
+        let summary = Self::format_image_gen_summary(&req);
+        let (turn_id, cancel) = self.allocate_turn_token();
+        let out_dir = self.active_project_dir().join(".quel/media/images");
+        let cancel_for_run = cancel.clone();
+        let _ = tx.send(BackendDispatch::GenerateImage {
+            turn_id,
+            cancel,
+            thread_id: thread_id.to_string(),
+            prompt: req.prompt,
+            provider: self.studio_image_provider,
+            out_dir,
+        });
+        self.active_turns += 1;
+        self.thread_runs.insert(
+            thread_id.to_string(),
+            ThreadRunState::new(self.studio_image_provider.label().into(), None, false)
+                .bind_turn(turn_id, cancel_for_run),
+        );
+        self.record_tool_started(thread_id, "generate_image".into(), summary);
+        let label = if req.image_type.is_empty() {
+            "image"
+        } else {
+            req.image_type.as_str()
+        };
+        self.state.status_toast = Some(format!(
+            "Generating {label} via {}...",
+            self.studio_image_provider.label()
+        ));
+        true
     }
 
     /// Immediately hard-cancel ALL running turns / subprocesses (Ctrl+C while busy, or orphaned tokens),
@@ -254,6 +307,7 @@ impl App {
         }
         self.active_turn_ids.clear();
         self.active_turns = 0;
+        self.pending_image_gen_queue.clear();
 
         if tids.is_empty() {
             // Orphaned tokens (no per-thread run): tag the focused thread's tail so the user sees it stopped.
@@ -538,7 +592,7 @@ impl App {
 
             // Interactive full-screen TUI agent handoff (e.g. `freebuff`)
             if runtime.eq_ignore_ascii_case("freebuff") {
-                self.pending_tty_handoff = Some(("freebuff".into(), vec![]));
+                self.spawn_playground("freebuff", "freebuff", vec![]);
                 self.state.status_toast = Some(
                     "Handing off interactive terminal to freebuff (exit freebuff to return to Quel)"
                         .into(),
@@ -1028,13 +1082,25 @@ impl App {
             .unwrap_or("@bot")
             .to_string();
 
+        // Extract and strip any `<quel_image_gen>...</quel_image_gen>` blocks emitted by the bot.
+        let extracted_images = extract_quel_image_gen_blocks(&full_text);
+        for req in &extracted_images.requests {
+            run_tools.push(ToolCallRecord {
+                name: "generate_image".into(),
+                summary: Self::format_image_gen_summary(req),
+                ok: Some(true),
+                duration_ms: None,
+            });
+        }
+
         // Separate leading short narration lines into collapsible `thinking` only if no explicit thinking arrived
-        let paragraphs: Vec<&str> = full_text
+        let paragraphs: Vec<&str> = extracted_images
+            .cleaned_text
             .split("\n\n")
             .map(|p| p.trim())
             .filter(|p| !p.is_empty())
             .collect();
-        let (final_thinking_from_body, final_body) = if run_thinking.is_none()
+        let (final_thinking_from_body, mut final_body) = if run_thinking.is_none()
             && paragraphs.len() >= 3
             && paragraphs[0].len() < 160
             && (paragraphs[0].starts_with("I'll ")
@@ -1047,8 +1113,32 @@ impl App {
                 paragraphs[split_at].to_string(),
             )
         } else {
-            (None, full_text)
+            (None, extracted_images.cleaned_text)
         };
+
+        if !extracted_images.requests.is_empty() {
+            let mut direction_lines = Vec::new();
+            for req in &extracted_images.requests {
+                let tag = if req.image_type.is_empty() && req.aspect_ratio.is_empty() {
+                    String::new()
+                } else if req.aspect_ratio.is_empty() {
+                    format!(" (`{}`)", req.image_type)
+                } else if req.image_type.is_empty() {
+                    format!(" (`{}`)", req.aspect_ratio)
+                } else {
+                    format!(" (`{}` · `{}`)", req.image_type, req.aspect_ratio)
+                };
+                if req.rationale.is_empty() {
+                    direction_lines.push(format!("**Image Direction**{tag}"));
+                } else {
+                    direction_lines.push(format!("**Image Direction**{tag}: {}", req.rationale));
+                }
+            }
+            if !final_body.is_empty() {
+                final_body.push_str("\n\n");
+            }
+            final_body.push_str(&direction_lines.join("\n"));
+        }
 
         let kickoff_ask_card = if is_kickoff {
             parse_ask_card_from_reply(&handle_fallback, &final_body)
@@ -1148,6 +1238,20 @@ impl App {
 
         self.active_turns = self.active_turns.saturating_sub(1);
         self.refresh_studio_assets();
+
+        if !extracted_images.requests.is_empty() {
+            let mut reqs = extracted_images.requests.into_iter();
+            if let Some(first) = reqs.next()
+                && self.dispatch_engineered_image_gen(thread_id, first)
+            {
+                for rest in reqs {
+                    self.pending_image_gen_queue
+                        .push_back((thread_id.to_string(), rest));
+                }
+                return;
+            }
+        }
+
         self.state.status_toast = Some(format!("Completed turn ({model})"));
         self.emit_osc(Osc7501State::Idle);
     }

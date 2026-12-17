@@ -68,12 +68,12 @@ impl CloudflareWorkersAiDriver {
             Ok(serde_json::json!({
                 "prompt": prompt,
                 "reference_images": reference_images_b64,
-                "num_steps": 4,
+                "steps": 4,
             }))
         } else {
             Ok(serde_json::json!({
                 "prompt": prompt,
-                "num_steps": 4,
+                "steps": 4,
             }))
         }
     }

@@ -3,7 +3,7 @@ pub mod slm_boost;
 pub mod tier1_http;
 
 use crate::models::{Bot, BotRole, PermissionMode, ProviderEntry, RuntimeStatus, SkillItem};
-use crate::security::{WardenError, WardenPolicySpec, WardenRunner};
+use crate::security::{WardenError, WardenPolicySpec, WardenRunner, canonicalize_mount_path};
 use crate::traits::TurnEvent;
 use anyhow::Result;
 use std::path::{Path, PathBuf};
@@ -141,18 +141,60 @@ pub fn models_for_provider(provider: &str) -> Vec<&'static str> {
         "ollama" | "ollama/native" => {
             vec!["qwen2.5-coder:14b", "llama3.3", "deepseek-r1", "default"]
         }
+        "openrouter" => vec![
+            "anthropic/claude-sonnet-4",
+            "openai/gpt-5",
+            "google/gemini-2.5-pro",
+            "deepseek/deepseek-r1",
+            "default",
+        ],
+        "openai" => vec!["gpt-5.4", "gpt-5", "gpt-4.1", "o3", "o4-mini", "default"],
+        "anthropic" => vec![
+            "claude-sonnet-4-6",
+            "claude-opus-4-6",
+            "claude-haiku-4-5",
+            "default",
+        ],
+        "groq" => vec![
+            "llama-3.3-70b-versatile",
+            "deepseek-r1-distill-llama-70b",
+            "qwen-qwq-32b",
+            "default",
+        ],
+        "cloudflare" | "cloudflare-workers-ai" => vec![
+            "@cf/black-forest-labs/flux-2-klein-4b",
+            "@cf/black-forest-labs/flux-1-schnell",
+            "@cf/myshell-ai/melotts",
+            "@cf/openai/whisper-large-v3-turbo",
+            "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+        ],
+        "higgsfield" => vec![
+            "soul-2.0",
+            "soul-id",
+            "cinema-studio",
+            "marketing-studio",
+            "kling-motion-control",
+            "nano-banana-3",
+        ],
         _ => vec!["default", "fast", "reasoning"],
     }
 }
 
-/// Asynchronously sync real available models strictly from locally installed providers on this PC
-/// (T3 Code BYOS style — ZERO external internet calls):
-/// 1. Local CLI config/cache files (`~/.codex/models_cache.json`, `~/.codex/config.toml`, `~/.claude/settings.json`, `~/.gemini/settings.json`)
+/// Asynchronously sync available models using hybrid local + remote API discovery:
+/// 1. Local CLI config/cache files (`~/.codex/models_cache.json`, `~/.claude/settings.json`, `~/.gemini/settings.json`, etc.)
 /// 2. Direct local CLI/daemon query (`ollama /api/tags`, `opencode models`, `agy models`, `kiro-cli models`)
 /// 3. Local ACP stdio handshake (`gemini --acp`, `devin acp`) & `codex app-server` `model/list`
-/// 4. Local per-provider snapshot cache (`~/.local/share/quel/provider-models/<key>.json`)
+/// 4. Remote official provider models API (6s timeout) when an API key/token exists in keychain or env
+/// 5. Built-in fallback catalog merged (deduplicated, preserving order) and cached to disk
 pub async fn sync_models_for_provider(provider: &str) -> Vec<String> {
     model_sync::sync_models_for_provider_live(provider).await
+}
+
+pub async fn sync_models_for_provider_with_secrets(
+    provider: &str,
+    secrets: Option<&dyn crate::traits::SecretStore>,
+) -> Vec<String> {
+    model_sync::sync_models_for_provider_with_secrets(provider, secrets).await
 }
 
 /// Scan real installed local skills from `~/.gemini/antigravity-cli/skills/`, `~/.agents/skills/`,
@@ -283,7 +325,11 @@ pub const UNSANDBOXED_BANNER: &str = "[UNSANDBOXED — install warden]";
 /// `default` and unknown runtimes are skipped so the child process never crashes on a bad flag.
 pub fn append_model_flag(rt_lower: &str, model: &str, args: &mut Vec<String>) {
     let model = model.trim();
-    if model.is_empty() || model.eq_ignore_ascii_case("default") {
+    if model.is_empty()
+        || model.eq_ignore_ascii_case("default")
+        || model.eq_ignore_ascii_case("kiro-auto")
+        || model.to_ascii_lowercase().ends_with("-default")
+    {
         return;
     }
     let flag = match rt_lower {
@@ -301,35 +347,150 @@ fn apply_runtime_profile(rt_lower: &str, bin_path: &Path, spec: &mut WardenPolic
         "claude" => (
             &[
                 "api.anthropic.com",
+                "claude.ai",
+                "platform.claude.com",
                 "statsig.anthropic.com",
                 "console.anthropic.com",
             ],
-            &["ANTHROPIC_API_KEY"],
-            &[".claude", ".claude.json"],
+            &[
+                "ANTHROPIC_API_KEY",
+                "ANTHROPIC_BASE_URL",
+                "ANTHROPIC_AUTH_TOKEN",
+                "CLAUDE_CODE_OAUTH_TOKEN",
+                "CLAUDE_CONFIG_DIR",
+            ],
+            &[
+                ".claude",
+                ".claude.json",
+                ".config/claude",
+                ".cache/claude",
+                ".local/share/claude",
+                ".local/state/claude",
+            ],
         ),
         "codex" => (
             &["api.openai.com", "chatgpt.com", "auth.openai.com"],
-            &["OPENAI_API_KEY"],
-            &[".codex"],
+            &[
+                "OPENAI_API_KEY",
+                "OPENAI_BASE_URL",
+                "OPENAI_ORG_ID",
+                "OPENAI_PROJECT_ID",
+                "CODEX_HOME",
+            ],
+            &[".codex", ".config/codex", ".cache/codex"],
         ),
         "gemini" => (
             &[
                 "generativelanguage.googleapis.com",
                 "oauth2.googleapis.com",
                 "cloudcode-pa.googleapis.com",
+                "www.googleapis.com",
+                "accounts.google.com",
+                "aiplatform.googleapis.com",
             ],
-            &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
-            &[".gemini"],
+            &[
+                "GEMINI_API_KEY",
+                "GOOGLE_API_KEY",
+                "GOOGLE_CLOUD_PROJECT",
+                "GOOGLE_CLOUD_LOCATION",
+                "GOOGLE_GENAI_USE_VERTEXAI",
+                "GEMINI_MODEL",
+            ],
+            &[".gemini", ".config/gemini", ".cache/gemini"],
         ),
         "opencode" => (
             &[
                 "opencode.ai",
+                "api.opencode.ai",
+                "models.dev",
+                "api.anthropic.com",
+                "claude.ai",
+                "console.anthropic.com",
+                "api.openai.com",
+                "chatgpt.com",
+                "auth.openai.com",
+                "openrouter.ai",
+                "generativelanguage.googleapis.com",
+                "oauth2.googleapis.com",
+                "api.groq.com",
+                "api.deepseek.com",
+                "api.x.ai",
+                "api.mistral.ai",
+                "api.githubcopilot.com",
+                "api.github.com",
+            ],
+            &[
+                "ANTHROPIC_API_KEY",
+                "ANTHROPIC_BASE_URL",
+                "OPENAI_API_KEY",
+                "OPENAI_BASE_URL",
+                "OPENROUTER_API_KEY",
+                "GEMINI_API_KEY",
+                "GOOGLE_API_KEY",
+                "GROQ_API_KEY",
+                "DEEPSEEK_API_KEY",
+                "XAI_API_KEY",
+                "MISTRAL_API_KEY",
+                "OPENCODE_API_KEY",
+                "OPENCODE_CONFIG",
+                "OPENCODE_CONFIG_DIR",
+            ],
+            &[
+                ".config/opencode",
+                ".local/share/opencode",
+                ".cache/opencode",
+                ".local/state/opencode",
+            ],
+        ),
+        "agy" | "antigravity" => (
+            &[
+                "generativelanguage.googleapis.com",
+                "oauth2.googleapis.com",
+                "cloudcode-pa.googleapis.com",
+                "daily-cloudcode-pa.sandbox.googleapis.com",
+            ],
+            &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+            &[".gemini", ".config/antigravity"],
+        ),
+        "kiro" | "kiro-cli" => (
+            &[
+                "q.us-east-1.amazonaws.com",
+                "oidc.us-east-1.amazonaws.com",
+                "sso.us-east-1.amazonaws.com",
+            ],
+            &[],
+            &[".kiro", ".config/kiro", ".local/share/amazon-q"],
+        ),
+        "devin" | "devin acp" => (
+            &["api.devin.ai", "app.devin.ai"],
+            &["DEVIN_API_KEY"],
+            &[".devin", ".config/devin"],
+        ),
+        "qwen" => (
+            &[
+                "dashscope.aliyuncs.com",
+                "dashscope-intl.aliyuncs.com",
+                "portal.qwen.ai",
+                "api.openai.com",
+            ],
+            &["DASHSCOPE_API_KEY", "OPENAI_API_KEY"],
+            &[".qwen", ".config/qwen"],
+        ),
+        "grok" => (&["api.x.ai"], &["XAI_API_KEY"], &[".grok", ".config/grok"]),
+        "crush" => (
+            &[
                 "api.anthropic.com",
                 "api.openai.com",
                 "openrouter.ai",
+                "generativelanguage.googleapis.com",
             ],
-            &["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY"],
-            &[".config/opencode", ".local/share/opencode"],
+            &[
+                "ANTHROPIC_API_KEY",
+                "OPENAI_API_KEY",
+                "OPENROUTER_API_KEY",
+                "GEMINI_API_KEY",
+            ],
+            &[".config/crush", ".local/share/crush"],
         ),
         _ => (&[], &[], &[]),
     };
@@ -338,50 +499,136 @@ fn apply_runtime_profile(rt_lower: &str, bin_path: &Path, spec: &mut WardenPolic
             spec.allow_hosts.push((*h).into());
         }
     }
-    for e in ["LANG", "LC_ALL", "USER"].iter().chain(env.iter()) {
+    for e in [
+        "LANG",
+        "LC_ALL",
+        "USER",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_STATE_HOME",
+        "NO_COLOR",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "NODE_EXTRA_CA_CERTS",
+    ]
+    .iter()
+    .chain(env.iter())
+    {
         if !spec.allow_env.iter().any(|x| x == e) {
             spec.allow_env.push((*e).into());
         }
     }
-    // Binary + its install prefix (nvm / ~/.local) must be readable; secrets dirs never are.
-    let mut readable: Vec<PathBuf> = vec![PathBuf::from("/bin"), PathBuf::from("/sbin")];
-    if let Some(parent) = bin_path.parent() {
-        readable.push(parent.to_path_buf());
-    }
-    if let Ok(real) = std::fs::canonicalize(bin_path) {
-        for anc in real.ancestors().skip(1).take(3) {
-            if anc.parent().is_some() {
-                readable.push(anc.to_path_buf());
+
+    let home = dirs::home_dir();
+
+    // Binary + its install prefix (mise / nvm / bun / pnpm / ~/.local) + runtime interpreters
+    // (node / bun / python3) must be readable; `$HOME` itself and secret dirs never are.
+    let mut readable: Vec<PathBuf> = vec![
+        PathBuf::from("/bin"),
+        PathBuf::from("/sbin"),
+        PathBuf::from("/etc/ssl"),
+        PathBuf::from("/etc/ca-certificates"),
+        PathBuf::from("/etc/resolv.conf"),
+        PathBuf::from("/etc/hosts"),
+        PathBuf::from("/etc/nsswitch.conf"),
+    ];
+
+    let push_canonical_ancestors = |target: &Path, out: &mut Vec<PathBuf>| {
+        let resolved = std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+        for anc in resolved.ancestors().skip(1).take(5) {
+            if anc.parent().is_none() || anc == Path::new("/home") || anc == Path::new("/Users") {
+                break;
+            }
+            // Never over-mount `$HOME` or broad XDG roots (`~/.local`, `~/.local/share`, `~/.config`, `~/.cache`)
+            // which could expose unrelated user secrets such as `~/.local/share/keyrings`.
+            if let Some(ref h) = home
+                && (anc == h.as_path()
+                    || anc == h.join(".local").as_path()
+                    || anc == h.join(".local/share").as_path()
+                    || anc == h.join(".config").as_path()
+                    || anc == h.join(".cache").as_path())
+            {
+                break;
+            }
+            if anc.exists()
+                && let Some(clean) = canonicalize_mount_path(anc)
+            {
+                out.push(clean);
+            }
+        }
+    };
+
+    // Only mount canonicalized existing ancestors of `real_bin` (never raw symlinked paths, `/` or `$HOME`).
+    push_canonical_ancestors(bin_path, &mut readable);
+
+    // Mount common user toolchain prefixes read-only (never `$HOME` itself, never secret dirs)
+    // so `#!/usr/bin/env node`, `bun`, `mise` shims, `nvm`, and `cargo` binaries work inside bwrap.
+    if let Some(ref h) = home {
+        for rel in [
+            ".local/share/mise",
+            ".config/mise",
+            ".cache/mise",
+            ".config/nvm",
+            ".nvm",
+            ".bun",
+            ".local/bin",
+            ".local/share/pnpm",
+            ".npm-global",
+            ".cargo/bin",
+            ".fnm",
+            ".volta",
+            ".asdf",
+        ] {
+            let p = h.join(rel);
+            if p.exists()
+                && let Some(clean) = canonicalize_mount_path(&p)
+            {
+                readable.push(clean);
             }
         }
     }
-    for p in readable {
-        if !is_secret_dir(&p) && !spec.read_paths.contains(&p) {
-            spec.read_paths.push(p);
+
+    // Also include canonicalized install prefixes of core script interpreters found on PATH
+    for interp in ["node", "bun", "python3"] {
+        if let Some(interp_bin) = find_in_path(interp) {
+            push_canonical_ancestors(&interp_bin, &mut readable);
         }
     }
-    if let Some(home) = dirs::home_dir() {
+
+    for p in readable {
+        if p.exists()
+            && let Some(clean) = canonicalize_mount_path(&p)
+            && !spec.read_paths.contains(&clean)
+        {
+            spec.read_paths.push(clean);
+        }
+    }
+    if let Some(home) = home {
         for rel in home_dirs {
             let p = home.join(rel);
-            if p.exists() {
-                if !spec.read_paths.contains(&p) {
-                    spec.read_paths.push(p.clone());
+            // File entries (like `.claude.json`) are only mounted if they already exist as files.
+            // Directory entries are pre-created when missing so fresh CLI installs never hit `EROFS`
+            // trying to `mkdir` their config/cache/state dir inside bwrap.
+            let is_file_entry = rel.ends_with(".json") || rel.ends_with(".toml");
+            if is_file_entry && !p.is_file() {
+                continue;
+            }
+            if !is_file_entry && !p.exists() {
+                let _ = std::fs::create_dir_all(&p);
+            }
+            if p.exists()
+                && let Some(clean) = canonicalize_mount_path(&p)
+            {
+                if !spec.read_paths.contains(&clean) {
+                    spec.read_paths.push(clean.clone());
                 }
-                if !spec.write_paths.contains(&p) {
-                    spec.write_paths.push(p);
+                if !spec.write_paths.contains(&clean) {
+                    spec.write_paths.push(clean);
                 }
             }
         }
     }
-}
-
-fn is_secret_dir(p: &Path) -> bool {
-    p.components().any(|c| {
-        matches!(
-            c.as_os_str().to_string_lossy().as_ref(),
-            ".ssh" | ".gnupg" | ".aws"
-        )
-    })
 }
 
 /// Build the process to spawn. With a runner the CLI is launched through
@@ -395,16 +642,20 @@ pub fn build_launch_command(
     runner: Option<&WardenRunner>,
     run_id: &str,
 ) -> Result<(Command, Option<PathBuf>), WardenError> {
+    let effective_cwd =
+        std::fs::canonicalize(&sandbox.worktree).unwrap_or_else(|_| sandbox.worktree.clone());
     let (mut cmd, policy_path) = match runner {
         Some(runner) => {
             for wt in &sandbox.policy.write_paths {
                 WardenRunner::scan_worktree_for_secrets(wt)?;
             }
+            let real_bin = std::fs::canonicalize(bin_path).unwrap_or_else(|_| bin_path.to_path_buf());
             let mut spec = sandbox.policy.clone();
-            spec.command = std::iter::once(bin_path.to_string_lossy().into_owned())
+            spec.command = std::iter::once(real_bin.to_string_lossy().into_owned())
                 .chain(args.iter().cloned())
                 .collect();
-            apply_runtime_profile(runtime_lower, bin_path, &mut spec);
+            apply_runtime_profile(runtime_lower, &real_bin, &mut spec);
+            spec.sanitize_mount_paths();
             let (cmd, path) = runner.build_run_command(run_id, &spec)?;
             (cmd, Some(path))
         }
@@ -414,7 +665,7 @@ pub fn build_launch_command(
             (cmd, None)
         }
     };
-    cmd.current_dir(&sandbox.worktree);
+    cmd.current_dir(&effective_cwd);
     Ok((cmd, policy_path))
 }
 
@@ -488,7 +739,9 @@ pub async fn dispatch_cli_turn_with_runner(
     tx: mpsc::Sender<TurnEvent>,
     cancel: CancellationToken,
 ) -> Result<String> {
-    let cwd: Option<&Path> = Some(sandbox.worktree.as_path());
+    let canonical_cwd =
+        std::fs::canonicalize(&sandbox.worktree).unwrap_or_else(|_| sandbox.worktree.clone());
+    let cwd: Option<&Path> = Some(canonical_cwd.as_path());
     if cancel.is_cancelled() {
         let _ = tx
             .send(TurnEvent::Cancelled {
@@ -510,45 +763,41 @@ pub async fn dispatch_cli_turn_with_runner(
         rt_lower.as_str(),
         "claude" | "opencode" | "codex" | "gemini"
     );
-    let (bins, mut args): (&[&str], Vec<String>) = match rt_lower.as_str() {
+    // Build subcommand + flags BEFORE the positional prompt so flag parsers (Go's `flag` in `agy`,
+    // variadic `opencode run`, `codex exec`, `claude -p`, `kiro-cli chat`) never misparse flags or
+    // prompts starting with `-`.
+    let (bins, mut args, prompt_as_flag): (&[&str], Vec<String>, bool) = match rt_lower.as_str() {
         "claude" => (
             &["claude"],
             vec![
                 "-p".into(),
-                combined_prompt,
                 "--output-format".into(),
                 "stream-json".into(),
                 "--verbose".into(),
             ],
+            false,
         ),
         "gemini" => (
             &["gemini"],
-            vec![
-                "-p".into(),
-                combined_prompt,
-                "--output-format".into(),
-                "stream-json".into(),
-            ],
+            vec!["--output-format".into(), "stream-json".into()],
+            true,
         ),
-        "codex" => (
-            &["codex"],
-            vec!["exec".into(), "--json".into(), combined_prompt],
+        "codex" => (&["codex"], vec!["exec".into(), "--json".into()], false),
+        "devin" | "devin acp" => (&["devin"], vec![], true),
+        "kiro" | "kiro-cli" => (
+            &["kiro-cli"],
+            vec!["chat".into(), "--no-interactive".into()],
+            false,
         ),
-        "devin" | "devin acp" => (&["devin"], vec!["-p".into(), combined_prompt]),
-        "kiro" | "kiro-cli" => (&["kiro-cli", "kiro"], vec!["chat".into(), combined_prompt]),
-        "agy" | "antigravity" => (&["agy", "antigravity"], vec!["-p".into(), combined_prompt]),
+        "agy" | "antigravity" => (&["agy", "antigravity"], vec!["-p".into()], false),
         "opencode" => (
             &["opencode"],
-            vec![
-                "run".into(),
-                "--format".into(),
-                "json".into(),
-                combined_prompt,
-            ],
+            vec!["run".into(), "--format".into(), "json".into()],
+            false,
         ),
-        "qwen" => (&["qwen"], vec!["-p".into(), combined_prompt]),
-        "grok" => (&["grok"], vec!["-p".into(), combined_prompt]),
-        "crush" => (&["crush"], vec!["-p".into(), combined_prompt]),
+        "qwen" => (&["qwen"], vec![], true),
+        "grok" => (&["grok"], vec![], true),
+        "crush" => (&["crush"], vec!["run".into()], false),
         other => anyhow::bail!("Unsupported CLI runtime `{other}`"),
     };
 
@@ -556,6 +805,14 @@ pub async fn dispatch_cli_turn_with_runner(
 
     // Apply native CLI permission flags for the chosen PermissionMode (plan / approve-edits / auto / full)
     append_permission_flags(&rt_lower, permission_mode, cwd, &mut args);
+
+    if prompt_as_flag {
+        args.push("-p".into());
+        args.push(combined_prompt);
+    } else {
+        args.push("--".into());
+        args.push(combined_prompt);
+    }
 
     // Sandbox decision: never claim isolation we do not have.
     let warden_ready = match runner.preflight().await {
@@ -576,10 +833,6 @@ pub async fn dispatch_cli_turn_with_runner(
         .find_map(|b| find_in_path(b))
         .ok_or_else(|| anyhow::anyhow!("`{runtime}` is not installed on PATH"))?;
 
-    let acp_capable = matches!(
-        rt_lower.as_str(),
-        "claude" | "codex" | "devin" | "devin acp" | "gemini"
-    );
     let run_id = format!("turn-{}", uuid::Uuid::new_v4());
     let (mut cmd, policy_path) = build_launch_command(
         &rt_lower,
@@ -589,14 +842,12 @@ pub async fn dispatch_cli_turn_with_runner(
         warden_ready.then_some(runner),
         &run_id,
     )?;
-    cmd.stdin(if acp_capable {
-        Stdio::piped()
-    } else {
-        Stdio::null()
-    })
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped())
-    .kill_on_drop(true);
+    // Non-ACP CLI turns must always close stdin (`Stdio::null()`): leaving stdin piped causes
+    // `claude -p`, `gemini -p`, `codex exec`, and `devin -p` to deadlock waiting for stdin EOF.
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     #[cfg(unix)]
     cmd.process_group(0);
 
@@ -688,6 +939,9 @@ pub async fn dispatch_cli_turn_with_runner(
                 }
                 continue;
             }
+            // In JSON stream mode, swallow unrecognized structured protocol events instead of
+            // dumping raw JSON blobs into the user-visible assistant reply.
+            continue;
         }
         let mut chunk = line;
         chunk.push('\n');
@@ -743,6 +997,16 @@ pub async fn dispatch_cli_turn_with_runner(
             summary: format!("Finished `{runtime}` ({model}) in {dir_label}"),
         })
         .await;
+    if !status.success() {
+        let detail = if !err_buf.trim().is_empty() {
+            err_buf.trim().to_string()
+        } else if !full_text.trim().is_empty() {
+            full_text.trim().to_string()
+        } else {
+            "no output on stdout/stderr (check CLI auth, model name, or flags)".to_string()
+        };
+        anyhow::bail!("`{runtime}` exited with {:?}: {detail}", status.code());
+    }
     if full_text.trim().is_empty() {
         let detail = if err_buf.trim().is_empty() {
             "no output on stdout/stderr (check CLI auth, model name, or flags)".to_string()
@@ -1072,7 +1336,10 @@ pub fn append_permission_flags(
             }
         },
         "gemini" => match mode {
-            PermissionMode::Plan => {}
+            PermissionMode::Plan => {
+                args.push("--approval-mode".into());
+                args.push("plan".into());
+            }
             PermissionMode::ApproveEdits | PermissionMode::Auto => {
                 args.push("--approval-mode".into());
                 args.push("auto_edit".into());
@@ -1081,7 +1348,55 @@ pub fn append_permission_flags(
                 args.push("--yolo".into());
             }
         },
+        "agy" | "antigravity" => {
+            if let Some(dir) = cwd
+                && dir.is_dir()
+            {
+                args.push("--add-dir".into());
+                args.push(dir.to_string_lossy().into_owned());
+            }
+            match mode {
+                PermissionMode::Plan => {
+                    args.push("--mode".into());
+                    args.push("plan".into());
+                }
+                PermissionMode::ApproveEdits => {
+                    args.push("--mode".into());
+                    args.push("accept-edits".into());
+                }
+                PermissionMode::Auto => {
+                    args.push("--mode".into());
+                    args.push("auto".into());
+                }
+                PermissionMode::Full => {
+                    args.push("--dangerously-skip-permissions".into());
+                }
+            }
+        }
+        "kiro" | "kiro-cli" => {
+            if matches!(mode, PermissionMode::Auto | PermissionMode::Full) {
+                args.push("--trust-all-tools".into());
+            }
+        }
         _ => {}
+    }
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
     }
 }
 
@@ -1089,7 +1404,7 @@ pub fn find_in_path(bin: &str) -> Option<PathBuf> {
     if let Some(path_var) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_var) {
             let candidate = dir.join(bin);
-            if Path::new(&candidate).is_file() {
+            if is_executable_file(&candidate) {
                 return Some(candidate);
             }
         }
@@ -1104,7 +1419,7 @@ pub fn find_in_path(bin: &str) -> Option<PathBuf> {
         ];
         for dir in extra {
             let candidate = dir.join(bin);
-            if candidate.is_file() {
+            if is_executable_file(&candidate) {
                 return Some(candidate);
             }
         }
@@ -1136,6 +1451,7 @@ pub fn parse_cli_stream_json_events(val: &serde_json::Value) -> Option<Vec<TurnE
         "tool_use" | "tool_call" => {
             let name = val
                 .pointer("/part/tool")
+                .or_else(|| val.get("tool_name"))
                 .or_else(|| val.get("name"))
                 .or_else(|| val.get("tool"))
                 .and_then(|v| v.as_str())
@@ -1182,6 +1498,53 @@ pub fn parse_cli_stream_json_events(val: &serde_json::Value) -> Option<Vec<TurnE
             {
                 events.push(TurnEvent::Delta(txt.to_string()));
             }
+            Some(events)
+        }
+        // Gemini `--output-format stream-json` (`message` with `role: "assistant"` and `content`)
+        "message" => {
+            let role = val.get("role").and_then(|v| v.as_str()).unwrap_or("");
+            if role == "assistant"
+                && let Some(content) = val.get("content").and_then(|v| v.as_str())
+                && !content.is_empty()
+            {
+                events.push(TurnEvent::Delta(content.to_string()));
+            }
+            Some(events)
+        }
+        "tool_result" => {
+            let name = val
+                .get("tool_name")
+                .or_else(|| val.get("name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("tool")
+                .to_string();
+            let ok = val
+                .get("status")
+                .and_then(|v| v.as_str())
+                .map(|s| s != "error" && s != "failed")
+                .unwrap_or(true);
+            let summary = val
+                .get("output")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .lines()
+                .next()
+                .unwrap_or("")
+                .chars()
+                .take(72)
+                .collect();
+            events.push(TurnEvent::ToolFinished { name, ok, summary });
+            Some(events)
+        }
+        "error" | "turn.failed" => {
+            let msg = val
+                .pointer("/error/message")
+                .or_else(|| val.get("message"))
+                .or_else(|| val.get("error"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("CLI reported error")
+                .to_string();
+            events.push(TurnEvent::Error(msg));
             Some(events)
         }
         // Claude Code `--output-format stream-json` (`assistant` message with content blocks)
@@ -1329,8 +1692,101 @@ mod sandbox_tests {
             assert!(flags(rt, "").is_empty());
             assert!(flags(rt, "  ").is_empty());
         }
+        assert!(flags("opencode", "opencode-default").is_empty());
+        assert!(flags("devin", "devin-default").is_empty());
         assert!(flags("crush", "x").is_empty());
         assert!(flags("mystery", "x").is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn build_launch_command_canonicalizes_mise_symlinks_and_all_mount_paths() {
+        let wt = tmp_worktree();
+        let real_dir = wt.join("installs/opencode/1.0.0");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let real_bin = real_dir.join("opencode");
+        std::fs::write(&real_bin, "#!/bin/sh\necho ok\n").unwrap();
+        let latest_link = wt.join("installs/opencode/latest");
+        std::os::unix::fs::symlink(&real_dir, &latest_link).unwrap();
+        let symlinked_bin = latest_link.join("opencode");
+
+        let policy_dir = wt.join("pol");
+        let runner = WardenRunner::new("warden", &policy_dir);
+        let sb = CliSandbox::new(wt.clone(), coder_policy(&wt));
+        let args = vec!["run".to_string(), "hello".to_string()];
+
+        let (_cmd, pol) = build_launch_command(
+            "opencode",
+            &symlinked_bin,
+            &args,
+            &sb,
+            Some(&runner),
+            "mise-symlink-test",
+        )
+        .unwrap();
+
+        let yaml = std::fs::read_to_string(pol.unwrap()).unwrap();
+        let canonical_bin = std::fs::canonicalize(&real_bin).unwrap();
+
+        // Parse command[0], filesystem.read, and filesystem.write entries from generated YAML
+        let mut section = "";
+        let mut command: Vec<String> = Vec::new();
+        let mut read_paths: Vec<String> = Vec::new();
+        let mut write_paths: Vec<String> = Vec::new();
+        for line in yaml.lines() {
+            let trimmed = line.trim();
+            if trimmed == "command:" {
+                section = "command";
+                continue;
+            } else if trimmed == "read:" {
+                section = "read";
+                continue;
+            } else if trimmed == "write:" {
+                section = "write";
+                continue;
+            } else if trimmed.ends_with(':') && !trimmed.starts_with('-') {
+                section = "";
+                continue;
+            }
+            if let Some(item) = trimmed.strip_prefix("- ") {
+                let val: String = serde_json::from_str(item).unwrap_or_else(|_| item.to_string());
+                match section {
+                    "command" => command.push(val),
+                    "read" => read_paths.push(val),
+                    "write" => write_paths.push(val),
+                    _ => {}
+                }
+            }
+        }
+
+        assert_eq!(command.first().map(String::as_str), Some(canonical_bin.to_string_lossy().as_ref()));
+        assert!(!command[0].contains("latest"));
+
+        let home = dirs::home_dir();
+        assert!(!read_paths.is_empty());
+        assert!(!write_paths.is_empty());
+        if Path::new("/bin").exists() {
+            assert!(
+                read_paths.iter().any(|p| p == "/bin"),
+                "`/bin` must be preserved so `#!/bin/sh` wrappers work inside bwrap"
+            );
+        }
+        for p_str in read_paths.iter().chain(write_paths.iter()) {
+            let p = Path::new(p_str);
+            assert_ne!(p, Path::new("/"), "must never mount root `/`");
+            if let Some(ref h) = home {
+                assert_ne!(p, h.as_path(), "must never mount `$HOME`");
+            }
+            if p.exists() && !crate::security::is_preserved_system_mount(p) {
+                assert_eq!(
+                    p,
+                    std::fs::canonicalize(p).unwrap().as_path(),
+                    "mount path `{p_str}` must not contain symlink components"
+                );
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&wt);
     }
 
     fn tmp_worktree() -> PathBuf {
