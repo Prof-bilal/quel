@@ -20,7 +20,10 @@ pub fn render_pty_pane(frame: &mut Frame, app: &App, area: Rect, focused: bool) 
     let mut lines = vec![
         Line::from(vec![
             Span::styled(format!(" {} ", sess.bot_handle), theme::amber_bold()),
-            Span::styled(format!("({}) ", sess.runtime), Style::default().fg(theme::PRIMARY)),
+            Span::styled(
+                format!("({}) ", sess.runtime),
+                Style::default().fg(theme::PRIMARY),
+            ),
             Span::styled(format!("· {} ", sess.status), theme::emerald_style()),
             Span::styled(
                 format!("· pid {} · {:.1} MiB", sess.pid, sess.rss_mib),
@@ -28,10 +31,16 @@ pub fn render_pty_pane(frame: &mut Frame, app: &App, area: Rect, focused: bool) 
             ),
         ]),
         Line::from(Span::styled(
-            format!(" cwd: {}  [Space: switch PTY · Ctrl+P: toggle split]", sess.cwd),
+            format!(
+                " cwd: {}  [Space: switch PTY · Ctrl+P: toggle split]",
+                sess.cwd
+            ),
             theme::muted_style(),
         )),
-        Line::from(Span::styled(" ──────────────────────────────────────────────", theme::muted_style())),
+        Line::from(Span::styled(
+            " ──────────────────────────────────────────────",
+            theme::muted_style(),
+        )),
     ];
 
     for l in &sess.lines {
@@ -65,9 +74,9 @@ pub fn render_approve(frame: &mut Frame, app: &App, area: Rect, focused: bool) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(5),  // Approval selector header
-            Constraint::Min(10),    // Diff + Warden split
-            Constraint::Length(3),  // Action bar
+            Constraint::Length(5), // Approval selector header
+            Constraint::Min(10),   // Diff + Warden split
+            Constraint::Length(3), // Action bar
         ])
         .split(area);
 
@@ -97,7 +106,8 @@ pub fn render_approve(frame: &mut Frame, app: &App, area: Rect, focused: bool) {
         ]));
     }
     frame.render_widget(
-        Paragraph::new(queue_lines).block(theme::panel_block("Approval Queue [←/→ switch]", focused)),
+        Paragraph::new(queue_lines)
+            .block(theme::panel_block("Approval Queue [←/→ switch]", focused)),
         chunks[0],
     );
 
@@ -132,7 +142,10 @@ pub fn render_approve(frame: &mut Frame, app: &App, area: Rect, focused: bool) {
         }
         frame.render_widget(
             Paragraph::new(diff_lines)
-                .block(theme::panel_block("Unified Diff & Command Inspector", false))
+                .block(theme::panel_block(
+                    "Unified Diff & Command Inspector",
+                    false,
+                ))
                 .wrap(Wrap { trim: false }),
             mid[0],
         );
@@ -159,8 +172,14 @@ pub fn render_approve(frame: &mut Frame, app: &App, area: Rect, focused: bool) {
         );
 
         let actions = Line::from(vec![
-            Span::styled("  [y] Approve & Apply   ", theme::emerald_style().add_modifier(Modifier::BOLD)),
-            Span::styled("  [n] Reject   ", theme::coral_style().add_modifier(Modifier::BOLD)),
+            Span::styled(
+                "  [y] Approve & Apply   ",
+                theme::emerald_style().add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "  [n] Reject   ",
+                theme::coral_style().add_modifier(Modifier::BOLD),
+            ),
             Span::styled("  [←/→] Next/Prev Item", theme::muted_style()),
         ]);
         frame.render_widget(
@@ -193,7 +212,10 @@ pub fn render_board(frame: &mut Frame, app: &App, area: Rect, focused: bool) {
         let mut lines = Vec::new();
         for task in app.state.kanban_tasks.iter().filter(|t| t.lane == *lane) {
             lines.push(Line::from(vec![
-                Span::styled(format!(" {} ", task.id), Style::default().fg(*color).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    format!(" {} ", task.id),
+                    Style::default().fg(*color).add_modifier(Modifier::BOLD),
+                ),
                 Span::styled(&task.owner, theme::muted_style()),
             ]));
             lines.push(Line::from(Span::styled(
@@ -222,12 +244,19 @@ pub fn render_vault(frame: &mut Frame, app: &App, area: Rect, focused: bool) {
     let mut lines = vec![
         Line::from(vec![
             Span::styled("  RepoSpine Semantic Index: ", theme::amber_bold()),
-            Span::styled("ACTIVE · 275 chunks · 3/4 docs synced", theme::emerald_style()),
+            Span::styled(
+                "ACTIVE · 275 chunks · 3/4 docs synced",
+                theme::emerald_style(),
+            ),
         ]),
         Line::from(""),
     ];
     for doc in &app.state.vault_docs {
-        let status = if doc.indexed { "● INDEXED" } else { "○ QUEUED " };
+        let status = if doc.indexed {
+            "● INDEXED"
+        } else {
+            "○ QUEUED "
+        };
         let st = if doc.indexed {
             theme::emerald_style()
         } else {
@@ -235,8 +264,16 @@ pub fn render_vault(frame: &mut Frame, app: &App, area: Rect, focused: bool) {
         };
         lines.push(Line::from(vec![
             Span::styled(format!("  {status}  "), st),
-            Span::styled(format!("{:<24} ", doc.path), Style::default().fg(theme::PRIMARY).add_modifier(Modifier::BOLD)),
-            Span::styled(format!("{:>3} chunks · {:<8} ", doc.chunks, doc.updated), theme::muted_style()),
+            Span::styled(
+                format!("{:<24} ", doc.path),
+                Style::default()
+                    .fg(theme::PRIMARY)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{:>3} chunks · {:<8} ", doc.chunks, doc.updated),
+                theme::muted_style(),
+            ),
         ]));
         lines.push(Line::from(Span::styled(
             format!("              {}", doc.summary),
@@ -256,19 +293,29 @@ pub fn render_plugins(frame: &mut Frame, app: &App, area: Rect, focused: bool) {
     let len = app.state.plugins.len().max(1);
     let cursor = app.list_cursor % len;
     let enabled_count = app.state.plugins.iter().filter(|p| p.enabled).count();
-    let mut lines = vec![
-        Line::from(Span::styled(
-            "  Shared MCP Multiplexer (quel-mcp-mux + rmcp) · [↑↓/Space: toggle · m: Open Curated MCP Marketplace]",
-            theme::muted_style(),
-        )),
-    ];
+    let mut lines = vec![Line::from(Span::styled(
+        "  Shared MCP Multiplexer (quel-mcp-mux + rmcp) · [↑↓/Space: toggle · m: Open Curated MCP Marketplace]",
+        theme::muted_style(),
+    ))];
     if let Some(warn) = quel_core::check_mcp_bloat_warning(enabled_count) {
-        lines.push(Line::from(Span::styled(format!("  ⚠ {warn}"), theme::coral_style())));
+        lines.push(Line::from(Span::styled(
+            format!("  ⚠ {warn}"),
+            theme::coral_style(),
+        )));
     }
     lines.push(Line::from(""));
-    let max_visible = (area.height as usize).saturating_sub(lines.len() + 3).max(4);
+    let max_visible = (area.height as usize)
+        .saturating_sub(lines.len() + 3)
+        .max(4);
     let start = cursor.saturating_sub(max_visible.saturating_sub(2));
-    for (idx, p) in app.state.plugins.iter().enumerate().skip(start).take(max_visible) {
+    for (idx, p) in app
+        .state
+        .plugins
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(max_visible)
+    {
         let sel = focused && idx == cursor;
         let marker = if sel { "▸ " } else { "  " };
         let badge = if p.enabled { "[x] " } else { "[ ] " };
@@ -283,7 +330,11 @@ pub fn render_plugins(frame: &mut Frame, app: &App, area: Rect, focused: bool) {
             Span::styled(format!("  {marker}{badge}"), st),
             Span::styled(
                 format!("{:<24} ", p.name),
-                if sel { theme::amber_bold() } else { Style::default().fg(theme::PRIMARY) },
+                if sel {
+                    theme::amber_bold()
+                } else {
+                    Style::default().fg(theme::PRIMARY)
+                },
             ),
             Span::styled(format!("{:<32} ", p.transport), theme::muted_style()),
             Span::styled(format!("{:>2} tools", p.tools_count), theme::muted_style()),
@@ -304,10 +355,15 @@ pub fn render_skills(frame: &mut Frame, app: &App, area: Rect, focused: bool) {
     let mut lines = vec![
         Line::from(vec![
             Span::styled(
-                format!("  Multi-Select Skills: {selected_count} selected (~{est_index_tok} tok compact index)  "),
+                format!(
+                    "  Multi-Select Skills: {selected_count} selected (~{est_index_tok} tok compact index)  "
+                ),
                 theme::amber_bold(),
             ),
-            Span::styled("[Space: check · a: toggle all · n: /create-skill]", theme::muted_style()),
+            Span::styled(
+                "[Space: check · a: toggle all · n: /create-skill]",
+                theme::muted_style(),
+            ),
         ]),
         Line::from(""),
     ];
@@ -319,11 +375,21 @@ pub fn render_skills(frame: &mut Frame, app: &App, area: Rect, focused: bool) {
             theme::muted_style(),
         )));
     }
-    for (idx, s) in app.state.skills.iter().enumerate().skip(start).take(max_visible) {
+    for (idx, s) in app
+        .state
+        .skills
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(max_visible)
+    {
         let sel = focused && idx == cursor;
         let badge = if s.enabled { "[x] " } else { "[ ] " };
         let st = if sel {
-            Style::default().fg(theme::AMBER).bg(theme::BORDER).add_modifier(Modifier::BOLD)
+            Style::default()
+                .fg(theme::AMBER)
+                .bg(theme::BORDER)
+                .add_modifier(Modifier::BOLD)
         } else if s.enabled {
             theme::emerald_style()
         } else {
@@ -331,9 +397,17 @@ pub fn render_skills(frame: &mut Frame, app: &App, area: Rect, focused: bool) {
         };
         lines.push(Line::from(vec![
             Span::styled(format!("  {badge}"), st),
-            Span::styled(format!("{:<22} ", s.name), Style::default().fg(theme::PRIMARY).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                format!("{:<22} ", s.name),
+                Style::default()
+                    .fg(theme::PRIMARY)
+                    .add_modifier(Modifier::BOLD),
+            ),
             Span::styled(format!("{:<18} ", s.pack), theme::muted_style()),
-            Span::styled(format!("~{} tok", s.tokens_on_load), Style::default().fg(theme::AMBER)),
+            Span::styled(
+                format!("~{} tok", s.tokens_on_load),
+                Style::default().fg(theme::AMBER),
+            ),
         ]));
         lines.push(Line::from(Span::styled(
             format!("             {}", s.description),
@@ -413,14 +487,74 @@ pub fn render_providers(frame: &mut Frame, app: &App, area: Rect, focused: bool)
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(format!("{:<14} ", p.storage), theme::muted_style()),
-                Span::styled(format!("{:<28} ", model_label), Style::default().fg(theme::AMBER)),
+                Span::styled(
+                    format!("{:<28} ", model_label),
+                    Style::default().fg(theme::AMBER),
+                ),
                 Span::styled(&p.key_status, theme::muted_style()),
             ]));
         }
     }
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "  Zero-Friction Studio & Cloud Auth (OS Keychain Only · Zero `export API_KEY=...`)",
+        theme::amber_bold(),
+    )));
+    for (idx, spec) in quel_core::CLOUD_PROVIDER_SPECS.iter().enumerate() {
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("  [{}] ", idx + 1),
+                theme::emerald_style().add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{:<44} ", spec.label),
+                Style::default().fg(theme::PRIMARY),
+            ),
+            Span::styled(spec.key_hint, theme::muted_style()),
+        ]));
+    }
+
+    if let Some(prompt) = &app.provider_auth_prompt {
+        let spec = quel_core::provider_auth_spec(prompt.provider);
+        let masked = "•".repeat(prompt.masked_input.chars().count());
+        let needs_secondary =
+            spec.auth_kind == quel_core::ProviderAuthKind::DeepLinkApiKeyAndAccountId;
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            format!("  ▸ Connect {} — {}", spec.label, prompt.status_line),
+            theme::amber_bold(),
+        )));
+        let key_cursor = if !prompt.editing_secondary { "█" } else { "" };
+        lines.push(Line::from(vec![
+            Span::styled("    API Key / Code: ", theme::muted_style()),
+            Span::styled(
+                format!("{masked}{key_cursor}"),
+                theme::emerald_style().add_modifier(Modifier::BOLD),
+            ),
+        ]));
+        if needs_secondary {
+            let sec_cursor = if prompt.editing_secondary { "█" } else { "" };
+            lines.push(Line::from(vec![
+                Span::styled("    Account ID (32-hex) [Tab]: ", theme::muted_style()),
+                Span::styled(
+                    format!("{}{sec_cursor}", prompt.secondary_input),
+                    Style::default().fg(theme::PRIMARY),
+                ),
+            ]));
+        }
+        lines.push(Line::from(Span::styled(
+            "    [Enter] Validate with live ping & save to OS Keychain   [Esc] Cancel",
+            theme::muted_style(),
+        )));
+    }
+
     frame.render_widget(
         Paragraph::new(lines)
-            .block(theme::panel_block("Providers & Keychain (/providers)", focused))
+            .block(theme::panel_block(
+                "Providers & Keychain (/providers)",
+                focused,
+            ))
             .wrap(Wrap { trim: false }),
         area,
     );
@@ -431,11 +565,17 @@ pub fn render_settings(frame: &mut Frame, app: &App, area: Rect, focused: bool) 
     let lines = vec![
         Line::from(vec![
             Span::styled("  Theme:              ", theme::muted_style()),
-            Span::styled("Graphite Dark (#121316) · Warm Amber (#FFBD4E)", theme::amber_bold()),
+            Span::styled(
+                "Graphite Dark (#121316) · Warm Amber (#FFBD4E)",
+                theme::amber_bold(),
+            ),
         ]),
         Line::from(vec![
             Span::styled("  Event Loop:         ", theme::muted_style()),
-            Span::styled("Strict tokio::select! (0.0% idle CPU)", theme::emerald_style()),
+            Span::styled(
+                "Strict tokio::select! (0.0% idle CPU)",
+                theme::emerald_style(),
+            ),
         ]),
         Line::from(vec![
             Span::styled("  Terminal Signals:   ", theme::muted_style()),
@@ -443,11 +583,17 @@ pub fn render_settings(frame: &mut Frame, app: &App, area: Rect, focused: bool) 
         ]),
         Line::from(vec![
             Span::styled("  Secrets Storage:    ", theme::muted_style()),
-            Span::styled("OS Keychain (oo7 / keyring) — never written to quel.db", Style::default().fg(theme::PRIMARY)),
+            Span::styled(
+                "OS Keychain (oo7 / keyring) — never written to quel.db",
+                Style::default().fg(theme::PRIMARY),
+            ),
         ]),
         Line::from(vec![
             Span::styled("  Warden Defaults:    ", theme::muted_style()),
-            Span::styled("DENY **/.env*, ~/.ssh/**, ~/.gnupg/**", theme::coral_style()),
+            Span::styled(
+                "DENY **/.env*, ~/.ssh/**, ~/.gnupg/**",
+                theme::coral_style(),
+            ),
         ]),
         Line::from(vec![
             Span::styled("  ExecutionBackend:   ", theme::muted_style()),

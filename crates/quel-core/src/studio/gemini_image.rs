@@ -59,7 +59,9 @@ pub fn build_nano_banana_request_body(prompt: &str) -> Value {
 }
 
 /// Extract `(mime_type, raw_image_bytes, optional_text_caption)` from a Gemini `generateContent` JSON response.
-pub fn extract_image_from_gemini_response(resp: &Value) -> Result<(String, Vec<u8>, Option<String>)> {
+pub fn extract_image_from_gemini_response(
+    resp: &Value,
+) -> Result<(String, Vec<u8>, Option<String>)> {
     let parts = resp
         .pointer("/candidates/0/content/parts")
         .and_then(|p| p.as_array())
@@ -70,10 +72,10 @@ pub fn extract_image_from_gemini_response(resp: &Value) -> Result<(String, Vec<u
     let mut img_b64 = None;
 
     for part in parts {
-        if let Some(t) = part.get("text").and_then(|v| v.as_str()) {
-            if !t.trim().is_empty() {
-                caption = Some(t.trim().to_string());
-            }
+        if let Some(t) = part.get("text").and_then(|v| v.as_str())
+            && !t.trim().is_empty()
+        {
+            caption = Some(t.trim().to_string());
         }
         if let Some(inline) = part.get("inlineData").or_else(|| part.get("inline_data")) {
             let mime = inline
@@ -93,7 +95,11 @@ pub fn extract_image_from_gemini_response(resp: &Value) -> Result<(String, Vec<u
         bail!("Nano Banana returned no image: {msg}");
     };
     let bytes = decode_base64(&b64)?;
-    Ok((img_mime.unwrap_or_else(|| "image/png".into()), bytes, caption))
+    Ok((
+        img_mime.unwrap_or_else(|| "image/png".into()),
+        bytes,
+        caption,
+    ))
 }
 
 /// Generate a real raster PNG/JPEG image using Gemini Nano Banana 3 REST API and save to `out_dir`.
@@ -142,13 +148,10 @@ pub async fn generate_nano_banana_image(
 
     std::fs::create_dir_all(out_dir)
         .with_context(|| format!("failed creating image dir {}", out_dir.display()))?;
-    let slug_base = crate::skills::slugify_skill_name(
-        &prompt.chars().take(36).collect::<String>(),
-    );
+    let slug_base = crate::skills::slugify_skill_name(&prompt.chars().take(36).collect::<String>());
     let suffix = &uuid::Uuid::new_v4().to_string()[..6];
     let path = out_dir.join(format!("{slug_base}-{suffix}.{ext}"));
-    std::fs::write(&path, &bytes)
-        .with_context(|| format!("failed writing {}", path.display()))?;
+    std::fs::write(&path, &bytes).with_context(|| format!("failed writing {}", path.display()))?;
 
     Ok(NanoBananaResult {
         path,
@@ -179,7 +182,11 @@ pub async fn generate_pollinations_flux_image(
     out_dir: &Path,
 ) -> Result<NanoBananaResult> {
     let encoded = percent_encode(prompt.trim());
-    let raw_seed = u32::from_le_bytes(uuid::Uuid::new_v4().as_bytes()[..4].try_into().unwrap_or([1, 2, 3, 4]));
+    let raw_seed = u32::from_le_bytes(
+        uuid::Uuid::new_v4().as_bytes()[..4]
+            .try_into()
+            .unwrap_or([1, 2, 3, 4]),
+    );
     let seed = (raw_seed % 999_999) + 1;
     let url = format!(
         "https://image.pollinations.ai/prompt/{encoded}?model=flux&width={width}&height={height}&seed={seed}&nologo=true"
@@ -220,6 +227,7 @@ pub async fn generate_pollinations_flux_image(
 }
 
 /// Generate a FREE FLUX.1-schnell raster image via Hugging Face Serverless Inference API.
+/// Accepts an explicit token (e.g. from OS Keychain) or falls back to `HF_TOKEN` / `HUGGINGFACE_TOKEN`.
 pub async fn generate_huggingface_flux_image(
     prompt: &str,
     out_dir: &Path,
@@ -231,16 +239,24 @@ pub async fn generate_huggingface_flux_image(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| {
             anyhow::anyhow!(
-                "HF_TOKEN is not set. Get a free token at https://huggingface.co/settings/tokens (run `export HF_TOKEN=hf_...`), or press [i] in /dev-studio to use Pollinations FLUX ($0, zero key)."
+                "Hugging Face token not saved yet. Press [k] in /dev-studio or open https://huggingface.co/settings/tokens/new?preset=inference&displayName=quel-dev-studio"
             )
         })?;
+    generate_huggingface_flux_image_with_token(prompt, &token, out_dir).await
+}
+
+pub async fn generate_huggingface_flux_image_with_token(
+    prompt: &str,
+    token: &str,
+    out_dir: &Path,
+) -> Result<NanoBananaResult> {
     let url = "https://router.huggingface.co/hf-inference/models/black-forest-labs/FLUX.1-schnell";
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(90))
         .build()?;
     let resp = client
         .post(url)
-        .bearer_auth(&token)
+        .bearer_auth(token.trim())
         .json(&json!({ "inputs": prompt.trim() }))
         .send()
         .await
@@ -249,7 +265,8 @@ pub async fn generate_huggingface_flux_image(
     if !status.is_success() {
         let err = resp.text().await.unwrap_or_default();
         let clean = if err.trim_start().starts_with('<') {
-            "Check that your HF_TOKEN has 'Make calls to Inference Providers' permission.".to_string()
+            "Check that your HF_TOKEN has 'Make calls to Inference Providers' permission."
+                .to_string()
         } else {
             err.chars().take(200).collect::<String>()
         };
@@ -270,15 +287,26 @@ pub async fn generate_huggingface_flux_image(
     })
 }
 
-/// Generate a FREE FLUX.1-schnell raster image via Cloudflare Workers AI (requires `CF_ACCOUNT_ID` & `CF_API_TOKEN`).
+/// Generate a FREE FLUX.1-schnell raster image via Cloudflare Workers AI.
 pub async fn generate_cloudflare_flux_image(
     prompt: &str,
     out_dir: &Path,
 ) -> Result<NanoBananaResult> {
-    let account = std::env::var("CF_ACCOUNT_ID")
-        .context("Set CF_ACCOUNT_ID and CF_API_TOKEN for Cloudflare Workers AI FLUX")?;
-    let token = std::env::var("CF_API_TOKEN")
-        .context("Set CF_API_TOKEN for Cloudflare Workers AI FLUX")?;
+    let account = std::env::var("CF_ACCOUNT_ID").context(
+        "Cloudflare Account ID & API Token not saved yet. Press [k] in /dev-studio or open https://dash.cloudflare.com/profile/api-tokens",
+    )?;
+    let token = std::env::var("CF_API_TOKEN").context(
+        "Cloudflare API Token not saved yet. Press [k] in /dev-studio or open https://dash.cloudflare.com/profile/api-tokens",
+    )?;
+    generate_cloudflare_flux_image_with_creds(prompt, &account, &token, out_dir).await
+}
+
+pub async fn generate_cloudflare_flux_image_with_creds(
+    prompt: &str,
+    account: &str,
+    token: &str,
+    out_dir: &Path,
+) -> Result<NanoBananaResult> {
     let url = format!(
         "https://api.cloudflare.com/client/v4/accounts/{}/ai/run/@cf/black-forest-labs/flux-1-schnell",
         account.trim()
@@ -294,7 +322,10 @@ pub async fn generate_cloudflare_flux_image(
         .await
         .context("failed calling Cloudflare Workers AI FLUX")?;
     let status = resp.status();
-    let val: Value = resp.json().await.context("failed parsing Cloudflare response")?;
+    let val: Value = resp
+        .json()
+        .await
+        .context("failed parsing Cloudflare response")?;
     if !status.is_success() {
         bail!("Cloudflare Workers AI error ({status}): {val}");
     }
@@ -314,6 +345,68 @@ pub async fn generate_cloudflare_flux_image(
         path,
         model: "cloudflare/flux-1-schnell ($0 free)".into(),
         caption: Some("Generated via Cloudflare Workers AI FLUX.1-schnell".into()),
+        bytes_written: bytes.len(),
+    })
+}
+
+/// Generate a raster image via Agnes AI (`https://apihub.agnes-ai.com/v1/images/generations`)
+/// using `agnes-image-2.1-flash` or `agnes-image-2.0-flash`.
+pub async fn generate_agnes_image_with_key(
+    prompt: &str,
+    model_id: &str,
+    api_key: &str,
+    out_dir: &Path,
+) -> Result<NanoBananaResult> {
+    let url = "https://apihub.agnes-ai.com/v1/images/generations";
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(180))
+        .build()?;
+    let resp = client
+        .post(url)
+        .bearer_auth(api_key.trim())
+        .json(&json!({
+            "model": model_id,
+            "prompt": prompt.trim(),
+            "size": "1024x1024",
+        }))
+        .send()
+        .await
+        .context("failed calling Agnes AI image generation API")?;
+    let status = resp.status();
+    let val: Value = resp
+        .json()
+        .await
+        .context("failed parsing Agnes AI response JSON")?;
+    if !status.is_success() {
+        bail!("Agnes AI error ({status}): {val}");
+    }
+
+    let bytes = if let Some(b64) = val.pointer("/data/0/b64_json").and_then(|v| v.as_str()) {
+        decode_base64(b64)?
+    } else if let Some(img_url) = val.pointer("/data/0/url").and_then(|v| v.as_str()) {
+        client
+            .get(img_url)
+            .send()
+            .await
+            .context("failed downloading Agnes AI output image URL")?
+            .error_for_status()?
+            .bytes()
+            .await?
+            .to_vec()
+    } else {
+        bail!("Agnes AI response missing `data[0].b64_json` or `data[0].url`");
+    };
+
+    std::fs::create_dir_all(out_dir)?;
+    let slug_base = crate::skills::slugify_skill_name(&prompt.chars().take(36).collect::<String>());
+    let suffix = &uuid::Uuid::new_v4().to_string()[..6];
+    let path = out_dir.join(format!("{slug_base}-{suffix}.png"));
+    std::fs::write(&path, &bytes)?;
+
+    Ok(NanoBananaResult {
+        path,
+        model: format!("agnes-ai/{model_id}"),
+        caption: Some(format!("Generated via Agnes AI ({model_id})")),
         bytes_written: bytes.len(),
     })
 }

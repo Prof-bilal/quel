@@ -4,6 +4,7 @@ use serde::Deserialize;
 use serde_json::json;
 use std::time::Duration;
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 /// Native Rust Tier-1 HTTP runtime (Ollama `/api/tags` + `/api/chat` streaming, ~4 MiB RSS).
 #[derive(Clone)]
@@ -53,7 +54,14 @@ impl Tier1OllamaClient {
     /// Probe local Ollama with `GET /api/tags` and return available model IDs.
     pub async fn list_models(&self) -> Result<Vec<String>> {
         let url = format!("{}/api/tags", self.base_url);
-        let resp: OllamaTagsResp = self.http.get(url).send().await?.error_for_status()?.json().await?;
+        let resp: OllamaTagsResp = self
+            .http
+            .get(url)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
         Ok(resp.models.into_iter().map(|m| m.name).collect())
     }
 
@@ -65,6 +73,36 @@ impl Tier1OllamaClient {
         user_prompt: &str,
         tx: mpsc::Sender<TurnEvent>,
     ) -> Result<String> {
+        self.stream_chat_cancellable(
+            model,
+            system_prompt,
+            user_prompt,
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+    }
+
+    /// Stream a chat turn with immediate per-turn `CancellationToken` support.
+    /// When `cancel` fires, the HTTP response stream is dropped immediately (closing the socket
+    /// and halting token generation/billing) and `TurnEvent::Cancelled` is emitted.
+    pub async fn stream_chat_cancellable(
+        &self,
+        model: &str,
+        system_prompt: &str,
+        user_prompt: &str,
+        tx: mpsc::Sender<TurnEvent>,
+        cancel: CancellationToken,
+    ) -> Result<String> {
+        if cancel.is_cancelled() {
+            let _ = tx
+                .send(TurnEvent::Cancelled {
+                    partial_text: String::new(),
+                })
+                .await;
+            return Ok(String::new());
+        }
+
         let url = format!("{}/api/chat", self.base_url);
         let body = json!({
             "model": model,
@@ -75,18 +113,40 @@ impl Tier1OllamaClient {
             ]
         });
 
-        let mut resp = self
-            .http
-            .post(url)
-            .json(&body)
-            .send()
-            .await?
-            .error_for_status()?;
+        let send_fut = self.http.post(url).json(&body).send();
+        let mut resp = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                let _ = tx
+                    .send(TurnEvent::Cancelled {
+                        partial_text: String::new(),
+                    })
+                    .await;
+                return Ok(String::new());
+            }
+            res = send_fut => res?.error_for_status()?,
+        };
 
         let mut full_text = String::new();
         let mut byte_buf: Vec<u8> = Vec::new();
 
-        while let Some(chunk) = resp.chunk().await? {
+        loop {
+            let next_chunk = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    drop(resp);
+                    let _ = tx
+                        .send(TurnEvent::Cancelled {
+                            partial_text: full_text.clone(),
+                        })
+                        .await;
+                    return Ok(full_text);
+                }
+                chunk = resp.chunk() => chunk?,
+            };
+            let Some(chunk) = next_chunk else {
+                break;
+            };
             byte_buf.extend_from_slice(&chunk);
             while let Some(nl) = byte_buf.iter().position(|&b| b == b'\n') {
                 let raw_bytes: Vec<u8> = byte_buf.drain(..=nl).collect();
@@ -96,11 +156,11 @@ impl Tier1OllamaClient {
                     continue;
                 }
                 if let Ok(parsed) = serde_json::from_str::<OllamaChatChunk>(trimmed) {
-                    if let Some(delta) = parsed.message.and_then(|m| m.content) {
-                        if !delta.is_empty() {
-                            full_text.push_str(&delta);
-                            let _ = tx.send(TurnEvent::Delta(delta)).await;
-                        }
+                    if let Some(delta) = parsed.message.and_then(|m| m.content)
+                        && !delta.is_empty()
+                    {
+                        full_text.push_str(&delta);
+                        let _ = tx.send(TurnEvent::Delta(delta)).await;
                     }
                     if parsed.done == Some(true) {
                         let _ = tx
@@ -118,13 +178,12 @@ impl Tier1OllamaClient {
         if !byte_buf.is_empty() {
             let raw_line = String::from_utf8_lossy(&byte_buf);
             let trimmed = raw_line.trim();
-            if let Ok(parsed) = serde_json::from_str::<OllamaChatChunk>(trimmed) {
-                if let Some(delta) = parsed.message.and_then(|m| m.content) {
-                    if !delta.is_empty() {
-                        full_text.push_str(&delta);
-                        let _ = tx.send(TurnEvent::Delta(delta)).await;
-                    }
-                }
+            if let Ok(parsed) = serde_json::from_str::<OllamaChatChunk>(trimmed)
+                && let Some(delta) = parsed.message.and_then(|m| m.content)
+                && !delta.is_empty()
+            {
+                full_text.push_str(&delta);
+                let _ = tx.send(TurnEvent::Delta(delta)).await;
             }
         }
 
@@ -135,5 +194,25 @@ impl Tier1OllamaClient {
             })
             .await;
         Ok(full_text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stream_chat_cancellable_stops_immediately_on_cancelled_token() {
+        let client = Tier1OllamaClient::new("http://127.0.0.1:1");
+        let (tx, mut rx) = mpsc::channel(4);
+        let token = CancellationToken::new();
+        token.cancel();
+
+        let res = client
+            .stream_chat_cancellable("qwen2.5-coder", "sys", "hello", tx, token)
+            .await
+            .expect("cancelled turn should return Ok");
+        assert!(res.is_empty());
+        assert!(matches!(rx.recv().await, Some(TurnEvent::Cancelled { .. })));
     }
 }

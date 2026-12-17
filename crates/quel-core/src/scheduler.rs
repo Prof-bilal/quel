@@ -44,7 +44,13 @@ impl SystemdUserScheduler {
         let safe_id: String = job
             .id
             .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' })
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' {
+                    c
+                } else {
+                    '-'
+                }
+            })
             .collect();
         let svc_path = self.unit_dir.join(format!("quel-job-{safe_id}.service"));
         let tmr_path = self.unit_dir.join(format!("quel-job-{safe_id}.timer"));

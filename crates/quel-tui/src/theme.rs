@@ -51,7 +51,9 @@ pub fn panel_block<'a>(title: impl Into<String>, focused: bool) -> Block<'a> {
     if raw_title.is_empty() {
         block
     } else {
-        block.title(format!(" {raw_title} ")).title_style(title_style)
+        block
+            .title(format!(" {raw_title} "))
+            .title_style(title_style)
     }
 }
 

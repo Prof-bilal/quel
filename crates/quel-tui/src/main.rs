@@ -1,4 +1,6 @@
 mod app;
+mod clipboard;
+mod pool_tracker;
 mod theme;
 mod ui;
 
@@ -13,13 +15,14 @@ use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use quel_core::{
-    ColabStatus, QuelStore, TailscalePeer, Tier1OllamaClient, TurnEvent,
-    discover_tailscale_linux_peers, dispatch_cli_turn, probe_colab_status,
+    CliSandbox, ColabStatus, QuelStore, TailscalePeer, Tier1OllamaClient, TurnEvent, WardenRunner,
+    discover_tailscale_linux_peers, dispatch_cli_turn_with_mode, probe_colab_status,
     sync_models_for_provider,
 };
 use quel_mux::{CgroupCaps, MemoryPressure, OmarchyStatus, Osc7501State, WorkerPool};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
+use std::collections::HashMap;
 use std::io;
 use tokio::sync::mpsc;
 
@@ -27,23 +30,30 @@ use tokio::sync::mpsc;
 #[derive(Debug)]
 enum CoreEvent {
     TurnDelta {
+        turn_id: u64,
         thread_id: String,
         delta: String,
     },
     ThinkingDelta {
+        turn_id: u64,
         thread_id: String,
         text: String,
     },
     ToolStarted {
+        turn_id: u64,
+        thread_id: String,
         name: String,
         summary: String,
     },
     ToolFinished {
+        turn_id: u64,
+        thread_id: String,
         name: String,
         ok: bool,
         summary: String,
     },
     ImageGenerated {
+        turn_id: u64,
         thread_id: String,
         path: String,
         model: String,
@@ -51,13 +61,31 @@ enum CoreEvent {
         caption: Option<String>,
     },
     ImageError {
+        turn_id: u64,
         thread_id: String,
         message: String,
     },
     TurnFinished {
+        turn_id: u64,
         thread_id: String,
         full_text: String,
         model: String,
+    },
+    TurnCancelled {
+        thread_id: String,
+    },
+    TurnFailed {
+        turn_id: u64,
+        thread_id: String,
+        error: String,
+    },
+    TurnSpawned {
+        turn_id: u64,
+        thread_id: String,
+        pid: u32,
+    },
+    SandboxStatus {
+        ready: bool,
     },
     ModelsSynced {
         provider: String,
@@ -65,7 +93,65 @@ enum CoreEvent {
     },
     ColabProbed(ColabStatus),
     TailscaleDiscovered(Vec<TailscalePeer>),
+    OpenRouterHeadlessRequired {
+        auth_url: String,
+        verifier: String,
+    },
+    WranglerAccountDetected(String),
+    ProviderKeyRequired {
+        provider: quel_core::CloudProviderId,
+    },
+    CloudKeyStatuses(Vec<quel_core::CloudProviderId>),
     StatusToast(String),
+}
+
+/// Running backend jobs keyed by `thread_id`, so `Esc` / `Ctrl+C` can abort them (dropping the
+/// `kill_on_drop` child + its process group) instead of fire-and-forget `tokio::spawn`.
+#[derive(Default)]
+struct ActiveJobs(HashMap<String, tokio::task::AbortHandle>);
+
+impl ActiveJobs {
+    /// Track a job; any stale prior job for the same thread is aborted first.
+    fn track(&mut self, thread_id: String, handle: tokio::task::AbortHandle) {
+        self.0.retain(|_, h| !h.is_finished());
+        if let Some(old) = self.0.insert(thread_id, handle) {
+            old.abort();
+        }
+    }
+
+    fn cancel(&mut self, thread_id: &str) -> bool {
+        match self.0.remove(thread_id) {
+            Some(h) => {
+                h.abort();
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// `BackendDispatch::CancelTurn`: abort the thread's job and confirm with `CoreEvent::TurnCancelled`.
+fn handle_cancel_turn(
+    jobs: &mut ActiveJobs,
+    thread_id: String,
+    tx: &mpsc::UnboundedSender<CoreEvent>,
+) {
+    jobs.cancel(&thread_id);
+    let _ = tx.send(CoreEvent::TurnCancelled { thread_id });
+}
+
+/// Run the idle sweep; for workers that just went Cold fire the (Linux cgroup/zram) reclaim hook
+/// off-thread and surface its status (or a clear no-op reason) as a toast.
+fn run_pool_sweep(app: &mut App, core_tx: &mpsc::UnboundedSender<CoreEvent>) {
+    if let Some((cold, caps)) = app.sweep_pool()
+        && !cold.is_empty()
+    {
+        let tx = core_tx.clone();
+        tokio::spawn(async move {
+            let status = pool_tracker::reclaim_status(caps, cold).await;
+            let _ = tx.send(CoreEvent::StatusToast(status));
+        });
+    }
 }
 
 #[tokio::main]
@@ -98,6 +184,8 @@ async fn main() -> Result<()> {
     }
 
     let demo_mode = args.iter().any(|a| a == "--demo");
+    let allow_unsandboxed = args.iter().any(|a| a == "--allow-unsandboxed")
+        || std::env::var("QUEL_ALLOW_UNSANDBOXED").is_ok_and(|v| v == "1");
 
     // Install panic hook so terminal raw mode / alt-screen / paste mode are always restored on panic
     let prev_hook = std::panic::take_hook();
@@ -114,7 +202,12 @@ async fn main() -> Result<()> {
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture, EnableBracketedPaste)?;
+    execute!(
+        stdout,
+        EnterAlternateScreen,
+        EnableMouseCapture,
+        EnableBracketedPaste
+    )?;
     let _ = Osc7501State::Idle.emit(&mut stdout);
 
     let backend = CrosstermBackend::new(stdout);
@@ -138,9 +231,23 @@ async fn main() -> Result<()> {
         }
     };
 
-    // Kick off initial async live model sync for ALL detected providers!
+    app.allow_unsandboxed = allow_unsandboxed;
+    if !demo_mode {
+        // One-shot Warden probe so the top bar never claims a sandbox it does not have.
+        let tx = core_tx.clone();
+        tokio::spawn(async move {
+            let ready = WardenRunner::default_runner().preflight().await.is_ok();
+            let _ = tx.send(CoreEvent::SandboxStatus { ready });
+        });
+        app.reconcile_pool();
+    }
+
+    // Kick off initial async live model sync + OS Keychain cloud key status probe!
     if !demo_mode {
         app.sync_all_detected_providers();
+        if let Some(tx) = &app.dispatch_tx {
+            let _ = tx.send(BackendDispatch::ProbeCloudKeyStatuses);
+        }
     }
 
     // Spawn async backend dispatcher for real CLI + Tier-1 Ollama turns & model syncing
@@ -148,8 +255,12 @@ async fn main() -> Result<()> {
     tokio::spawn(async move {
         let ollama = Tier1OllamaClient::localhost();
         let secret_store = std::sync::Arc::new(quel_core::KeychainSecretStore::new());
+        let mut active_jobs = ActiveJobs::default();
         while let Some(cmd) = dispatch_rx.recv().await {
             match cmd {
+                BackendDispatch::CancelTurn { thread_id } => {
+                    handle_cancel_turn(&mut active_jobs, thread_id, &worker_core_tx);
+                }
                 BackendDispatch::SyncModels { provider } => {
                     let tx_out = worker_core_tx.clone();
                     tokio::spawn(async move {
@@ -191,49 +302,308 @@ async fn main() -> Result<()> {
                         }
                     });
                 }
-                BackendDispatch::GenerateImage { thread_id, prompt, provider } => {
+                BackendDispatch::StartOpenRouterPkce { cancel } => {
+                    let ks = secret_store.clone();
                     let tx_out = worker_core_tx.clone();
                     tokio::spawn(async move {
-                        let out_dir = std::path::PathBuf::from(".quel/media/images");
-                        let result = match provider {
-                            quel_core::ImageGenProvider::PollinationsFluxFree => {
-                                quel_core::generate_pollinations_flux_image(&prompt, 1280, 720, &out_dir).await
+                        match quel_core::run_openrouter_pkce_flow(ks.as_ref(), cancel).await {
+                            Ok(quel_core::OpenRouterAuthOutcome::Connected { key_prefix }) => {
+                                let connected = probe_connected_cloud_providers(ks.as_ref()).await;
+                                let _ = tx_out.send(CoreEvent::CloudKeyStatuses(connected));
+                                let _ = tx_out.send(CoreEvent::StatusToast(format!(
+                                    "✓ OpenRouter connected ({key_prefix}...) & saved to OS keychain"
+                                )));
                             }
-                            quel_core::ImageGenProvider::HuggingFaceFluxFree => {
-                                quel_core::generate_huggingface_flux_image(&prompt, &out_dir).await
+                            Ok(quel_core::OpenRouterAuthOutcome::HeadlessFallback {
+                                auth_url,
+                                verifier,
+                                ..
+                            }) => {
+                                let _ = tx_out.send(CoreEvent::OpenRouterHeadlessRequired {
+                                    auth_url,
+                                    verifier,
+                                });
                             }
-                            quel_core::ImageGenProvider::CloudflareFluxFree => {
-                                quel_core::generate_cloudflare_flux_image(&prompt, &out_dir).await
+                            Ok(quel_core::OpenRouterAuthOutcome::Cancelled) => {
+                                let _ = tx_out.send(CoreEvent::StatusToast(
+                                    "OpenRouter OAuth cancelled".into(),
+                                ));
                             }
-                            quel_core::ImageGenProvider::NanoBananaFlash
-                            | quel_core::ImageGenProvider::NanoBananaLite
-                            | quel_core::ImageGenProvider::NanoBananaPro => {
-                                if let Some(api_key) = quel_core::resolve_gemini_api_key() {
-                                    let model = match provider {
-                                        quel_core::ImageGenProvider::NanoBananaLite => {
-                                            quel_core::NanoBananaModel::FlashLiteImage
-                                        }
-                                        quel_core::ImageGenProvider::NanoBananaPro => {
-                                            quel_core::NanoBananaModel::ProImage
-                                        }
-                                        _ => quel_core::NanoBananaModel::FlashImage,
-                                    };
-                                    quel_core::generate_nano_banana_image(&prompt, model, &api_key, &out_dir).await
-                                } else {
-                                    Err(anyhow::anyhow!(
-                                        "Set GEMINI_API_KEY (or switch [i] in /dev-studio to Pollinations FLUX $0 Free / use @provider agy)"
-                                    ))
+                            Err(e) => {
+                                let _ = tx_out.send(CoreEvent::StatusToast(format!(
+                                    "OpenRouter OAuth error: {e}"
+                                )));
+                            }
+                        }
+                    });
+                }
+                BackendDispatch::CompleteHeadlessOpenRouter { code, verifier } => {
+                    let ks = secret_store.clone();
+                    let tx_out = worker_core_tx.clone();
+                    tokio::spawn(async move {
+                        match quel_core::complete_headless_openrouter_exchange(
+                            &code,
+                            &verifier,
+                            ks.as_ref(),
+                        )
+                        .await
+                        {
+                            Ok(prefix) => {
+                                let connected = probe_connected_cloud_providers(ks.as_ref()).await;
+                                let _ = tx_out.send(CoreEvent::CloudKeyStatuses(connected));
+                                let _ = tx_out.send(CoreEvent::StatusToast(format!(
+                                    "✓ OpenRouter connected ({prefix}...) & saved to OS keychain"
+                                )));
+                            }
+                            Err(e) => {
+                                let _ = tx_out.send(CoreEvent::StatusToast(format!(
+                                    "OpenRouter code exchange failed: {e}"
+                                )));
+                            }
+                        }
+                    });
+                }
+                BackendDispatch::ValidateAndSaveProviderKey {
+                    provider,
+                    secret,
+                    secondary,
+                    cancel,
+                } => {
+                    let ks = secret_store.clone();
+                    let tx_out = worker_core_tx.clone();
+                    tokio::spawn(async move {
+                        match quel_core::validate_and_save_provider_key(
+                            provider,
+                            secret.into(),
+                            secondary,
+                            ks.as_ref(),
+                            cancel,
+                        )
+                        .await
+                        {
+                            Ok(msg) => {
+                                let connected = probe_connected_cloud_providers(ks.as_ref()).await;
+                                let _ = tx_out.send(CoreEvent::CloudKeyStatuses(connected));
+                                let _ = tx_out.send(CoreEvent::StatusToast(format!("✓ {msg}")));
+                            }
+                            Err(e) => {
+                                let _ = tx_out.send(CoreEvent::StatusToast(format!(
+                                    "Provider validation failed: {e}"
+                                )));
+                            }
+                        }
+                    });
+                }
+                BackendDispatch::ProbeCloudKeyStatuses => {
+                    let ks = secret_store.clone();
+                    let tx_out = worker_core_tx.clone();
+                    tokio::spawn(async move {
+                        let connected = probe_connected_cloud_providers(ks.as_ref()).await;
+                        let _ = tx_out.send(CoreEvent::CloudKeyStatuses(connected));
+                    });
+                }
+                BackendDispatch::DeleteProviderKey { provider } => {
+                    let ks = secret_store.clone();
+                    let tx_out = worker_core_tx.clone();
+                    tokio::spawn(async move {
+                        use quel_core::SecretStore;
+                        let spec = quel_core::provider_auth_spec(provider);
+                        let _ = ks.delete(spec.keychain_alias).await;
+                        if let Some(sec) = spec.secondary_alias {
+                            let _ = ks.delete(sec).await;
+                        }
+                        let connected = probe_connected_cloud_providers(ks.as_ref()).await;
+                        let _ = tx_out.send(CoreEvent::CloudKeyStatuses(connected));
+                    });
+                }
+                BackendDispatch::DetectWranglerAccountId => {
+                    let tx_out = worker_core_tx.clone();
+                    tokio::spawn(async move {
+                        if let Some(acct_id) =
+                            quel_core::detect_cloudflare_account_id_via_wrangler().await
+                        {
+                            let _ = tx_out.send(CoreEvent::WranglerAccountDetected(acct_id));
+                        }
+                    });
+                }
+                BackendDispatch::BootstrapColabCli { cancel } => {
+                    let tx_out = worker_core_tx.clone();
+                    tokio::spawn(async move {
+                        match quel_core::bootstrap_install_colab_cli(cancel).await {
+                            Ok(msg) => {
+                                let _ = tx_out.send(CoreEvent::StatusToast(format!(
+                                    "✓ {msg} — press [7] again for `colab login`"
+                                )));
+                            }
+                            Err(e) => {
+                                let _ = tx_out.send(CoreEvent::StatusToast(format!(
+                                    "Colab bootstrap failed: {e}"
+                                )));
+                            }
+                        }
+                    });
+                }
+                BackendDispatch::GenerateImage {
+                    turn_id,
+                    cancel,
+                    thread_id,
+                    prompt,
+                    provider,
+                    out_dir,
+                } => {
+                    let tx_out = worker_core_tx.clone();
+                    let ks = secret_store.clone();
+                    let job_thread_id = thread_id.clone();
+                    let job = tokio::spawn(async move {
+                        use quel_core::SecretStore;
+                        let gen_fut = async {
+                            match provider {
+                                quel_core::ImageGenProvider::PollinationsFluxFree => {
+                                    quel_core::generate_pollinations_flux_image(
+                                        &prompt, 1280, 720, &out_dir,
+                                    )
+                                    .await
                                 }
+                                quel_core::ImageGenProvider::HuggingFaceFluxFree => {
+                                    let token = ks
+                                        .get("hf_token")
+                                        .await
+                                        .ok()
+                                        .flatten()
+                                        .map(|s| s.to_string())
+                                        .or_else(|| std::env::var("HF_TOKEN").ok())
+                                        .or_else(|| std::env::var("HUGGINGFACE_TOKEN").ok())
+                                        .filter(|s| !s.trim().is_empty());
+                                    if let Some(tok) = token {
+                                        quel_core::generate_huggingface_flux_image_with_token(
+                                            &prompt, &tok, &out_dir,
+                                        )
+                                        .await
+                                    } else {
+                                        let _ = tx_out.send(CoreEvent::ProviderKeyRequired {
+                                            provider: quel_core::CloudProviderId::HuggingFace,
+                                        });
+                                        Err(anyhow::anyhow!(
+                                            "Hugging Face token needed — opened masked prompt bar (https://huggingface.co/settings/tokens/new?preset=inference&displayName=quel-dev-studio)"
+                                        ))
+                                    }
+                                }
+                                quel_core::ImageGenProvider::CloudflareFluxFree => {
+                                    let token = ks
+                                        .get("cloudflare_api_token")
+                                        .await
+                                        .ok()
+                                        .flatten()
+                                        .map(|s| s.to_string())
+                                        .or_else(|| std::env::var("CF_API_TOKEN").ok())
+                                        .filter(|s| !s.trim().is_empty());
+                                    let account = ks
+                                        .get("cloudflare_account_id")
+                                        .await
+                                        .ok()
+                                        .flatten()
+                                        .map(|s| s.to_string())
+                                        .or_else(|| std::env::var("CF_ACCOUNT_ID").ok())
+                                        .filter(|s| !s.trim().is_empty());
+                                    if let (Some(acct), Some(tok)) = (account, token) {
+                                        quel_core::generate_cloudflare_flux_image_with_creds(
+                                            &prompt, &acct, &tok, &out_dir,
+                                        )
+                                        .await
+                                    } else {
+                                        let _ = tx_out.send(CoreEvent::ProviderKeyRequired {
+                                            provider:
+                                                quel_core::CloudProviderId::CloudflareWorkersAi,
+                                        });
+                                        Err(anyhow::anyhow!(
+                                            "Cloudflare API Token + Account ID needed — opened masked prompt bar (https://dash.cloudflare.com/profile/api-tokens)"
+                                        ))
+                                    }
+                                }
+                                quel_core::ImageGenProvider::NanoBananaFlash
+                                | quel_core::ImageGenProvider::NanoBananaLite
+                                | quel_core::ImageGenProvider::NanoBananaPro => {
+                                    let api_key = ks
+                                        .get("gemini_api_key")
+                                        .await
+                                        .ok()
+                                        .flatten()
+                                        .map(|s| s.to_string())
+                                        .or_else(quel_core::resolve_gemini_api_key)
+                                        .filter(|s| !s.trim().is_empty());
+                                    if let Some(key) = api_key {
+                                        let model = match provider {
+                                            quel_core::ImageGenProvider::NanoBananaLite => {
+                                                quel_core::NanoBananaModel::FlashLiteImage
+                                            }
+                                            quel_core::ImageGenProvider::NanoBananaPro => {
+                                                quel_core::NanoBananaModel::ProImage
+                                            }
+                                            _ => quel_core::NanoBananaModel::FlashImage,
+                                        };
+                                        quel_core::generate_nano_banana_image(
+                                            &prompt, model, &key, &out_dir,
+                                        )
+                                        .await
+                                    } else {
+                                        let _ = tx_out.send(CoreEvent::ProviderKeyRequired {
+                                            provider: quel_core::CloudProviderId::GoogleAiStudio,
+                                        });
+                                        Err(anyhow::anyhow!(
+                                            "Google AI Studio / Nano Banana API key needed — opened masked prompt bar (https://aistudio.google.com/api-keys)"
+                                        ))
+                                    }
+                                }
+                                quel_core::ImageGenProvider::AgnesImage21Flash
+                                | quel_core::ImageGenProvider::AgnesImage20Flash => {
+                                    let api_key = ks
+                                        .get("agnes_api_key")
+                                        .await
+                                        .ok()
+                                        .flatten()
+                                        .map(|s| s.to_string())
+                                        .or_else(|| std::env::var("AGNES_API_KEY").ok())
+                                        .filter(|s| !s.trim().is_empty());
+                                    if let Some(key) = api_key {
+                                        let model_id = match provider {
+                                            quel_core::ImageGenProvider::AgnesImage20Flash => {
+                                                "agnes-image-2.0-flash"
+                                            }
+                                            _ => "agnes-image-2.1-flash",
+                                        };
+                                        quel_core::generate_agnes_image_with_key(
+                                            &prompt, model_id, &key, &out_dir,
+                                        )
+                                        .await
+                                    } else {
+                                        let _ = tx_out.send(CoreEvent::ProviderKeyRequired {
+                                            provider: quel_core::CloudProviderId::AgnesAi,
+                                        });
+                                        Err(anyhow::anyhow!(
+                                            "Agnes AI API key needed — opened masked prompt bar (https://platform.agnes-ai.com/)"
+                                        ))
+                                    }
+                                }
+                                other => Err(anyhow::anyhow!(
+                                    "{} runs via chat bot / MCP rather than direct Rust API",
+                                    other.label()
+                                )),
                             }
-                            other => Err(anyhow::anyhow!(
-                                "{} runs via chat bot / MCP rather than direct Rust API",
-                                other.label()
-                            )),
+                        };
+
+                        let result = tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => {
+                                let _ = tx_out.send(CoreEvent::TurnCancelled { thread_id });
+                                return;
+                            }
+                            res = gen_fut => res,
                         };
 
                         match result {
                             Ok(res) => {
                                 let _ = tx_out.send(CoreEvent::ImageGenerated {
+                                    turn_id,
                                     thread_id,
                                     path: res.path.to_string_lossy().to_string(),
                                     model: res.model,
@@ -243,25 +613,34 @@ async fn main() -> Result<()> {
                             }
                             Err(err) => {
                                 let _ = tx_out.send(CoreEvent::ImageError {
+                                    turn_id,
                                     thread_id,
                                     message: format!("{} error: {err}", provider.label()),
                                 });
                             }
                         }
                     });
+                    active_jobs.track(job_thread_id, job.abort_handle());
                 }
                 BackendDispatch::ChatTurn {
+                    turn_id,
+                    cancel,
                     thread_id,
                     bot_handle,
                     runtime,
                     model,
                     effort,
+                    worktree,
+                    warden_policy,
+                    allow_unsandboxed,
+                    permission_mode,
                     system_prompt,
                     user_prompt,
                 } => {
                     let tx_out = worker_core_tx.clone();
                     let client = ollama.clone();
-                    tokio::spawn(async move {
+                    let job_thread_id = thread_id.clone();
+                    let job = tokio::spawn(async move {
                         let (turn_tx, mut turn_rx) = mpsc::channel::<TurnEvent>(64);
                         let tid_stream = thread_id.clone();
                         let tx_stream = tx_out.clone();
@@ -270,38 +649,68 @@ async fn main() -> Result<()> {
                                 match ev {
                                     TurnEvent::Delta(d) => {
                                         let _ = tx_stream.send(CoreEvent::TurnDelta {
+                                            turn_id,
                                             thread_id: tid_stream.clone(),
                                             delta: d,
                                         });
                                     }
                                     TurnEvent::Finished { full_text, model } => {
                                         let _ = tx_stream.send(CoreEvent::TurnFinished {
+                                            turn_id,
                                             thread_id: tid_stream.clone(),
                                             full_text,
                                             model,
                                         });
                                     }
+                                    TurnEvent::Cancelled { .. } => {
+                                        let _ = tx_stream.send(CoreEvent::TurnCancelled {
+                                            thread_id: tid_stream.clone(),
+                                        });
+                                    }
                                     TurnEvent::Error(e) => {
-                                        let _ = tx_stream.send(CoreEvent::StatusToast(e));
+                                        let _ = tx_stream.send(CoreEvent::TurnFailed {
+                                            turn_id,
+                                            thread_id: tid_stream.clone(),
+                                            error: e,
+                                        });
+                                    }
+                                    TurnEvent::Spawned { pid } => {
+                                        let _ = tx_stream.send(CoreEvent::TurnSpawned {
+                                            turn_id,
+                                            thread_id: tid_stream.clone(),
+                                            pid,
+                                        });
                                     }
                                     TurnEvent::Thinking(t) => {
                                         let _ = tx_stream.send(CoreEvent::ThinkingDelta {
+                                            turn_id,
                                             thread_id: tid_stream.clone(),
                                             text: t,
                                         });
                                     }
                                     TurnEvent::ToolStarted { name, summary } => {
-                                        let _ = tx_stream.send(CoreEvent::ToolStarted { name, summary });
+                                        let _ = tx_stream.send(CoreEvent::ToolStarted {
+                                            turn_id,
+                                            thread_id: tid_stream.clone(),
+                                            name,
+                                            summary,
+                                        });
                                     }
                                     TurnEvent::ToolFinished { name, ok, summary } => {
-                                        let _ = tx_stream.send(CoreEvent::ToolFinished { name, ok, summary });
+                                        let _ = tx_stream.send(CoreEvent::ToolFinished {
+                                            turn_id,
+                                            thread_id: tid_stream.clone(),
+                                            name,
+                                            ok,
+                                            summary,
+                                        });
                                     }
                                 }
                             }
                         });
 
                         let is_ollama = runtime.contains("ollama");
-                        let fallback_finish: Option<(String, String)> = if is_ollama {
+                        let failure: Option<String> = if is_ollama {
                             match client.list_models().await {
                                 Ok(models) if !models.is_empty() => {
                                     let chosen = if models.iter().any(|m| m == &model) {
@@ -310,52 +719,62 @@ async fn main() -> Result<()> {
                                         models[0].clone()
                                     };
                                     match client
-                                        .stream_chat(&chosen, &system_prompt, &user_prompt, turn_tx)
+                                        .stream_chat_cancellable(
+                                            &chosen,
+                                            &system_prompt,
+                                            &user_prompt,
+                                            turn_tx,
+                                            cancel.clone(),
+                                        )
                                         .await
                                     {
                                         Ok(_) => None,
-                                        Err(err) => Some((format!("Ollama error: {err}"), chosen)),
+                                        Err(err) => Some(format!("Ollama error: {err}")),
                                     }
                                 }
                                 _ => {
                                     drop(turn_tx);
-                                    Some((
-                                        format!(
-                                            "[{bot_handle}] Ollama is not running at 127.0.0.1:11434. Type @provider to switch to claude/gemini/codex/kiro/opencode."
-                                        ),
-                                        "ollama-offline".into(),
+                                    Some(format!(
+                                        "[{bot_handle}] Ollama is not running at 127.0.0.1:11434. Type @provider to switch to claude/gemini/codex/kiro/opencode."
                                     ))
                                 }
                             }
                         } else {
-                            match dispatch_cli_turn(
+                            let sandbox = CliSandbox::new(worktree, warden_policy)
+                                .allow_unsandboxed(allow_unsandboxed);
+                            match dispatch_cli_turn_with_mode(
                                 &runtime,
                                 &model,
                                 &effort,
                                 &system_prompt,
                                 &user_prompt,
+                                &sandbox,
+                                permission_mode,
                                 turn_tx,
+                                cancel.clone(),
                             )
                             .await
                             {
                                 Ok(_) => None,
-                                Err(err) => Some((
-                                    format!("[{bot_handle}] `{runtime}` failed: {err}"),
-                                    format!("{runtime}/{model}"),
-                                )),
+                                Err(err) => {
+                                    Some(format!("[{bot_handle}] `{runtime}` failed: {err}"))
+                                }
                             }
                         };
 
-                        // Always drain forwarder BEFORE sending fallback TurnFinished (prevents out-of-order delta/finish race & Ollama deadlock)
+                        // Always drain forwarder BEFORE reporting a failure
                         let _ = forwarder.await;
-                        if let Some((full_text, model_name)) = fallback_finish {
-                            let _ = tx_out.send(CoreEvent::TurnFinished {
+                        if !cancel.is_cancelled()
+                            && let Some(error) = failure
+                        {
+                            let _ = tx_out.send(CoreEvent::TurnFailed {
+                                turn_id,
                                 thread_id,
-                                full_text,
-                                model: model_name,
+                                error,
                             });
                         }
                     });
+                    active_jobs.track(job_thread_id, job.abort_handle());
                 }
             }
         }
@@ -375,15 +794,22 @@ async fn main() -> Result<()> {
     terminal.draw(|f| ui::render(f, &app))?;
 
     // Strictly event-driven tokio::select! loop:
-    // Sleeps at 0.0% CPU when idle; arms a 120ms spinner tick ONLY while a bot turn is actively running.
+    // Sleeps at 0.0% CPU when idle; arms a 120ms spinner tick ONLY while a bot turn is actively running,
+    // or a one-shot timer when a timed status toast (e.g. 2s "Copied to clipboard") is active.
     loop {
         let busy = app.is_busy();
+        let toast_wait = app
+            .toast_expires_at
+            .map(|dl| dl.saturating_duration_since(std::time::Instant::now()));
+        let pool_wait = app
+            .pool_next_deadline()
+            .map(|dl| dl.saturating_duration_since(std::time::Instant::now()));
         tokio::select! {
             Some(ev) = term_rx.recv() => {
                 match ev {
                     Event::Key(key) => {
                         app.handle_key(key);
-                        // Apply native text-select mouse capture toggle (Ctrl+M)
+                        // Apply native text-select mouse capture toggle (Alt+M / F2)
                         if let Some(enable_mouse) = app.pending_mouse_capture_toggle.take() {
                             if enable_mouse {
                                 let _ = execute!(terminal.backend_mut(), EnableMouseCapture);
@@ -391,12 +817,19 @@ async fn main() -> Result<()> {
                                 let _ = execute!(terminal.backend_mut(), DisableMouseCapture);
                             }
                         }
-                        // Emit OSC 52 + wl-copy/xclip for instant copy (y / c)
+                        // Emit OSC 52 + arboard + wl-copy/xclip for instant copy
                         if let Some(clip) = app.pending_clipboard_copy.take() {
-                            copy_to_clipboard(&clip);
+                            clipboard::copy_to_clipboard(&clip);
+                        }
+                        // Emit OSC 7501 status updates (e.g. Idle on Esc cancel)
+                        if let Some(osc) = app.pending_osc_7501.take() {
+                            let _ = osc.emit(&mut io::stdout());
                         }
                         if app.should_quit {
                             break;
+                        }
+                        if app.reconcile_pool() {
+                            run_pool_sweep(&mut app, &core_tx);
                         }
                         if let Some((bin, cmd_args)) = app.pending_tty_handoff.take() {
                             // Cleanly hand off native terminal to interactive TUI agent (e.g. freebuff)
@@ -440,6 +873,19 @@ async fn main() -> Result<()> {
                                 terminal.draw(|f| ui::render(f, &app))?;
                             }
                         }
+                        MouseEventKind::Drag(MouseButton::Left) => {
+                            if app.handle_mouse_drag(mouse.column, mouse.row) {
+                                terminal.draw(|f| ui::render(f, &app))?;
+                            }
+                        }
+                        MouseEventKind::Up(MouseButton::Left) => {
+                            if app.handle_mouse_up(mouse.column, mouse.row) {
+                                if let Some(clip) = app.pending_clipboard_copy.take() {
+                                    clipboard::copy_to_clipboard(&clip);
+                                }
+                                terminal.draw(|f| ui::render(f, &app))?;
+                            }
+                        }
                         MouseEventKind::ScrollUp => {
                             app.scroll_chat_up(3);
                             terminal.draw(|f| ui::render(f, &app))?;
@@ -467,21 +913,37 @@ async fn main() -> Result<()> {
                 }
                 for core_ev in batch {
                     match core_ev {
-                        CoreEvent::TurnDelta { thread_id, delta } => {
-                            app.append_stream_delta(&thread_id, &delta);
+                        CoreEvent::TurnDelta { turn_id, thread_id, delta } => {
+                            if app.is_turn_active(turn_id) {
+                                app.append_stream_delta(&thread_id, &delta);
+                            }
                         }
-                        CoreEvent::ThinkingDelta { thread_id, text } => {
-                            app.append_thinking_delta(&thread_id, &text);
+                        CoreEvent::ThinkingDelta { turn_id, thread_id, text } => {
+                            if app.is_turn_active(turn_id) {
+                                app.append_thinking_delta(&thread_id, &text);
+                            }
                         }
-                        CoreEvent::ToolStarted { name, summary } => {
-                            app.record_tool_started(name, summary);
+                        CoreEvent::ToolStarted { turn_id, thread_id, name, summary } => {
+                            if app.is_turn_active(turn_id) {
+                                app.record_tool_started(&thread_id, name, summary);
+                            }
                         }
-                        CoreEvent::ToolFinished { name, ok, summary } => {
-                            app.record_tool_finished(name, ok, summary);
+                        CoreEvent::ToolFinished { turn_id, thread_id, name, ok, summary } => {
+                            if app.is_turn_active(turn_id) {
+                                app.record_tool_finished(&thread_id, name, ok, summary);
+                            }
                         }
-                        CoreEvent::ImageGenerated { thread_id, path, model, bytes, caption } => {
+                        CoreEvent::ImageGenerated { turn_id, thread_id, path, model, bytes, caption } => {
+                            if !app.is_turn_active(turn_id) {
+                                continue;
+                            }
+                            app.complete_turn_id(turn_id);
                             let kb = (bytes as f64) / 1024.0;
                             let cap = caption.map(|c| format!("\n\n{c}")).unwrap_or_default();
+                            let elapsed = app
+                                .thread_runs
+                                .get(&thread_id)
+                                .map(|r| r.started_at.elapsed().as_millis() as u64);
                             let msg = quel_core::ChatMessage {
                                 sender: "Image Studio".into(),
                                 handle: "@studio".into(),
@@ -491,28 +953,30 @@ async fn main() -> Result<()> {
                                 ),
                                 thinking: None,
                                 thinking_expanded: false,
+                                tool_calls: vec![quel_core::ToolCallRecord {
+                                    name: "imagegen".into(),
+                                    summary: path.clone(),
+                                    ok: Some(true),
+                                    duration_ms: elapsed,
+                                }],
+                                duration_ms: elapsed,
                                 ask_card: None,
                                 is_user: false,
                             };
-                            if thread_id == "team" {
-                                app.state.team_messages.push(msg.clone());
-                            } else {
-                                app.state.direct_messages.push(msg.clone());
-                            }
-                            if let Some(store) = &app.store {
-                                let kind = if thread_id == "team" { "team" } else { "direct" };
-                                let _ = store.append_message(&thread_id, kind, &msg, None);
-                            }
-                            app.active_turns = app.active_turns.saturating_sub(1);
-                            if app.active_turns == 0 {
-                                app.active_runtime_label = None;
-                                app.turn_started_at = None;
-                            }
-                            app.auto_follow = true;
+                            // Only the focused thread's visible list is touched; always persisted per thread.
+                            app.complete_image_turn(&thread_id, msg);
                             app.refresh_studio_assets();
                             app.state.status_toast = Some(format!("✓ {model} saved {path} — open /dev-studio & press [o]"));
                         }
-                        CoreEvent::ImageError { thread_id, message } => {
+                        CoreEvent::ImageError { turn_id, thread_id, message } => {
+                            if !app.is_turn_active(turn_id) {
+                                continue;
+                            }
+                            app.complete_turn_id(turn_id);
+                            let elapsed = app
+                                .thread_runs
+                                .get(&thread_id)
+                                .map(|r| r.started_at.elapsed().as_millis() as u64);
                             let msg = quel_core::ChatMessage {
                                 sender: "Image Studio".into(),
                                 handle: "@studio".into(),
@@ -522,28 +986,42 @@ async fn main() -> Result<()> {
                                 ),
                                 thinking: None,
                                 thinking_expanded: false,
+                                tool_calls: vec![quel_core::ToolCallRecord {
+                                    name: "imagegen".into(),
+                                    summary: message.clone(),
+                                    ok: Some(false),
+                                    duration_ms: elapsed,
+                                }],
+                                duration_ms: elapsed,
                                 ask_card: None,
                                 is_user: false,
                             };
-                            if thread_id == "team" {
-                                app.state.team_messages.push(msg.clone());
-                            } else {
-                                app.state.direct_messages.push(msg.clone());
-                            }
-                            if let Some(store) = &app.store {
-                                let kind = if thread_id == "team" { "team" } else { "direct" };
-                                let _ = store.append_message(&thread_id, kind, &msg, None);
-                            }
-                            app.active_turns = app.active_turns.saturating_sub(1);
-                            if app.active_turns == 0 {
-                                app.active_runtime_label = None;
-                                app.turn_started_at = None;
-                            }
-                            app.auto_follow = true;
+                            app.complete_image_turn(&thread_id, msg);
                             app.state.status_toast = Some(message);
                         }
-                        CoreEvent::TurnFinished { thread_id, full_text, model } => {
+                        CoreEvent::TurnFinished { turn_id, thread_id, full_text, model } => {
+                            if !app.is_turn_active(turn_id) {
+                                continue;
+                            }
+                            app.complete_turn_id(turn_id);
                             app.finish_stream_turn(&thread_id, full_text, &model);
+                        }
+                        CoreEvent::TurnCancelled { thread_id } => {
+                            app.handle_turn_cancelled(&thread_id);
+                        }
+                        CoreEvent::TurnFailed { turn_id, thread_id, error } => {
+                            if app.is_turn_active(turn_id) {
+                                app.complete_turn_id(turn_id);
+                                app.fail_thread_turn(&thread_id, &error);
+                            }
+                        }
+                        CoreEvent::TurnSpawned { turn_id, thread_id, pid } => {
+                            if app.is_turn_active(turn_id) {
+                                app.record_turn_pid(&thread_id, pid);
+                            }
+                        }
+                        CoreEvent::SandboxStatus { ready } => {
+                            app.warden_ready = Some(ready);
                         }
                         CoreEvent::ModelsSynced { provider, models } => {
                             app.update_synced_models(provider, models);
@@ -558,16 +1036,65 @@ async fn main() -> Result<()> {
                                 app.state.status_toast = Some(format!("Discovered {n} Tailscale Linux peer(s)"));
                             }
                         }
+                        CoreEvent::OpenRouterHeadlessRequired { auth_url, verifier } => {
+                            app.provider_auth_prompt = Some(app::ProviderAuthPrompt {
+                                provider: quel_core::CloudProviderId::OpenRouter,
+                                masked_input: String::new(),
+                                secondary_input: String::new(),
+                                editing_secondary: false,
+                                headless_pkce_verifier: Some(verifier),
+                                status_line: format!(
+                                    "SSH detected — open {auth_url} locally & paste returned `code` below:"
+                                ),
+                            });
+                        }
+                        CoreEvent::WranglerAccountDetected(acct_id) => {
+                            if let Some(prompt) = &mut app.provider_auth_prompt
+                                && prompt.provider == quel_core::CloudProviderId::CloudflareWorkersAi
+                                && prompt.secondary_input.is_empty()
+                            {
+                                prompt.secondary_input = acct_id;
+                                prompt.status_line =
+                                    "Auto-detected Cloudflare Account ID via `wrangler whoami`!".into();
+                            }
+                        }
+                        CoreEvent::ProviderKeyRequired { provider } => {
+                            app.start_cloud_provider_auth(provider);
+                        }
+                        CoreEvent::CloudKeyStatuses(connected) => {
+                            app.connected_cloud_providers = connected.into_iter().collect();
+                        }
                         CoreEvent::StatusToast(msg) => {
                             app.state.status_toast = Some(msg);
                         }
                     }
                 }
+                if app.reconcile_pool() {
+                    run_pool_sweep(&mut app, &core_tx);
+                }
+                if let Some(osc) = app.pending_osc_7501.take() {
+                    let _ = osc.emit(&mut io::stdout());
+                }
                 terminal.draw(|f| ui::render(f, &app))?;
             }
             _ = tokio::time::sleep(std::time::Duration::from_millis(120)), if busy => {
                 app.advance_spinner();
+                // ~1 Hz real RSS/PSS sampling, ONLY while a turn is running (no idle cost)
+                if app.spinner_tick % 8 == 0 {
+                    app.sample_pool_rss();
+                }
+                app.expire_toast_if_needed();
                 terminal.draw(|f| ui::render(f, &app))?;
+            }
+            _ = tokio::time::sleep(pool_wait.unwrap_or_default()), if pool_wait.is_some() => {
+                // One-shot: next Warm -> Cold deadline (no polling; no timer at all when nothing is warm)
+                run_pool_sweep(&mut app, &core_tx);
+                terminal.draw(|f| ui::render(f, &app))?;
+            }
+            _ = tokio::time::sleep(toast_wait.unwrap_or_default()), if toast_wait.is_some() && !busy => {
+                if app.expire_toast_if_needed() {
+                    terminal.draw(|f| ui::render(f, &app))?;
+                }
             }
             else => break,
         }
@@ -584,6 +1111,30 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+async fn probe_connected_cloud_providers(
+    ks: &dyn quel_core::SecretStore,
+) -> Vec<quel_core::CloudProviderId> {
+    let mut connected = Vec::new();
+    for spec in quel_core::CLOUD_PROVIDER_SPECS {
+        if spec.id == quel_core::CloudProviderId::GoogleColabGpu {
+            if quel_core::ColabBootstrapPlan::detect().has_colab {
+                connected.push(spec.id);
+            }
+            continue;
+        }
+        let has_key = ks
+            .get(spec.keychain_alias)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|s| !s.trim().is_empty());
+        if has_key {
+            connected.push(spec.id);
+        }
+    }
+    connected
+}
+
 fn print_omarchy_status_json() -> Result<()> {
     let caps = CgroupCaps::detect();
     let pressure = MemoryPressure::read_host();
@@ -598,55 +1149,14 @@ async fn run_scheduled_job_oneshot(job_id: &str) -> Result<()> {
     let store = QuelStore::open_default()?;
     let jobs = store.list_scheduled_jobs()?;
     if let Some(job) = jobs.into_iter().find(|j| j.id == job_id && j.enabled) {
-        println!("Running scheduled job `{}` for {}...", job.name, job.bot_handle);
+        println!(
+            "Running scheduled job `{}` for {}...",
+            job.name, job.bot_handle
+        );
     } else {
         println!("Scheduled job `{job_id}` not found or disabled.");
     }
     Ok(())
-}
-
-/// Copy text to system clipboard via OSC 52 (works in Ghostty/Kitty/Alacritty/SSH) + `wl-copy`/`xclip`.
-fn copy_to_clipboard(text: &str) {
-    use std::io::Write;
-    let b64 = simple_base64_encode(text.as_bytes());
-    let _ = write!(io::stdout(), "\x1b]52;c;{b64}\x07");
-    let _ = io::stdout().flush();
-
-    // Best-effort Wayland/X11 clipboard helper (off the TUI thread so it never blocks)
-    let owned = text.to_string();
-    std::thread::spawn(move || {
-        for (bin, args) in [("wl-copy", &[][..]), ("xclip", &["-selection", "clipboard"][..])] {
-            if let Ok(mut child) = std::process::Command::new(bin)
-                .args(args)
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-            {
-                if let Some(mut stdin) = child.stdin.take() {
-                    let _ = stdin.write_all(owned.as_bytes());
-                }
-                let _ = child.wait();
-                break;
-            }
-        }
-    });
-}
-
-fn simple_base64_encode(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
-        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((n >> 18) & 63) as usize] as char);
-        out.push(TABLE[((n >> 12) & 63) as usize] as char);
-        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 63) as usize] as char } else { '=' });
-        out.push(if chunk.len() > 2 { TABLE[(n & 63) as usize] as char } else { '=' });
-    }
-    out
 }
 
 fn run_headless_render_check() -> Result<()> {
@@ -688,13 +1198,55 @@ fn run_headless_render_check() -> Result<()> {
         app.execute_slash_command(cmd);
         terminal.draw(|f| ui::render(f, &app))?;
     }
-    println!("Rendered all {} Quel TUI screens cleanly (120x36).", commands.len());
+    println!(
+        "Rendered all {} Quel TUI screens cleanly (120x36).",
+        commands.len()
+    );
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cancel_turn_aborts_active_job_and_emits_turn_cancelled() {
+        struct DropFlag(std::sync::Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let dropped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = DropFlag(dropped.clone());
+        let job = tokio::spawn(async move {
+            let _held = flag; // stands in for the `kill_on_drop` Child
+            tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+        });
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut jobs = ActiveJobs::default();
+        jobs.track("direct:@a".into(), job.abort_handle());
+
+        // A stale handle for the same thread is aborted when re-tracked
+        let stale = tokio::spawn(std::future::pending::<()>());
+        jobs.track("direct:@b".into(), stale.abort_handle());
+        let newer = tokio::spawn(std::future::pending::<()>());
+        jobs.track("direct:@b".into(), newer.abort_handle());
+        assert!(stale.await.unwrap_err().is_cancelled());
+
+        handle_cancel_turn(&mut jobs, "direct:@a".into(), &tx);
+        assert!(job.await.unwrap_err().is_cancelled());
+        assert!(
+            dropped.load(std::sync::atomic::Ordering::SeqCst),
+            "child owner must be dropped"
+        );
+        assert!(matches!(
+            rx.recv().await,
+            Some(CoreEvent::TurnCancelled { thread_id }) if thread_id == "direct:@a"
+        ));
+        assert!(!jobs.cancel("direct:@a"), "already removed");
+        newer.abort();
+    }
 
     #[test]
     fn renders_all_phases_without_panic() {

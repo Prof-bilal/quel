@@ -64,22 +64,72 @@ mod tests {
     #[test]
     fn computes_v1_v2_structural_diff() {
         let store = ReaStore::open_in_memory().unwrap();
-        store.create_project("p1", "quel", "local_path", ".").unwrap();
+        store
+            .create_project("p1", "quel", "local_path", ".")
+            .unwrap();
         store.create_snapshot("s1", "p1", "v1").unwrap();
         store.create_snapshot("s2", "p1", "v2").unwrap();
-        store.insert_artifact("a1", "s1", "ast", "src/a.rs:1", b"v1").unwrap();
-        store.insert_artifact("a2", "s2", "ast", "src/a.rs:1", b"v2").unwrap();
+        store
+            .insert_artifact("a1", "s1", "ast", "src/a.rs:1", b"v1")
+            .unwrap();
+        store
+            .insert_artifact("a2", "s2", "ast", "src/a.rs:1", b"v2")
+            .unwrap();
 
-        store.insert_node("s1", "route:POST /chat", "route", "chat", r#"{"auth":false}"#, "a1").unwrap();
-        store.insert_node("s1", "route:GET /legacy", "route", "legacy", r#"{}"#, "a1").unwrap();
+        store
+            .insert_node(
+                "s1",
+                "route:POST /chat",
+                "route",
+                "chat",
+                r#"{"auth":false}"#,
+                "a1",
+            )
+            .unwrap();
+        store
+            .insert_node("s1", "route:GET /legacy", "route", "legacy", r#"{}"#, "a1")
+            .unwrap();
 
-        store.insert_node("s2", "route:POST /chat", "route", "chat", r#"{"auth":true}"#, "a2").unwrap();
-        store.insert_node("s2", "route:POST /approve", "route", "approve", r#"{}"#, "a2").unwrap();
+        store
+            .insert_node(
+                "s2",
+                "route:POST /chat",
+                "route",
+                "chat",
+                r#"{"auth":true}"#,
+                "a2",
+            )
+            .unwrap();
+        store
+            .insert_node(
+                "s2",
+                "route:POST /approve",
+                "route",
+                "approve",
+                r#"{}"#,
+                "a2",
+            )
+            .unwrap();
 
-        let diffs = compute_v1_v2_diff(&store.list_nodes("s1").unwrap(), &store.list_nodes("s2").unwrap());
+        let diffs = compute_v1_v2_diff(
+            &store.list_nodes("s1").unwrap(),
+            &store.list_nodes("s2").unwrap(),
+        );
         assert_eq!(diffs.len(), 3);
-        assert!(diffs.iter().any(|d| d.node_key == "route:POST /chat" && d.kind == DiffKind::Changed));
-        assert!(diffs.iter().any(|d| d.node_key == "route:POST /approve" && d.kind == DiffKind::Added));
-        assert!(diffs.iter().any(|d| d.node_key == "route:GET /legacy" && d.kind == DiffKind::Removed));
+        assert!(
+            diffs
+                .iter()
+                .any(|d| d.node_key == "route:POST /chat" && d.kind == DiffKind::Changed)
+        );
+        assert!(
+            diffs
+                .iter()
+                .any(|d| d.node_key == "route:POST /approve" && d.kind == DiffKind::Added)
+        );
+        assert!(
+            diffs
+                .iter()
+                .any(|d| d.node_key == "route:GET /legacy" && d.kind == DiffKind::Removed)
+        );
     }
 }

@@ -68,6 +68,59 @@ impl WorkerPool {
         self.workers.insert(entry.bot_handle.clone(), entry);
     }
 
+    pub fn tier_of(&self, bot_handle: &str) -> Option<WorkerTier> {
+        self.workers.get(bot_handle).map(|w| w.tier)
+    }
+
+    pub fn rss_of(&self, bot_handle: &str) -> f32 {
+        self.workers.get(bot_handle).map_or(0.0, |w| w.rss_mib)
+    }
+
+    pub fn is_in_flight(&self, bot_handle: &str) -> bool {
+        self.workers.get(bot_handle).is_some_and(|w| w.in_flight)
+    }
+
+    pub fn is_registered(&self, bot_handle: &str) -> bool {
+        self.workers.contains_key(bot_handle)
+    }
+
+    /// Record a real measured RSS/PSS (MiB) for a worker.
+    pub fn set_rss(&mut self, bot_handle: &str, rss_mib: f32) {
+        if let Some(w) = self.workers.get_mut(bot_handle) {
+            w.rss_mib = rss_mib;
+        }
+    }
+
+    /// A turn started: mark in-flight and promote to `Hot`. Returns any LRU worker evicted to `Warm`.
+    pub fn mark_started(&mut self, bot_handle: &str, now: Instant) -> Option<String> {
+        if let Some(w) = self.workers.get_mut(bot_handle) {
+            w.in_flight = true;
+        }
+        self.acquire_hot(bot_handle, now)
+    }
+
+    /// A turn ended: clear in-flight, start the `Warm` grace window (process is gone => 0 MiB live).
+    pub fn mark_idle(&mut self, bot_handle: &str, now: Instant) {
+        if let Some(w) = self.workers.get_mut(bot_handle) {
+            w.in_flight = false;
+            if w.tier != WorkerTier::Tier1 {
+                w.tier = WorkerTier::Warm;
+            }
+            w.rss_mib = 0.0;
+            w.last_active = now;
+        }
+    }
+
+    /// Earliest instant at which an idle `Warm` worker becomes `Cold` (None => nothing to wait for,
+    /// so the event loop needs no timer and stays at 0.0% idle CPU).
+    pub fn next_cold_deadline(&self) -> Option<Instant> {
+        self.workers
+            .values()
+            .filter(|w| !w.in_flight && matches!(w.tier, WorkerTier::Warm | WorkerTier::Hot))
+            .map(|w| w.last_active + self.cold_after)
+            .min()
+    }
+
     /// Promote a bot to `Hot`, evicting the LRU idle `Hot` worker to `Warm` if at `hot_cap`.
     /// Returns the handle of any evicted worker so the caller can trigger `memory.reclaim`.
     pub fn acquire_hot(&mut self, bot_handle: &str, now: Instant) -> Option<String> {
@@ -83,20 +136,21 @@ impl WorkerPool {
                 .values()
                 .filter(|w| w.tier == WorkerTier::Hot)
                 .count();
-            if current_hot >= self.hot_cap {
-                if let Some(lru_handle) = self
+            if current_hot >= self.hot_cap
+                && let Some(lru_handle) = self
                     .workers
                     .values()
-                    .filter(|w| w.tier == WorkerTier::Hot && !w.in_flight && w.bot_handle != bot_handle)
+                    .filter(|w| {
+                        w.tier == WorkerTier::Hot && !w.in_flight && w.bot_handle != bot_handle
+                    })
                     .min_by_key(|w| w.last_active)
                     .map(|w| w.bot_handle.clone())
-                {
-                    if let Some(w) = self.workers.get_mut(&lru_handle) {
-                        w.tier = WorkerTier::Warm;
-                        w.rss_mib *= 0.45;
-                    }
-                    evicted = Some(lru_handle);
+            {
+                if let Some(w) = self.workers.get_mut(&lru_handle) {
+                    w.tier = WorkerTier::Warm;
+                    w.rss_mib *= 0.45;
                 }
+                evicted = Some(lru_handle);
             }
         }
 
@@ -131,7 +185,12 @@ impl WorkerPool {
         (to_warm, to_cold)
     }
 
-    pub fn snapshot(&self, heavy_active: usize, heavy_max: usize, pressure: &MemoryPressure) -> PoolSnapshot {
+    pub fn snapshot(
+        &self,
+        heavy_active: usize,
+        heavy_max: usize,
+        pressure: &MemoryPressure,
+    ) -> PoolSnapshot {
         let mut snap = PoolSnapshot {
             hot_count: 0,
             warm_count: 0,
@@ -161,9 +220,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn started_is_hot_idle_is_warm_then_cold_after_grace() {
+        let t0 = Instant::now();
+        let mut pool =
+            WorkerPool::with_thresholds(2, Duration::from_secs(30), Duration::from_secs(600));
+        pool.register(WorkerEntry {
+            bot_handle: "@b".into(),
+            runtime: "claude".into(),
+            tier: WorkerTier::Cold,
+            in_flight: false,
+            is_acp: false,
+            acp_session_id: None,
+            cgroup_unit: None,
+            rss_mib: 0.0,
+            last_active: t0,
+        });
+        assert_eq!(pool.next_cold_deadline(), None);
+        pool.mark_started("@b", t0);
+        pool.set_rss("@b", 120.5);
+        assert_eq!(pool.tier_of("@b"), Some(WorkerTier::Hot));
+        assert_eq!(pool.rss_of("@b"), 120.5);
+        // in-flight workers never demote
+        let (w, c) = pool.sweep(t0 + Duration::from_secs(9999), &MemoryPressure::default());
+        assert!(w.is_empty() && c.is_empty());
+        pool.mark_idle("@b", t0 + Duration::from_secs(10));
+        assert_eq!(pool.tier_of("@b"), Some(WorkerTier::Warm));
+        assert_eq!(pool.rss_of("@b"), 0.0);
+        assert_eq!(
+            pool.next_cold_deadline(),
+            Some(t0 + Duration::from_secs(610))
+        );
+        let (_w, c) = pool.sweep(t0 + Duration::from_secs(611), &MemoryPressure::default());
+        assert_eq!(c, vec!["@b".to_string()]);
+        assert_eq!(pool.tier_of("@b"), Some(WorkerTier::Cold));
+        assert_eq!(pool.next_cold_deadline(), None);
+    }
+
+    #[test]
     fn hot_cap_evicts_lru_and_cold_reclaims_to_zero() {
         let t0 = Instant::now();
-        let mut pool = WorkerPool::with_thresholds(2, Duration::from_secs(30), Duration::from_secs(600));
+        let mut pool =
+            WorkerPool::with_thresholds(2, Duration::from_secs(30), Duration::from_secs(600));
         for (h, offset) in [("@b1", 0), ("@b2", 5), ("@b3", 10)] {
             pool.register(WorkerEntry {
                 bot_handle: h.into(),

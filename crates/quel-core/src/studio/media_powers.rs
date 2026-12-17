@@ -9,6 +9,8 @@ pub enum ImageGenProvider {
     NanoBananaFlash,
     NanoBananaLite,
     NanoBananaPro,
+    AgnesImage21Flash,
+    AgnesImage20Flash,
     HuggingFaceFluxFree,
     CloudflareFluxFree,
     FluxKontext,
@@ -21,6 +23,8 @@ impl ImageGenProvider {
         ImageGenProvider::NanoBananaFlash,
         ImageGenProvider::NanoBananaLite,
         ImageGenProvider::NanoBananaPro,
+        ImageGenProvider::AgnesImage21Flash,
+        ImageGenProvider::AgnesImage20Flash,
         ImageGenProvider::HuggingFaceFluxFree,
         ImageGenProvider::CloudflareFluxFree,
         ImageGenProvider::FluxKontext,
@@ -33,6 +37,8 @@ impl ImageGenProvider {
             Self::NanoBananaFlash => "Nano Banana 3 Flash (gemini-3.1-flash-image)",
             Self::NanoBananaLite => "Nano Banana 2 Lite (gemini-3.1-flash-lite-image)",
             Self::NanoBananaPro => "Nano Banana Pro (gemini-3-pro-image)",
+            Self::AgnesImage21Flash => "Agnes AI 2.1 Flash (agnes-image-2.1-flash)",
+            Self::AgnesImage20Flash => "Agnes AI 2.0 Flash (agnes-image-2.0-flash)",
             Self::HuggingFaceFluxFree => "Hugging Face FLUX.1-schnell ($0 Free)",
             Self::CloudflareFluxFree => "Cloudflare Workers AI FLUX ($0 Free)",
             Self::FluxKontext => "FLUX.2 / Kontext (fal.ai / Colab GPU)",
@@ -46,6 +52,8 @@ impl ImageGenProvider {
             | Self::HuggingFaceFluxFree
             | Self::CloudflareFluxFree
             | Self::LocalBrandSvg => 0.0,
+            Self::AgnesImage20Flash => 0.02,
+            Self::AgnesImage21Flash => 0.03,
             Self::NanoBananaLite => 0.034,
             Self::NanoBananaFlash => 0.067,
             Self::NanoBananaPro => 0.134,
@@ -58,7 +66,9 @@ impl ImageGenProvider {
             Self::PollinationsFluxFree => Self::NanoBananaFlash,
             Self::NanoBananaFlash => Self::NanoBananaLite,
             Self::NanoBananaLite => Self::NanoBananaPro,
-            Self::NanoBananaPro => Self::HuggingFaceFluxFree,
+            Self::NanoBananaPro => Self::AgnesImage21Flash,
+            Self::AgnesImage21Flash => Self::AgnesImage20Flash,
+            Self::AgnesImage20Flash => Self::HuggingFaceFluxFree,
             Self::HuggingFaceFluxFree => Self::CloudflareFluxFree,
             Self::CloudflareFluxFree => Self::FluxKontext,
             Self::FluxKontext => Self::LocalBrandSvg,
@@ -169,11 +179,21 @@ pub enum VideoStylePreset {
 impl VideoStylePreset {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Explainer => "Explainer / Editorial (Warm Paper #FAF7F2 or Deep Indigo #111827 · Character Art · Clear Diagrams)",
-            Self::MarketingLaunch => "Marketing / Launch (Apple/Linear Kinetic Lighting · Rich Brand Gradients · Bold Display Type)",
-            Self::YouTubeVideo => "YouTube 16:9 (Chapter Title Cards · Nano Banana B-Roll · Lower-Thirds · 8s Pattern Interrupts)",
-            Self::XShortForm => "X / Reels Short-Form (Instant 2s Hook · Bold Bouncy Word-Synced Captions · High-Contrast)",
-            Self::TechnicalDemo => "Technical / Code Demo (Clean IDE & Architecture Visuals · Zero Cluttered Gray Grids)",
+            Self::Explainer => {
+                "Explainer / Editorial (Warm Paper #FAF7F2 or Deep Indigo #111827 · Character Art · Clear Diagrams)"
+            }
+            Self::MarketingLaunch => {
+                "Marketing / Launch (Apple/Linear Kinetic Lighting · Rich Brand Gradients · Bold Display Type)"
+            }
+            Self::YouTubeVideo => {
+                "YouTube 16:9 (Chapter Title Cards · Nano Banana B-Roll · Lower-Thirds · 8s Pattern Interrupts)"
+            }
+            Self::XShortForm => {
+                "X / Reels Short-Form (Instant 2s Hook · Bold Bouncy Word-Synced Captions · High-Contrast)"
+            }
+            Self::TechnicalDemo => {
+                "Technical / Code Demo (Clean IDE & Architecture Visuals · Zero Cluttered Gray Grids)"
+            }
         }
     }
 }
@@ -184,11 +204,26 @@ pub fn detect_video_style_preset(user_idea: &str) -> VideoStylePreset {
     let s = user_idea.to_lowercase();
     if s.contains("youtube") || s.contains("yt ") || s.contains("chapter") {
         VideoStylePreset::YouTubeVideo
-    } else if s.contains("x video") || s.contains("twitter") || s.contains("reel") || s.contains("short") || s.contains("tiktok") {
+    } else if s.contains("x video")
+        || s.contains("twitter")
+        || s.contains("reel")
+        || s.contains("short")
+        || s.contains("tiktok")
+    {
         VideoStylePreset::XShortForm
-    } else if s.contains("marketing") || s.contains("launch") || s.contains("promo") || s.contains("ad ") || s.contains("product") {
+    } else if s.contains("marketing")
+        || s.contains("launch")
+        || s.contains("promo")
+        || s.contains("ad ")
+        || s.contains("product")
+    {
         VideoStylePreset::MarketingLaunch
-    } else if s.contains("explain") || s.contains("character") || s.contains("story") || s.contains("non-tech") || s.contains("tutorial") {
+    } else if s.contains("explain")
+        || s.contains("character")
+        || s.contains("story")
+        || s.contains("non-tech")
+        || s.contains("tutorial")
+    {
         VideoStylePreset::Explainer
     } else {
         VideoStylePreset::TechnicalDemo
@@ -206,12 +241,21 @@ pub fn build_creative_director_prompt(
     let style = detect_video_style_preset(user_idea);
     let tts = crate::studio::tts::detect_best_tts_engine();
     let deliverable = match kind {
-        CreativePowerKind::ImageGen => "a studio-grade raster PNG image via Gemini Nano Banana 3 (`agy` subscription $0 first, or `gemini-3.1-flash-image` / `gemini-3-pro-image` API; saved to `.quel/media/images/`)",
-        CreativePowerKind::VideoGen => "a deterministic, voiced video clip using HyperFrames (`npx hyperframes`) + Nano Banana 3 raster visuals + auto-TTS voiceover (saved to `.quel/media/clips/`)",
-        CreativePowerKind::VideoCreator => "a complete voiced, captioned multi-scene video using HyperFrames (`npx hyperframes`) + Nano Banana 3 visuals + auto-TTS + pre-render QA (saved to `.quel/media/clips/`)",
+        CreativePowerKind::ImageGen => {
+            "a studio-grade raster PNG image via Gemini Nano Banana 3 (`agy` subscription $0 first, or `gemini-3.1-flash-image` / `gemini-3-pro-image` API; saved to `.quel/media/images/`)"
+        }
+        CreativePowerKind::VideoGen => {
+            "a deterministic, voiced video clip using HyperFrames (`npx hyperframes`) + Nano Banana 3 raster visuals + auto-TTS voiceover (saved to `.quel/media/clips/`)"
+        }
+        CreativePowerKind::VideoCreator => {
+            "a complete voiced, captioned multi-scene video using HyperFrames (`npx hyperframes`) + Nano Banana 3 visuals + auto-TTS + pre-render QA (saved to `.quel/media/clips/`)"
+        }
     };
 
-    let audio_and_qa = if matches!(kind, CreativePowerKind::VideoGen | CreativePowerKind::VideoCreator) {
+    let audio_and_qa = if matches!(
+        kind,
+        CreativePowerKind::VideoGen | CreativePowerKind::VideoCreator
+    ) {
         format!(
             "\n5. [AUTO-VOICEOVER & CAPTIONS (MANDATORY — NEVER SILENT)]:\n\
              - Generate natural voiceover audio using `{tts_label}`:\n\
@@ -267,9 +311,15 @@ pub fn estimate_imagegen_cost(provider: ImageGenProvider, count: u32) -> MediaCo
         requires_approval: est_usd > 0.0,
         note: match provider {
             ImageGenProvider::LocalBrandSvg => "Pure-Rust local SVG ($0.00, 0.00 MiB idle)".into(),
-            ImageGenProvider::PollinationsFluxFree => "Free zero-API-key FLUX raster generation ($0.00)".into(),
-            ImageGenProvider::HuggingFaceFluxFree => "Free tier FLUX.1-schnell via HF_TOKEN ($0.00)".into(),
-            ImageGenProvider::CloudflareFluxFree => "Free tier FLUX.1-schnell via Cloudflare Workers AI ($0.00)".into(),
+            ImageGenProvider::PollinationsFluxFree => {
+                "Free zero-API-key FLUX raster generation ($0.00)".into()
+            }
+            ImageGenProvider::HuggingFaceFluxFree => {
+                "Free tier FLUX.1-schnell via HF_TOKEN ($0.00)".into()
+            }
+            ImageGenProvider::CloudflareFluxFree => {
+                "Free tier FLUX.1-schnell via Cloudflare Workers AI ($0.00)".into()
+            }
             _ => "Paid API call — gated by Warden /approve before spending credits".into(),
         },
     }
@@ -285,7 +335,8 @@ pub fn estimate_videogen_cost(provider: VideoGenProvider, duration_secs: u32) ->
         est_usd,
         requires_approval: !is_free_local,
         note: if is_free_local {
-            "Deterministic local render ($0.00 · 0.00 MiB idle · Apache-2.0 HyperFrames default)".into()
+            "Deterministic local render ($0.00 · 0.00 MiB idle · Apache-2.0 HyperFrames default)"
+                .into()
         } else {
             "Async paid clip generation — mandatory /approve cost gate before API dispatch".into()
         },
@@ -407,7 +458,7 @@ pub fn scan_local_media_assets(workspace_root: &Path) -> Vec<crate::models::Stud
     }
 
     // Newest first
-    found.sort_by(|a, b| b.0.cmp(&a.0));
+    found.sort_by_key(|a| std::cmp::Reverse(a.0));
 
     found
         .into_iter()
@@ -428,18 +479,22 @@ pub fn scan_local_media_assets(workspace_root: &Path) -> Vec<crate::models::Stud
 
             let mut preview = vec![
                 "┏━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓".into(),
-                format!("┃  [{}]  {:<41}┃", ext, fname.chars().take(41).collect::<String>()),
+                format!(
+                    "┃  [{}]  {:<41}┃",
+                    ext,
+                    fname.chars().take(41).collect::<String>()
+                ),
                 format!("┃  Size: {:<8.1} KiB                              ┃", kb),
                 "┃  Press [o] to open in system viewer (xdg-open)   ┃".into(),
                 "┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛".into(),
             ];
-            if ext == "SVG" {
-                if let Ok(raw) = std::fs::read_to_string(&path) {
-                    preview.push(String::new());
-                    preview.push("SVG Source Preview:".into());
-                    for line in raw.lines().take(8) {
-                        preview.push(line.chars().take(72).collect());
-                    }
+            if ext == "SVG"
+                && let Ok(raw) = std::fs::read_to_string(&path)
+            {
+                preview.push(String::new());
+                preview.push("SVG Source Preview:".into());
+                for line in raw.lines().take(8) {
+                    preview.push(line.chars().take(72).collect());
                 }
             }
 
@@ -447,7 +502,11 @@ pub fn scan_local_media_assets(workspace_root: &Path) -> Vec<crate::models::Stud
                 id: format!("M-{:02}", idx + 1),
                 title: fname,
                 kind: format!("{ext} ({kb:.1} KiB)"),
-                resolution: if matches!(ext.as_str(), "MP4" | "WEBM" | "MOV") { "Video".into() } else { "Image".into() },
+                resolution: if matches!(ext.as_str(), "MP4" | "WEBM" | "MOV") {
+                    "Video".into()
+                } else {
+                    "Image".into()
+                },
                 protocol: format!("Press [o] -> xdg-open {rel_or_abs}"),
                 preview_art: preview,
                 metadata: rel_or_abs,

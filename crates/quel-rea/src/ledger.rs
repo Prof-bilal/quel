@@ -20,7 +20,9 @@ pub struct ClaimInput {
 
 #[derive(Debug, thiserror::Error)]
 pub enum LedgerError {
-    #[error("evidence-lock violation: Observed/Inferred claims require at least 1 Observed evidence ID")]
+    #[error(
+        "evidence-lock violation: Observed/Inferred claims require at least 1 Observed evidence ID"
+    )]
     MissingEvidence,
     #[error("unknown-lock violation: Unknown claims require a non-empty unknown_reason")]
     MissingUnknownReason,
@@ -58,7 +60,9 @@ mod tests {
     #[test]
     fn rejects_inferred_without_evidence() {
         let store = ReaStore::open_in_memory().unwrap();
-        store.create_project("p1", "quel", "local_path", ".").unwrap();
+        store
+            .create_project("p1", "quel", "local_path", ".")
+            .unwrap();
         store.create_snapshot("s1", "p1", "v1").unwrap();
 
         let bad_inferred = ClaimInput {

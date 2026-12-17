@@ -111,13 +111,13 @@ impl AisSkillsLoader {
         };
 
         let actual_sha = format!("{:x}", Sha256::digest(content.as_bytes()));
-        if let Some(expected_sha) = self.lockfile_hashes.get(skill_id) {
-            if &actual_sha != expected_sha {
-                return SkillLoadOutcome::Quarantined {
-                    id: skill_id.into(),
-                    reason: format!("SHA-256 mismatch (expected {expected_sha}, got {actual_sha})"),
-                };
-            }
+        if let Some(expected_sha) = self.lockfile_hashes.get(skill_id)
+            && &actual_sha != expected_sha
+        {
+            return SkillLoadOutcome::Quarantined {
+                id: skill_id.into(),
+                reason: format!("SHA-256 mismatch (expected {expected_sha}, got {actual_sha})"),
+            };
         }
 
         SkillLoadOutcome::Verified {

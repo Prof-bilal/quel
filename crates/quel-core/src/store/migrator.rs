@@ -24,7 +24,8 @@ pub fn import_ui_v1_json(store: &QuelStore, path: &Path) -> Result<ImportReport>
     let src_key = path.to_string_lossy().to_string();
 
     let already = store.with_conn(|conn| {
-        let mut stmt = conn.prepare("SELECT sha256 FROM import_fingerprints WHERE source_path = ?1")?;
+        let mut stmt =
+            conn.prepare("SELECT sha256 FROM import_fingerprints WHERE source_path = ?1")?;
         let existing: Option<String> = stmt.query_row(params![&src_key], |r| r.get(0)).ok();
         Ok(existing.as_deref() == Some(hash.as_str()))
     })?;
@@ -68,6 +69,9 @@ pub fn import_ui_v1_json(store: &QuelStore, path: &Path) -> Result<ImportReport>
                 role: BotRole::Custom,
                 pool: PoolState::Cold,
                 runtime: "ollama/native".into(),
+                provider: "ollama/native".into(),
+                model: "qwen2.5-coder".into(),
+                effort: "high".into(),
                 worktree: ".".into(),
                 rss_mib: 0.0,
                 status_text: "Imported from ui-v1.json".into(),

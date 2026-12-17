@@ -32,13 +32,23 @@ pub fn render_lessons_screen(frame: &mut Frame, app: &App, area: Rect, focused: 
     let header = Line::from(vec![
         Span::styled(format!("  Domain [f]: {domain}  "), theme::amber_bold()),
         Span::styled(
-            format!("· Active for all models: {active_count}/{} (~{} tok index)  ", app.lessons.len(), active_count * 28),
+            format!(
+                "· Active for all models: {active_count}/{} (~{} tok index)  ",
+                app.lessons.len(),
+                active_count * 28
+            ),
             theme::emerald_style(),
         ),
-        Span::styled("· [Space: toggle · g: distill .qlesson from last session]", theme::muted_style()),
+        Span::styled(
+            "· [Space: toggle · g: distill .qlesson from last session]",
+            theme::muted_style(),
+        ),
     ]);
     frame.render_widget(
-        Paragraph::new(header).block(theme::panel_block("AgentTube · .qlesson Cross-Model Playbook Library (/lessons)", focused)),
+        Paragraph::new(header).block(theme::panel_block(
+            "AgentTube · .qlesson Cross-Model Playbook Library (/lessons)",
+            focused,
+        )),
         rows[0],
     );
 
@@ -80,11 +90,22 @@ pub fn render_lessons_screen(frame: &mut Frame, app: &App, area: Rect, focused: 
                 Span::styled(format!("{} ", l.title), st),
             ]));
             list_lines.push(Line::from(vec![
-                Span::styled(format!("      {} · teacher: ", l.domain), theme::muted_style()),
+                Span::styled(
+                    format!("      {} · teacher: ", l.domain),
+                    theme::muted_style(),
+                ),
                 Span::styled(&l.teacher_model, Style::default().fg(theme::AMBER)),
                 Span::styled(
-                    if l.verified_pass { " · ✓ PASS" } else { " · UNVERIFIED" },
-                    if l.verified_pass { theme::emerald_style() } else { theme::muted_style() },
+                    if l.verified_pass {
+                        " · ✓ PASS"
+                    } else {
+                        " · UNVERIFIED"
+                    },
+                    if l.verified_pass {
+                        theme::emerald_style()
+                    } else {
+                        theme::muted_style()
+                    },
                 ),
             ]));
         }
@@ -109,16 +130,31 @@ pub fn render_lessons_screen(frame: &mut Frame, app: &App, area: Rect, focused: 
         ]));
         detail_lines.push(Line::from(vec![
             Span::styled("  Teacher: ", theme::muted_style()),
-            Span::styled(&l.teacher_model, theme::emerald_style().add_modifier(Modifier::BOLD)),
-            Span::styled(format!("  ·  Check: {}", l.verified_command), theme::muted_style()),
+            Span::styled(
+                &l.teacher_model,
+                theme::emerald_style().add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("  ·  Check: {}", l.verified_command),
+                theme::muted_style(),
+            ),
         ]));
         detail_lines.push(Line::from(""));
-        detail_lines.push(Line::from(Span::styled("  1. Workflow Principles:", theme::amber_bold())));
+        detail_lines.push(Line::from(Span::styled(
+            "  1. Workflow Principles:",
+            theme::amber_bold(),
+        )));
         for p in &l.workflow_principles {
-            detail_lines.push(Line::from(Span::styled(format!("     • {p}"), Style::default().fg(theme::PRIMARY))));
+            detail_lines.push(Line::from(Span::styled(
+                format!("     • {p}"),
+                Style::default().fg(theme::PRIMARY),
+            )));
         }
         detail_lines.push(Line::from(""));
-        detail_lines.push(Line::from(Span::styled("  2. Subtask Playbook (Small-Model Boost):", theme::amber_bold())));
+        detail_lines.push(Line::from(Span::styled(
+            "  2. Subtask Playbook (Small-Model Boost):",
+            theme::amber_bold(),
+        )));
         for (i, s) in l.subtask_playbook.iter().enumerate() {
             detail_lines.push(Line::from(Span::styled(
                 format!("     {}. {s}", i + 1),
@@ -127,7 +163,10 @@ pub fn render_lessons_screen(frame: &mut Frame, app: &App, area: Rect, focused: 
         }
         if !l.error_recovery.is_empty() {
             detail_lines.push(Line::from(""));
-            detail_lines.push(Line::from(Span::styled("  3. Reactive Error-Recovery Rules:", theme::coral_style())));
+            detail_lines.push(Line::from(Span::styled(
+                "  3. Reactive Error-Recovery Rules:",
+                theme::coral_style(),
+            )));
             for r in &l.error_recovery {
                 detail_lines.push(Line::from(Span::styled(
                     format!("     • `{}` -> {}", r.error_pattern, r.fix),

@@ -22,11 +22,21 @@ impl TtsEngine {
 
     pub fn cli_recipe(self) -> &'static str {
         match self {
-            Self::EdgeTts => "edge-tts --text \"<script>\" --voice en-US-AndrewNeural --write-media .quel/media/audio/voice.mp3 --write-subtitles .quel/media/audio/voice.vtt",
-            Self::HyperFramesTts => "npx hyperframes tts --input .quel/media/audio/script.txt --output .quel/media/audio/voice.mp3 && npx hyperframes transcribe .quel/media/audio/voice.mp3 --output .quel/media/audio/subtitles.json",
-            Self::KokoroLocal => "kokoro-tts .quel/media/audio/script.txt .quel/media/audio/voice.wav && npx hyperframes transcribe .quel/media/audio/voice.wav --output .quel/media/audio/subtitles.json",
-            Self::PiperLocal => "piper --model en_US-lessac-medium --output_file .quel/media/audio/voice.wav < .quel/media/audio/script.txt",
-            Self::ElevenLabs => "Use connected ElevenLabs MCP (`elevenlabs`) to synthesize `.quel/media/audio/voice.mp3` with word timestamps",
+            Self::EdgeTts => {
+                "edge-tts --text \"<script>\" --voice en-US-AndrewNeural --write-media .quel/media/audio/voice.mp3 --write-subtitles .quel/media/audio/voice.vtt"
+            }
+            Self::HyperFramesTts => {
+                "npx hyperframes tts --input .quel/media/audio/script.txt --output .quel/media/audio/voice.mp3 && npx hyperframes transcribe .quel/media/audio/voice.mp3 --output .quel/media/audio/subtitles.json"
+            }
+            Self::KokoroLocal => {
+                "kokoro-tts .quel/media/audio/script.txt .quel/media/audio/voice.wav && npx hyperframes transcribe .quel/media/audio/voice.wav --output .quel/media/audio/subtitles.json"
+            }
+            Self::PiperLocal => {
+                "piper --model en_US-lessac-medium --output_file .quel/media/audio/voice.wav < .quel/media/audio/script.txt"
+            }
+            Self::ElevenLabs => {
+                "Use connected ElevenLabs MCP (`elevenlabs`) to synthesize `.quel/media/audio/voice.mp3` with word timestamps"
+            }
         }
     }
 }

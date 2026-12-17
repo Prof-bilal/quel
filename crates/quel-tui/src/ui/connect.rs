@@ -38,11 +38,20 @@ pub fn render_connect_screen(frame: &mut Frame, app: &App, area: Rect, focused: 
     };
     let tabs = Line::from(vec![
         Span::raw("  "),
-        Span::styled(" [1] BYO Google Colab ", tab_style(c.tab == ConnectTab::Colab)),
+        Span::styled(
+            " [1] BYO Google Colab ",
+            tab_style(c.tab == ConnectTab::Colab),
+        ),
         Span::raw("  "),
-        Span::styled(" [2] VPS / Quel Box (Tailscale) ", tab_style(c.tab == ConnectTab::VpsQuelBox)),
+        Span::styled(
+            " [2] VPS / Quel Box (Tailscale) ",
+            tab_style(c.tab == ConnectTab::VpsQuelBox),
+        ),
         Span::raw("  "),
-        Span::styled(" [3] MCP Marketplace ", tab_style(c.tab == ConnectTab::McpMarketplace)),
+        Span::styled(
+            " [3] MCP Marketplace ",
+            tab_style(c.tab == ConnectTab::McpMarketplace),
+        ),
     ]);
     frame.render_widget(
         Paragraph::new(tabs).block(theme::panel_block("Unified /connect Wizard", focused)),
@@ -58,25 +67,48 @@ pub fn render_connect_screen(frame: &mut Frame, app: &App, area: Rect, focused: 
     // Unified Compute Placement Matrix
     let matrix = vec![
         Line::from(vec![
-            Span::styled("  Local (Warden)   ", theme::emerald_style().add_modifier(Modifier::BOLD)),
-            Span::styled("Fast everyday coding & chat · local Warden sandbox", theme::muted_style()),
+            Span::styled(
+                "  Local (Warden)   ",
+                theme::emerald_style().add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "Fast everyday coding & chat · local Warden sandbox",
+                theme::muted_style(),
+            ),
         ]),
         Line::from(vec![
             Span::styled("  VPS (quel-box)   ", theme::amber_bold()),
-            Span::styled("24/7 PC-off schedules, @ceo/@growth, 10+ bots · clean git bundle sync", theme::muted_style()),
+            Span::styled(
+                "24/7 PC-off schedules, @ceo/@growth, 10+ bots · clean git bundle sync",
+                theme::muted_style(),
+            ),
         ]),
         Line::from(vec![
-            Span::styled("  Colab (GPU Burst)", Style::default().fg(theme::PRIMARY).add_modifier(Modifier::BOLD)),
-            Span::styled("Heavy builds, ML, FLUX imagegen, video · Semaphore(1) + 5m auto-stop", theme::muted_style()),
+            Span::styled(
+                "  Colab (GPU Burst)",
+                Style::default()
+                    .fg(theme::PRIMARY)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "Heavy builds, ML, FLUX imagegen, video · Semaphore(1) + 5m auto-stop",
+                theme::muted_style(),
+            ),
         ]),
         Line::from(vec![
             Span::styled("  Auto Offload     ", theme::emerald_style()),
-            Span::styled("Local while RAM free -> spill to VPS (<20% RAM) -> GPU burst to Colab", theme::muted_style()),
+            Span::styled(
+                "Local while RAM free -> spill to VPS (<20% RAM) -> GPU burst to Colab",
+                theme::muted_style(),
+            ),
         ]),
     ];
     frame.render_widget(
         Paragraph::new(matrix)
-            .block(theme::panel_block("Agent Compute Placement Matrix (choose in /create-bot or /schedule)", false))
+            .block(theme::panel_block(
+                "Agent Compute Placement Matrix (choose in /create-bot or /schedule)",
+                false,
+            ))
             .wrap(Wrap { trim: false }),
         chunks[2],
     );
@@ -97,17 +129,29 @@ fn render_colab_tab(frame: &mut Frame, app: &App, area: Rect) {
         Line::from(vec![
             Span::styled("  1. CLI Status:   ", theme::muted_style()),
             if c.colab_status.installed {
-                Span::styled("✓ google-colab-cli installed", theme::emerald_style().add_modifier(Modifier::BOLD))
+                Span::styled(
+                    "✓ google-colab-cli installed",
+                    theme::emerald_style().add_modifier(Modifier::BOLD),
+                )
             } else {
-                Span::styled(format!("○ Not installed  ([i] Install: `{inst_cmd}`)"), theme::amber_bold())
+                Span::styled(
+                    format!("○ Not installed  ([i] Install: `{inst_cmd}`)"),
+                    theme::amber_bold(),
+                )
             },
         ]),
         Line::from(vec![
             Span::styled("  2. OAuth2 Auth:  ", theme::muted_style()),
             if c.colab_status.authenticated {
-                Span::styled(format!("✓ {}", c.colab_status.usage_summary), theme::emerald_style())
+                Span::styled(
+                    format!("✓ {}", c.colab_status.usage_summary),
+                    theme::emerald_style(),
+                )
             } else {
-                Span::styled("○ Not signed in  ([l] Run `colab auth` in browser · 100% ToS-safe BYO)", theme::amber_bold())
+                Span::styled(
+                    "○ Not signed in  ([l] Run `colab login` in browser · 100% ToS-safe BYO)",
+                    theme::amber_bold(),
+                )
             },
         ]),
         Line::from(vec![
@@ -123,15 +167,24 @@ fn render_colab_tab(frame: &mut Frame, app: &App, area: Rect) {
         Line::from(""),
         Line::from(vec![
             Span::styled("  Actions: ", theme::muted_style()),
-            Span::styled("[r] Probe Colab  ", theme::emerald_style().add_modifier(Modifier::BOLD)),
+            Span::styled(
+                "[r] Probe Colab  ",
+                theme::emerald_style().add_modifier(Modifier::BOLD),
+            ),
             Span::styled("[i] Install CLI  ", theme::amber_bold()),
-            Span::styled("[l] Browser Login (`colab auth`)  ", theme::amber_bold()),
-            Span::styled("[b] Set Backend = Colab", Style::default().fg(theme::PRIMARY)),
+            Span::styled("[l] Browser Login (`colab login`)  ", theme::amber_bold()),
+            Span::styled(
+                "[b] Set Backend = Colab",
+                Style::default().fg(theme::PRIMARY),
+            ),
         ]),
     ];
     frame.render_widget(
         Paragraph::new(lines)
-            .block(theme::panel_block("BYO Google Colab GPU Burst (/connect colab)", false))
+            .block(theme::panel_block(
+                "BYO Google Colab GPU Burst (/connect colab)",
+                false,
+            ))
             .wrap(Wrap { trim: false }),
         area,
     );
@@ -140,9 +193,9 @@ fn render_colab_tab(frame: &mut Frame, app: &App, area: Rect) {
 fn render_vps_tab(frame: &mut Frame, app: &App, area: Rect) {
     let c = &app.connect;
     let modes = [
-        "Path A: Auto-Discover Tailnet",
-        "Path B: Fresh VPS (cloud-init)",
-        "Path C: Existing VPS (user@ip)",
+        "[a] Path A: Auto-Discover Tailnet",
+        "[b] Path B: Fresh VPS (cloud-init)",
+        "[c] Path C: Existing VPS (user@ip)",
     ];
     let mut header_spans = vec![Span::raw("  ")];
     for (idx, m) in modes.iter().enumerate() {
@@ -159,7 +212,10 @@ fn render_vps_tab(frame: &mut Frame, app: &App, area: Rect) {
 
     let mut lines = vec![
         Line::from(header_spans),
-        Line::from(Span::styled("  [←/→: switch path · r: scan Tailscale · c: export cloud-init · b: set Backend = VPS]", theme::muted_style())),
+        Line::from(Span::styled(
+            "  [a/b/c or ←/→: switch path · r: scan Tailscale · e: export setup · s: set Backend = VPS]",
+            theme::muted_style(),
+        )),
         Line::from(""),
     ];
 
@@ -167,7 +223,9 @@ fn render_vps_tab(frame: &mut Frame, app: &App, area: Rect) {
         0 => {
             lines.push(Line::from(Span::styled(
                 "  Zero-Port-Forwarding Auto-Discovery (`tailscale status --json`):",
-                Style::default().fg(theme::PRIMARY).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(theme::PRIMARY)
+                    .add_modifier(Modifier::BOLD),
             )));
             if c.tailscale_peers.is_empty() {
                 lines.push(Line::from(Span::styled(
@@ -176,11 +234,25 @@ fn render_vps_tab(frame: &mut Frame, app: &App, area: Rect) {
                 )));
             } else {
                 for p in &c.tailscale_peers {
-                    let dot = if p.online { "● ONLINE " } else { "○ OFFLINE" };
+                    let dot = if p.online {
+                        "● ONLINE "
+                    } else {
+                        "○ OFFLINE"
+                    };
                     lines.push(Line::from(vec![
-                        Span::styled(format!("  {dot} "), if p.online { theme::emerald_style() } else { theme::muted_style() }),
+                        Span::styled(
+                            format!("  {dot} "),
+                            if p.online {
+                                theme::emerald_style()
+                            } else {
+                                theme::muted_style()
+                            },
+                        ),
                         Span::styled(format!("{:<20} ", p.hostname), theme::amber_bold()),
-                        Span::styled(format!("{:<16} ", p.ip), Style::default().fg(theme::PRIMARY)),
+                        Span::styled(
+                            format!("{:<16} ", p.ip),
+                            Style::default().fg(theme::PRIMARY),
+                        ),
                         Span::styled(&p.dns_name, theme::muted_style()),
                     ]));
                 }
@@ -197,7 +269,10 @@ fn render_vps_tab(frame: &mut Frame, app: &App, area: Rect) {
                 theme::emerald_style(),
             )));
             for l in preview.lines().take(12) {
-                lines.push(Line::from(Span::styled(format!("  {l}"), theme::muted_style())));
+                lines.push(Line::from(Span::styled(
+                    format!("  {l}"),
+                    theme::muted_style(),
+                )));
             }
         }
         _ => {
@@ -210,7 +285,7 @@ fn render_vps_tab(frame: &mut Frame, app: &App, area: Rect) {
                 Style::default().fg(theme::PRIMARY),
             )));
             lines.push(Line::from(Span::styled(
-                "  Press [c] to write bootstrap script to /tmp/quel-box-bootstrap.sh",
+                "  Press [e] to write bootstrap script to /tmp/quel-box-bootstrap.sh",
                 theme::emerald_style(),
             )));
         }
@@ -218,7 +293,10 @@ fn render_vps_tab(frame: &mut Frame, app: &App, area: Rect) {
 
     frame.render_widget(
         Paragraph::new(lines)
-            .block(theme::panel_block("VPS / Quel Box Zero-Friction Connect (/connect vps)", false))
+            .block(theme::panel_block(
+                "VPS / Quel Box Zero-Friction Connect (/connect vps)",
+                false,
+            ))
             .wrap(Wrap { trim: false }),
         area,
     );
@@ -239,28 +317,42 @@ fn render_mcp_marketplace_tab(frame: &mut Frame, app: &App, area: Rect) {
         "[s] Search (gmail, drive, buffer...)".into()
     };
 
-    let mut lines = vec![
-        Line::from(vec![
-            Span::styled(format!("  Category [f]: {cat_label}  "), theme::amber_bold()),
-            Span::styled(
-                format!("· Connected: {}  · ", c.connected_mcps.len()),
-                theme::emerald_style(),
-            ),
-            Span::styled(
-                search_label,
-                if c.mcp_search_active { theme::amber_bold() } else { theme::muted_style() },
-            ),
-        ]),
-    ];
+    let mut lines = vec![Line::from(vec![
+        Span::styled(
+            format!("  Category [f]: {cat_label}  "),
+            theme::amber_bold(),
+        ),
+        Span::styled(
+            format!("· Connected: {}  · ", c.connected_mcps.len()),
+            theme::emerald_style(),
+        ),
+        Span::styled(
+            search_label,
+            if c.mcp_search_active {
+                theme::amber_bold()
+            } else {
+                theme::muted_style()
+            },
+        ),
+    ])];
     if let Some(warn) = check_mcp_bloat_warning(c.connected_mcps.len()) {
-        lines.push(Line::from(Span::styled(format!("  ⚠ {warn}"), theme::coral_style())));
+        lines.push(Line::from(Span::styled(
+            format!("  ⚠ {warn}"),
+            theme::coral_style(),
+        )));
     }
     lines.push(Line::from(""));
 
-    let cur = if items.is_empty() { 0 } else { c.mcp_cursor % items.len() };
+    let cur = if items.is_empty() {
+        0
+    } else {
+        c.mcp_cursor % items.len()
+    };
     // Window visible items around cursor so Up/Down always stays on screen!
     let header_rows = lines.len();
-    let max_visible = (area.height as usize).saturating_sub(header_rows + 4).max(3);
+    let max_visible = (area.height as usize)
+        .saturating_sub(header_rows + 4)
+        .max(3);
     let start = cur.saturating_sub(max_visible.saturating_sub(2));
     for (idx, entry) in items.iter().enumerate().skip(start).take(max_visible) {
         let sel = idx == cur;
@@ -283,7 +375,10 @@ fn render_mcp_marketplace_tab(frame: &mut Frame, app: &App, area: Rect) {
             Span::styled(format!("  {marker}{badge}"), st),
             Span::styled(format!("{:<24} ", entry.name), st),
             Span::styled(format!("{:<15} ", entry.transport), theme::muted_style()),
-            Span::styled(format!("~{:>4} tok · {auth_tag}", entry.est_tokens), theme::muted_style()),
+            Span::styled(
+                format!("~{:>4} tok · {auth_tag}", entry.est_tokens),
+                theme::muted_style(),
+            ),
         ]));
         if sel {
             lines.push(Line::from(Span::styled(
@@ -295,7 +390,10 @@ fn render_mcp_marketplace_tab(frame: &mut Frame, app: &App, area: Rect) {
 
     frame.render_widget(
         Paragraph::new(lines)
-            .block(theme::panel_block("Curated MCP Marketplace (registry.modelcontextprotocol.io -> quel-mcp-mux)", false))
+            .block(theme::panel_block(
+                "Curated MCP Marketplace (registry.modelcontextprotocol.io -> quel-mcp-mux)",
+                false,
+            ))
             .wrap(Wrap { trim: false }),
         area,
     );
@@ -312,14 +410,26 @@ pub fn render_create_skill_modal(frame: &mut Frame, w: &CreateSkillWizard, area:
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(2), Constraint::Min(10), Constraint::Length(2)])
+        .constraints([
+            Constraint::Length(2),
+            Constraint::Min(10),
+            Constraint::Length(2),
+        ])
         .split(inner);
 
-    let steps = ["1. Name & Goal", "2. Triggers & Tools", "3. Steps & Check", "4. Preview & Save"];
+    let steps = [
+        "1. Name & Goal",
+        "2. Triggers & Tools",
+        "3. Steps & Check",
+        "4. Preview & Save",
+    ];
     let mut spans = vec![Span::raw(" ")];
     for (idx, label) in steps.iter().enumerate() {
         let st = if idx == w.step {
-            Style::default().fg(theme::BG).bg(theme::AMBER).add_modifier(Modifier::BOLD)
+            Style::default()
+                .fg(theme::BG)
+                .bg(theme::AMBER)
+                .add_modifier(Modifier::BOLD)
         } else if idx < w.step {
             theme::emerald_style()
         } else {
@@ -335,26 +445,55 @@ pub fn render_create_skill_modal(frame: &mut Frame, w: &CreateSkillWizard, area:
     if let Some(path) = &w.created_path {
         let done = vec![
             Line::from(""),
-            Line::from(Span::styled("  ✓ SKILL.md Created & SHA-256 Lockfile Updated!", theme::emerald_style().add_modifier(Modifier::BOLD))),
+            Line::from(Span::styled(
+                "  ✓ SKILL.md Created & SHA-256 Lockfile Updated!",
+                theme::emerald_style().add_modifier(Modifier::BOLD),
+            )),
             Line::from(""),
-            Line::from(vec![Span::styled("  Path:   ", theme::muted_style()), Span::styled(path, theme::amber_bold())]),
+            Line::from(vec![
+                Span::styled("  Path:   ", theme::muted_style()),
+                Span::styled(path, theme::amber_bold()),
+            ]),
             Line::from(vec![
                 Span::styled("  SHA256: ", theme::muted_style()),
-                Span::styled(w.created_sha256.as_deref().unwrap_or(""), Style::default().fg(theme::PRIMARY)),
+                Span::styled(
+                    w.created_sha256.as_deref().unwrap_or(""),
+                    Style::default().fg(theme::PRIMARY),
+                ),
             ]),
             Line::from(""),
-            Line::from(Span::styled("  Registered in /skills immediately. Press [Esc] or [Enter] to close.", theme::muted_style())),
+            Line::from(Span::styled(
+                "  Registered in /skills immediately. Press [Esc] or [Enter] to close.",
+                theme::muted_style(),
+            )),
         ];
         frame.render_widget(Paragraph::new(done).wrap(Wrap { trim: false }), chunks[1]);
-        frame.render_widget(Paragraph::new(Line::from(Span::styled(" [Enter/Esc] Done", theme::muted_style()))), chunks[2]);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                " [Enter/Esc] Done",
+                theme::muted_style(),
+            ))),
+            chunks[2],
+        );
         return;
     }
 
     let field_line = |label: &str, val: &str, active: bool| -> Line<'static> {
-        let st = if active { theme::amber_bold() } else { Style::default().fg(theme::PRIMARY) };
+        let st = if active {
+            theme::amber_bold()
+        } else {
+            Style::default().fg(theme::PRIMARY)
+        };
         Line::from(vec![
             Span::styled(format!("  {label:<16} "), theme::muted_style()),
-            Span::styled(if active { format!("{val}█") } else { val.to_string() }, st),
+            Span::styled(
+                if active {
+                    format!("{val}█")
+                } else {
+                    val.to_string()
+                },
+                st,
+            ),
         ])
     };
 
@@ -366,10 +505,25 @@ pub fn render_create_skill_modal(frame: &mut Frame, w: &CreateSkillWizard, area:
             field_line("Description:", &w.description, w.field_focus == 1),
             Line::from(""),
             Line::from(vec![
-                Span::styled("  Scope [Space]:   ", if w.field_focus == 2 { theme::amber_bold() } else { theme::muted_style() }),
                 Span::styled(
-                    if w.save_global { "Global (~/.local/share/quel/skills)" } else { "Project (.quel/skills)" },
-                    if w.field_focus == 2 { theme::amber_bold() } else { theme::emerald_style() },
+                    "  Scope [Space]:   ",
+                    if w.field_focus == 2 {
+                        theme::amber_bold()
+                    } else {
+                        theme::muted_style()
+                    },
+                ),
+                Span::styled(
+                    if w.save_global {
+                        "Global (~/.local/share/quel/skills)"
+                    } else {
+                        "Project (.quel/skills)"
+                    },
+                    if w.field_focus == 2 {
+                        theme::amber_bold()
+                    } else {
+                        theme::emerald_style()
+                    },
                 ),
             ]),
         ],
@@ -390,7 +544,12 @@ pub fn render_create_skill_modal(frame: &mut Frame, w: &CreateSkillWizard, area:
             preview
                 .lines()
                 .take(15)
-                .map(|l| Line::from(Span::styled(format!("  {l}"), Style::default().fg(theme::PRIMARY))))
+                .map(|l| {
+                    Line::from(Span::styled(
+                        format!("  {l}"),
+                        Style::default().fg(theme::PRIMARY),
+                    ))
+                })
                 .collect()
         }
     };
@@ -415,10 +574,21 @@ pub fn render_schedule_modal(frame: &mut Frame, w: &ScheduleWizard, area: Rect) 
 
     let parsed = parse_natural_schedule(&w.when_text);
     let fl = |label: &str, val: &str, active: bool| -> Line<'static> {
-        let st = if active { theme::amber_bold() } else { Style::default().fg(theme::PRIMARY) };
+        let st = if active {
+            theme::amber_bold()
+        } else {
+            Style::default().fg(theme::PRIMARY)
+        };
         Line::from(vec![
             Span::styled(format!("  {label:<16} "), theme::muted_style()),
-            Span::styled(if active { format!("{val}█") } else { val.to_string() }, st),
+            Span::styled(
+                if active {
+                    format!("{val}█")
+                } else {
+                    val.to_string()
+                },
+                st,
+            ),
         ])
     };
 
@@ -429,21 +599,41 @@ pub fn render_schedule_modal(frame: &mut Frame, w: &ScheduleWizard, area: Rect) 
         fl("When (NL):", &w.when_text, w.field_focus == 1),
         Line::from(vec![
             Span::styled("  Parsed Timer:    ", theme::muted_style()),
-            Span::styled(format!("OnCalendar={parsed}"), theme::emerald_style().add_modifier(Modifier::BOLD)),
+            Span::styled(
+                format!("OnCalendar={parsed}"),
+                theme::emerald_style().add_modifier(Modifier::BOLD),
+            ),
         ]),
         Line::from(""),
         fl("Prompt / Task:", &w.prompt, w.field_focus == 2),
         Line::from(""),
         Line::from(vec![
             Span::styled("  Compute:         ", theme::muted_style()),
-            Span::styled(w.target.label(), if w.field_focus == 3 { theme::amber_bold() } else { theme::emerald_style() }),
-            Span::styled(if w.field_focus == 3 { "  [Space/←/→ cycle]" } else { "" }, theme::muted_style()),
+            Span::styled(
+                w.target.label(),
+                if w.field_focus == 3 {
+                    theme::amber_bold()
+                } else {
+                    theme::emerald_style()
+                },
+            ),
+            Span::styled(
+                if w.field_focus == 3 {
+                    "  [Space/←/→ cycle]"
+                } else {
+                    ""
+                },
+                theme::muted_style(),
+            ),
         ]),
         Line::from(""),
     ];
 
     if let Some(done) = &w.saved_summary {
-        lines.push(Line::from(Span::styled(format!("  ✓ {done}"), theme::emerald_style().add_modifier(Modifier::BOLD))));
+        lines.push(Line::from(Span::styled(
+            format!("  ✓ {done}"),
+            theme::emerald_style().add_modifier(Modifier::BOLD),
+        )));
     } else {
         lines.push(Line::from(Span::styled(
             "  [Tab/↑↓] Field · [Space/←/→] Cycle Compute (on field 4) · [Enter] Save Timer · [Esc] Close",
@@ -476,10 +666,21 @@ pub fn render_mcp_connect_modal(frame: &mut Frame, m: &McpConnectModal, area: Re
     };
 
     let fl = |label: &str, val: &str, active: bool| -> Line<'static> {
-        let st = if active { theme::amber_bold() } else { Style::default().fg(theme::PRIMARY) };
+        let st = if active {
+            theme::amber_bold()
+        } else {
+            Style::default().fg(theme::PRIMARY)
+        };
         Line::from(vec![
             Span::styled(format!("  {label:<18} "), theme::muted_style()),
-            Span::styled(if active { format!("{val}█") } else { val.to_string() }, st),
+            Span::styled(
+                if active {
+                    format!("{val}█")
+                } else {
+                    val.to_string()
+                },
+                st,
+            ),
         ])
     };
 
@@ -488,12 +689,18 @@ pub fn render_mcp_connect_modal(frame: &mut Frame, m: &McpConnectModal, area: Re
         Line::from(vec![
             Span::styled("  Connector:         ", theme::muted_style()),
             Span::styled(&m.name, theme::amber_bold()),
-            Span::styled(format!("  ({} · {})", m.category, m.transport), theme::muted_style()),
+            Span::styled(
+                format!("  ({} · {})", m.category, m.transport),
+                theme::muted_style(),
+            ),
         ]),
         Line::from(vec![
             Span::styled("  Status:            ", theme::muted_style()),
             if m.already_connected {
-                Span::styled("● CONNECTED (persisted in quel.db)", theme::emerald_style().add_modifier(Modifier::BOLD))
+                Span::styled(
+                    "● CONNECTED (persisted in quel.db)",
+                    theme::emerald_style().add_modifier(Modifier::BOLD),
+                )
             } else {
                 Span::styled("○ Not connected yet", theme::muted_style())
             },
@@ -502,7 +709,11 @@ pub fn render_mcp_connect_modal(frame: &mut Frame, m: &McpConnectModal, area: Re
         fl("Command / URL:", &m.command_or_url, m.field_focus == 0),
         Line::from(""),
         fl(
-            if m.secret_env_hint.is_empty() { "Auth Token:" } else { &m.secret_env_hint },
+            if m.secret_env_hint.is_empty() {
+                "Auth Token:"
+            } else {
+                &m.secret_env_hint
+            },
             &masked_secret,
             m.field_focus == 1,
         ),
@@ -515,11 +726,17 @@ pub fn render_mcp_connect_modal(frame: &mut Frame, m: &McpConnectModal, area: Re
     ];
 
     let mut footer = vec![
-        Span::styled("  [Enter] Save & Connect  ", theme::emerald_style().add_modifier(Modifier::BOLD)),
+        Span::styled(
+            "  [Enter] Save & Connect  ",
+            theme::emerald_style().add_modifier(Modifier::BOLD),
+        ),
         Span::styled("· [Tab] Switch field  ", theme::muted_style()),
     ];
     if m.already_connected {
-        footer.push(Span::styled("· [Ctrl+D] Disconnect  ", theme::coral_style()));
+        footer.push(Span::styled(
+            "· [Ctrl+D] Disconnect  ",
+            theme::coral_style(),
+        ));
     }
     footer.push(Span::styled("· [Esc] Cancel", theme::muted_style()));
     lines.push(Line::from(footer));

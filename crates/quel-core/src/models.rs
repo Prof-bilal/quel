@@ -1,6 +1,50 @@
 use quel_mux::PtySessionSnapshot;
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionMode {
+    /// Read-only planning & analysis (no file writes or shell mutations).
+    Plan,
+    /// Interactive approval modal before running agent tool/command turns.
+    #[default]
+    ApproveEdits,
+    /// Auto-approve safe workspace reads/edits & standard dev tools inside the active project.
+    Auto,
+    /// Full autonomous execution (bypass CLI permission prompts inside active project).
+    Full,
+}
+
+impl PermissionMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Plan => "plan",
+            Self::ApproveEdits => "approve-edits",
+            Self::Auto => "auto",
+            Self::Full => "full",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Plan => Self::ApproveEdits,
+            Self::ApproveEdits => Self::Auto,
+            Self::Auto => Self::Full,
+            Self::Full => Self::Plan,
+        }
+    }
+
+    pub fn from_str_loose(s: &str) -> Option<Self> {
+        match s.trim().to_lowercase().as_str() {
+            "plan" | "readonly" | "read-only" => Some(Self::Plan),
+            "approve" | "approve-edits" | "ask" => Some(Self::ApproveEdits),
+            "auto" | "auto-edit" | "auto-edits" => Some(Self::Auto),
+            "full" | "yolo" | "bypass" => Some(Self::Full),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Screen {
     Entry,
@@ -121,6 +165,60 @@ impl BotRole {
             BotRole::Custom => "Follow project conventions and ask before destructive actions.",
         }
     }
+
+    pub fn default_powers(self) -> BotPowers {
+        match self {
+            BotRole::CodingBuilder => BotPowers {
+                read_repo: true,
+                edit_worktree: true,
+                run_shell: true,
+                shared_mcp: true,
+                web_trend_radar: false,
+                social_mode: SocialPublishMode::DraftAndApprove,
+                daily_publish_cap: 3,
+                imagegen: false,
+                videogen: false,
+                videocreator: false,
+            },
+            BotRole::Reviewer => BotPowers {
+                read_repo: true,
+                edit_worktree: false,
+                run_shell: false,
+                shared_mcp: true,
+                web_trend_radar: false,
+                social_mode: SocialPublishMode::ReadOnly,
+                daily_publish_cap: 0,
+                imagegen: false,
+                videogen: false,
+                videocreator: false,
+            },
+            BotRole::ResearchRea => BotPowers {
+                read_repo: true,
+                edit_worktree: false,
+                run_shell: false,
+                shared_mcp: true,
+                web_trend_radar: true,
+                social_mode: SocialPublishMode::ReadOnly,
+                daily_publish_cap: 0,
+                imagegen: false,
+                videogen: false,
+                videocreator: false,
+            },
+            BotRole::GrowthBot => BotPowers {
+                read_repo: true,
+                edit_worktree: false,
+                run_shell: false,
+                shared_mcp: true,
+                web_trend_radar: true,
+                social_mode: SocialPublishMode::DraftAndApprove,
+                daily_publish_cap: 3,
+                imagegen: true,
+                videogen: true,
+                videocreator: true,
+            },
+            BotRole::Custom => BotPowers::default(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -228,6 +326,10 @@ impl Default for BotPowers {
     }
 }
 
+fn default_effort() -> String {
+    "high".into()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Bot {
     pub name: String,
@@ -235,6 +337,12 @@ pub struct Bot {
     pub role: BotRole,
     pub pool: PoolState,
     pub runtime: String,
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default = "default_effort")]
+    pub effort: String,
     pub worktree: String,
     pub rss_mib: f32,
     pub status_text: String,
@@ -268,6 +376,14 @@ pub struct AskQuestionCard {
     pub answered: Option<usize>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCallRecord {
+    pub name: String,
+    pub summary: String,
+    pub ok: Option<bool>,
+    pub duration_ms: Option<u64>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ChatMessage {
     pub sender: String,
@@ -276,6 +392,8 @@ pub struct ChatMessage {
     pub body: String,
     pub thinking: Option<String>,
     pub thinking_expanded: bool,
+    pub tool_calls: Vec<ToolCallRecord>,
+    pub duration_ms: Option<u64>,
     pub ask_card: Option<AskQuestionCard>,
     pub is_user: bool,
 }
@@ -448,6 +566,8 @@ pub struct ReaNode {
     pub evidence: String,
 }
 
+pub const EFFORT_LEVELS: &[&str] = &["low", "medium", "high", "max"];
+
 #[derive(Debug, Clone)]
 pub struct CreateBotWizard {
     pub step: usize, // 0..=6 (Role, Identity, Rules, Brain, Skills, Warden, Spawn)
@@ -458,6 +578,9 @@ pub struct CreateBotWizard {
     pub instructions: String,
     pub available_runtimes: Vec<String>,
     pub brain_idx: usize,
+    pub available_models_by_provider: std::collections::HashMap<String, Vec<String>>,
+    pub model_idx: usize,
+    pub effort_idx: usize,
     pub available_skills: Vec<String>,
     pub selected_skills: Vec<String>,
     pub skill_cursor: usize,
@@ -537,10 +660,13 @@ impl CreateBotWizard {
             instructions: role.default_rules().to_string(),
             available_runtimes,
             brain_idx: 0,
+            available_models_by_provider: std::collections::HashMap::new(),
+            model_idx: 0,
+            effort_idx: 2, // "high"
             available_skills,
             selected_skills: Vec::new(),
             skill_cursor: 0,
-            powers: BotPowers::default(),
+            powers: role.default_powers(),
             power_cursor: 0,
             compute_target: ComputeTarget::Local,
             field_focus: 0,
@@ -559,12 +685,43 @@ impl CreateBotWizard {
             .unwrap_or_else(|| "ollama/native".into())
     }
 
+    pub fn models_for_selected_runtime(&self) -> Vec<String> {
+        let rt = self.selected_runtime();
+        let key = crate::runtime::model_sync::canonical_provider_key(&rt);
+        if let Some(synced) = self.available_models_by_provider.get(&key)
+            && !synced.is_empty()
+        {
+            return synced.clone();
+        }
+        crate::runtime::models_for_provider(&rt)
+            .into_iter()
+            .map(String::from)
+            .collect()
+    }
+
+    pub fn selected_model(&self) -> String {
+        let models = self.models_for_selected_runtime();
+        models
+            .get(self.model_idx)
+            .or_else(|| models.first())
+            .cloned()
+            .unwrap_or_else(|| {
+                crate::runtime::default_model_for_provider(&self.selected_runtime()).into()
+            })
+    }
+
+    pub fn selected_effort(&self) -> &'static str {
+        EFFORT_LEVELS[self.effort_idx % EFFORT_LEVELS.len()]
+    }
+
     pub fn generate_warden_yaml(&self) -> String {
         format!(
-            "bot: {}\nworktree: {}\nruntime: {}\nskills: [{}]\ndeny_paths:\n  - \"**/.env*\"\n  - \"~/.ssh/**\"\n  - \"~/.gnupg/**\"\nallow:\n  repo_spine_read: {}\n  worktree_edit: {}\n  shell_semaphore: {}\n  mcp_mux: {}\n  trend_radar: {}\n  social_publish: \"{}\"\n  daily_cap: {}",
+            "bot: {}\nworktree: {}\nruntime: {}\nmodel: {}\neffort: {}\nskills: [{}]\ndeny_paths:\n  - \"**/.env*\"\n  - \"~/.ssh/**\"\n  - \"~/.gnupg/**\"\nallow:\n  repo_spine_read: {}\n  worktree_edit: {}\n  shell_semaphore: {}\n  mcp_mux: {}\n  trend_radar: {}\n  social_publish: \"{}\"\n  daily_cap: {}",
             self.handle,
             self.worktree,
             self.selected_runtime(),
+            self.selected_model(),
+            self.selected_effort(),
             self.selected_skills.join(", "),
             self.powers.read_repo,
             self.powers.edit_worktree,
@@ -578,6 +735,8 @@ impl CreateBotWizard {
 
     pub fn to_bot(&self) -> Bot {
         let rt = self.selected_runtime();
+        let model = self.selected_model();
+        let effort = self.selected_effort().to_string();
         let is_tier1 = rt.contains("ollama");
         let mut instructions = self.instructions.clone();
         if !self.selected_skills.is_empty() {
@@ -600,9 +759,15 @@ impl CreateBotWizard {
                 PoolState::Hot
             },
             runtime: rt.clone(),
+            provider: rt.clone(),
+            model: model.clone(),
+            effort: effort.clone(),
             worktree: self.worktree.clone(),
             rss_mib: 0.0,
-            status_text: format!("Ready ({rt} · {})", self.compute_target.label()),
+            status_text: format!(
+                "Ready ({rt}/{model} · {effort} · {})",
+                self.compute_target.label()
+            ),
             instructions,
             powers: self.powers.clone(),
         }
@@ -923,7 +1088,9 @@ impl QuelState {
             arena_matches: Vec::new(),
             rea_nodes: Vec::new(),
             osc_log: vec!["OSC 7501: {\"idle\":null}".into()],
-            status_toast: Some("Live mode (quel.db) · Run /create-bot to create your first bot".into()),
+            status_toast: Some(
+                "Live mode (quel.db) · Run /create-bot to create your first bot".into(),
+            ),
         }
     }
 }

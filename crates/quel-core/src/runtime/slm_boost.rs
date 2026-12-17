@@ -83,7 +83,11 @@ pub fn boost_prompt_for_model(
 
 /// Smart Escalation Router: if a small model fails verification twice, recommend escalating
 /// to a frontier teacher model (e.g., Gemini 4 Neon / Claude Opus) and saving the fix as `.qlesson`.
-pub fn should_escalate_to_frontier(runtime: &str, model: &str, failed_retries: usize) -> Option<String> {
+pub fn should_escalate_to_frontier(
+    runtime: &str,
+    model: &str,
+    failed_retries: usize,
+) -> Option<String> {
     if is_small_model(runtime, model) && failed_retries >= 2 {
         Some(format!(
             "Small model `{model}` hit {failed_retries} failed verification retries. Escalate to a frontier teacher (e.g. gemini-4-neon / claude-opus-4-6) and press [g] in /lessons to distill the fix into a .qlesson!"

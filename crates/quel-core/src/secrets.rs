@@ -43,6 +43,12 @@ impl Default for KeychainSecretStore {
 #[async_trait]
 impl SecretStore for KeychainSecretStore {
     async fn get(&self, alias: &str) -> Result<Option<Zeroizing<String>>, SecretError> {
+        {
+            let guard = self.ram_fallback.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(cached) = guard.get(alias) {
+                return Ok(Some(cached.clone()));
+            }
+        }
         if self.backend == SecretBackendKind::OsKeychain {
             let alias_owned = alias.to_string();
             let res = tokio::task::spawn_blocking(move || {
@@ -57,35 +63,31 @@ impl SecretStore for KeychainSecretStore {
             .await
             .map_err(|e| SecretError::Storage(e.to_string()))?;
 
-            if let Ok(found) = res {
-                if found.is_some() {
-                    return Ok(found);
-                }
+            if let Ok(Some(found)) = res {
+                let mut guard = self.ram_fallback.write().unwrap_or_else(|e| e.into_inner());
+                guard.insert(alias.to_string(), found.clone());
+                return Ok(Some(found));
             }
         }
-        let guard = self.ram_fallback.read().expect("ram secret lock");
-        Ok(guard.get(alias).cloned())
+        Ok(None)
     }
 
     async fn set(&self, alias: &str, secret: Zeroizing<String>) -> Result<(), SecretError> {
+        // Always update in-memory zeroizing cache so immediate reads & UI status reflect it cleanly
+        {
+            let mut guard = self.ram_fallback.write().unwrap_or_else(|e| e.into_inner());
+            guard.insert(alias.to_string(), secret.clone());
+        }
         if self.backend == SecretBackendKind::OsKeychain {
             let alias_owned = alias.to_string();
             let sec_clone = secret.clone();
-            let res = tokio::task::spawn_blocking(move || {
-                let entry = keyring::Entry::new(SERVICE_NAME, &alias_owned)
-                    .map_err(|e| SecretError::Unavailable(e.to_string()))?;
-                entry
-                    .set_password(&sec_clone)
-                    .map_err(|e| SecretError::Unavailable(e.to_string()))
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Ok(entry) = keyring::Entry::new(SERVICE_NAME, &alias_owned) {
+                    let _ = entry.set_password(&sec_clone);
+                }
             })
-            .await
-            .map_err(|e| SecretError::Storage(e.to_string()))?;
-            if res.is_ok() {
-                return Ok(());
-            }
+            .await;
         }
-        let mut guard = self.ram_fallback.write().expect("ram secret lock");
-        guard.insert(alias.to_string(), secret);
         Ok(())
     }
 
@@ -99,7 +101,7 @@ impl SecretStore for KeychainSecretStore {
             })
             .await;
         }
-        let mut guard = self.ram_fallback.write().expect("ram secret lock");
+        let mut guard = self.ram_fallback.write().unwrap_or_else(|e| e.into_inner());
         guard.remove(alias);
         Ok(())
     }

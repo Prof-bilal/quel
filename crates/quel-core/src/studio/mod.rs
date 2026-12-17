@@ -1,12 +1,29 @@
+pub mod drivers;
 pub mod gemini_image;
 pub mod media_powers;
+pub mod storyboard;
 pub mod tts;
+
+pub use drivers::{
+    AGNES_IMAGE_20_FLASH, AGNES_IMAGE_21_FLASH, AgnesAiDriver, CLOUDFLARE_FREE_NEURONS_PER_DAY,
+    CloudflareModel, CloudflareWorkersAiDriver, ColabGpuDriver, ColabGpuModel, ColabGpuTier,
+    ColabJobSpec, CommercialModelDescriptor, EXCLUDED_MODEL_PATTERNS, FalAiDriver,
+    GeminiBatchDriver, MediaDriverTier, OpenRouterStudioDriver, PaidApiProvider, ReplicateDriver,
+    assert_commercial_safe_model,
+};
+pub use storyboard::{
+    AssemblySpec, CharacterDna, CharacterLock, KeyframeConditioning, LockedShot, MotionClass,
+    PipelineStage, ScenePlate, ShotRenderRoute, StoryboardManifest, VISION_AUDIT_PASS_THRESHOLD,
+    VisionAuditVerdict, VisualBible, build_final_assembly_ffmpeg_args, build_ken_burns_ffmpeg_args,
+    detect_optional_remotion_skill,
+};
 
 pub use gemini_image::{
     NanoBananaModel, NanoBananaResult, build_nano_banana_request_body,
-    extract_image_from_gemini_response, generate_cloudflare_flux_image,
-    generate_huggingface_flux_image, generate_nano_banana_image, generate_pollinations_flux_image,
-    resolve_gemini_api_key,
+    extract_image_from_gemini_response, generate_agnes_image_with_key,
+    generate_cloudflare_flux_image, generate_cloudflare_flux_image_with_creds,
+    generate_huggingface_flux_image, generate_huggingface_flux_image_with_token,
+    generate_nano_banana_image, generate_pollinations_flux_image, resolve_gemini_api_key,
 };
 
 pub use media_powers::{

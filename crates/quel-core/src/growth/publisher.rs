@@ -140,10 +140,10 @@ pub fn evaluate_drip_eligibility(
 /// Never auto-opens silently; surfaced as an explicit `[O] Open X Intent` user action.
 pub fn build_x_web_intent_url(text: &str, url: Option<&str>, hashtags: &[&str]) -> String {
     let mut query = format!("text={}", pct_encode(text));
-    if let Some(u) = url {
-        if !u.is_empty() {
-            query.push_str(&format!("&url={}", pct_encode(u)));
-        }
+    if let Some(u) = url
+        && !u.is_empty()
+    {
+        query.push_str(&format!("&url={}", pct_encode(u)));
     }
     if !hashtags.is_empty() {
         let clean: Vec<String> = hashtags
@@ -178,11 +178,7 @@ impl BufferGraphQlClient {
     }
 
     /// Build the exact `createPost` GraphQL payload for Buffer Free API.
-    pub fn build_create_post_payload(
-        channel_id: &str,
-        text: &str,
-        due_at_iso: &str,
-    ) -> Value {
+    pub fn build_create_post_payload(channel_id: &str, text: &str, due_at_iso: &str) -> Value {
         json!({
             "query": r#"mutation CreatePost($input: CreatePostInput!) {
                 createPost(input: $input) {
@@ -225,10 +221,7 @@ impl BufferGraphQlClient {
         if let Some(msg) = node.get("message").and_then(|v| v.as_str()) {
             anyhow::bail!("Buffer MutationError: {msg}");
         }
-        let post_id = node["post"]["id"]
-            .as_str()
-            .unwrap_or("unknown")
-            .to_string();
+        let post_id = node["post"]["id"].as_str().unwrap_or("unknown").to_string();
         Ok(post_id)
     }
 }

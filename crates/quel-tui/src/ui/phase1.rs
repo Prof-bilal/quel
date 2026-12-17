@@ -31,7 +31,10 @@ pub fn render_entry(frame: &mut Frame, app: &App, area: Rect, _focused: bool) {
         lines.push(
             Line::from(vec![
                 Span::styled("[1] ", theme::amber_bold()),
-                Span::styled(format!("Quick-create @builder ({preferred})"), Style::default().fg(theme::PRIMARY)),
+                Span::styled(
+                    format!("Quick-create @builder ({preferred})"),
+                    Style::default().fg(theme::PRIMARY),
+                ),
                 Span::styled("    ", theme::muted_style()),
                 Span::styled("[2] ", theme::amber_bold()),
                 Span::styled("Custom /create-bot", Style::default().fg(theme::PRIMARY)),
@@ -55,6 +58,150 @@ pub fn render_entry(frame: &mut Frame, app: &App, area: Rect, _focused: bool) {
         Paragraph::new(lines).style(Style::default().bg(theme::BG)),
         centered[1],
     );
+}
+
+/// Render the persistent compact activity header + optional expanded thinking & tool list
+/// for both streaming and completed assistant messages.
+fn push_activity_section<'a>(
+    lines: &mut Vec<Line<'a>>,
+    msg: &'a quel_core::ChatMessage,
+    active_run: Option<&'a crate::app::ThreadRunState>,
+    spinner: &'static str,
+) {
+    if let Some(run) = active_run {
+        // Streaming: show live thinking preview (last 3 lines) + spinner + elapsed time
+        let live_thinking = if !run.thinking_buffer.trim().is_empty() {
+            Some(run.thinking_buffer.as_str())
+        } else {
+            msg.thinking.as_deref()
+        };
+        if let Some(thinking) = live_thinking
+            && !thinking.trim().is_empty()
+        {
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "  ▾ {} Thinking ({:.1}s)",
+                    spinner,
+                    run.started_at.elapsed().as_secs_f32()
+                ),
+                theme::muted_style(),
+            )));
+            let tail: Vec<&str> = thinking.lines().rev().take(3).collect();
+            for tl in tail.into_iter().rev() {
+                lines.push(Line::from(Span::styled(
+                    format!("    │ {tl}"),
+                    theme::muted_style(),
+                )));
+            }
+        }
+        // Streaming: always show live tool rows even after response body tokens begin arriving
+        for tc in &run.tool_calls {
+            let (glyph, st) = match tc.ok {
+                None => (spinner, theme::amber_bold()),
+                Some(true) => ("✓", theme::emerald_style()),
+                Some(false) => ("✗", theme::coral_style()),
+            };
+            let dur = tc
+                .duration_ms
+                .map(|ms| format!(" · {ms}ms"))
+                .unwrap_or_default();
+            lines.push(Line::from(vec![
+                Span::styled(format!("  {glyph} "), st),
+                Span::styled(
+                    format!("{:<12} ", tc.name),
+                    Style::default()
+                        .fg(theme::PRIMARY)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(format!("{}{dur}", tc.summary), theme::muted_style()),
+            ]));
+        }
+        return;
+    }
+
+    // Completed message: always show a visible compact activity header whenever thinking or tools exist
+    let has_thinking = msg
+        .thinking
+        .as_deref()
+        .is_some_and(|t| !t.trim().is_empty());
+    let has_tools = !msg.tool_calls.is_empty();
+    if !has_thinking && !has_tools {
+        return;
+    }
+
+    let toggle = if msg.thinking_expanded { "▾" } else { "▸" };
+    let hint = if msg.thinking_expanded {
+        "[t to collapse]"
+    } else {
+        "[t to expand]"
+    };
+    let mut parts = Vec::new();
+    if has_thinking {
+        if let Some(ms) = msg.duration_ms {
+            parts.push(format!("Thought ({:.1}s)", (ms as f64) / 1000.0));
+        } else {
+            parts.push("Thought".to_string());
+        }
+    }
+    if has_tools {
+        let names: Vec<&str> = msg
+            .tool_calls
+            .iter()
+            .map(|t| t.name.as_str())
+            .take(4)
+            .collect();
+        let suffix = if msg.tool_calls.len() > 4 {
+            ", …"
+        } else {
+            ""
+        };
+        let noun = if msg.tool_calls.len() == 1 {
+            "tool"
+        } else {
+            "tools"
+        };
+        parts.push(format!(
+            "{} {noun} ({}{suffix})",
+            msg.tool_calls.len(),
+            names.join(", ")
+        ));
+    }
+    lines.push(Line::from(Span::styled(
+        format!("  {toggle} {} {hint}", parts.join(" · ")),
+        theme::muted_style(),
+    )));
+
+    if msg.thinking_expanded {
+        if let Some(thinking) = &msg.thinking {
+            for tl in thinking.lines() {
+                lines.push(Line::from(Span::styled(
+                    format!("    │ {tl}"),
+                    theme::muted_style(),
+                )));
+            }
+        }
+        for tc in &msg.tool_calls {
+            let (glyph, st) = match tc.ok {
+                None => ("·", theme::muted_style()),
+                Some(true) => ("✓", theme::emerald_style()),
+                Some(false) => ("✗", theme::coral_style()),
+            };
+            let dur = tc
+                .duration_ms
+                .map(|ms| format!(" · {ms}ms"))
+                .unwrap_or_default();
+            lines.push(Line::from(vec![
+                Span::styled(format!("    {glyph} "), st),
+                Span::styled(
+                    format!("{} ", tc.name),
+                    Style::default()
+                        .fg(theme::PRIMARY)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(format!("· {}{dur}", tc.summary), theme::muted_style()),
+            ]));
+        }
+    }
 }
 
 /// Minimal borderless Team Chat stream (shows inline diff/approval strip ONLY when approvals exist).
@@ -84,13 +231,19 @@ pub fn render_team_chat(frame: &mut Frame, app: &App, area: Rect, focused: bool)
         )));
     }
     let total_team = app.state.team_messages.len();
+    let team_run = app.thread_runs.get("team");
     for (idx, msg) in app.state.team_messages.iter().enumerate() {
-        let is_streaming = app.is_busy() && !msg.is_user && idx + 1 == total_team;
+        let is_streaming = team_run.is_some() && !msg.is_user && idx + 1 == total_team;
         if msg.is_user {
             for (li, raw_line) in msg.body.lines().enumerate() {
                 if li == 0 {
                     lines.push(Line::from(vec![
-                        Span::styled("> ", Style::default().fg(theme::PROMPT_BLUE).add_modifier(Modifier::BOLD)),
+                        Span::styled(
+                            "> ",
+                            Style::default()
+                                .fg(theme::PROMPT_BLUE)
+                                .add_modifier(Modifier::BOLD),
+                        ),
                         Span::styled(raw_line, Style::default().fg(theme::PRIMARY)),
                     ]));
                 } else {
@@ -103,7 +256,9 @@ pub fn render_team_chat(frame: &mut Frame, app: &App, area: Rect, focused: bool)
             if msg.body.is_empty() {
                 lines.push(Line::from(Span::styled(
                     "> ",
-                    Style::default().fg(theme::PROMPT_BLUE).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(theme::PROMPT_BLUE)
+                        .add_modifier(Modifier::BOLD),
                 )));
             }
             lines.push(Line::from(""));
@@ -114,37 +269,40 @@ pub fn render_team_chat(frame: &mut Frame, app: &App, area: Rect, focused: bool)
             Span::styled(format!("{} ", msg.handle), theme::amber_bold()),
             Span::styled(&msg.timestamp, theme::muted_style()),
         ];
-        if is_streaming {
-            let rt = app.active_runtime_label.as_deref().unwrap_or("agent");
+        if let Some(run) = team_run.filter(|_| is_streaming) {
             header_spans.push(Span::styled(
-                format!("   {} {rt} ({:.1}s)", app.spinner_glyph(), app.elapsed_secs()),
-                theme::muted_style(),
+                format!(
+                    "   {} Running {} · {:.1}s",
+                    app.spinner_glyph(),
+                    run.runtime_label,
+                    run.started_at.elapsed().as_secs_f32()
+                ),
+                theme::amber_bold(),
             ));
         }
         lines.push(Line::from(header_spans));
-        if is_streaming && !app.live_tool_events.is_empty() {
-            for (tname, tsum, status) in &app.live_tool_events {
-                let (glyph, st) = match status {
-                    None => (app.spinner_glyph(), theme::amber_bold()),
-                    Some(true) => ("✓", theme::emerald_style()),
-                    Some(false) => ("✗", theme::coral_style()),
-                };
-                lines.push(Line::from(vec![
-                    Span::styled(format!("  {glyph} "), st),
-                    Span::styled(format!("{:<12} ", tname), Style::default().fg(theme::PRIMARY).add_modifier(Modifier::BOLD)),
-                    Span::styled(tsum.clone(), theme::muted_style()),
-                ]));
-            }
-        }
+
+        push_activity_section(
+            &mut lines,
+            msg,
+            if is_streaming { team_run } else { None },
+            app.spinner_glyph(),
+        );
 
         if msg.body.is_empty() && is_streaming {
+            let rt = team_run
+                .map(|r| r.runtime_label.as_str())
+                .unwrap_or("agent");
             lines.push(Line::from(Span::styled(
-                format!("  {} Thinking...", app.spinner_glyph()),
+                format!("  {} Running {rt} · Thinking...", app.spinner_glyph()),
                 theme::muted_style(),
             )));
         } else if is_streaming {
             for raw in msg.body.lines() {
-                lines.push(Line::from(Span::styled(format!("  │ {raw}"), theme::muted_style())));
+                lines.push(Line::from(Span::styled(
+                    format!("  │ {raw}"),
+                    theme::muted_style(),
+                )));
             }
         } else {
             lines.extend(render_markdown(&msg.body, "  "));
@@ -182,53 +340,67 @@ pub fn render_team_chat(frame: &mut Frame, app: &App, area: Rect, focused: bool)
             chunks[0].width.saturating_sub(2),
             1,
         );
-        frame.render_widget(Paragraph::new(badge).style(Style::default().bg(theme::SURFACE)), badge_area);
+        frame.render_widget(
+            Paragraph::new(badge).style(Style::default().bg(theme::SURFACE)),
+            badge_area,
+        );
     }
 
-    if has_approval {
-        if let Some(item) = app.state.approvals.get(app.state.selected_approval) {
-            let mut diff_lines = vec![Line::from(vec![
-                Span::styled(format!("{} ", item.id), theme::amber_bold()),
-                Span::styled(format!("{} · ", item.bot_handle), theme::emerald_style()),
-                Span::styled(&item.command_or_path, theme::muted_style()),
-            ])];
-            for l in &item.diff_lines {
-                let st = if l.starts_with('+') {
-                    theme::emerald_style()
-                } else if l.starts_with('-') {
-                    theme::coral_style()
-                } else if l.starts_with("@@") {
-                    Style::default().fg(theme::AMBER)
-                } else {
-                    theme::muted_style()
-                };
-                diff_lines.push(Line::from(Span::styled(l.clone(), st)));
-            }
-            frame.render_widget(
-                Paragraph::new(diff_lines)
-                    .block(theme::panel_block("Diff Preview", false))
-                    .wrap(Wrap { trim: false }),
-                chunks[1],
-            );
-
-            let status_badge = match item.status {
-                ApprovalStatus::Pending => Span::styled("PENDING", theme::amber_bold()),
-                ApprovalStatus::Approved => Span::styled("APPROVED", theme::emerald_style()),
-                ApprovalStatus::Rejected => Span::styled("REJECTED", theme::coral_style()),
+    if has_approval && let Some(item) = app.state.approvals.get(app.state.selected_approval) {
+        let mut diff_lines = vec![Line::from(vec![
+            Span::styled(format!("{} ", item.id), theme::amber_bold()),
+            Span::styled(format!("{} · ", item.bot_handle), theme::emerald_style()),
+            Span::styled(&item.command_or_path, theme::muted_style()),
+        ])];
+        for l in &item.diff_lines {
+            let st = if l.starts_with('+') {
+                theme::emerald_style()
+            } else if l.starts_with('-') {
+                theme::coral_style()
+            } else if l.starts_with("@@") {
+                Style::default().fg(theme::AMBER)
+            } else {
+                theme::muted_style()
             };
-            let bar = Line::from(vec![
-                Span::raw("  "),
-                status_badge,
-                Span::styled(format!("  {}  ·  ", item.title), Style::default().fg(theme::PRIMARY)),
-                Span::styled("[y] Approve  ", theme::emerald_style().add_modifier(Modifier::BOLD)),
-                Span::styled("[n] Reject  ", theme::coral_style().add_modifier(Modifier::BOLD)),
-                Span::styled("[d] Diff", theme::amber_bold()),
-            ]);
-            frame.render_widget(
-                Paragraph::new(bar).style(Style::default().bg(if focused { theme::SURFACE } else { theme::BG })),
-                chunks[2],
-            );
+            diff_lines.push(Line::from(Span::styled(l.clone(), st)));
         }
+        frame.render_widget(
+            Paragraph::new(diff_lines)
+                .block(theme::panel_block("Diff Preview", false))
+                .wrap(Wrap { trim: false }),
+            chunks[1],
+        );
+
+        let status_badge = match item.status {
+            ApprovalStatus::Pending => Span::styled("PENDING", theme::amber_bold()),
+            ApprovalStatus::Approved => Span::styled("APPROVED", theme::emerald_style()),
+            ApprovalStatus::Rejected => Span::styled("REJECTED", theme::coral_style()),
+        };
+        let bar = Line::from(vec![
+            Span::raw("  "),
+            status_badge,
+            Span::styled(
+                format!("  {}  ·  ", item.title),
+                Style::default().fg(theme::PRIMARY),
+            ),
+            Span::styled(
+                "[y] Approve  ",
+                theme::emerald_style().add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "[n] Reject  ",
+                theme::coral_style().add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("[d] Diff", theme::amber_bold()),
+        ]);
+        frame.render_widget(
+            Paragraph::new(bar).style(Style::default().bg(if focused {
+                theme::SURFACE
+            } else {
+                theme::BG
+            })),
+            chunks[2],
+        );
     }
 }
 
@@ -248,13 +420,20 @@ pub fn render_direct_chat(
         )));
     }
     let total_dm = app.state.direct_messages.len();
+    let dm_thread_id = format!("direct:{bot_handle}");
+    let dm_run = app.thread_runs.get(&dm_thread_id);
     for (idx, msg) in app.state.direct_messages.iter().enumerate() {
-        let is_streaming = app.is_busy() && !msg.is_user && idx + 1 == total_dm;
+        let is_streaming = dm_run.is_some() && !msg.is_user && idx + 1 == total_dm;
         if msg.is_user {
             for (li, raw_line) in msg.body.lines().enumerate() {
                 if li == 0 {
                     lines.push(Line::from(vec![
-                        Span::styled("> ", Style::default().fg(theme::PROMPT_BLUE).add_modifier(Modifier::BOLD)),
+                        Span::styled(
+                            "> ",
+                            Style::default()
+                                .fg(theme::PROMPT_BLUE)
+                                .add_modifier(Modifier::BOLD),
+                        ),
                         Span::styled(raw_line, Style::default().fg(theme::PRIMARY)),
                     ]));
                 } else {
@@ -267,7 +446,9 @@ pub fn render_direct_chat(
             if msg.body.is_empty() {
                 lines.push(Line::from(Span::styled(
                     "> ",
-                    Style::default().fg(theme::PROMPT_BLUE).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(theme::PROMPT_BLUE)
+                        .add_modifier(Modifier::BOLD),
                 )));
             }
             lines.push(Line::from(""));
@@ -279,54 +460,38 @@ pub fn render_direct_chat(
             Span::styled(format!("{} ", msg.handle), theme::amber_bold()),
             Span::styled(&msg.timestamp, theme::muted_style()),
         ];
-        if is_streaming {
-            let rt = app.active_runtime_label.as_deref().unwrap_or("agent");
+        if let Some(run) = dm_run.filter(|_| is_streaming) {
             header_spans.push(Span::styled(
-                format!("   {} {rt} · {:.1}s", app.spinner_glyph(), app.elapsed_secs()),
-                theme::muted_style(),
+                format!(
+                    "   {} Running {} · {:.1}s",
+                    app.spinner_glyph(),
+                    run.runtime_label,
+                    run.started_at.elapsed().as_secs_f32()
+                ),
+                theme::amber_bold(),
             ));
         }
         lines.push(Line::from(header_spans));
 
-        if let Some(thinking) = &msg.thinking {
-            let toggle = if msg.thinking_expanded { "▾" } else { "▸" };
-            lines.push(Line::from(Span::styled(
-                format!("  {toggle} Thought (press t)"),
-                theme::muted_style(),
-            )));
-            if msg.thinking_expanded {
-                for tl in thinking.lines() {
-                    lines.push(Line::from(Span::styled(
-                        format!("    │ {tl}"),
-                        theme::muted_style(),
-                    )));
-                }
-            }
-        }
-
-        if is_streaming && !app.live_tool_events.is_empty() {
-            for (tname, tsum, status) in &app.live_tool_events {
-                let (glyph, st) = match status {
-                    None => (app.spinner_glyph(), theme::amber_bold()),
-                    Some(true) => ("✓", theme::emerald_style()),
-                    Some(false) => ("✗", theme::coral_style()),
-                };
-                lines.push(Line::from(vec![
-                    Span::styled(format!("  {glyph} "), st),
-                    Span::styled(format!("{:<12} ", tname), Style::default().fg(theme::PRIMARY).add_modifier(Modifier::BOLD)),
-                    Span::styled(tsum.clone(), theme::muted_style()),
-                ]));
-            }
-        }
+        push_activity_section(
+            &mut lines,
+            msg,
+            if is_streaming { dm_run } else { None },
+            app.spinner_glyph(),
+        );
 
         if msg.body.is_empty() && is_streaming {
+            let rt = dm_run.map(|r| r.runtime_label.as_str()).unwrap_or("agent");
             lines.push(Line::from(Span::styled(
-                format!("  {} Thinking...", app.spinner_glyph()),
+                format!("  {} Running {rt} · Thinking...", app.spinner_glyph()),
                 theme::muted_style(),
             )));
         } else if is_streaming {
             for raw in msg.body.lines() {
-                lines.push(Line::from(Span::styled(format!("  │ {raw}"), theme::muted_style())));
+                lines.push(Line::from(Span::styled(
+                    format!("  │ {raw}"),
+                    theme::muted_style(),
+                )));
             }
         } else {
             lines.extend(render_markdown(&msg.body, "  "));
@@ -336,7 +501,12 @@ pub fn render_direct_chat(
             lines.push(Line::from(""));
             lines.push(Line::from(vec![
                 Span::styled("  │ ", theme::amber_bold()),
-                Span::styled(&card.prompt, Style::default().fg(theme::PRIMARY).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    &card.prompt,
+                    Style::default()
+                        .fg(theme::PRIMARY)
+                        .add_modifier(Modifier::BOLD),
+                ),
             ]));
             for (opt_idx, opt) in card.options.iter().enumerate() {
                 let answered = card.answered == Some(opt_idx);
@@ -347,7 +517,10 @@ pub fn render_direct_chat(
                     Style::default().fg(theme::PRIMARY)
                 };
                 lines.push(Line::from(vec![
-                    Span::styled(format!("  │ [{}] {marker} ", opt_idx + 1), theme::amber_bold()),
+                    Span::styled(
+                        format!("  │ [{}] {marker} ", opt_idx + 1),
+                        theme::amber_bold(),
+                    ),
                     Span::styled(opt.clone(), st),
                 ]));
             }
@@ -385,6 +558,9 @@ pub fn render_direct_chat(
             area.width.saturating_sub(2),
             1,
         );
-        frame.render_widget(Paragraph::new(badge).style(Style::default().bg(theme::SURFACE)), badge_area);
+        frame.render_widget(
+            Paragraph::new(badge).style(Style::default().bg(theme::SURFACE)),
+            badge_area,
+        );
     }
 }

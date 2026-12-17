@@ -37,13 +37,13 @@ impl RepoSpineReader {
 
     /// Skeleton-First Retrieval: return symbol outlines before reading full file contents.
     pub fn query_skeleton(&self, filter: &str, limit: usize) -> Result<SkeletonReport> {
-        if self.db_path.is_file() {
-            if let Ok(symbols) = self.read_from_context_db(filter, limit) {
-                return Ok(SkeletonReport {
-                    index_status: "repospine".into(),
-                    symbols,
-                });
-            }
+        if self.db_path.is_file()
+            && let Ok(symbols) = self.read_from_context_db(filter, limit)
+        {
+            return Ok(SkeletonReport {
+                index_status: "repospine".into(),
+                symbols,
+            });
         }
         // Fallback: fast bounded Rust/TS/Py signature scan
         let symbols = scan_rust_outline_fallback(&self.repo_root, filter, limit);
@@ -136,7 +136,8 @@ fn walk_outline(
                     break;
                 }
                 let trimmed = line.trim();
-                let kind = if trimmed.starts_with("pub fn ") || trimmed.starts_with("pub async fn ") {
+                let kind = if trimmed.starts_with("pub fn ") || trimmed.starts_with("pub async fn ")
+                {
                     Some("fn")
                 } else if trimmed.starts_with("pub struct ") {
                     Some("struct")
@@ -147,19 +148,18 @@ fn walk_outline(
                 } else {
                     None
                 };
-                if let Some(k) = kind {
-                    if needle.is_empty()
+                if let Some(k) = kind
+                    && (needle.is_empty()
                         || trimmed.to_lowercase().contains(needle)
-                        || rel.to_lowercase().contains(needle)
-                    {
-                        out.push(SymbolOutline {
-                            file_path: rel.clone(),
-                            kind: k.into(),
-                            name: trimmed.trim_end_matches('{').trim().to_string(),
-                            start_line: (idx + 1) as u32,
-                            end_line: (idx + 1) as u32,
-                        });
-                    }
+                        || rel.to_lowercase().contains(needle))
+                {
+                    out.push(SymbolOutline {
+                        file_path: rel.clone(),
+                        kind: k.into(),
+                        name: trimmed.trim_end_matches('{').trim().to_string(),
+                        start_line: (idx + 1) as u32,
+                        end_line: (idx + 1) as u32,
+                    });
                 }
             }
         }

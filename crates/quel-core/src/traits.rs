@@ -30,10 +30,27 @@ pub trait SecretStore: Send + Sync {
 pub enum TurnEvent {
     Delta(String),
     Thinking(String),
-    ToolStarted { name: String, summary: String },
-    ToolFinished { name: String, ok: bool, summary: String },
-    Finished { full_text: String, model: String },
+    ToolStarted {
+        name: String,
+        summary: String,
+    },
+    ToolFinished {
+        name: String,
+        ok: bool,
+        summary: String,
+    },
+    Finished {
+        full_text: String,
+        model: String,
+    },
+    Cancelled {
+        partial_text: String,
+    },
     Error(String),
+    /// OS pid of the spawned CLI (or its `warden` wrapper) so the host can measure real RSS/PSS.
+    Spawned {
+        pid: u32,
+    },
 }
 
 /// Scheduled background job persisted in SQLite and driven by `systemd --user` timers.

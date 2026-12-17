@@ -2,6 +2,7 @@ use crate::exec::{BackendError, ExecOutput, ExecRequest, ExecutionBackend};
 use crate::security::{WardenError, WardenPolicySpec, WardenRunner};
 use async_trait::async_trait;
 use quel_mux::HeavyCmdSemaphore;
+use tokio_util::sync::CancellationToken;
 
 /// Local fail-closed execution backend wrapping `WardenRunner` + `HeavyCmdSemaphore(4)`.
 pub struct WardenLocal {
@@ -19,6 +20,56 @@ impl WardenLocal {
 
     pub fn default_local() -> Self {
         Self::new(WardenRunner::default_runner(), 4)
+    }
+
+    pub fn heavy_semaphore(&self) -> &HeavyCmdSemaphore {
+        &self.heavy_sem
+    }
+
+    /// Execute a command with immediate `CancellationToken` support, ensuring any acquired
+    /// `HeavyCmdSemaphore` permit is dropped and released immediately upon cancellation.
+    pub async fn execute_cancellable(
+        &self,
+        req: ExecRequest,
+        cancel: CancellationToken,
+    ) -> Result<ExecOutput, BackendError> {
+        let cmd_str = req.command.join(" ");
+        let _permit = if req.heavy_burst || HeavyCmdSemaphore::is_heavy_command(&cmd_str) {
+            match self
+                .heavy_sem
+                .acquire_cancellable(&cancel)
+                .await
+                .map_err(|e| BackendError::ExecFailed(e.to_string()))?
+            {
+                Some(p) => Some(p),
+                None => return Err(BackendError::ExecFailed("cancelled".into())),
+            }
+        } else {
+            None
+        };
+
+        let mut spec = WardenPolicySpec::for_worktree(req.command, req.policy.worktree);
+        spec.read_paths = req.policy.read_only_paths;
+        spec.allow_hosts = req.policy.allow_hosts;
+        spec.allow_env = req.policy.allow_env;
+        spec.memory_mb = req.policy.memory_mb;
+        spec.timeout_s = req.policy.timeout_secs as u32;
+
+        let res = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                return Err(BackendError::ExecFailed("cancelled".into()));
+            }
+            out = self.warden.run_sandboxed(&req.run_id, &spec) => out.map_err(map_warden_err)?,
+        };
+
+        Ok(ExecOutput {
+            exit_code: res.exit_code,
+            stdout: res.stdout,
+            stderr: res.stderr,
+            duration: res.duration,
+            backend_id: self.id(),
+        })
     }
 }
 

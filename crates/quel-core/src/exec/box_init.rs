@@ -77,7 +77,11 @@ pub fn parse_tailscale_status_json(raw: &str) -> Vec<TailscalePeer> {
             online,
         });
     }
-    out.sort_by(|a, b| b.online.cmp(&a.online).then_with(|| a.hostname.cmp(&b.hostname)));
+    out.sort_by(|a, b| {
+        b.online
+            .cmp(&a.online)
+            .then_with(|| a.hostname.cmp(&b.hostname))
+    });
     out
 }
 
@@ -138,9 +142,7 @@ runcmd:
 
 /// Generate a 1-command SSH bootstrap string for an already-created VPS (`quel box init`).
 pub fn generate_ssh_bootstrap_cmd(user_ip: &str, key_path: Option<&str>, hostname: &str) -> String {
-    let key_flag = key_path
-        .map(|k| format!("-i {k} "))
-        .unwrap_or_default();
+    let key_flag = key_path.map(|k| format!("-i {k} ")).unwrap_or_default();
     format!(
         "ssh {key_flag}{user_ip} 'curl -fsSL https://tailscale.com/install.sh | sudo sh && sudo tailscale up --hostname={hostname} --ssh && sudo apt-get update && sudo apt-get install -y bubblewrap git sqlite3 && sudo loginctl enable-linger $USER'"
     )

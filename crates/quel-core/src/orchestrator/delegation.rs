@@ -1,4 +1,4 @@
-use crate::models::Bot;
+use crate::models::{Bot, ToolCallRecord};
 use thiserror::Error;
 
 /// Maximum recursive inter-bot delegation depth (`@ceo -> @cto -> @reviewer`).
@@ -25,7 +25,11 @@ pub struct DelegationHandoff {
 }
 
 /// Extract all valid sibling bot `@handles` mentioned in a message (ignoring `@provider`/`@model`/`@effort`).
-pub fn extract_mentioned_bots(text: &str, bots: &[Bot], exclude_handle: Option<&str>) -> Vec<String> {
+pub fn extract_mentioned_bots(
+    text: &str,
+    bots: &[Bot],
+    exclude_handle: Option<&str>,
+) -> Vec<String> {
     let mut found = Vec::new();
     for raw_tok in text.split_whitespace() {
         let cleaned = raw_tok
@@ -34,18 +38,21 @@ pub fn extract_mentioned_bots(text: &str, bots: &[Bot], exclude_handle: Option<&
         if !cleaned.starts_with('@') {
             continue;
         }
-        if matches!(cleaned.as_str(), "@provider" | "@model" | "@effort" | "@you") {
+        if matches!(
+            cleaned.as_str(),
+            "@provider" | "@model" | "@effort" | "@you"
+        ) {
             continue;
         }
-        if let Some(ex) = exclude_handle {
-            if cleaned == ex.to_lowercase() {
-                continue;
-            }
+        if let Some(ex) = exclude_handle
+            && cleaned == ex.to_lowercase()
+        {
+            continue;
         }
-        if let Some(bot) = bots.iter().find(|b| b.handle.to_lowercase() == cleaned) {
-            if !found.contains(&bot.handle) {
-                found.push(bot.handle.clone());
-            }
+        if let Some(bot) = bots.iter().find(|b| b.handle.to_lowercase() == cleaned)
+            && !found.contains(&bot.handle)
+        {
+            found.push(bot.handle.clone());
         }
     }
     found
@@ -76,7 +83,10 @@ pub fn build_delegation_handoff(
     }
     chain.push(target.handle.clone());
 
-    let id = format!("DEL-{}", &uuid::Uuid::new_v4().to_string()[..6].to_uppercase());
+    let id = format!(
+        "DEL-{}",
+        uuid::Uuid::new_v4().to_string()[..6].to_uppercase()
+    );
     let capsule_prompt = format!(
         "[DELEGATED TASK {id} from {from_handle} -> {}]\n\
          Chain: {}\n\
@@ -99,6 +109,49 @@ pub fn build_delegation_handoff(
     })
 }
 
+/// Extract a concise 2-3 line summary from a delegated bot's output and any created/modified
+/// files or media assets referenced in its tool calls.
+pub fn extract_completion_summary(
+    full_text: &str,
+    tool_calls: &[ToolCallRecord],
+) -> (String, Vec<String>) {
+    let summary_lines: Vec<String> = full_text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("```"))
+        .take(3)
+        .map(|l| l.chars().take(140).collect())
+        .collect();
+    let summary = if summary_lines.is_empty() {
+        "(completed with no text output)".to_string()
+    } else {
+        summary_lines.join("\n")
+    };
+
+    let mut artifacts = Vec::new();
+    for tc in tool_calls {
+        let lower_name = tc.name.to_lowercase();
+        let is_mutating_or_media = lower_name.contains("write")
+            || lower_name.contains("edit")
+            || lower_name.contains("patch")
+            || lower_name.contains("image")
+            || lower_name.contains("video")
+            || lower_name.contains("create")
+            || tc.summary.contains(".png")
+            || tc.summary.contains(".mp4")
+            || tc.summary.contains(".svg")
+            || tc.summary.contains(".md")
+            || tc.summary.contains(".rs");
+        if is_mutating_or_media && !tc.summary.trim().is_empty() {
+            let entry = format!("{} ({})", tc.summary.trim(), tc.name);
+            if !artifacts.contains(&entry) {
+                artifacts.push(entry);
+            }
+        }
+    }
+    (summary, artifacts)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -112,6 +165,9 @@ mod tests {
                 role: BotRole::Custom,
                 pool: PoolState::Hot,
                 runtime: "gemini".into(),
+                provider: "gemini".into(),
+                model: "gemini-2.5-pro".into(),
+                effort: "high".into(),
                 worktree: ".".into(),
                 rss_mib: 0.0,
                 status_text: "Ready".into(),
@@ -124,6 +180,9 @@ mod tests {
                 role: BotRole::CodingBuilder,
                 pool: PoolState::Hot,
                 runtime: "claude".into(),
+                provider: "claude".into(),
+                model: "claude-sonnet-4-6".into(),
+                effort: "high".into(),
                 worktree: ".".into(),
                 rss_mib: 0.0,
                 status_text: "Ready".into(),
@@ -136,7 +195,11 @@ mod tests {
     #[test]
     fn extracts_sibling_bot_mentions() {
         let bots = sample_bots();
-        let m = extract_mentioned_bots("Hey @cto please audit SQLite and ignore @model", &bots, Some("@ceo"));
+        let m = extract_mentioned_bots(
+            "Hey @cto please audit SQLite and ignore @model",
+            &bots,
+            Some("@ceo"),
+        );
         assert_eq!(m, vec!["@cto".to_string()]);
     }
 
@@ -144,7 +207,8 @@ mod tests {
     fn blocks_cycle() {
         let bots = sample_bots();
         let chain = vec!["@ceo".to_string(), "@cto".to_string()];
-        let err = build_delegation_handoff("@cto", "@ceo", "bounce back", &chain, &bots).unwrap_err();
+        let err =
+            build_delegation_handoff("@cto", "@ceo", "bounce back", &chain, &bots).unwrap_err();
         assert!(matches!(err, DelegationError::CycleDetected(_, _)));
     }
 }

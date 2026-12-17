@@ -1,0 +1,2152 @@
+use super::*;
+
+impl App {
+    pub(super) fn handle_provider_auth_prompt_key(&mut self, key: KeyEvent) {
+        let Some(mut prompt) = self.provider_auth_prompt.take() else {
+            return;
+        };
+        let needs_secondary = provider_auth_spec(prompt.provider).auth_kind
+            == ProviderAuthKind::DeepLinkApiKeyAndAccountId;
+        match key.code {
+            KeyCode::Esc => {
+                self.state.status_toast = Some("Closed provider auth prompt".into());
+                return;
+            }
+            KeyCode::Char('o') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                let _ = open_provider_key_page(prompt.provider);
+                prompt.status_line = format!(
+                    "Re-opened {} in browser",
+                    provider_auth_spec(prompt.provider).deep_link_url
+                );
+                self.provider_auth_prompt = Some(prompt);
+                return;
+            }
+            KeyCode::Tab if needs_secondary => {
+                prompt.editing_secondary = !prompt.editing_secondary;
+            }
+            KeyCode::Enter => {
+                if let Some(verifier) = prompt.headless_pkce_verifier.take() {
+                    let code = prompt.masked_input.trim().to_string();
+                    if let Some(tx) = &self.dispatch_tx {
+                        let _ =
+                            tx.send(BackendDispatch::CompleteHeadlessOpenRouter { code, verifier });
+                        self.state.status_toast =
+                            Some("Exchanging OpenRouter PKCE code for sk-or-... key...".into());
+                    }
+                    return;
+                }
+                let secret = prompt.masked_input.trim().to_string();
+                let secondary = if needs_secondary {
+                    Some(prompt.secondary_input.trim().to_string())
+                } else {
+                    None
+                };
+                if secret.is_empty() {
+                    prompt.status_line = "Key cannot be empty — paste key or press Esc".into();
+                    self.provider_auth_prompt = Some(prompt);
+                    return;
+                }
+                if let Some(tx) = self.dispatch_tx.clone() {
+                    let (_tid, cancel) = self.allocate_turn_token();
+                    let _ = tx.send(BackendDispatch::ValidateAndSaveProviderKey {
+                        provider: prompt.provider,
+                        secret,
+                        secondary,
+                        cancel,
+                    });
+                    self.toast_expires_at = None;
+                    self.state.status_toast = Some(format!(
+                        "Validating {} with live ping & saving to OS keychain...",
+                        provider_auth_spec(prompt.provider).label
+                    ));
+                } else {
+                    self.connected_cloud_providers.insert(prompt.provider);
+                    self.toast_expires_at = None;
+                    self.state.status_toast = Some(format!(
+                        "Saved {} (demo mode)",
+                        provider_auth_spec(prompt.provider).label
+                    ));
+                }
+                return;
+            }
+            KeyCode::Backspace => {
+                if prompt.editing_secondary {
+                    prompt.secondary_input.pop();
+                } else {
+                    prompt.masked_input.pop();
+                }
+            }
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                if prompt.editing_secondary {
+                    prompt.secondary_input.push(c);
+                } else {
+                    prompt.masked_input.push(c);
+                }
+            }
+            _ => {}
+        }
+        self.provider_auth_prompt = Some(prompt);
+    }
+
+    pub fn scroll_chat_up(&mut self, lines: u16) {
+        if !matches!(
+            self.state.screen,
+            Screen::TeamChat | Screen::DirectChat { .. }
+        ) {
+            return;
+        }
+        if self.auto_follow {
+            let max_s = self.last_max_scroll.get();
+            self.main_scroll = max_s.saturating_sub(lines);
+            self.auto_follow = false;
+        } else {
+            self.main_scroll = self.main_scroll.saturating_sub(lines);
+        }
+    }
+
+    pub fn scroll_chat_down(&mut self, lines: u16) {
+        if !matches!(
+            self.state.screen,
+            Screen::TeamChat | Screen::DirectChat { .. }
+        ) {
+            return;
+        }
+        let max_s = self.last_max_scroll.get();
+        if self.auto_follow {
+            self.main_scroll = max_s;
+            return;
+        }
+        let next = self.main_scroll.saturating_add(lines);
+        if next >= max_s {
+            self.main_scroll = max_s;
+            self.auto_follow = true;
+        } else {
+            self.main_scroll = next;
+        }
+    }
+
+    pub fn handle_paste(&mut self, pasted: &str) {
+        if let Some(prompt) = &mut self.provider_auth_prompt {
+            let clean: String = pasted.chars().filter(|c| !c.is_control()).collect();
+            if prompt.editing_secondary {
+                prompt.secondary_input.push_str(&clean);
+            } else {
+                prompt.masked_input.push_str(&clean);
+            }
+            return;
+        }
+        if let Some(m) = &mut self.mcp_connect_modal {
+            let clean: String = pasted.chars().filter(|c| !c.is_control()).collect();
+            let target = if m.field_focus == 0 {
+                &mut m.command_or_url
+            } else {
+                &mut m.secret_input
+            };
+            target.push_str(&clean);
+            return;
+        }
+        if self.is_connect_mcp_search_active() {
+            let clean: String = pasted.chars().filter(|c| !c.is_control()).collect();
+            self.connect.mcp_search.push_str(&clean);
+            self.connect.mcp_cursor = 0;
+            return;
+        }
+        if let Some(w) = &mut self.wizard {
+            let normalized = pasted.replace("\r\n", "\n").replace('\r', "\n");
+            match w.step {
+                // Step 2 (Identity): single-line Name / @Handle / Worktree
+                1 => {
+                    let clean: String = normalized
+                        .replace('\n', " ")
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .collect();
+                    match w.field_focus {
+                        0 => w.name.push_str(&clean),
+                        1 => w.handle.push_str(&clean),
+                        _ => w.worktree.push_str(&clean),
+                    }
+                }
+                // Step 3 (Rules & System Instructions): preserve multi-line paste!
+                2 => {
+                    let clean: String = normalized
+                        .chars()
+                        .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
+                        .collect();
+                    if !w.instructions.is_empty()
+                        && !w.instructions.ends_with('\n')
+                        && clean.contains('\n')
+                    {
+                        w.instructions.push('\n');
+                    }
+                    w.instructions.push_str(&clean);
+                }
+                _ => {}
+            }
+            return;
+        }
+        if let Some(sw) = &mut self.skill_wizard {
+            let clean: String = pasted.chars().filter(|c| !c.is_control()).collect();
+            match sw.field_focus {
+                0 => sw.name.push_str(&clean),
+                1 => sw.description.push_str(&clean),
+                _ => sw.triggers.push_str(&clean),
+            }
+            return;
+        }
+        if let Some(sch) = &mut self.schedule_wizard {
+            let clean: String = pasted.chars().filter(|c| !c.is_control()).collect();
+            match sch.field_focus {
+                0 => sch.bot_handle.push_str(&clean),
+                1 => sch.when_text.push_str(&clean),
+                _ => sch.prompt.push_str(&clean),
+            }
+            return;
+        }
+        if self.help_open || self.folder_picker.is_some() {
+            return;
+        }
+        let normalized = pasted.replace("\r\n", "\n").replace('\r', "\n");
+        if normalized.is_empty() {
+            return;
+        }
+        self.focus = FocusPane::Composer;
+        let parts: Vec<&str> = normalized.split('\n').collect();
+        for (idx, part) in parts.iter().enumerate() {
+            if idx > 0 {
+                self.composer_lines.push(String::new());
+                self.composer_row += 1;
+            }
+            if let Some(line) = self.composer_lines.get_mut(self.composer_row) {
+                line.push_str(part);
+            }
+        }
+        self.sync_slash_popup();
+    }
+
+    pub fn handle_mouse_click(&mut self, col: u16, row: u16) -> bool {
+        let hit = |rect_opt: Option<ratatui::layout::Rect>| -> bool {
+            rect_opt.is_some_and(|r| {
+                col >= r.x
+                    && col < r.x.saturating_add(r.width)
+                    && row >= r.y
+                    && row < r.y.saturating_add(r.height)
+            })
+        };
+
+        // 1. Folder Picker clicks (highest modal precedence)
+        if self.folder_picker.is_some() {
+            if hit(self.btn_folder_choose.get()) {
+                self.confirm_folder_picker_selection();
+                return true;
+            }
+            if let Some(list_r) = self.folder_list_rect.get()
+                && hit(Some(list_r))
+            {
+                let clicked_row = (row - list_r.y) as usize;
+                if let Some(fp) = &mut self.folder_picker {
+                    let visible_h = list_r.height.saturating_sub(1) as usize;
+                    let start = fp.cursor.saturating_sub(visible_h.saturating_sub(3));
+                    let target_idx = start + clicked_row;
+                    if target_idx < fp.entries.len() {
+                        if fp.cursor == target_idx {
+                            fp.enter_selected();
+                        } else {
+                            fp.cursor = target_idx;
+                        }
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        // 2. /create-bot Step 2 clickable `[ + Browse ]` button
+        if let Some(w) = &mut self.wizard
+            && w.step == 1
+            && hit(self.btn_wizard_browse.get())
+        {
+            w.field_focus = 2;
+            let start = std::path::PathBuf::from(&w.worktree);
+            self.folder_picker = Some(FolderPickerState::open(
+                FolderPickerTarget::CreateBotWorktree,
+                start,
+            ));
+            return true;
+        }
+
+        // 3. Sidebar clickable `[+]` Add Project button
+        if self.sidebar_open && hit(self.btn_sidebar_add_project.get()) {
+            let start = std::env::var_os("HOME")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| std::path::PathBuf::from("."));
+            self.folder_picker = Some(FolderPickerState::open(
+                FolderPickerTarget::AddProject,
+                start,
+            ));
+            return true;
+        }
+
+        // 4. Click-to-focus Composer, Sidebar, or Main stage
+        if hit(self.composer_rect.get()) {
+            self.mouse_selection = None;
+            self.focus = FocusPane::Composer;
+            return true;
+        }
+        if self.sidebar_open && hit(self.sidebar_rect.get()) {
+            self.mouse_selection = None;
+            self.focus = FocusPane::Sidebar;
+            return true;
+        }
+        if let Some(main_r) = self.main_rect.get()
+            && hit(Some(main_r))
+        {
+            self.focus = FocusPane::Main;
+            // Begin drag selection scoped strictly inside the active main pane
+            self.mouse_selection = Some(MouseTextSelection {
+                start_col: col,
+                start_row: row,
+                end_col: col,
+                end_row: row,
+                dragging: true,
+            });
+            return true;
+        }
+
+        false
+    }
+
+    /// Update mouse drag selection strictly clamped to the active main pane.
+    pub fn handle_mouse_drag(&mut self, col: u16, row: u16) -> bool {
+        let Some(main_r) = self.main_rect.get() else {
+            return false;
+        };
+        let Some(sel) = &mut self.mouse_selection else {
+            return false;
+        };
+        if !sel.dragging {
+            return false;
+        }
+        let max_col = main_r.x.saturating_add(main_r.width.saturating_sub(1));
+        let max_row = main_r.y.saturating_add(main_r.height.saturating_sub(1));
+        sel.end_col = col.clamp(main_r.x, max_col);
+        sel.end_row = row.clamp(main_r.y, max_row);
+        true
+    }
+
+    /// Finalize mouse drag selection on mouse-up: copy clean selected text (no sidebar borders)
+    /// and show a 2-second `"Copied to clipboard"` toast.
+    pub fn handle_mouse_up(&mut self, col: u16, row: u16) -> bool {
+        let Some(main_r) = self.main_rect.get() else {
+            self.mouse_selection = None;
+            return false;
+        };
+        let Some(mut sel) = self.mouse_selection.take() else {
+            return false;
+        };
+        if !sel.dragging {
+            return false;
+        }
+        let max_col = main_r.x.saturating_add(main_r.width.saturating_sub(1));
+        let max_row = main_r.y.saturating_add(main_r.height.saturating_sub(1));
+        sel.end_col = col.clamp(main_r.x, max_col);
+        sel.end_row = row.clamp(main_r.y, max_row);
+        sel.dragging = false;
+
+        if !sel.is_non_empty() {
+            return false;
+        }
+
+        let extracted = self.extract_selected_main_text(sel, main_r);
+        if !extracted.trim().is_empty() {
+            self.queue_clipboard_copy(extracted);
+            return true;
+        }
+        true
+    }
+
+    pub fn extract_selected_main_text(
+        &self,
+        sel: MouseTextSelection,
+        main_r: ratatui::layout::Rect,
+    ) -> String {
+        let lines = self.main_pane_rendered_lines.borrow();
+        if lines.is_empty() {
+            return String::new();
+        }
+        let ((r0, c0), (r1, c1)) = sel.normalized();
+        let rel_r0 = r0.saturating_sub(main_r.y) as usize;
+        let rel_r1 = (r1.saturating_sub(main_r.y) as usize).min(lines.len().saturating_sub(1));
+        let rel_c0 = c0.saturating_sub(main_r.x) as usize;
+        let rel_c1 = c1.saturating_sub(main_r.x) as usize;
+
+        let mut out = Vec::new();
+        for (row_idx, line) in lines.iter().enumerate().take(rel_r1 + 1).skip(rel_r0) {
+            let chars: Vec<char> = line.chars().collect();
+            let start = if row_idx == rel_r0 {
+                rel_c0.min(chars.len())
+            } else {
+                0
+            };
+            let end = if row_idx == rel_r1 {
+                (rel_c1 + 1).min(chars.len())
+            } else {
+                chars.len()
+            };
+            if start < end {
+                let slice: String = chars[start..end].iter().collect();
+                out.push(slice.trim_end().to_string());
+            } else {
+                out.push(String::new());
+            }
+        }
+        clipboard::strip_box_borders(&out.join("\n"))
+            .trim()
+            .to_string()
+    }
+
+    pub fn queue_clipboard_copy(&mut self, text: String) {
+        let clean = clipboard::strip_box_borders(&text);
+        if clean.trim().is_empty() {
+            return;
+        }
+        self.pending_clipboard_copy = Some(clean);
+        self.set_timed_toast("Copied to clipboard", std::time::Duration::from_secs(2));
+    }
+
+    /// Copy the focused/latest chat message, diff, or log item cleanly (no box borders).
+    pub fn copy_focused_item(&mut self) -> bool {
+        let text_opt: Option<String> = match &self.state.screen {
+            Screen::DirectChat { .. } => self
+                .state
+                .direct_messages
+                .iter()
+                .rev()
+                .find(|m| !m.is_user && !m.body.trim().is_empty())
+                .or_else(|| self.state.direct_messages.last())
+                .map(|m| m.body.clone()),
+            Screen::TeamChat => self
+                .state
+                .team_messages
+                .iter()
+                .rev()
+                .find(|m| !m.is_user && !m.body.trim().is_empty())
+                .or_else(|| self.state.team_messages.last())
+                .map(|m| m.body.clone()),
+            Screen::Approve => self
+                .state
+                .approvals
+                .get(self.state.selected_approval)
+                .map(|a| {
+                    if a.diff_lines.is_empty() {
+                        format!("{}: {}", a.title, a.command_or_path)
+                    } else {
+                        a.diff_lines.join("\n")
+                    }
+                }),
+            Screen::Pty { .. } => self
+                .state
+                .pty_sessions
+                .get(self.active_pty_idx)
+                .map(|s| s.lines.join("\n")),
+            Screen::Lessons => self
+                .lessons
+                .get(self.list_cursor)
+                .map(|l| l.render_qlesson_file()),
+            _ => self
+                .state
+                .team_messages
+                .iter()
+                .rev()
+                .find(|m| !m.body.trim().is_empty())
+                .map(|m| m.body.clone()),
+        };
+
+        if let Some(text) = text_opt
+            && !text.trim().is_empty()
+        {
+            self.queue_clipboard_copy(text);
+            return true;
+        }
+        false
+    }
+
+    /// Copy the latest fenced code block from the active chat thread (falls back to full reply).
+    pub fn copy_latest_code_block(&mut self) -> bool {
+        let msgs = match &self.state.screen {
+            Screen::DirectChat { .. } => &self.state.direct_messages,
+            _ => &self.state.team_messages,
+        };
+        if let Some(last) = msgs
+            .iter()
+            .rev()
+            .find(|m| !m.is_user && !m.body.trim().is_empty())
+        {
+            let code = extract_last_code_block(&last.body).unwrap_or_else(|| last.body.clone());
+            self.queue_clipboard_copy(code);
+            return true;
+        }
+        false
+    }
+
+    /// Copy the entire active thread as clean Markdown (`Y`).
+    pub fn copy_full_thread_markdown(&mut self) -> bool {
+        let msgs = match &self.state.screen {
+            Screen::DirectChat { .. } => &self.state.direct_messages,
+            _ => &self.state.team_messages,
+        };
+        let md = clipboard::format_thread_as_markdown(msgs);
+        if !md.trim().is_empty() {
+            self.queue_clipboard_copy(md);
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn confirm_folder_picker_selection(&mut self) {
+        let Some(fp) = self.folder_picker.take() else {
+            return;
+        };
+        let chosen = fp.current_dir.to_string_lossy().to_string();
+        match fp.target {
+            FolderPickerTarget::CreateBotWorktree => {
+                if let Some(w) = &mut self.wizard {
+                    w.worktree = chosen.clone();
+                }
+                self.state.status_toast = Some(format!("Selected worktree: {chosen}"));
+            }
+            FolderPickerTarget::AddProject => {
+                let name = fp
+                    .current_dir
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "project".into());
+                if let Some(pos) = self.state.projects.iter().position(|p| p.path == chosen) {
+                    self.active_project_idx = pos;
+                } else {
+                    self.state.projects.push(Project {
+                        name: name.clone(),
+                        path: chosen.clone(),
+                        branch: "main".into(),
+                        active_bots: 0,
+                    });
+                    self.active_project_idx = self.state.projects.len().saturating_sub(1);
+                }
+                self.refresh_studio_assets();
+                self.state.status_toast = Some(format!("Active project -> {name} ({chosen})"));
+            }
+        }
+    }
+
+    pub fn handle_key(&mut self, key: KeyEvent) {
+        // Ignore key-release events emitted by Kitty/Ghostty/Alacritty/Windows terminals (fixes double-firing!)
+        if key.kind == crossterm::event::KeyEventKind::Release {
+            return;
+        }
+        // Prevent held Enter from double-submitting or skipping wizard steps
+        if key.kind == crossterm::event::KeyEventKind::Repeat && key.code == KeyCode::Enter {
+            return;
+        }
+
+        // Global quit
+        // Ctrl+C: first press hard-cancels running agents (zero zombies); when idle it quits.
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            if self.is_busy() && self.cancel_active_turns() {
+                self.set_timed_toast(
+                    "⏹ Cancelled running agents — Ctrl+C again to quit",
+                    std::time::Duration::from_secs(3),
+                );
+            } else {
+                self.should_quit = true;
+            }
+            return;
+        }
+
+        // Global Ctrl+V paste (works in all modals, masked key prompts, and composer even if terminal doesn't emit Event::Paste)
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('v') {
+            if let Some(text) = clipboard::read_clipboard_text() {
+                self.handle_paste(&text);
+            }
+            return;
+        }
+
+        // Help modal takes precedence
+        if self.help_open {
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::Enter => {
+                    self.help_open = false;
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        // Interactive Agent Execution Approval Modal (`approve-edits` mode)
+        if self.pending_exec_approval.is_some() {
+            self.handle_exec_approval_modal_key(key);
+            return;
+        }
+
+        // /create-bot, /create-skill, /schedule, and [+] folder picker modals take precedence
+        if self.folder_picker.is_some() {
+            self.handle_folder_picker_key(key);
+            return;
+        }
+        if self.mcp_connect_modal.is_some() {
+            self.handle_mcp_connect_modal_key(key);
+            return;
+        }
+        if self.provider_auth_prompt.is_some() {
+            self.handle_provider_auth_prompt_key(key);
+            return;
+        }
+        if self.skill_wizard.is_some() {
+            self.handle_skill_wizard_key(key);
+            return;
+        }
+        if self.schedule_wizard.is_some() {
+            self.handle_schedule_wizard_key(key);
+            return;
+        }
+        if self.wizard.is_some() {
+            self.handle_wizard_key(key);
+            return;
+        }
+
+        // Inline MCP Marketplace search mode in /connect Tab 3:
+        // Must intercept Esc, q, 1/2/3, /, ?, Tab BEFORE global hotkeys so search never gets stuck or quits the app!
+        if self.is_connect_mcp_search_active() {
+            self.handle_connect_mcp_search_key(key);
+            return;
+        }
+
+        // Deterministic Esc Priority:
+        // 1. Modals (already handled above)
+        // 2. Inline composer popup (slash / @ / $)
+        // 3. Running / streaming / tool-executing AI agent -> immediate hard-cancel
+        // 4. Clear mouse selection / return focus cleanly
+        if key.code == KeyCode::Esc {
+            if self.slash_popup_open {
+                self.slash_popup_open = false;
+                return;
+            }
+            if let Some(tid) = self.focused_thread_id()
+                && self.thread_runs.contains_key(&tid)
+            {
+                self.cancel_thread_turn(&tid);
+                return;
+            }
+            // Orphaned tokens / non-thread work only (never kills OTHER bots' background threads)
+            if self.thread_runs.is_empty()
+                && (self.is_busy() || !self.active_turn_tokens.is_empty())
+            {
+                self.cancel_active_turns();
+                return;
+            }
+            if self.mouse_selection.take().is_some() {
+                return;
+            }
+            if self.focus == FocusPane::Composer {
+                self.focus = FocusPane::Main;
+            }
+            return;
+        }
+
+        // Global Alt+P: cycle agent permission level (`plan` -> `approve-edits` -> `auto` -> `full`)
+        if key.modifiers.contains(KeyModifiers::ALT) && key.code == KeyCode::Char('p') {
+            self.permission_mode = self.permission_mode.next();
+            self.state.status_toast = Some(format!(
+                "Permission mode -> {} (Alt+P to cycle · /mode <plan|approve-edits|auto|full>)",
+                self.permission_mode.label()
+            ));
+            return;
+        }
+
+        // Global Ctrl+Y: 1-keystroke clean copy of focused message / diff / log from ANY pane
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('y') {
+            self.copy_focused_item();
+            return;
+        }
+
+        if key.code == KeyCode::F(2)
+            || (key.modifiers.contains(KeyModifiers::ALT) && key.code == KeyCode::Char('m'))
+        {
+            self.mouse_capture_enabled = !self.mouse_capture_enabled;
+            self.pending_mouse_capture_toggle = Some(self.mouse_capture_enabled);
+            self.mouse_selection = None;
+            self.state.status_toast = Some(if self.mouse_capture_enabled {
+                "Mouse Capture ON (drag main pane to copy · Alt+M / F2 for raw terminal select)"
+                    .into()
+            } else {
+                "Raw Terminal Select Mode ON — drag & Ctrl+Shift+C (Alt+M / F2 to restore clicks)"
+                    .into()
+            });
+            return;
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('b') {
+            self.sidebar_open = !self.sidebar_open;
+            if !self.sidebar_open && self.focus == FocusPane::Sidebar {
+                self.focus = FocusPane::Composer;
+            }
+            return;
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('p') {
+            self.split_pty_open = !self.split_pty_open;
+            self.state.status_toast = Some(if self.split_pty_open {
+                "Split Live PTY pane opened (Ctrl+P to hide)".into()
+            } else {
+                "Split Live PTY pane hidden".into()
+            });
+            return;
+        }
+
+        // Global PageUp/PageDown scroll chat from ANY pane (even while typing in Composer)
+        if key.code == KeyCode::PageUp {
+            self.scroll_chat_up(8);
+            return;
+        }
+        if key.code == KeyCode::PageDown {
+            self.scroll_chat_down(8);
+            return;
+        }
+
+        // Global Tab focus cycle (when slash popup is closed; skips hidden sidebar!)
+        if key.code == KeyCode::Tab && !self.slash_popup_open {
+            self.focus = match (self.focus, self.sidebar_open) {
+                (FocusPane::Sidebar, _) => FocusPane::Main,
+                (FocusPane::Main, _) => FocusPane::Composer,
+                (FocusPane::Composer, true) => FocusPane::Sidebar,
+                (FocusPane::Composer, false) => FocusPane::Main,
+            };
+            return;
+        }
+        if key.code == KeyCode::BackTab && !self.slash_popup_open {
+            self.focus = match (self.focus, self.sidebar_open) {
+                (FocusPane::Sidebar, _) => FocusPane::Composer,
+                (FocusPane::Main, true) => FocusPane::Sidebar,
+                (FocusPane::Main, false) => FocusPane::Composer,
+                (FocusPane::Composer, _) => FocusPane::Main,
+            };
+            return;
+        }
+
+        // Global ? opens help when not typing text in composer
+        if key.code == KeyCode::Char('?') && self.focus != FocusPane::Composer {
+            self.help_open = true;
+            return;
+        }
+
+        // Quick '/' jumps straight into composer from anywhere (always resets popup_kind to Slash!)
+        if key.code == KeyCode::Char('/') && self.focus != FocusPane::Composer {
+            self.focus = FocusPane::Composer;
+            self.clear_composer();
+            self.composer_lines[0].push('/');
+            self.popup_kind = ComposerPopupKind::Slash;
+            self.slash_popup_open = true;
+            self.slash_selected = 0;
+            return;
+        }
+
+        match self.focus {
+            FocusPane::Sidebar => self.handle_sidebar_key(key),
+            FocusPane::Main => self.handle_main_key(key),
+            FocusPane::Composer => self.handle_composer_key(key),
+        }
+    }
+
+    pub(super) fn handle_sidebar_key(&mut self, key: KeyEvent) {
+        let nodes = self.sidebar_nodes();
+        if nodes.is_empty() {
+            return;
+        }
+        match key.code {
+            KeyCode::Char('q') => self.should_quit = true,
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.sidebar_cursor = self.sidebar_cursor.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if self.sidebar_cursor + 1 < nodes.len() {
+                    self.sidebar_cursor += 1;
+                }
+            }
+            KeyCode::Char('+') => {
+                let start = std::env::var_os("HOME")
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(|| std::path::PathBuf::from("."));
+                self.folder_picker = Some(FolderPickerState::open(
+                    FolderPickerTarget::AddProject,
+                    start,
+                ));
+            }
+            KeyCode::Char('x') | KeyCode::Delete => {
+                if let Some(SidebarNode::Bot { handle, .. }) =
+                    nodes.get(self.sidebar_cursor).cloned()
+                {
+                    self.delete_bot_by_handle(&handle);
+                }
+            }
+            KeyCode::Enter | KeyCode::Char(' ') => {
+                if let Some(node) = nodes.get(self.sidebar_cursor).cloned() {
+                    match node {
+                        SidebarNode::Section { id, .. } => {
+                            if let Some(pos) = self.collapsed_sections.iter().position(|s| *s == id)
+                            {
+                                self.collapsed_sections.remove(pos);
+                            } else {
+                                self.collapsed_sections.push(id);
+                            }
+                        }
+                        SidebarNode::Project { name } => {
+                            self.select_project_by_name(&name);
+                            let dir_display = self.active_project_dir().display().to_string();
+                            self.state.screen = Screen::TeamChat;
+                            self.focus = FocusPane::Composer;
+                            self.auto_follow = true;
+                            self.main_scroll = 0;
+                            self.state.status_toast =
+                                Some(format!("Active project -> {name} ({dir_display})"));
+                        }
+                        SidebarNode::Bot { handle, .. } => {
+                            self.open_direct_chat(&handle);
+                            self.state.status_toast = Some(format!(
+                                "Chatting with {handle} ({}/{})",
+                                self.active_provider, self.active_model
+                            ));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn handle_main_key(&mut self, key: KeyEvent) {
+        if key.code == KeyCode::Char('q') {
+            self.should_quit = true;
+            return;
+        }
+        if matches!(key.code, KeyCode::Char('G') | KeyCode::End) {
+            self.auto_follow = true;
+        }
+
+        // Screen-aware Up/Down/j/k navigation (no global double-mutation or unbounded cursor!)
+        let is_up = matches!(key.code, KeyCode::Up | KeyCode::Char('k'));
+        let is_down = matches!(key.code, KeyCode::Down | KeyCode::Char('j'));
+        if is_up || is_down {
+            match &self.state.screen {
+                Screen::TeamChat | Screen::DirectChat { .. } => {
+                    if is_up {
+                        self.scroll_chat_up(2);
+                    } else {
+                        self.scroll_chat_down(2);
+                    }
+                    return;
+                }
+                Screen::Plugins => {
+                    let max_i = self.state.plugins.len().saturating_sub(1);
+                    self.list_cursor = if is_up {
+                        self.list_cursor.saturating_sub(1)
+                    } else {
+                        (self.list_cursor + 1).min(max_i)
+                    };
+                    return;
+                }
+                Screen::Skills => {
+                    let max_i = self.state.skills.len().saturating_sub(1);
+                    self.list_cursor = if is_up {
+                        self.list_cursor.saturating_sub(1)
+                    } else {
+                        (self.list_cursor + 1).min(max_i)
+                    };
+                    return;
+                }
+                Screen::Providers => {
+                    let max_i = self.state.providers.len().saturating_sub(1);
+                    self.list_cursor = if is_up {
+                        self.list_cursor.saturating_sub(1)
+                    } else {
+                        (self.list_cursor + 1).min(max_i)
+                    };
+                    return;
+                }
+                Screen::Workflows => {
+                    let max_i = self.state.workflows.len().saturating_sub(1);
+                    self.list_cursor = if is_up {
+                        self.list_cursor.saturating_sub(1)
+                    } else {
+                        (self.list_cursor + 1).min(max_i)
+                    };
+                    return;
+                }
+                Screen::Lessons => {
+                    let domain = crate::ui::lessons::LESSON_DOMAINS
+                        [self.lesson_domain_idx % crate::ui::lessons::LESSON_DOMAINS.len()];
+                    let count = self
+                        .lessons
+                        .iter()
+                        .filter(|l| domain == "All" || l.domain.eq_ignore_ascii_case(domain))
+                        .count();
+                    let max_i = count.saturating_sub(1);
+                    self.list_cursor = if is_up {
+                        self.list_cursor.saturating_sub(1)
+                    } else {
+                        (self.list_cursor + 1).min(max_i)
+                    };
+                    return;
+                }
+                Screen::Approve => {
+                    let max_i = self.state.approvals.len().saturating_sub(1);
+                    self.state.selected_approval = if is_up {
+                        self.state.selected_approval.saturating_sub(1)
+                    } else {
+                        (self.state.selected_approval + 1).min(max_i)
+                    };
+                    return;
+                }
+                Screen::DevStudio => {
+                    // Leave `k` free for `[k] Connect Key` in /dev-studio; use Arrow Up/Down (or j) to navigate!
+                    if key.code == KeyCode::Char('k') {
+                        // Fall through to Screen::DevStudio key handler below
+                    } else {
+                        match self.studio_tab {
+                            DevStudioTab::KeysAndModels => {
+                                let max_i = CLOUD_PROVIDER_SPECS.len().saturating_sub(1);
+                                self.studio_key_cursor = if is_up {
+                                    self.studio_key_cursor.saturating_sub(1)
+                                } else {
+                                    (self.studio_key_cursor + 1).min(max_i)
+                                };
+                            }
+                            DevStudioTab::Gallery => {
+                                let count = self.filtered_studio_assets().len();
+                                let max_i = count.saturating_sub(1);
+                                self.state.selected_studio_asset = if is_up {
+                                    self.state.selected_studio_asset.saturating_sub(1)
+                                } else {
+                                    (self.state.selected_studio_asset + 1).min(max_i)
+                                };
+                            }
+                            DevStudioTab::Storyboard => {}
+                        }
+                        return;
+                    }
+                }
+                Screen::Connect => {
+                    // Handled exclusively by handle_connect_key below
+                }
+                _ => {}
+            }
+        }
+
+        match self.state.screen.clone() {
+            Screen::Entry => match key.code {
+                KeyCode::Char('1') if self.first_run_setup => self.quick_create_first_bot(),
+                KeyCode::Char('2') if self.first_run_setup => {
+                    self.open_wizard(Some("@builder"));
+                }
+                KeyCode::Char('r') => {
+                    self.state.runtimes = probe_local_runtimes();
+                    self.state.providers = build_live_providers(&self.state.runtimes);
+                    self.state.skills = scan_local_skills();
+                    let found = self.state.runtimes.iter().filter(|r| r.detected).count();
+                    self.state.status_toast = Some(format!(
+                        "Rescanned PC: {found} AI agents, {} skills detected",
+                        self.state.skills.len()
+                    ));
+                }
+                KeyCode::Char('s') if self.first_run_setup => {
+                    self.first_run_setup = false;
+                    self.focus = FocusPane::Composer;
+                    self.state.status_toast =
+                        Some("Skipped first-run setup · Press / for commands".into());
+                }
+                _ => {}
+            },
+            Screen::TeamChat | Screen::Approve => match key.code {
+                KeyCode::Char('t') => {
+                    for msg in &mut self.state.team_messages {
+                        if msg.thinking.is_some() || !msg.tool_calls.is_empty() {
+                            msg.thinking_expanded = !msg.thinking_expanded;
+                        }
+                    }
+                }
+                KeyCode::Char('g') => {
+                    if let Some(target) = self.last_delegation_target.clone() {
+                        self.open_direct_chat(&target);
+                        self.state.status_toast =
+                            Some(format!("Jumped to delegated thread {target}"));
+                    }
+                }
+                KeyCode::Char('y') => {
+                    let has_pending = self
+                        .state
+                        .approvals
+                        .get(self.state.selected_approval)
+                        .is_some_and(|a| a.status == ApprovalStatus::Pending);
+                    if matches!(self.state.screen, Screen::Approve) || has_pending {
+                        self.resolve_selected_approval(ApprovalStatus::Approved);
+                    } else {
+                        self.copy_focused_item();
+                    }
+                }
+                KeyCode::Char('c') => {
+                    self.copy_latest_code_block();
+                }
+                KeyCode::Char('Y') => {
+                    self.copy_full_thread_markdown();
+                }
+                KeyCode::Char('n') => self.resolve_selected_approval(ApprovalStatus::Rejected),
+                KeyCode::Char('d') => {
+                    self.state.screen = Screen::Approve;
+                    self.state.status_toast = Some("Opened full diff & Warden inspector".into());
+                }
+                KeyCode::Right | KeyCode::Char('l') => {
+                    if !self.state.approvals.is_empty() {
+                        self.state.selected_approval =
+                            (self.state.selected_approval + 1) % self.state.approvals.len();
+                    }
+                }
+                KeyCode::Left | KeyCode::Char('h') if !self.state.approvals.is_empty() => {
+                    self.state.selected_approval = if self.state.selected_approval == 0 {
+                        self.state.approvals.len() - 1
+                    } else {
+                        self.state.selected_approval - 1
+                    };
+                }
+                _ => {}
+            },
+            Screen::DirectChat { .. } => match key.code {
+                KeyCode::Char('t') => {
+                    for msg in &mut self.state.direct_messages {
+                        if msg.thinking.is_some() || !msg.tool_calls.is_empty() {
+                            msg.thinking_expanded = !msg.thinking_expanded;
+                        }
+                    }
+                }
+                KeyCode::Char('g') => {
+                    if let Some(target) = self.last_delegation_target.clone() {
+                        self.open_direct_chat(&target);
+                        self.state.status_toast =
+                            Some(format!("Jumped to delegated thread {target}"));
+                    }
+                }
+                KeyCode::Char('y') => {
+                    self.copy_focused_item();
+                }
+                KeyCode::Char('c') => {
+                    self.copy_latest_code_block();
+                }
+                KeyCode::Char('Y') => {
+                    self.copy_full_thread_markdown();
+                }
+                KeyCode::Char('1') | KeyCode::Char('2') | KeyCode::Char('3') => {
+                    let idx = match key.code {
+                        KeyCode::Char('1') => 0,
+                        KeyCode::Char('2') => 1,
+                        _ => 2,
+                    };
+                    let mut chosen_task: Option<String> = None;
+                    for msg in self.state.direct_messages.iter_mut().rev() {
+                        if let Some(card) = &mut msg.ask_card
+                            && idx < card.options.len()
+                        {
+                            card.selected = idx;
+                            card.answered = Some(idx);
+                            chosen_task = Some(card.options[idx].clone());
+                            break;
+                        }
+                    }
+                    if let Some(task_text) = chosen_task {
+                        self.state.status_toast =
+                            Some(format!("Running kickoff [{}]: {task_text}", idx + 1));
+                        self.send_chat_message(task_text);
+                    }
+                }
+                _ => {}
+            },
+            Screen::Pty { .. } => match key.code {
+                KeyCode::Char('y') => {
+                    self.copy_focused_item();
+                }
+                KeyCode::Left | KeyCode::Right | KeyCode::Char(' ')
+                    if !self.state.pty_sessions.is_empty() =>
+                {
+                    self.active_pty_idx = (self.active_pty_idx + 1) % self.state.pty_sessions.len();
+                }
+                _ => {}
+            },
+            Screen::Plugins => match key.code {
+                KeyCode::Char('m') => {
+                    self.connect.tab = ConnectTab::McpMarketplace;
+                    self.state.screen = Screen::Connect;
+                    self.state.status_toast =
+                        Some("Opened Curated MCP Marketplace (/connect mcp)".into());
+                }
+                KeyCode::Enter | KeyCode::Char(' ') => {
+                    let len = self.state.plugins.len();
+                    if len > 0 {
+                        let idx = self.list_cursor % len;
+                        let name = self.state.plugins[idx].name.clone();
+                        self.open_mcp_connect_modal(&name);
+                    }
+                }
+                _ => {}
+            },
+            Screen::Skills => match key.code {
+                KeyCode::Enter | KeyCode::Char(' ') => {
+                    let len = self.state.skills.len();
+                    if len > 0 {
+                        let idx = self.list_cursor % len;
+                        let s = &mut self.state.skills[idx];
+                        s.enabled = !s.enabled;
+                        let count = self.state.skills.iter().filter(|x| x.enabled).count();
+                        self.state.status_toast = Some(format!(
+                            "Skill {} {} ({count} selected · ~{} tok index)",
+                            self.state.skills[idx].name,
+                            if self.state.skills[idx].enabled {
+                                "checked"
+                            } else {
+                                "unchecked"
+                            },
+                            count * 30
+                        ));
+                    }
+                }
+                KeyCode::Char('a') => {
+                    let any_off = self.state.skills.iter().any(|s| !s.enabled);
+                    for s in &mut self.state.skills {
+                        s.enabled = any_off;
+                    }
+                    let count = self.state.skills.iter().filter(|x| x.enabled).count();
+                    self.state.status_toast = Some(format!(
+                        "{} all skills ({count} selected)",
+                        if any_off { "Selected" } else { "Cleared" }
+                    ));
+                }
+                KeyCode::Char('n') => {
+                    self.skill_wizard = Some(CreateSkillWizard::new(None));
+                    self.state.status_toast = Some("Opened /create-skill builder".into());
+                }
+                _ => {}
+            },
+            Screen::Providers => match key.code {
+                KeyCode::Char('1') => self.start_cloud_provider_auth(CloudProviderId::OpenRouter),
+                KeyCode::Char('2') => {
+                    self.start_cloud_provider_auth(CloudProviderId::GoogleAiStudio)
+                }
+                KeyCode::Char('3') => self.start_cloud_provider_auth(CloudProviderId::AgnesAi),
+                KeyCode::Char('4') => self.start_cloud_provider_auth(CloudProviderId::HuggingFace),
+                KeyCode::Char('5') => {
+                    self.start_cloud_provider_auth(CloudProviderId::CloudflareWorkersAi)
+                }
+                KeyCode::Char('6') => self.start_cloud_provider_auth(CloudProviderId::FalAi),
+                KeyCode::Char('7') => self.start_cloud_provider_auth(CloudProviderId::Replicate),
+                KeyCode::Char('8') => {
+                    self.start_cloud_provider_auth(CloudProviderId::GoogleColabGpu)
+                }
+                KeyCode::Char('b') => {
+                    self.state.execution_backend = self.state.execution_backend.next();
+                    self.state.status_toast = Some(format!(
+                        "ExecutionBackend -> {}",
+                        self.state.execution_backend.label()
+                    ));
+                }
+                KeyCode::Char('r') => {
+                    self.state.runtimes = probe_local_runtimes();
+                    self.state.providers = build_live_providers(&self.state.runtimes);
+                    self.sync_all_detected_providers();
+                    self.state.status_toast = Some(format!(
+                        "Rescanned PC: {} providers · syncing live models...",
+                        self.state.providers.len()
+                    ));
+                }
+                KeyCode::Enter | KeyCode::Char(' ') => {
+                    let len = self.state.providers.len();
+                    if len > 0 {
+                        let idx = self.list_cursor % len;
+                        let p = self.state.providers[idx].clone();
+                        let key = canonical_provider_key(&p.name);
+                        self.active_provider = p.name.clone();
+                        self.active_model = self
+                            .synced_models
+                            .get(&key)
+                            .and_then(|v| v.first().cloned())
+                            .unwrap_or_else(|| p.default_model.clone());
+                        self.persist_active_brain_to_bot();
+                        self.request_model_sync(&p.name);
+                        self.state.status_toast = Some(format!(
+                            "Active provider -> {} ({})",
+                            self.active_provider, self.active_model
+                        ));
+                    }
+                }
+                _ => {}
+            },
+            Screen::Settings => {
+                if key.code == KeyCode::Char('b') || key.code == KeyCode::Enter {
+                    self.state.execution_backend = self.state.execution_backend.next();
+                    self.state.status_toast = Some(format!(
+                        "ExecutionBackend -> {}",
+                        self.state.execution_backend.label()
+                    ));
+                }
+            }
+            Screen::Workflows => match key.code {
+                KeyCode::Enter | KeyCode::Char(' ') => {
+                    let len = self.state.workflows.len();
+                    if len > 0 {
+                        let idx = self.list_cursor % len;
+                        let w = &mut self.state.workflows[idx];
+                        w.active = !w.active;
+                        self.state.status_toast = Some(format!(
+                            "Loop '{}' {}",
+                            w.name,
+                            if w.active { "active" } else { "paused" }
+                        ));
+                    }
+                }
+                KeyCode::Char('n') => {
+                    let next_tpl = STARTER_WORKFLOW_TEMPLATES
+                        .iter()
+                        .find(|t| !self.state.workflows.iter().any(|w| w.name == t.name))
+                        .unwrap_or(&STARTER_WORKFLOW_TEMPLATES[0]);
+                    self.state.workflows.push(next_tpl.to_loop());
+                    self.state.status_toast =
+                        Some(format!("Added starter workflow: {}", next_tpl.name));
+                }
+                KeyCode::Char('s') => {
+                    self.schedule_wizard = Some(ScheduleWizard::new(None, None));
+                    self.state.status_toast = Some("Opened /schedule timer wizard".into());
+                }
+                _ => {}
+            },
+            Screen::Connect => self.handle_connect_key(key),
+            Screen::Lessons => self.handle_lessons_key(key),
+            Screen::DevStudio => match key.code {
+                KeyCode::Char('1') => {
+                    self.studio_tab = DevStudioTab::Gallery;
+                    self.state.status_toast = Some("Studio [1]: Gallery".into());
+                }
+                KeyCode::Char('2') => {
+                    self.studio_tab = DevStudioTab::Storyboard;
+                    self.state.status_toast =
+                        Some("Studio [2]: 5-Stage Visual Bible Storyboard".into());
+                }
+                KeyCode::Char('3') => {
+                    self.studio_tab = DevStudioTab::KeysAndModels;
+                    if let Some(tx) = &self.dispatch_tx {
+                        let _ = tx.send(BackendDispatch::ProbeCloudKeyStatuses);
+                    }
+                    self.state.status_toast = Some(
+                        "Studio [3]: Keys & Models · [↑/↓] select · [Enter] connect · [x] remove"
+                            .into(),
+                    );
+                }
+                KeyCode::Char('a') if self.studio_tab == DevStudioTab::Gallery => {
+                    self.studio_asset_filter = self.studio_asset_filter.next();
+                    self.state.selected_studio_asset = 0;
+                    self.state.status_toast = Some(format!(
+                        "Gallery filter -> {}",
+                        self.studio_asset_filter.label()
+                    ));
+                }
+                KeyCode::Enter | KeyCode::Char(' ')
+                    if self.studio_tab == DevStudioTab::KeysAndModels =>
+                {
+                    if let Some(spec) = CLOUD_PROVIDER_SPECS.get(self.studio_key_cursor) {
+                        self.start_cloud_provider_auth(spec.id);
+                    }
+                }
+                KeyCode::Char('x') if self.studio_tab == DevStudioTab::KeysAndModels => {
+                    if let Some(spec) = CLOUD_PROVIDER_SPECS.get(self.studio_key_cursor) {
+                        self.connected_cloud_providers.remove(&spec.id);
+                        if let Some(tx) = &self.dispatch_tx {
+                            let _ =
+                                tx.send(BackendDispatch::DeleteProviderKey { provider: spec.id });
+                        }
+                        self.state.status_toast =
+                            Some(format!("Removed {} key from OS Keychain", spec.label));
+                    }
+                }
+                KeyCode::Char('k') => {
+                    if let Some(cid) = cloud_provider_for_image_provider(self.studio_image_provider)
+                    {
+                        self.start_cloud_provider_auth(cid);
+                    } else {
+                        self.studio_tab = DevStudioTab::KeysAndModels;
+                        self.state.status_toast = Some(
+                            "Switched to [3] Keys & Models — select any provider & press Enter"
+                                .into(),
+                        );
+                    }
+                }
+                KeyCode::Char('o') => {
+                    let filtered = self.filtered_studio_assets();
+                    if let Some(asset) = filtered.get(self.state.selected_studio_asset) {
+                        let path = asset.metadata.clone();
+                        match clipboard::open_path_detached(&path) {
+                            Ok(_) => {
+                                self.state.status_toast =
+                                    Some(format!("Opened `{path}` with xdg-open"));
+                            }
+                            Err(e) => {
+                                self.state.status_toast =
+                                    Some(format!("Failed to open `{path}`: {e}"));
+                            }
+                        }
+                    }
+                }
+                KeyCode::Char('r') => {
+                    self.refresh_studio_assets();
+                    self.state.status_toast = Some(format!(
+                        "Rescanned .quel/media/ ({} assets found)",
+                        self.state.studio_assets.len()
+                    ));
+                }
+                KeyCode::Char('i') => {
+                    self.studio_image_provider = self.studio_image_provider.next();
+                    let est = estimate_imagegen_cost(self.studio_image_provider, 1);
+                    self.state.status_toast = Some(format!(
+                        "imagegen -> {} (~${:.3} · {})",
+                        self.studio_image_provider.label(),
+                        est.est_usd,
+                        if est.requires_approval {
+                            "/approve gated"
+                        } else {
+                            "$0 instant"
+                        }
+                    ));
+                }
+                KeyCode::Char('v') => {
+                    self.studio_video_provider = self.studio_video_provider.next();
+                    let est = estimate_videogen_cost(self.studio_video_provider, 5);
+                    self.state.status_toast = Some(format!(
+                        "videogen -> {} (~${:.2}/5s · {})",
+                        self.studio_video_provider.label(),
+                        est.est_usd,
+                        if est.requires_approval {
+                            "/approve gated"
+                        } else {
+                            "$0 local"
+                        }
+                    ));
+                }
+                KeyCode::Char('g') => {
+                    let direct_native = matches!(
+                        self.studio_image_provider,
+                        ImageGenProvider::PollinationsFluxFree
+                            | ImageGenProvider::HuggingFaceFluxFree
+                            | ImageGenProvider::CloudflareFluxFree
+                            | ImageGenProvider::NanoBananaFlash
+                            | ImageGenProvider::NanoBananaLite
+                            | ImageGenProvider::NanoBananaPro
+                            | ImageGenProvider::AgnesImage21Flash
+                            | ImageGenProvider::AgnesImage20Flash
+                    );
+
+                    if direct_native {
+                        if let Some(tx) = self.dispatch_tx.clone() {
+                            let tid = self
+                                .resolved_active_bot()
+                                .map(|b| format!("direct:{b}"))
+                                .unwrap_or_else(|| "team".into());
+                            let (turn_id, cancel) = self.allocate_turn_token();
+                            let out_dir = self.active_project_dir().join(".quel/media/images");
+                            let cancel_for_run = cancel.clone();
+                            let _ = tx.send(BackendDispatch::GenerateImage {
+                                turn_id,
+                                cancel,
+                                thread_id: tid.clone(),
+                                prompt: "Minimalist dark graphite developer product hero card for QUEL AI agent workspace, crisp Swiss typography, warm amber accent, studio lighting, ultra clean".into(),
+                                provider: self.studio_image_provider,
+                                out_dir,
+                            });
+                            self.active_turns += 1;
+                            self.thread_runs.insert(
+                                tid,
+                                ThreadRunState::new(
+                                    self.studio_image_provider.label().into(),
+                                    None,
+                                    false,
+                                )
+                                .bind_turn(turn_id, cancel_for_run),
+                            );
+                            self.state.status_toast = Some(format!(
+                                "Generating sample raster PNG via {}...",
+                                self.studio_image_provider.label()
+                            ));
+                        } else {
+                            self.state.status_toast = Some(
+                                "Use /imagegen <your prompt> in live mode to generate!".into(),
+                            );
+                        }
+                    } else {
+                        let est = estimate_imagegen_cost(self.studio_image_provider, 1);
+                        if est.requires_approval {
+                            let id = format!("APR-IMG-{}", self.state.approvals.len() + 1);
+                            self.state.approvals.push(ApprovalItem {
+                                id: id.clone(),
+                                bot_handle: "@studio".into(),
+                                kind: "MediaCost".into(),
+                                title: format!(
+                                    "Approve imagegen ({}, ~${:.3})",
+                                    self.studio_image_provider.label(),
+                                    est.est_usd
+                                ),
+                                summary: est.note,
+                                command_or_path: self.studio_image_provider.label().into(),
+                                diff_lines: vec![
+                                    format!("+ provider: {}", self.studio_image_provider.label()),
+                                    format!("+ est_cost_usd: ${:.3}", est.est_usd),
+                                ],
+                                warden_policy: vec!["media.cost_gate: HITL_REQUIRED".into()],
+                                status: ApprovalStatus::Pending,
+                            });
+                            self.state.status_toast = Some(format!(
+                                "Queued paid imagegen for cost approval ({id}) in /approve"
+                            ));
+                        } else {
+                            let out_dir = std::path::PathBuf::from(".quel/media/images");
+                            let title =
+                                format!("Quel Asset #{}", self.state.studio_assets.len() + 1);
+                            match render_local_imagegen_svg(
+                                &title,
+                                "3.76 MiB Idle · 0.0% CPU",
+                                AspectPreset::Landscape16x9,
+                                &out_dir,
+                            ) {
+                                Ok(path) => {
+                                    let id = format!("IMG-{}", self.state.studio_assets.len() + 1);
+                                    self.state.studio_assets.push(StudioAsset {
+                                        id,
+                                        title: title.clone(),
+                                        kind: "imagegen (Local SVG $0)".into(),
+                                        resolution: "1280x720".into(),
+                                        protocol: "Pure-Rust SVG -> Kitty/Halfblocks".into(),
+                                        preview_art: vec![
+                                            "┏━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓".into(),
+                                            "┃  [QUEL STUDIO]                       ┃".into(),
+                                            format!("┃  {:<36}┃", title),
+                                            "┃  3.76 MiB Idle · 0.0% CPU            ┃".into(),
+                                            "┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛".into(),
+                                        ],
+                                        metadata: format!("Saved to {}", path.display()),
+                                    });
+                                    self.state.selected_studio_asset =
+                                        self.state.studio_assets.len().saturating_sub(1);
+                                    self.state.status_toast =
+                                        Some(format!("Generated $0 SVG -> {}", path.display()));
+                                }
+                                Err(e) => {
+                                    self.state.status_toast = Some(format!("imagegen failed: {e}"));
+                                }
+                            }
+                        }
+                    }
+                }
+                KeyCode::Char('p') => {
+                    let plan = build_videocreator_plan(
+                        "Quel Launch Reel",
+                        AspectPreset::Portrait9x16,
+                        self.studio_image_provider,
+                        self.studio_video_provider,
+                        std::path::Path::new(".quel/media/clips/quel-launch-reel.mp4"),
+                    );
+                    let id = format!("VID-{}", self.state.studio_assets.len() + 1);
+                    self.state.studio_assets.push(StudioAsset {
+                        id,
+                        title: format!("videocreator: {}", plan.title),
+                        kind: format!(
+                            "9:16 Reel ({} scenes · ~${:.2})",
+                            plan.scenes.len(),
+                            plan.total_est_usd
+                        ),
+                        resolution: "1080x1920".into(),
+                        protocol: "Remotion + Typst + FFmpeg (+faststart)".into(),
+                        preview_art: plan
+                            .scenes
+                            .iter()
+                            .map(|s| {
+                                format!(
+                                    "Scene {} ({}s · {}): {}",
+                                    s.index, s.duration_secs, s.tool, s.caption
+                                )
+                            })
+                            .collect(),
+                        metadata: "Ready to drip via /market-yourself (Buffer/IG/YT)".into(),
+                    });
+                    self.state.publish_slots.push(PublishSlot {
+                        channel: "IG Reels / YT Shorts".into(),
+                        time: "Next Drip Slot".into(),
+                        title: plan.title.clone(),
+                        status: "DRAFT (videocreator)".into(),
+                    });
+                    self.state.selected_studio_asset =
+                        self.state.studio_assets.len().saturating_sub(1);
+                    self.state.status_toast = Some(format!(
+                        "Created 4-scene videocreator plan (~${:.2}) & queued draft in /market-yourself",
+                        plan.total_est_usd
+                    ));
+                }
+                KeyCode::Left | KeyCode::Char('h') => {
+                    let len = self.state.studio_assets.len();
+                    if len > 0 {
+                        self.state.selected_studio_asset = if self.state.selected_studio_asset == 0
+                        {
+                            len - 1
+                        } else {
+                            self.state.selected_studio_asset - 1
+                        };
+                    }
+                }
+                KeyCode::Right | KeyCode::Char('l') | KeyCode::Enter => {
+                    let len = self.state.studio_assets.len();
+                    if len > 0 {
+                        self.state.selected_studio_asset =
+                            (self.state.selected_studio_asset + 1) % len;
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    pub(super) fn handle_composer_key(&mut self, key: KeyEvent) {
+        if self.slash_popup_open {
+            let options = self.active_popup_options();
+            match key.code {
+                KeyCode::Esc => {
+                    self.slash_popup_open = false;
+                    return;
+                }
+                KeyCode::Up => {
+                    self.slash_selected = self.slash_selected.saturating_sub(1);
+                    return;
+                }
+                KeyCode::Down => {
+                    if !options.is_empty() && self.slash_selected + 1 < options.len() {
+                        self.slash_selected += 1;
+                    }
+                    return;
+                }
+                KeyCode::Tab | KeyCode::Enter => {
+                    if self.popup_kind == ComposerPopupKind::Slash {
+                        let raw = self.composer_text();
+                        if key.code == KeyCode::Enter && (raw.contains(' ') || options.is_empty()) {
+                            self.slash_popup_open = false;
+                            self.execute_slash_command(&raw);
+                            self.clear_composer();
+                        } else if let Some(opt) = options.get(self.slash_selected) {
+                            self.slash_popup_open = false;
+                            if key.code == KeyCode::Tab
+                                || matches!(
+                                    opt.value.as_str(),
+                                    "/imagegen" | "/videogen" | "/videocreator"
+                                )
+                            {
+                                self.composer_lines = vec![format!("{} ", opt.value)];
+                                self.composer_row = 0;
+                                self.state.status_toast = Some(format!(
+                                    "Type your idea after `{} ` and press Enter (Research -> Plan -> Generate)",
+                                    opt.value
+                                ));
+                            } else {
+                                self.execute_slash_command(&opt.value);
+                                self.clear_composer();
+                            }
+                        }
+                        return;
+                    }
+                    // Non-slash inline popups (@bot, $skill, @provider, @model, @effort):
+                    // If empty or Enter pressed when last token already matches an option, close & submit!
+                    let raw = self.composer_text();
+                    let last_tok = raw.split_whitespace().last().unwrap_or("");
+                    let exact_match = options
+                        .iter()
+                        .any(|o| o.value.eq_ignore_ascii_case(last_tok));
+                    if key.code == KeyCode::Enter && (options.is_empty() || exact_match) {
+                        self.slash_popup_open = false;
+                        // Fall through to normal Enter submission below!
+                    } else if let Some(opt) = options.get(self.slash_selected).cloned() {
+                        self.apply_inline_popup_selection(opt.value);
+                        return;
+                    } else {
+                        self.slash_popup_open = false;
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        match key.code {
+            KeyCode::Esc => {
+                self.focus = FocusPane::Main;
+            }
+            KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                self.composer_lines.push(String::new());
+                self.composer_row += 1;
+            }
+            KeyCode::Enter => {
+                let text = self.composer_text().trim().to_string();
+                if !text.is_empty() {
+                    if text.starts_with('/') || text == "?" {
+                        self.execute_slash_command(&text);
+                    } else {
+                        self.send_chat_message(text);
+                    }
+                    self.clear_composer();
+                }
+            }
+            KeyCode::Backspace => {
+                if let Some(line) = self.composer_lines.get_mut(self.composer_row)
+                    && line.pop().is_none()
+                    && self.composer_row > 0
+                {
+                    self.composer_lines.remove(self.composer_row);
+                    self.composer_row -= 1;
+                }
+                self.sync_slash_popup();
+            }
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                if let Some(line) = self.composer_lines.get_mut(self.composer_row) {
+                    line.push(c);
+                }
+                self.sync_slash_popup();
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn handle_exec_approval_modal_key(&mut self, key: KeyEvent) {
+        let Some(req) = self.pending_exec_approval.take() else {
+            return;
+        };
+        match key.code {
+            KeyCode::Char('y') | KeyCode::Enter => {
+                // Allow once: grant workspace Auto permissions for this approved turn
+                self.dispatch_prepared_turn(req, PermissionMode::Auto);
+            }
+            KeyCode::Char('a') => {
+                self.permission_mode = PermissionMode::Auto;
+                self.dispatch_prepared_turn(req, PermissionMode::Auto);
+            }
+            KeyCode::Char('f') => {
+                self.permission_mode = PermissionMode::Full;
+                self.dispatch_prepared_turn(req, PermissionMode::Full);
+            }
+            KeyCode::Char('p') => {
+                self.dispatch_prepared_turn(req, PermissionMode::Plan);
+            }
+            KeyCode::Char('n') | KeyCode::Esc => {
+                let list = if req.thread_id == "team" {
+                    &mut self.state.team_messages
+                } else {
+                    &mut self.state.direct_messages
+                };
+                if let Some(last) = list.last_mut()
+                    && !last.is_user
+                    && last.body.trim().is_empty()
+                {
+                    last.body = "[denied by user]".into();
+                }
+                self.emit_osc(Osc7501State::Idle);
+                self.state.status_toast = Some("Denied agent execution".into());
+            }
+            _ => {
+                self.pending_exec_approval = Some(req);
+            }
+        }
+    }
+
+    pub(super) fn resolve_selected_approval(&mut self, status: ApprovalStatus) {
+        if let Some(item) = self.state.approvals.get_mut(self.state.selected_approval) {
+            item.status = status;
+            let verb = if status == ApprovalStatus::Approved {
+                "Approved"
+            } else {
+                "Rejected"
+            };
+            let id = item.id.clone();
+            if let Some(store) = &self.store {
+                let _ = store.upsert_approval(item);
+                let _ = store.decide_approval(&id, status);
+            }
+            self.state.status_toast = Some(format!("{verb} {id}"));
+            let pending = self.pending_approvals();
+            if pending == 0 {
+                self.emit_osc(Osc7501State::Done {
+                    summary: "All approvals resolved".into(),
+                });
+            } else {
+                self.emit_osc(Osc7501State::NeedsApproval { count: pending });
+            }
+        }
+    }
+
+    pub(super) fn handle_lessons_key(&mut self, key: KeyEvent) {
+        let domains = crate::ui::lessons::LESSON_DOMAINS;
+        match key.code {
+            KeyCode::Char('f') => {
+                self.lesson_domain_idx = (self.lesson_domain_idx + 1) % domains.len();
+                self.list_cursor = 0;
+            }
+            KeyCode::Enter | KeyCode::Char(' ') => {
+                let domain = domains[self.lesson_domain_idx % domains.len()];
+                let matching_ids: Vec<String> = self
+                    .lessons
+                    .iter()
+                    .filter(|l| domain == "All" || l.domain.eq_ignore_ascii_case(domain))
+                    .map(|l| l.id.clone())
+                    .collect();
+                if !matching_ids.is_empty() {
+                    let chosen_id = &matching_ids[self.list_cursor % matching_ids.len()];
+                    if let Some(lesson) = self.lessons.iter_mut().find(|l| &l.id == chosen_id) {
+                        lesson.enabled = !lesson.enabled;
+                        self.state.status_toast = Some(format!(
+                            ".qlesson `{}` {} for all models",
+                            lesson.title,
+                            if lesson.enabled {
+                                "enabled"
+                            } else {
+                                "disabled"
+                            }
+                        ));
+                    }
+                }
+            }
+            KeyCode::Char('g') => {
+                let last_reply = self
+                    .state
+                    .direct_messages
+                    .iter()
+                    .chain(self.state.team_messages.iter())
+                    .rev()
+                    .find(|m| !m.is_user)
+                    .map(|m| m.body.clone())
+                    .unwrap_or_else(|| {
+                        "Verified solution pattern distilled from latest frontier session.".into()
+                    });
+                let title = format!("Distilled Playbook #{}", self.lessons.len() + 1);
+                let dir = default_lessons_dir();
+                match distill_session_to_qlesson(
+                    &title,
+                    "Optimization",
+                    &self.active_model,
+                    &last_reply,
+                    &dir,
+                ) {
+                    Ok((lesson, path)) => {
+                        self.state.status_toast = Some(format!(
+                            "Distilled `{}` -> {} (active for all small models)",
+                            lesson.title,
+                            path.display()
+                        ));
+                        self.lessons.push(lesson);
+                    }
+                    Err(e) => {
+                        self.state.status_toast = Some(format!("Failed distilling .qlesson: {e}"));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn open_mcp_connect_modal(&mut self, id_or_name: &str) {
+        if let Some(entry) = find_mcp_catalog_entry(id_or_name) {
+            let already = self.connect.connected_mcps.iter().any(|id| id == entry.id);
+            self.mcp_connect_modal = Some(McpConnectModal::from_entry(entry, already));
+            self.state.status_toast = Some(format!("Configure & connect {}", entry.name));
+        }
+    }
+
+    pub(super) fn handle_mcp_connect_modal_key(&mut self, key: KeyEvent) {
+        let Some(mut m) = self.mcp_connect_modal.take() else {
+            return;
+        };
+        match key.code {
+            KeyCode::Esc => {
+                self.state.status_toast = Some("Cancelled MCP connect".into());
+                return;
+            }
+            KeyCode::Tab | KeyCode::Down | KeyCode::Up => {
+                m.field_focus = (m.field_focus + 1) % 2;
+            }
+            KeyCode::Char('d')
+                if key.modifiers.contains(KeyModifiers::CONTROL) && m.already_connected =>
+            {
+                if let Some(store) = &self.store {
+                    let _ = store.upsert_mcp_server(
+                        &m.id,
+                        &m.name,
+                        &m.transport,
+                        &m.command_or_url,
+                        None,
+                        false,
+                    );
+                }
+                self.connect.connected_mcps.retain(|id| id != &m.id);
+                if let Some(p) = self.state.plugins.iter_mut().find(|p| p.name == m.name) {
+                    p.enabled = false;
+                    p.memory_mib = 0.0;
+                }
+                self.state.status_toast =
+                    Some(format!("Disconnected {} (saved in quel.db)", m.name));
+                return;
+            }
+            KeyCode::Enter => {
+                let secret_ref = if !m.secret_input.trim().is_empty() {
+                    let alias = format!("quel:mcp:{}", m.id);
+                    if let Some(tx) = &self.dispatch_tx {
+                        let _ = tx.send(BackendDispatch::SaveSecret {
+                            alias: alias.clone(),
+                            value: m.secret_input.trim().to_string(),
+                        });
+                    }
+                    Some(alias)
+                } else if m.requires_secret {
+                    Some(format!("quel:mcp:{}", m.id))
+                } else {
+                    None
+                };
+
+                if let Some(store) = &self.store {
+                    let _ = store.upsert_mcp_server(
+                        &m.id,
+                        &m.name,
+                        &m.transport,
+                        &m.command_or_url,
+                        secret_ref.as_deref(),
+                        true,
+                    );
+                }
+                if !self.connect.connected_mcps.iter().any(|id| id == &m.id) {
+                    self.connect.connected_mcps.push(m.id.clone());
+                }
+                if let Some(p) = self.state.plugins.iter_mut().find(|p| p.name == m.name) {
+                    p.enabled = true;
+                    p.memory_mib = 3.5;
+                }
+                let count = self.connect.connected_mcps.len();
+                self.state.status_toast =
+                    Some(check_mcp_bloat_warning(count).unwrap_or_else(|| {
+                        format!(
+                            "✓ Connected {} (saved in quel.db{})",
+                            m.name,
+                            if secret_ref.is_some() {
+                                " · token -> OS Keychain"
+                            } else {
+                                ""
+                            }
+                        )
+                    }));
+                return;
+            }
+            KeyCode::Backspace => {
+                let target = if m.field_focus == 0 {
+                    &mut m.command_or_url
+                } else {
+                    &mut m.secret_input
+                };
+                target.pop();
+            }
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                let target = if m.field_focus == 0 {
+                    &mut m.command_or_url
+                } else {
+                    &mut m.secret_input
+                };
+                target.push(c);
+            }
+            _ => {}
+        }
+        self.mcp_connect_modal = Some(m);
+    }
+
+    pub(super) fn is_connect_mcp_search_active(&self) -> bool {
+        self.focus == FocusPane::Main
+            && self.state.screen == Screen::Connect
+            && self.connect.tab == ConnectTab::McpMarketplace
+            && self.connect.mcp_search_active
+    }
+
+    pub(super) fn handle_connect_mcp_search_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                self.connect.mcp_search.clear();
+                self.connect.mcp_search_active = false;
+                self.connect.mcp_cursor = 0;
+                self.state.status_toast = Some("Cleared MCP search".into());
+            }
+            KeyCode::Enter => {
+                self.connect.mcp_search_active = false;
+            }
+            KeyCode::Up => {
+                self.connect.mcp_search_active = false;
+                self.connect.mcp_cursor = self.connect.mcp_cursor.saturating_sub(1);
+            }
+            KeyCode::Down => {
+                self.connect.mcp_search_active = false;
+                let items =
+                    filter_mcp_catalog(&self.connect.mcp_search, self.connect.mcp_category_filter);
+                if self.connect.mcp_cursor + 1 < items.len() {
+                    self.connect.mcp_cursor += 1;
+                }
+            }
+            KeyCode::Backspace => {
+                self.connect.mcp_search.pop();
+                self.connect.mcp_cursor = 0;
+            }
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                self.connect.mcp_search.push(c);
+                self.connect.mcp_cursor = 0;
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn handle_connect_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Char('1') => {
+                self.connect.mcp_search_active = false;
+                self.connect.tab = ConnectTab::Colab;
+                self.state.status_toast = Some("Tab [1]: BYO Google Colab GPU Burst".into());
+            }
+            KeyCode::Char('2') => {
+                self.connect.mcp_search_active = false;
+                self.connect.tab = ConnectTab::VpsQuelBox;
+                self.state.status_toast =
+                    Some("Tab [2]: VPS / Quel Box · [a/b/c or ←/→] switch path".into());
+            }
+            KeyCode::Char('3') => {
+                self.connect.mcp_search_active = false;
+                self.connect.tab = ConnectTab::McpMarketplace;
+                self.state.status_toast = Some(
+                    "Tab [3]: MCP Marketplace · [↑/↓] browse · [s] search · [f] filter".into(),
+                );
+            }
+            _ => match self.connect.tab {
+                ConnectTab::Colab => match key.code {
+                    KeyCode::Char('g') => {
+                        self.connect.colab_gpu_idx = (self.connect.colab_gpu_idx + 1) % 4;
+                    }
+                    KeyCode::Char('m') => {
+                        self.connect.colab_oneshot = !self.connect.colab_oneshot;
+                    }
+                    KeyCode::Char('r') => {
+                        if let Some(tx) = &self.dispatch_tx {
+                            let _ = tx.send(BackendDispatch::ProbeColab);
+                            self.state.status_toast =
+                                Some("Probing local google-colab-cli...".into());
+                        } else {
+                            self.state.status_toast =
+                                Some("Colab probe requires live mode (not --demo)".into());
+                        }
+                    }
+                    KeyCode::Char('i') => {
+                        let (bin, args) = colab_install_command();
+                        self.pending_tty_handoff = Some((
+                            bin.to_string(),
+                            args.into_iter().map(str::to_string).collect(),
+                        ));
+                    }
+                    KeyCode::Char('l') => {
+                        let (bin, args) = colab_auth_command();
+                        self.pending_tty_handoff = Some((
+                            bin.to_string(),
+                            args.into_iter().map(str::to_string).collect(),
+                        ));
+                    }
+                    KeyCode::Char('b') => {
+                        self.state.execution_backend = ExecutionBackend::ByoColabCli;
+                        self.state.status_toast =
+                            Some("ExecutionBackend -> BYO Colab CLI (GPU Burst)".into());
+                    }
+                    _ => {}
+                },
+                ConnectTab::VpsQuelBox => match key.code {
+                    KeyCode::Char('a') => {
+                        self.connect.vps_mode = 0;
+                        self.state.status_toast = Some("VPS Path A: Auto-Discover Tailnet".into());
+                    }
+                    KeyCode::Char('b') => {
+                        self.connect.vps_mode = 1;
+                        self.state.status_toast = Some("VPS Path B: Fresh VPS (cloud-init)".into());
+                    }
+                    KeyCode::Char('c') => {
+                        self.connect.vps_mode = 2;
+                        self.state.status_toast = Some("VPS Path C: Existing VPS (user@ip)".into());
+                    }
+                    KeyCode::Right | KeyCode::Char('l') => {
+                        self.connect.vps_mode = (self.connect.vps_mode + 1) % 3;
+                    }
+                    KeyCode::Left | KeyCode::Char('h') => {
+                        self.connect.vps_mode = (self.connect.vps_mode + 2) % 3;
+                    }
+                    KeyCode::Char('r') => {
+                        if let Some(tx) = &self.dispatch_tx {
+                            let _ = tx.send(BackendDispatch::DiscoverTailscale);
+                            self.state.status_toast =
+                                Some("Scanning Tailscale Linux peers...".into());
+                        } else {
+                            self.state.status_toast =
+                                Some("Tailscale scan requires live mode (not --demo)".into());
+                        }
+                    }
+                    KeyCode::Char('e') => {
+                        let spec = QuelBoxSpec {
+                            hostname: self.connect.vps_hostname.clone(),
+                            ssh_user: "ubuntu".into(),
+                            tailscale_authkey_placeholder: self.connect.vps_authkey.clone(),
+                        };
+                        let content = if self.connect.vps_mode == 1 {
+                            generate_oracle_cloud_init(&spec)
+                        } else {
+                            generate_ssh_bootstrap_cmd(
+                                &self.connect.vps_user_host,
+                                None,
+                                &self.connect.vps_hostname,
+                            )
+                        };
+                        let out_path = if self.connect.vps_mode == 1 {
+                            "/tmp/quel-box-cloud-init.yaml"
+                        } else {
+                            "/tmp/quel-box-bootstrap.sh"
+                        };
+                        let _ = std::fs::write(out_path, content);
+                        self.state.status_toast =
+                            Some(format!("Exported Quel Box setup to {out_path}"));
+                    }
+                    KeyCode::Char('s') => {
+                        self.state.execution_backend = ExecutionBackend::SshRemote;
+                        self.state.status_toast =
+                            Some("ExecutionBackend -> VPS / Quel Box (Tailscale SSH)".into());
+                    }
+                    _ => {}
+                },
+                ConnectTab::McpMarketplace => {
+                    let items = filter_mcp_catalog(
+                        &self.connect.mcp_search,
+                        self.connect.mcp_category_filter,
+                    );
+                    match key.code {
+                        KeyCode::Char('s') => {
+                            self.connect.mcp_search_active = true;
+                            self.state.status_toast = Some(
+                                "MCP Search active — type query, Enter to filter, Esc to clear"
+                                    .into(),
+                            );
+                        }
+                        KeyCode::Char('f') => {
+                            self.connect.mcp_category_filter =
+                                McpCatalogCategory::next_filter(self.connect.mcp_category_filter);
+                            self.connect.mcp_cursor = 0;
+                        }
+                        KeyCode::Up | KeyCode::Char('k') => {
+                            self.connect.mcp_cursor = self.connect.mcp_cursor.saturating_sub(1);
+                        }
+                        KeyCode::Down | KeyCode::Char('j') => {
+                            if self.connect.mcp_cursor + 1 < items.len() {
+                                self.connect.mcp_cursor += 1;
+                            }
+                        }
+                        KeyCode::Enter | KeyCode::Char(' ') => {
+                            if let Some(entry) = items.get(self.connect.mcp_cursor) {
+                                self.open_mcp_connect_modal(entry.id);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            },
+        }
+    }
+
+    pub(super) fn handle_folder_picker_key(&mut self, key: KeyEvent) {
+        let Some(mut fp) = self.folder_picker.take() else {
+            return;
+        };
+        match key.code {
+            KeyCode::Esc => {
+                self.state.status_toast = Some("Folder picker cancelled".into());
+                return;
+            }
+            KeyCode::Up => fp.cursor = fp.cursor.saturating_sub(1),
+            KeyCode::Down => {
+                if fp.cursor + 1 < fp.entries.len() {
+                    fp.cursor += 1;
+                }
+            }
+            KeyCode::Left => fp.go_parent(),
+            KeyCode::Char('~') => {
+                if let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) {
+                    fp.current_dir = home;
+                    fp.filter.clear();
+                    fp.refresh();
+                }
+            }
+            KeyCode::Enter => fp.enter_selected(),
+            KeyCode::Char(' ') => {
+                let chosen = fp.current_dir.to_string_lossy().to_string();
+                match fp.target {
+                    FolderPickerTarget::CreateBotWorktree => {
+                        if let Some(w) = &mut self.wizard {
+                            w.worktree = chosen.clone();
+                        }
+                        self.state.status_toast = Some(format!("Selected worktree: {chosen}"));
+                    }
+                    FolderPickerTarget::AddProject => {
+                        let name = fp
+                            .current_dir
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| "project".into());
+                        if !self.state.projects.iter().any(|p| p.path == chosen) {
+                            self.state.projects.push(Project {
+                                name: name.clone(),
+                                path: chosen.clone(),
+                                branch: "main".into(),
+                                active_bots: 0,
+                            });
+                        }
+                        self.state.status_toast =
+                            Some(format!("Added project folder: {name} ({chosen})"));
+                    }
+                }
+                return;
+            }
+            KeyCode::Backspace => {
+                if fp.filter.is_empty() {
+                    fp.go_parent();
+                } else {
+                    fp.filter.pop();
+                    fp.refresh();
+                }
+            }
+            KeyCode::Char(c) => {
+                fp.filter.push(c);
+                fp.refresh();
+            }
+            _ => {}
+        }
+        self.folder_picker = Some(fp);
+    }
+}

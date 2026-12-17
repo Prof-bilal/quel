@@ -119,60 +119,62 @@ async fn run_cli_with_timeout(bin: &PathBuf, args: &[&str], timeout_secs: u64) -
 async fn query_local_cli_models(key: &str) -> Vec<String> {
     match key {
         "ollama" => {
-            if let Ok(models) = tier1_http::Tier1OllamaClient::localhost().list_models().await {
-                if !models.is_empty() {
-                    return models;
-                }
+            if let Ok(models) = tier1_http::Tier1OllamaClient::localhost()
+                .list_models()
+                .await
+                && !models.is_empty()
+            {
+                return models;
             }
-            if let Some(bin) = find_in_path("ollama") {
-                if let Some(stdout) = run_cli_with_timeout(&bin, &["list"], 5).await {
-                    let parsed: Vec<String> = stdout
-                        .lines()
-                        .skip(1)
-                        .filter_map(|l| l.split_whitespace().next())
-                        .map(str::to_string)
-                        .collect();
-                    if !parsed.is_empty() {
-                        return parsed;
-                    }
+            if let Some(bin) = find_in_path("ollama")
+                && let Some(stdout) = run_cli_with_timeout(&bin, &["list"], 5).await
+            {
+                let parsed: Vec<String> = stdout
+                    .lines()
+                    .skip(1)
+                    .filter_map(|l| l.split_whitespace().next())
+                    .map(str::to_string)
+                    .collect();
+                if !parsed.is_empty() {
+                    return parsed;
                 }
             }
             Vec::new()
         }
         "opencode" => {
-            if let Some(bin) = find_in_path("opencode") {
-                if let Some(stdout) = run_cli_with_timeout(&bin, &["models"], 6).await {
-                    return stdout
-                        .lines()
-                        .map(str::trim)
-                        .filter(|l| !l.is_empty() && !l.starts_with('─') && l.contains('/'))
-                        .take(60)
-                        .map(str::to_string)
-                        .collect();
-                }
+            if let Some(bin) = find_in_path("opencode")
+                && let Some(stdout) = run_cli_with_timeout(&bin, &["models"], 6).await
+            {
+                return stdout
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty() && !l.starts_with('─') && l.contains('/'))
+                    .take(60)
+                    .map(str::to_string)
+                    .collect();
             }
             Vec::new()
         }
         "agy" => {
             let bin = find_in_path("agy").or_else(|| find_in_path("antigravity"));
-            if let Some(bin) = bin {
-                if let Some(stdout) = run_cli_with_timeout(&bin, &["models"], 6).await {
-                    let parsed = parse_cli_model_lines(&stdout);
-                    if !parsed.is_empty() {
-                        return parsed;
-                    }
+            if let Some(bin) = bin
+                && let Some(stdout) = run_cli_with_timeout(&bin, &["models"], 6).await
+            {
+                let parsed = parse_cli_model_lines(&stdout);
+                if !parsed.is_empty() {
+                    return parsed;
                 }
             }
             Vec::new()
         }
         "kiro" => {
             let bin = find_in_path("kiro-cli").or_else(|| find_in_path("kiro"));
-            if let Some(bin) = bin {
-                if let Some(stdout) = run_cli_with_timeout(&bin, &["models"], 5).await {
-                    let parsed = parse_cli_model_lines(&stdout);
-                    if !parsed.is_empty() {
-                        return parsed;
-                    }
+            if let Some(bin) = bin
+                && let Some(stdout) = run_cli_with_timeout(&bin, &["models"], 5).await
+            {
+                let parsed = parse_cli_model_lines(&stdout);
+                if !parsed.is_empty() {
+                    return parsed;
                 }
             }
             Vec::new()
@@ -245,7 +247,9 @@ async fn probe_acp_session_models(bin: &PathBuf, args: &[&str]) -> Vec<String> {
         "params": { "cwd": cwd, "mcpServers": [] }
     });
 
-    let _ = stdin.write_all(format!("{init_req}\n{sess_req}\n").as_bytes()).await;
+    let _ = stdin
+        .write_all(format!("{init_req}\n{sess_req}\n").as_bytes())
+        .await;
     let _ = stdin.flush().await;
 
     let mut reader = BufReader::new(stdout).lines();
@@ -298,33 +302,35 @@ async fn probe_codex_app_server_models(bin: &PathBuf) -> Vec<String> {
         "params": {}
     });
 
-    let _ = stdin.write_all(format!("{init_req}\n{list_req}\n").as_bytes()).await;
+    let _ = stdin
+        .write_all(format!("{init_req}\n{list_req}\n").as_bytes())
+        .await;
     let _ = stdin.flush().await;
 
     let mut reader = BufReader::new(stdout).lines();
     let mut found = Vec::new();
     let probe = async {
         while let Ok(Some(line)) = reader.next_line().await {
-            if let Ok(val) = serde_json::from_str::<Value>(&line) {
-                if val.get("id").and_then(|v| v.as_i64()) == Some(2) {
-                    if let Some(arr) = val
-                        .get("result")
-                        .and_then(|r| r.get("data").or_else(|| r.get("models")))
-                        .and_then(|d| d.as_array())
-                    {
-                        for item in arr {
-                            if let Some(id) = item
-                                .get("id")
-                                .or_else(|| item.get("model"))
-                                .or_else(|| item.get("slug"))
-                                .and_then(|v| v.as_str())
-                            {
-                                found.push(id.to_string());
-                            }
+            if let Ok(val) = serde_json::from_str::<Value>(&line)
+                && val.get("id").and_then(|v| v.as_i64()) == Some(2)
+            {
+                if let Some(arr) = val
+                    .get("result")
+                    .and_then(|r| r.get("data").or_else(|| r.get("models")))
+                    .and_then(|d| d.as_array())
+                {
+                    for item in arr {
+                        if let Some(id) = item
+                            .get("id")
+                            .or_else(|| item.get("model"))
+                            .or_else(|| item.get("slug"))
+                            .and_then(|v| v.as_str())
+                        {
+                            found.push(id.to_string());
                         }
                     }
-                    break;
                 }
+                break;
             }
         }
     };
@@ -364,16 +370,14 @@ pub fn extract_models_from_acp_payload(val: &Value) -> Vec<String> {
                 .and_then(|s| s.as_str())
                 .map(|s| s.to_lowercase().contains("model"))
                 .unwrap_or(false);
-            if is_model {
-                if let Some(choices) = opt.get("options").and_then(|o| o.as_array()) {
-                    for ch in choices {
-                        if let Some(v) = ch
-                            .get("value")
-                            .or_else(|| ch.get("id"))
-                            .and_then(|s| s.as_str())
-                        {
-                            out.push(v.to_string());
-                        }
+            if is_model && let Some(choices) = opt.get("options").and_then(|o| o.as_array()) {
+                for ch in choices {
+                    if let Some(v) = ch
+                        .get("value")
+                        .or_else(|| ch.get("id"))
+                        .and_then(|s| s.as_str())
+                    {
+                        out.push(v.to_string());
                     }
                 }
             }
@@ -395,70 +399,66 @@ fn read_local_provider_config_models(key: &str) -> Vec<String> {
             if let Ok(raw) = std::fs::read_to_string(home.join(".codex/config.toml")) {
                 for line in raw.lines() {
                     let t = line.trim();
-                    if let Some(rest) = t.strip_prefix("model") {
-                        if let Some((_, val)) = rest.split_once('=') {
-                            let m = val.trim().trim_matches('"').trim_matches('\'');
-                            if !m.is_empty() {
-                                out.push(m.to_string());
-                            }
-                        }
-                    }
-                }
-            }
-            // 2. `~/.codex/models_cache.json` -> Codex CLI's real synced local model cache!
-            if let Ok(raw) = std::fs::read_to_string(home.join(".codex/models_cache.json")) {
-                if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-                    if let Some(arr) = v
-                        .get("models")
-                        .and_then(|m| m.as_array())
-                        .or_else(|| v.as_array())
+                    if let Some(rest) = t.strip_prefix("model")
+                        && let Some((_, val)) = rest.split_once('=')
                     {
-                        for item in arr {
-                            if let Some(slug) = item
-                                .get("slug")
-                                .or_else(|| item.get("id"))
-                                .and_then(|s| s.as_str())
-                            {
-                                out.push(slug.to_string());
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        "claude" => {
-            if let Ok(raw) = std::fs::read_to_string(home.join(".claude/settings.json")) {
-                if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-                    if let Some(m) = v.get("model").and_then(|m| m.as_str()) {
-                        out.push(m.to_string());
-                    }
-                    if let Some(arr) = v.get("availableModels").and_then(|a| a.as_array()) {
-                        for m in arr.iter().filter_map(|x| x.as_str()) {
+                        let m = val.trim().trim_matches('"').trim_matches('\'');
+                        if !m.is_empty() {
                             out.push(m.to_string());
                         }
                     }
                 }
             }
-        }
-        "gemini" => {
-            if let Ok(raw) = std::fs::read_to_string(home.join(".gemini/settings.json")) {
-                if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-                    if let Some(m) = v
-                        .get("model")
-                        .and_then(|m| m.as_str().or_else(|| m.get("name").and_then(|n| n.as_str())))
+            // 2. `~/.codex/models_cache.json` -> Codex CLI's real synced local model cache!
+            if let Ok(raw) = std::fs::read_to_string(home.join(".codex/models_cache.json"))
+                && let Ok(v) = serde_json::from_str::<Value>(&raw)
+                && let Some(arr) = v
+                    .get("models")
+                    .and_then(|m| m.as_array())
+                    .or_else(|| v.as_array())
+            {
+                for item in arr {
+                    if let Some(slug) = item
+                        .get("slug")
+                        .or_else(|| item.get("id"))
+                        .and_then(|s| s.as_str())
                     {
+                        out.push(slug.to_string());
+                    }
+                }
+            }
+        }
+        "claude" => {
+            if let Ok(raw) = std::fs::read_to_string(home.join(".claude/settings.json"))
+                && let Ok(v) = serde_json::from_str::<Value>(&raw)
+            {
+                if let Some(m) = v.get("model").and_then(|m| m.as_str()) {
+                    out.push(m.to_string());
+                }
+                if let Some(arr) = v.get("availableModels").and_then(|a| a.as_array()) {
+                    for m in arr.iter().filter_map(|x| x.as_str()) {
                         out.push(m.to_string());
                     }
                 }
             }
         }
+        "gemini" => {
+            if let Ok(raw) = std::fs::read_to_string(home.join(".gemini/settings.json"))
+                && let Ok(v) = serde_json::from_str::<Value>(&raw)
+                && let Some(m) = v.get("model").and_then(|m| {
+                    m.as_str()
+                        .or_else(|| m.get("name").and_then(|n| n.as_str()))
+                })
+            {
+                out.push(m.to_string());
+            }
+        }
         "opencode" => {
-            if let Ok(raw) = std::fs::read_to_string(home.join(".config/opencode/opencode.json")) {
-                if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-                    if let Some(m) = v.get("model").and_then(|m| m.as_str()) {
-                        out.push(m.to_string());
-                    }
-                }
+            if let Ok(raw) = std::fs::read_to_string(home.join(".config/opencode/opencode.json"))
+                && let Ok(v) = serde_json::from_str::<Value>(&raw)
+                && let Some(m) = v.get("model").and_then(|m| m.as_str())
+            {
+                out.push(m.to_string());
             }
         }
         _ => {}
@@ -493,10 +493,9 @@ fn parse_cli_model_lines(stdout: &str) -> Vec<String> {
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':'))
                 && (clean.contains('-') || clean.contains('/') || clean.contains('.'))
+                && !out.iter().any(|x| x == clean)
             {
-                if !out.iter().any(|x| x == clean) {
-                    out.push(clean.to_string());
-                }
+                out.push(clean.to_string());
             }
         }
     }

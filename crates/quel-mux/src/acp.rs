@@ -62,13 +62,16 @@ pub struct AcpClient {
 
 impl AcpClient {
     pub async fn spawn(bin: &str, args: &[String], cwd: &Path) -> Result<Self> {
-        let mut child = Command::new(bin)
-            .args(args)
+        let mut cmd = Command::new(bin);
+        cmd.args(args)
             .current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .kill_on_drop(true)
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        cmd.process_group(0);
+        let mut child = cmd
             .spawn()
             .with_context(|| format!("failed to spawn ACP agent `{bin}`"))?;
 
@@ -157,7 +160,11 @@ impl AcpClient {
         Ok(self.capabilities.clone())
     }
 
-    pub async fn session_new(&mut self, cwd: &Path, mcp_servers: &[AcpMcpServer]) -> Result<String> {
+    pub async fn session_new(
+        &mut self,
+        cwd: &Path,
+        mcp_servers: &[AcpMcpServer],
+    ) -> Result<String> {
         let res = self
             .rpc_call(
                 "session/new",
@@ -221,13 +228,22 @@ impl AcpClient {
         Ok(())
     }
 
+    /// Send ACP `session/cancel` (best-effort, 100ms timeout) and terminate the child's
+    /// process group with `SIGINT` -> `grace` (500ms) -> `SIGKILL`.
+    pub async fn cancel_and_terminate(&mut self, grace: std::time::Duration) -> Result<()> {
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(100), self.session_cancel())
+            .await;
+        crate::governor::terminate_process_group(&mut self.child, grace).await;
+        Ok(())
+    }
+
     pub async fn session_close(&mut self) -> Result<()> {
-        if let Some(sid) = self.session_id.take() {
-            if self.capabilities.supports_close {
-                let _ = self
-                    .rpc_call("session/close", json!({ "sessionId": sid }))
-                    .await;
-            }
+        if let Some(sid) = self.session_id.take()
+            && self.capabilities.supports_close
+        {
+            let _ = self
+                .rpc_call("session/close", json!({ "sessionId": sid }))
+                .await;
         }
         let _ = self.child.kill().await;
         Ok(())

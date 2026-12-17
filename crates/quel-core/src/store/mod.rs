@@ -1,6 +1,8 @@
 pub mod migrator;
 
-use crate::models::{ApprovalItem, ApprovalStatus, Bot, BotPowers, BotRole, ChatMessage, PoolState};
+use crate::models::{
+    ApprovalItem, ApprovalStatus, Bot, BotPowers, BotRole, ChatMessage, PoolState, ToolCallRecord,
+};
 use crate::traits::ScheduledJob;
 use anyhow::{Context, Result};
 use chrono::Utc;
@@ -44,6 +46,7 @@ impl QuelStore {
             "PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 3000;",
         )?;
         conn.execute_batch(INIT_SQL)?;
+        Self::apply_incremental_migrations(&conn)?;
         let now = Utc::now().timestamp();
         conn.execute(
             "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (1, ?1)",
@@ -59,10 +62,58 @@ impl QuelStore {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
         conn.execute_batch(INIT_SQL)?;
+        Self::apply_incremental_migrations(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             db_path: PathBuf::from(":memory:"),
         })
+    }
+
+    /// Idempotent schema upgrades for existing `quel.db` files.
+    fn apply_incremental_migrations(conn: &Connection) -> Result<()> {
+        let alter_stmts = [
+            "ALTER TABLE bots ADD COLUMN provider TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE bots ADD COLUMN model TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE bots ADD COLUMN effort TEXT NOT NULL DEFAULT 'high'",
+            "ALTER TABLE messages ADD COLUMN tool_calls_json TEXT NOT NULL DEFAULT '[]'",
+            "ALTER TABLE messages ADD COLUMN duration_ms INTEGER",
+        ];
+        for sql in alter_stmts {
+            if let Err(err) = conn.execute(sql, []) {
+                let msg = err.to_string().to_lowercase();
+                if !msg.contains("duplicate column name") {
+                    return Err(err.into());
+                }
+            }
+        }
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS kv_settings (
+                key   TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );",
+        )?;
+        Ok(())
+    }
+
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare("SELECT value FROM kv_settings WHERE key = ?1")?;
+        let mut rows = stmt.query(params![key])?;
+        if let Some(row) = rows.next()? {
+            Ok(Some(row.get(0)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "INSERT INTO kv_settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
     }
 
     pub fn db_path(&self) -> &Path {
@@ -70,20 +121,38 @@ impl QuelStore {
     }
 
     pub fn save_bot(&self, bot: &Bot, warden_yaml: &str) -> Result<String> {
-        let conn = self.conn.lock().expect("sqlite lock");
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let now = Utc::now().timestamp();
         let id = Uuid::now_v7().to_string();
         let role_str = serde_json::to_string(&bot.role)?;
         let pool_str = serde_json::to_string(&bot.pool)?;
         let powers_json = serde_json::to_string(&bot.powers)?;
+        let provider = if bot.provider.trim().is_empty() {
+            bot.runtime.clone()
+        } else {
+            bot.provider.clone()
+        };
+        let model = if bot.model.trim().is_empty() {
+            crate::runtime::default_model_for_provider(&provider).to_string()
+        } else {
+            bot.model.clone()
+        };
+        let effort = if bot.effort.trim().is_empty() {
+            "high".to_string()
+        } else {
+            bot.effort.clone()
+        };
         let persisted_id: String = conn.query_row(
-            "INSERT INTO bots (id, name, handle, role, pool_state, runtime, worktree_path, instructions, powers_json, warden_yaml, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)
+            "INSERT INTO bots (id, name, handle, role, pool_state, runtime, provider, model, effort, worktree_path, instructions, powers_json, warden_yaml, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14)
              ON CONFLICT(handle) DO UPDATE SET
                 name = excluded.name,
                 role = excluded.role,
                 pool_state = excluded.pool_state,
                 runtime = excluded.runtime,
+                provider = excluded.provider,
+                model = excluded.model,
+                effort = excluded.effort,
                 worktree_path = excluded.worktree_path,
                 instructions = excluded.instructions,
                 powers_json = excluded.powers_json,
@@ -97,6 +166,9 @@ impl QuelStore {
                 role_str,
                 pool_str,
                 bot.runtime,
+                provider,
+                model,
+                effort,
                 bot.worktree,
                 bot.instructions,
                 powers_json,
@@ -109,28 +181,50 @@ impl QuelStore {
     }
 
     pub fn list_bots(&self) -> Result<Vec<Bot>> {
-        let conn = self.conn.lock().expect("sqlite lock");
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn.prepare(
-            "SELECT name, handle, role, pool_state, runtime, worktree_path, instructions, powers_json
+            "SELECT name, handle, role, pool_state, runtime, provider, model, effort, worktree_path, instructions, powers_json
              FROM bots ORDER BY created_at ASC",
         )?;
         let rows = stmt.query_map([], |row| {
             let role_s: String = row.get(2)?;
             let pool_s: String = row.get(3)?;
-            let powers_s: String = row.get(7)?;
+            let runtime: String = row.get(4)?;
+            let raw_provider: String = row.get(5)?;
+            let raw_model: String = row.get(6)?;
+            let raw_effort: String = row.get(7)?;
+            let powers_s: String = row.get(10)?;
             let role: BotRole = serde_json::from_str(&role_s).unwrap_or(BotRole::Custom);
             let pool: PoolState = serde_json::from_str(&pool_s).unwrap_or(PoolState::Cold);
             let powers: BotPowers = serde_json::from_str(&powers_s).unwrap_or_default();
+            let provider = if raw_provider.trim().is_empty() {
+                runtime.clone()
+            } else {
+                raw_provider
+            };
+            let model = if raw_model.trim().is_empty() {
+                crate::runtime::default_model_for_provider(&provider).to_string()
+            } else {
+                raw_model
+            };
+            let effort = if raw_effort.trim().is_empty() {
+                "high".to_string()
+            } else {
+                raw_effort
+            };
             Ok(Bot {
                 name: row.get(0)?,
                 handle: row.get(1)?,
                 role,
                 pool,
-                runtime: row.get(4)?,
-                worktree: row.get(5)?,
+                runtime,
+                provider,
+                model,
+                effort,
+                worktree: row.get(8)?,
                 rss_mib: if pool == PoolState::Tier1 { 4.0 } else { 0.0 },
                 status_text: "Loaded from quel.db".into(),
-                instructions: row.get(6)?,
+                instructions: row.get(9)?,
                 powers,
             })
         })?;
@@ -138,14 +232,16 @@ impl QuelStore {
     }
 
     pub fn delete_bot(&self, handle: &str) -> Result<bool> {
-        let conn = self.conn.lock().expect("sqlite lock");
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let normalized = if handle.starts_with('@') {
             handle.to_string()
         } else {
             format!("@{handle}")
         };
         let rows = conn.execute("DELETE FROM bots WHERE handle = ?1", params![&normalized])?;
+        let direct_thread = format!("direct:{normalized}");
         let dm_thread = format!("dm:{normalized}");
+        let _ = conn.execute("DELETE FROM threads WHERE id = ?1", params![direct_thread]);
         let _ = conn.execute("DELETE FROM threads WHERE id = ?1", params![dm_thread]);
         Ok(rows > 0)
     }
@@ -157,7 +253,7 @@ impl QuelStore {
         msg: &ChatMessage,
         submission_key: Option<&str>,
     ) -> Result<()> {
-        let conn = self.conn.lock().expect("sqlite lock");
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let now = Utc::now().timestamp();
         conn.execute(
             "INSERT INTO threads (id, kind, updated_at) VALUES (?1, ?2, ?3)
@@ -165,9 +261,12 @@ impl QuelStore {
             params![thread_id, kind, now],
         )?;
         let id = Uuid::now_v7().to_string();
+        let tool_calls_json =
+            serde_json::to_string(&msg.tool_calls).unwrap_or_else(|_| "[]".into());
+        let duration_ms_i64 = msg.duration_ms.map(|d| d as i64);
         conn.execute(
-            "INSERT OR IGNORE INTO messages (id, thread_id, sender_name, sender_handle, is_user, body, thinking_text, submission_key, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT OR IGNORE INTO messages (id, thread_id, sender_name, sender_handle, is_user, body, thinking_text, tool_calls_json, duration_ms, submission_key, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 id,
                 thread_id,
@@ -176,6 +275,8 @@ impl QuelStore {
                 if msg.is_user { 1 } else { 0 },
                 msg.body,
                 msg.thinking,
+                tool_calls_json,
+                duration_ms_i64,
                 submission_key,
                 now
             ],
@@ -184,16 +285,24 @@ impl QuelStore {
     }
 
     pub fn list_messages(&self, thread_id: &str, limit: usize) -> Result<Vec<ChatMessage>> {
-        let conn = self.conn.lock().expect("sqlite lock");
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn.prepare(
-            "SELECT sender_name, sender_handle, is_user, body, thinking_text, created_at
+            "SELECT sender_name, sender_handle, is_user, body, thinking_text, tool_calls_json, duration_ms, created_at
              FROM messages WHERE thread_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT ?2",
         )?;
         let rows = stmt.query_map(params![thread_id, limit as i64], |row| {
-            let ts: i64 = row.get(5)?;
+            let ts: i64 = row.get(7)?;
             let time_str = chrono::DateTime::from_timestamp(ts, 0)
                 .map(|dt| dt.format("%H:%M").to_string())
                 .unwrap_or_else(|| "now".into());
+            let tool_calls_s: String = row.get(5).unwrap_or_else(|_| "[]".into());
+            let tool_calls: Vec<ToolCallRecord> =
+                serde_json::from_str(&tool_calls_s).unwrap_or_default();
+            let duration_ms: Option<u64> = row
+                .get::<_, Option<i64>>(6)
+                .ok()
+                .flatten()
+                .map(|v| v.max(0) as u64);
             Ok(ChatMessage {
                 sender: row.get(0)?,
                 handle: row.get(1)?,
@@ -201,6 +310,8 @@ impl QuelStore {
                 body: row.get(3)?,
                 thinking: row.get(4)?,
                 thinking_expanded: false,
+                tool_calls,
+                duration_ms,
                 ask_card: None,
                 is_user: row.get::<_, i64>(2)? != 0,
             })
@@ -211,7 +322,7 @@ impl QuelStore {
     }
 
     pub fn decide_approval(&self, approval_id: &str, status: ApprovalStatus) -> Result<()> {
-        let conn = self.conn.lock().expect("sqlite lock");
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let status_str = match status {
             ApprovalStatus::Pending => "Pending",
             ApprovalStatus::Approved => "Approved",
@@ -226,7 +337,7 @@ impl QuelStore {
     }
 
     pub fn upsert_approval(&self, item: &ApprovalItem) -> Result<()> {
-        let conn = self.conn.lock().expect("sqlite lock");
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let status_str = match item.status {
             ApprovalStatus::Pending => "Pending",
             ApprovalStatus::Approved => "Approved",
@@ -254,7 +365,7 @@ impl QuelStore {
     }
 
     pub fn list_approvals(&self) -> Result<Vec<ApprovalItem>> {
-        let conn = self.conn.lock().expect("sqlite lock");
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn.prepare(
             "SELECT id, bot_handle, kind, title, summary, target_ref, diff_text, warden_policy, status
              FROM approvals ORDER BY created_at DESC",
@@ -284,7 +395,7 @@ impl QuelStore {
     }
 
     pub fn upsert_scheduled_job(&self, job: &ScheduledJob) -> Result<()> {
-        let conn = self.conn.lock().expect("sqlite lock");
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let now = Utc::now().timestamp();
         conn.execute(
             "INSERT INTO scheduled_jobs (id, name, bot_handle, on_calendar, prompt, persistent, enabled, updated_at)
@@ -312,7 +423,7 @@ impl QuelStore {
     }
 
     pub fn list_scheduled_jobs(&self) -> Result<Vec<ScheduledJob>> {
-        let conn = self.conn.lock().expect("sqlite lock");
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn.prepare(
             "SELECT id, name, bot_handle, on_calendar, prompt, persistent, enabled FROM scheduled_jobs ORDER BY id ASC",
         )?;
@@ -339,7 +450,7 @@ impl QuelStore {
         secret_ref: Option<&str>,
         enabled: bool,
     ) -> Result<()> {
-        let conn = self.conn.lock().expect("sqlite lock");
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute(
             "INSERT INTO mcp_servers (id, name, transport, command_or_url, secret_ref, idle_reap_secs, enabled)
              VALUES (?1, ?2, ?3, ?4, ?5, 300, ?6)
@@ -362,14 +473,95 @@ impl QuelStore {
     }
 
     pub fn list_enabled_mcp_ids(&self) -> Result<Vec<String>> {
-        let conn = self.conn.lock().expect("sqlite lock");
-        let mut stmt = conn.prepare("SELECT id FROM mcp_servers WHERE enabled = 1 ORDER BY id ASC")?;
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt =
+            conn.prepare("SELECT id FROM mcp_servers WHERE enabled = 1 ORDER BY id ASC")?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
         Ok(rows.filter_map(|r| r.ok()).collect())
     }
 
     pub(crate) fn with_conn<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
-        let mut conn = self.conn.lock().expect("sqlite lock");
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         f(&mut conn)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bot_provider_model_effort_roundtrip_and_kv_settings() {
+        let store = QuelStore::open_in_memory().unwrap();
+        let bot = Bot {
+            name: "Growth".into(),
+            handle: "@marketing".into(),
+            role: BotRole::GrowthBot,
+            pool: PoolState::Hot,
+            runtime: "gemini".into(),
+            provider: "gemini".into(),
+            model: "gemini-2.5-pro".into(),
+            effort: "max".into(),
+            worktree: "/tmp/proj".into(),
+            rss_mib: 0.0,
+            status_text: "Ready".into(),
+            instructions: "Own positioning".into(),
+            powers: BotRole::GrowthBot.default_powers(),
+        };
+        store.save_bot(&bot, "yaml").unwrap();
+        store.set_setting("last_active_bot", "@marketing").unwrap();
+
+        let loaded = store.list_bots().unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].provider, "gemini");
+        assert_eq!(loaded[0].model, "gemini-2.5-pro");
+        assert_eq!(loaded[0].effort, "max");
+        assert_eq!(
+            store.get_setting("last_active_bot").unwrap().as_deref(),
+            Some("@marketing")
+        );
+    }
+
+    #[test]
+    fn chat_message_thinking_and_tool_calls_persist_in_sqlite() {
+        let store = QuelStore::open_in_memory().unwrap();
+        let msg = ChatMessage {
+            sender: "Builder".into(),
+            handle: "@builder".into(),
+            timestamp: "10:00".into(),
+            body: "Done auditing".into(),
+            thinking: Some("Checked Cargo.toml and main.rs".into()),
+            thinking_expanded: false,
+            tool_calls: vec![
+                ToolCallRecord {
+                    name: "read_file".into(),
+                    summary: "Cargo.toml".into(),
+                    ok: Some(true),
+                    duration_ms: Some(15),
+                },
+                ToolCallRecord {
+                    name: "repospine".into(),
+                    summary: "App".into(),
+                    ok: Some(true),
+                    duration_ms: Some(28),
+                },
+            ],
+            duration_ms: Some(1820),
+            ask_card: None,
+            is_user: false,
+        };
+        store
+            .append_message("direct:@builder", "direct", &msg, None)
+            .unwrap();
+        let loaded = store.list_messages("direct:@builder", 10).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(
+            loaded[0].thinking.as_deref(),
+            Some("Checked Cargo.toml and main.rs")
+        );
+        assert_eq!(loaded[0].tool_calls.len(), 2);
+        assert_eq!(loaded[0].tool_calls[0].name, "read_file");
+        assert_eq!(loaded[0].tool_calls[1].duration_ms, Some(28));
+        assert_eq!(loaded[0].duration_ms, Some(1820));
     }
 }

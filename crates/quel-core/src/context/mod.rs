@@ -6,6 +6,7 @@ pub mod repospine;
 pub use aisskills::{AisSkillsLoader, SkillIndexEntry, SkillLoadOutcome};
 pub use output_compressor::{DEFAULT_MAX_OUTPUT_BYTES, compress_tool_output, redact_secrets};
 pub use prompt_compiler::{
-    CacheProvider, CompiledPrompt, PromptBlock, ToolObservation, compile_cache_safe_prompt,
+    CacheProvider, CompiledPrompt, PromptBlock, ToolObservation, build_role_boundary_prompt,
+    compile_cache_safe_prompt,
 };
 pub use repospine::{RepoSpineReader, SkeletonReport, SymbolOutline};

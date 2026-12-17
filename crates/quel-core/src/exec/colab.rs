@@ -1,10 +1,79 @@
 use crate::exec::{BackendError, ExecOutput, ExecRequest, ExecutionBackend};
 use async_trait::async_trait;
+use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio::process::Command;
 use tokio::sync::{Mutex, Semaphore};
+use tokio_util::sync::CancellationToken;
+
+/// Snapshot of local Colab / `uv` bootstrap readiness for 1-click GPU setup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColabBootstrapPlan {
+    pub has_uv: bool,
+    pub has_colab: bool,
+    pub install_cmd: (&'static str, Vec<&'static str>),
+    pub login_cmd: (&'static str, Vec<&'static str>),
+}
+
+impl ColabBootstrapPlan {
+    pub fn detect() -> Self {
+        let has_uv = crate::runtime::find_in_path("uv").is_some();
+        let has_colab = crate::runtime::find_in_path("colab").is_some();
+        let install_cmd = if has_uv {
+            ("uv", vec!["tool", "install", "google-colab-cli"])
+        } else {
+            ("pip", vec!["install", "google-colab-cli"])
+        };
+        Self {
+            has_uv,
+            has_colab,
+            install_cmd,
+            login_cmd: ("colab", vec!["login"]),
+        }
+    }
+}
+
+/// 1-click install `google-colab-cli` via `uv tool install google-colab-cli` (or `pip` fallback).
+pub async fn bootstrap_install_colab_cli(
+    cancel: CancellationToken,
+) -> Result<String, BackendError> {
+    let plan = ColabBootstrapPlan::detect();
+    if plan.has_colab {
+        return Ok("google-colab-cli (`colab`) is already installed".into());
+    }
+    let (bin, args) = plan.install_cmd;
+    let mut cmd = Command::new(bin);
+    cmd.args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| BackendError::ExecFailed(format!("failed to launch `{bin}`: {e}")))?;
+
+    let status = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            quel_mux::terminate_process_group(&mut child, Duration::from_millis(500)).await;
+            return Err(BackendError::ExecFailed("colab install cancelled".into()));
+        }
+        st = child.wait() => st.map_err(|e| BackendError::ExecFailed(e.to_string()))?,
+    };
+    if !status.success() {
+        return Err(BackendError::ExecFailed(format!(
+            "`{bin} {}` exited with {:?}",
+            args.join(" "),
+            status.code()
+        )));
+    }
+    Ok(format!("Installed google-colab-cli via `{bin}`"))
+}
 
 /// Live status snapshot for the `/connect colab` wizard.
 #[derive(Debug, Clone, Default)]
@@ -24,9 +93,9 @@ pub fn colab_install_command() -> (&'static str, Vec<&'static str>) {
     }
 }
 
-/// Interactive browser OAuth2 login command for BYO Colab.
+/// Interactive browser OAuth2 login command for BYO Colab (`colab login`).
 pub fn colab_auth_command() -> (&'static str, Vec<&'static str>) {
-    ("colab", vec!["auth"])
+    ("colab", vec!["login"])
 }
 
 /// Probe local `colab` CLI installation, OAuth status, and active sessions.
@@ -139,7 +208,24 @@ impl ColabBurst {
     }
 
     /// Execute an ephemeral zero-leak one-shot script (`colab run --gpu <gpu> <script> ...`).
-    pub async fn run_oneshot(&self, script_path: &str, extra_args: &[String]) -> Result<ExecOutput, BackendError> {
+    /// Auto-tears down on exit or cancellation so zero compute units leak.
+    pub async fn run_oneshot(
+        &self,
+        script_path: &str,
+        extra_args: &[String],
+    ) -> Result<ExecOutput, BackendError> {
+        self.run_oneshot_cancellable(script_path, extra_args, CancellationToken::new())
+            .await
+    }
+
+    /// Execute an ephemeral one-shot GPU job with immediate `CancellationToken` support
+    /// and guaranteed session teardown on exit so zero compute units leak.
+    pub async fn run_oneshot_cancellable(
+        &self,
+        script_path: &str,
+        extra_args: &[String],
+        cancel: CancellationToken,
+    ) -> Result<ExecOutput, BackendError> {
         let _permit = self
             .single_vm_sem
             .clone()
@@ -147,17 +233,60 @@ impl ColabBurst {
             .map_err(|_| BackendError::QuotaExhausted("ColabBurst Semaphore(1) busy".into()))?;
         self.preflight().await?;
         let t0 = Instant::now();
-        let mut args = vec!["run".to_string(), "--gpu".to_string(), self.gpu_type.clone(), script_path.to_string()];
+        let mut args = vec![
+            "run".to_string(),
+            "--gpu".to_string(),
+            self.gpu_type.clone(),
+            script_path.to_string(),
+        ];
         args.extend(extra_args.iter().cloned());
-        let out = Command::new(&self.colab_bin)
-            .args(&args)
-            .output()
-            .await
+
+        let mut cmd = Command::new(&self.colab_bin);
+        cmd.args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        cmd.process_group(0);
+
+        let mut child = cmd
+            .spawn()
             .map_err(|e| BackendError::ExecFailed(e.to_string()))?;
+
+        let wait_fut = async {
+            let status = child.wait().await?;
+            let mut stdout_str = String::new();
+            let mut stderr_str = String::new();
+            if let Some(mut out) = child.stdout.take() {
+                use tokio::io::AsyncReadExt;
+                let _ = out.read_to_string(&mut stdout_str).await;
+            }
+            if let Some(mut err) = child.stderr.take() {
+                use tokio::io::AsyncReadExt;
+                let _ = err.read_to_string(&mut stderr_str).await;
+            }
+            Ok::<_, std::io::Error>((status, stdout_str, stderr_str))
+        };
+
+        let result = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                quel_mux::terminate_process_group(&mut child, Duration::from_millis(500)).await;
+                let _ = self.shutdown().await;
+                return Err(BackendError::ExecFailed("Colab GPU job cancelled (session torn down)".into()));
+            }
+            res = wait_fut => res.map_err(|e| BackendError::ExecFailed(e.to_string()))?,
+        };
+
+        // Auto-teardown on exit so zero compute units leak
+        let _ = self.shutdown().await;
+
+        let (status, stdout, stderr) = result;
         Ok(ExecOutput {
-            exit_code: out.status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            exit_code: status.code().unwrap_or(-1),
+            stdout,
+            stderr,
             duration: t0.elapsed(),
             backend_id: "colab-oneshot",
         })
@@ -273,7 +402,10 @@ mod tests {
         // At 299s: still active
         assert!(
             !burst
-                .check_idle_watchdog(t0 + Duration::from_secs(299), Duration::from_secs(COLAB_IDLE_STOP_SECS))
+                .check_idle_watchdog(
+                    t0 + Duration::from_secs(299),
+                    Duration::from_secs(COLAB_IDLE_STOP_SECS)
+                )
                 .await
         );
         assert!(burst.is_session_active());
@@ -281,7 +413,10 @@ mod tests {
         // At 300s: watchdog triggers stop and marks session inactive
         assert!(
             burst
-                .check_idle_watchdog(t0 + Duration::from_secs(300), Duration::from_secs(COLAB_IDLE_STOP_SECS))
+                .check_idle_watchdog(
+                    t0 + Duration::from_secs(300),
+                    Duration::from_secs(COLAB_IDLE_STOP_SECS)
+                )
                 .await
         );
         assert!(!burst.is_session_active());

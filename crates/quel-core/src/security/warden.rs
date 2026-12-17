@@ -1,3 +1,4 @@
+use crate::models::{Bot, BotRole};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -24,6 +25,8 @@ pub struct WardenPolicySpec {
     pub write_paths: Vec<PathBuf>,
     pub allow_hosts: Vec<String>,
     pub allow_env: Vec<String>,
+    #[serde(default)]
+    pub run_shell: bool,
     pub memory_mb: u32,
     pub timeout_s: u32,
 }
@@ -37,13 +40,113 @@ impl WardenPolicySpec {
                 PathBuf::from("/lib"),
                 PathBuf::from("/lib64"),
                 PathBuf::from("/etc/ssl/certs"),
+                worktree.clone(),
             ],
             write_paths: vec![worktree],
             allow_hosts: Vec::new(), // default: total egress block
             allow_env: vec!["PATH".into(), "HOME".into(), "TERM".into()],
+            run_shell: true,
             memory_mb: 1024,
             timeout_s: 300,
         }
+    }
+
+    /// Least-privilege role-based Warden policy for a specific `Bot`:
+    /// - Coding / Builder (`CodingBuilder` or `edit_worktree == true` on coding/custom): read+write worktree, `run_shell` respects `bot.powers.run_shell`.
+    /// - Marketing / Growth / Studio (`GrowthBot` or non-edit media role): read-only worktree, write ONLY `<worktree>/studio/<handle>`, `run_shell = false`.
+    /// - Research / Analyst (`ResearchRea`): read-only worktree, write ONLY `<worktree>/docs/research/<handle>`, `run_shell = false`.
+    /// - Reviewer / other non-edit roles: read-only worktree, no write paths, `run_shell = false`.
+    pub fn for_bot(command: Vec<String>, bot: &Bot) -> Self {
+        let worktree = PathBuf::from(&bot.worktree);
+        let slug = bot
+            .handle
+            .trim()
+            .trim_start_matches('@')
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c.to_ascii_lowercase()
+                } else {
+                    '-'
+                }
+            })
+            .collect::<String>();
+        let slug = if slug.is_empty() {
+            "bot".to_string()
+        } else {
+            slug
+        };
+
+        let read_paths = vec![
+            PathBuf::from("/usr"),
+            PathBuf::from("/lib"),
+            PathBuf::from("/lib64"),
+            PathBuf::from("/etc/ssl/certs"),
+            worktree.clone(),
+        ];
+
+        let (write_paths, run_shell) = match bot.role {
+            BotRole::GrowthBot => (vec![worktree.join("studio").join(&slug)], false),
+            BotRole::ResearchRea => (
+                vec![worktree.join("docs").join("research").join(&slug)],
+                false,
+            ),
+            BotRole::Reviewer => (Vec::new(), false),
+            BotRole::CodingBuilder => {
+                if bot.powers.edit_worktree {
+                    (vec![worktree], bot.powers.run_shell)
+                } else {
+                    (Vec::new(), false)
+                }
+            }
+            BotRole::Custom => {
+                if bot.powers.edit_worktree {
+                    (vec![worktree], bot.powers.run_shell)
+                } else if bot.powers.imagegen || bot.powers.videogen || bot.powers.videocreator {
+                    (vec![worktree.join("studio").join(&slug)], false)
+                } else {
+                    (Vec::new(), false)
+                }
+            }
+        };
+
+        Self {
+            command,
+            read_paths,
+            write_paths,
+            allow_hosts: Vec::new(),
+            allow_env: vec!["PATH".into(), "HOME".into(), "TERM".into()],
+            run_shell,
+            memory_mb: 1024,
+            timeout_s: 300,
+        }
+    }
+
+    /// Default for `require_warden`: bots that can write the worktree or run a shell must be sandboxed.
+    pub fn requires_warden(&self) -> bool {
+        self.run_shell || !self.write_paths.is_empty()
+    }
+
+    /// Check whether writing to `target` is permitted under this policy's `write_paths`.
+    pub fn is_write_path_allowed(&self, target: &Path) -> bool {
+        if self.write_paths.is_empty() {
+            return false;
+        }
+        // Reject parent-dir traversal or sensitive filenames immediately
+        for comp in target.components() {
+            if matches!(comp, std::path::Component::ParentDir) {
+                return false;
+            }
+            let s = comp.as_os_str().to_string_lossy();
+            if is_sensitive_filename(&s) || s == ".ssh" || s == ".gnupg" {
+                return false;
+            }
+        }
+        let target_norm = normalize_path(target);
+        self.write_paths.iter().any(|allowed| {
+            let allowed_norm = normalize_path(allowed);
+            target_norm == allowed_norm || target_norm.starts_with(&allowed_norm)
+        })
     }
 
     /// Render YAML compatible with `Prof-bilal/Warden` v0.1.16+ (allowlist-only).
@@ -78,11 +181,21 @@ impl WardenPolicySpec {
             out.push_str(&format!("    - {:?}\n", e));
         }
         out.push_str(&format!(
-            "limits:\n  memory_mb: {}\n  timeout_s: {}\n",
-            self.memory_mb, self.timeout_s
+            "shell:\n  allow: {}\nlimits:\n  memory_mb: {}\n  timeout_s: {}\n",
+            self.run_shell, self.memory_mb, self.timeout_s
         ));
         out
     }
+}
+
+fn normalize_path(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        if !matches!(c, std::path::Component::CurDir) {
+            out.push(c);
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone)]
@@ -152,13 +265,18 @@ impl WardenRunner {
     }
 
     /// Write per-run `bot-policy.yaml` with `0600` permissions.
-    pub fn write_policy_file(&self, run_id: &str, spec: &WardenPolicySpec) -> Result<PathBuf, WardenError> {
+    pub fn write_policy_file(
+        &self,
+        run_id: &str,
+        spec: &WardenPolicySpec,
+    ) -> Result<PathBuf, WardenError> {
         std::fs::create_dir_all(&self.policy_dir)
             .map_err(|e| WardenError::PolicyError(e.to_string()))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&self.policy_dir, std::fs::Permissions::from_mode(0o700));
+            let _ =
+                std::fs::set_permissions(&self.policy_dir, std::fs::Permissions::from_mode(0o700));
         }
         let path = self.policy_dir.join(format!("{run_id}.yaml"));
         std::fs::write(&path, spec.to_yaml())
@@ -169,6 +287,27 @@ impl WardenRunner {
             let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
         }
         Ok(path)
+    }
+
+    /// Build (without spawning) `warden run --policy <per-run yaml> -- <spec.command…>`.
+    /// Callers should run [`Self::scan_worktree_for_secrets`] on the project worktree first.
+    /// Returns the command and the policy file path (caller deletes it).
+    pub fn build_run_command(
+        &self,
+        run_id: &str,
+        spec: &WardenPolicySpec,
+    ) -> Result<(Command, PathBuf), WardenError> {
+        if spec.command.is_empty() {
+            return Err(WardenError::PolicyError("empty command".into()));
+        }
+        let policy_path = self.write_policy_file(run_id, spec)?;
+        let mut cmd = Command::new(&self.warden_bin);
+        cmd.arg("run")
+            .arg("--policy")
+            .arg(&policy_path)
+            .arg("--")
+            .args(&spec.command);
+        Ok((cmd, policy_path))
     }
 
     /// Execute a command strictly inside Warden. Always runs preflight + worktree secret scan first.
@@ -272,5 +411,65 @@ mod tests {
         assert!(yaml.contains("allow: []"));
         assert!(!yaml.contains(".ssh"));
         assert!(!yaml.contains("API_KEY"));
+    }
+
+    #[test]
+    fn marketing_bot_has_readonly_worktree_studio_write_only_and_filtered_tools() {
+        use crate::context::build_role_boundary_prompt;
+        use crate::runtime::{
+            ToolGuardDecision, filter_tool_manifest_for_bot, guard_tool_call_for_bot,
+        };
+
+        let mkt = Bot {
+            name: "Marketing".into(),
+            handle: "@marketing".into(),
+            role: BotRole::GrowthBot,
+            pool: crate::models::PoolState::Hot,
+            runtime: "gemini".into(),
+            provider: "gemini".into(),
+            model: "gemini-2.5-pro".into(),
+            effort: "high".into(),
+            worktree: "/tmp/my-app".into(),
+            rss_mib: 0.0,
+            status_text: "Ready".into(),
+            instructions: "Own launch assets".into(),
+            powers: BotRole::GrowthBot.default_powers(),
+        };
+
+        let spec = WardenPolicySpec::for_bot(vec!["gemini".into()], &mkt);
+        assert!(spec.read_paths.contains(&PathBuf::from("/tmp/my-app")));
+        assert_eq!(
+            spec.write_paths,
+            vec![PathBuf::from("/tmp/my-app/studio/marketing")]
+        );
+        assert!(!spec.run_shell);
+        assert!(!spec.is_write_path_allowed(Path::new("/tmp/my-app/src/main.rs")));
+        assert!(!spec.is_write_path_allowed(Path::new("/tmp/my-app/Cargo.toml")));
+        assert!(spec.is_write_path_allowed(Path::new("/tmp/my-app/studio/marketing/hero.png")));
+
+        let manifest: Vec<&str> = filter_tool_manifest_for_bot(&mkt)
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
+        assert!(!manifest.contains(&"edit_file"));
+        assert!(!manifest.contains(&"write_code"));
+        assert!(!manifest.contains(&"apply_patch"));
+        assert!(!manifest.contains(&"run_shell"));
+        assert!(!manifest.contains(&"bash"));
+        assert!(manifest.contains(&"read_file"));
+        assert!(manifest.contains(&"imagegen"));
+
+        assert!(matches!(
+            guard_tool_call_for_bot(&mkt, "edit_file", Some(Path::new("/tmp/my-app/src/lib.rs"))),
+            ToolGuardDecision::PermissionDenied { .. }
+        ));
+        assert!(matches!(
+            guard_tool_call_for_bot(&mkt, "run_shell", None),
+            ToolGuardDecision::PermissionDenied { .. }
+        ));
+
+        let boundary = build_role_boundary_prompt(&mkt);
+        assert!(boundary.contains("/tmp/my-app/studio/marketing"));
+        assert!(boundary.contains("Shell Execution (run_shell): DISABLED"));
     }
 }

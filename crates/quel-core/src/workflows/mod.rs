@@ -148,10 +148,7 @@ pub fn build_scheduled_job_from_nl(
     };
     let on_calendar = parse_natural_schedule(when_text);
     let slug = handle.trim_start_matches('@');
-    let id = format!(
-        "job-{slug}-{}",
-        &uuid::Uuid::new_v4().to_string()[..6]
-    );
+    let id = format!("job-{slug}-{}", &uuid::Uuid::new_v4().to_string()[..6]);
     ScheduledJob {
         id,
         name: format!("Scheduled: {handle} ({when_text})"),
@@ -173,10 +170,7 @@ mod tests {
             parse_natural_schedule("every weekday at 9am"),
             "Mon..Fri *-*-* 09:00:00"
         );
-        assert_eq!(
-            parse_natural_schedule("daily at 14:30"),
-            "*-*-* 14:30:00"
-        );
+        assert_eq!(parse_natural_schedule("daily at 14:30"), "*-*-* 14:30:00");
         assert_eq!(parse_natural_schedule("every hour"), "hourly");
         assert_eq!(parse_natural_schedule("every 30m"), "*:0/30");
     }

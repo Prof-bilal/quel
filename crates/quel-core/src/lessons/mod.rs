@@ -292,7 +292,7 @@ pub fn match_lessons_for_query<'a>(
             if score > 0 { Some((score, l)) } else { None }
         })
         .collect();
-    scored.sort_by(|a, b| b.0.cmp(&a.0));
+    scored.sort_by_key(|a| std::cmp::Reverse(a.0));
     scored.into_iter().take(limit).map(|(_, l)| l).collect()
 }
 

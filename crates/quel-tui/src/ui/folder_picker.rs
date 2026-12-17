@@ -37,7 +37,10 @@ pub fn render_folder_picker_modal(
     let header = vec![
         Line::from(vec![
             Span::styled("  Current: ", theme::muted_style()),
-            Span::styled(fp.current_dir.to_string_lossy().to_string(), theme::amber_bold()),
+            Span::styled(
+                fp.current_dir.to_string_lossy().to_string(),
+                theme::amber_bold(),
+            ),
         ]),
         Line::from(vec![
             Span::styled("  Filter:  ", theme::muted_style()),
@@ -66,7 +69,13 @@ pub fn render_folder_picker_modal(
     } else {
         let visible_h = chunks[1].height.saturating_sub(1) as usize;
         let start = fp.cursor.saturating_sub(visible_h.saturating_sub(3));
-        for (idx, p) in fp.entries.iter().enumerate().skip(start).take(visible_h.max(1)) {
+        for (idx, p) in fp
+            .entries
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(visible_h.max(1))
+        {
             let sel = idx == fp.cursor;
             let name = p
                 .file_name()
@@ -96,7 +105,12 @@ pub fn render_folder_picker_modal(
     list_rect.set(Some(chunks[1]));
     frame.render_widget(Paragraph::new(lines), chunks[1]);
 
-    btn_choose.set(Some(Rect::new(chunks[2].x, chunks[2].y, 29.min(chunks[2].width), 1)));
+    btn_choose.set(Some(Rect::new(
+        chunks[2].x,
+        chunks[2].y,
+        29.min(chunks[2].width),
+        1,
+    )));
     frame.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled(
@@ -106,7 +120,10 @@ pub fn render_folder_picker_modal(
                     .bg(theme::EMERALD)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled("  [Space] Choose · [Click/Enter] Open · [←] Parent · [~] Home · [Esc] Cancel", theme::muted_style()),
+            Span::styled(
+                "  [Space] Choose · [Click/Enter] Open · [←] Parent · [~] Home · [Esc] Cancel",
+                theme::muted_style(),
+            ),
         ])),
         chunks[2],
     );

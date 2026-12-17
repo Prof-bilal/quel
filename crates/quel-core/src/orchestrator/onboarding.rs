@@ -1,4 +1,5 @@
-use crate::models::{ApprovalItem, AskQuestionCard, Bot, ChatMessage, KanbanTask};
+use crate::context::RepoSpineReader;
+use crate::models::{ApprovalItem, AskQuestionCard, Bot, BotRole, ChatMessage, KanbanTask};
 use std::path::Path;
 
 /// Lightweight, read-only project scan summary (strictly ignores `.env*` & private keys).
@@ -9,6 +10,7 @@ pub struct ProjectScanSummary {
     pub detected_stack: Vec<String>,
     pub top_entries: Vec<String>,
     pub readme_excerpt: Option<String>,
+    pub repospine_summary: Option<String>,
 }
 
 /// Perform a bounded, read-only scan of the bot's bound project directory.
@@ -28,7 +30,14 @@ pub fn scan_project_readonly(worktree: &str) -> ProjectScanSummary {
         for entry in rd.flatten().take(40) {
             let name = entry.file_name().to_string_lossy().to_string();
             // Never inspect or surface secrets
-            if name.starts_with(".env") || name.ends_with(".pem") || name.ends_with(".key") {
+            let lower = name.to_lowercase();
+            if lower.starts_with(".env")
+                || lower.ends_with(".pem")
+                || lower.ends_with(".key")
+                || lower.starts_with("id_rsa")
+                || lower.starts_with("id_ed25519")
+                || lower == ".ssh"
+            {
                 continue;
             }
             if !name.starts_with('.') {
@@ -44,18 +53,17 @@ pub fn scan_project_readonly(worktree: &str) -> ProjectScanSummary {
             }
             if readme_excerpt.is_none()
                 && (name.eq_ignore_ascii_case("README.md") || name.eq_ignore_ascii_case("README"))
+                && let Ok(raw) = std::fs::read_to_string(entry.path())
             {
-                if let Ok(raw) = std::fs::read_to_string(entry.path()) {
-                    let excerpt = raw
-                        .lines()
-                        .map(str::trim)
-                        .filter(|l| !l.is_empty())
-                        .take(2)
-                        .collect::<Vec<_>>()
-                        .join(" · ");
-                    if !excerpt.is_empty() {
-                        readme_excerpt = Some(excerpt.chars().take(160).collect());
-                    }
+                let excerpt = raw
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .take(2)
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                if !excerpt.is_empty() {
+                    readme_excerpt = Some(excerpt.chars().take(160).collect());
                 }
             }
         }
@@ -65,13 +73,167 @@ pub fn scan_project_readonly(worktree: &str) -> ProjectScanSummary {
     detected_stack.sort();
     detected_stack.dedup();
 
+    let repospine_summary = RepoSpineReader::new(path)
+        .query_skeleton("", 10)
+        .ok()
+        .filter(|rep| !rep.symbols.is_empty())
+        .map(|rep| {
+            let items: Vec<String> = rep
+                .symbols
+                .iter()
+                .take(10)
+                .map(|s| format!("{} ({}:L{})", s.name, s.file_path, s.start_line))
+                .collect();
+            format!("[{}] {}", rep.index_status, items.join("; "))
+        });
+
     ProjectScanSummary {
         project_name,
         root_path: worktree.to_string(),
         detected_stack,
         top_entries,
         readme_excerpt,
+        repospine_summary,
     }
+}
+
+/// Build a real first-turn kickoff prompt for a newly spawned bot in strict read-only / draft-only mode.
+pub fn build_kickoff_prompt(
+    bot: &Bot,
+    scan: &ProjectScanSummary,
+    siblings: &[Bot],
+    board_tasks: &[KanbanTask],
+) -> String {
+    let stack = if scan.detected_stack.is_empty() {
+        "general workspace".to_string()
+    } else {
+        scan.detected_stack.join(" + ")
+    };
+    let entries = if scan.top_entries.is_empty() {
+        "(empty directory)".to_string()
+    } else {
+        scan.top_entries.join(", ")
+    };
+    let readme = scan
+        .readme_excerpt
+        .as_deref()
+        .unwrap_or("(no README excerpt detected)");
+    let spine = scan
+        .repospine_summary
+        .as_deref()
+        .unwrap_or("(no RepoSpine symbols indexed)");
+    let sibling_list: Vec<String> = siblings
+        .iter()
+        .filter(|b| b.handle != bot.handle)
+        .map(|b| format!("{} ({})", b.handle, b.role.label()))
+        .collect();
+    let tasks_preview: Vec<String> = board_tasks
+        .iter()
+        .take(6)
+        .map(|t| {
+            format!(
+                "- [{}] {} (owner: {}, lane: {:?})",
+                t.id, t.title, t.owner, t.lane
+            )
+        })
+        .collect();
+
+    let first_deliverable = match bot.role {
+        BotRole::GrowthBot => {
+            "Deliver a concise positioning brief for this project PLUS 3 concrete visual/video concepts tailored to its real features."
+        }
+        BotRole::CodingBuilder => {
+            "Deliver a concise architecture overview of this project PLUS the top 3 concrete technical risks or issues to address first."
+        }
+        BotRole::ResearchRea => {
+            "Deliver the key research questions for this project PLUS a structured source & evidence plan (marking what is Observed vs Unknown)."
+        }
+        BotRole::Reviewer => {
+            "Deliver a focused security, correctness, and boundary audit checklist PLUS the top 3 high-risk areas to inspect first."
+        }
+        BotRole::Custom => {
+            "Deliver your first concrete, role-aligned work brief and prioritized action plan grounded strictly in this project."
+        }
+    };
+
+    format!(
+        "=== AUTO-KICKOFF ONBOARDING TURN (READ-ONLY / DRAFT-ONLY) ===\n\
+         You were just spawned as {} ({}) with role: {}.\n\
+         STRICT MODE: Read-only / draft-only kickoff. Do NOT write source files, mutate git state, or execute external publishing/shell actions before user confirmation.\n\n\
+         1. Your Charter / System Instructions:\n{}\n\n\
+         2. Read-Only Project Scan:\n\
+         - Project: {} ({})\n\
+         - Stack: {stack}\n\
+         - Top Entries: {entries}\n\
+         - README Excerpt: {readme}\n\
+         - RepoSpine Skeleton: {spine}\n\
+         - Sibling Bots: {}\n\
+         - Org Board Tasks:\n{}\n\n\
+         3. Required First Kickoff Output:\n\
+         a) Read your instructions and the project scan above.\n\
+         b) {first_deliverable}\n\
+         c) End with 2-3 concise clarifying questions or next-step options formatted as a numbered list:\n\
+            1. <option or question 1>\n\
+            2. <option or question 2>\n\
+            3. <option or question 3>",
+        bot.name,
+        bot.handle,
+        bot.role.label(),
+        bot.instructions,
+        scan.project_name,
+        scan.root_path,
+        if sibling_list.is_empty() {
+            "none".into()
+        } else {
+            sibling_list.join(", ")
+        },
+        if tasks_preview.is_empty() {
+            "- (none yet)".into()
+        } else {
+            tasks_preview.join("\n")
+        },
+    )
+}
+
+/// Extract a trailing numbered list (2-3 options) from a kickoff reply into an interactive `AskQuestionCard`.
+pub fn parse_ask_card_from_reply(bot_handle: &str, text: &str) -> Option<AskQuestionCard> {
+    let mut options = Vec::new();
+    for line in text.lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            if !options.is_empty() {
+                break;
+            }
+            continue;
+        }
+        let extracted = trimmed
+            .strip_prefix("1. ")
+            .or_else(|| trimmed.strip_prefix("2. "))
+            .or_else(|| trimmed.strip_prefix("3. "))
+            .or_else(|| trimmed.strip_prefix("1) "))
+            .or_else(|| trimmed.strip_prefix("2) "))
+            .or_else(|| trimmed.strip_prefix("3) "));
+        if let Some(opt) = extracted {
+            let clean = opt.trim().trim_matches('*').to_string();
+            if !clean.is_empty() {
+                options.push(clean);
+            }
+        } else if !options.is_empty() {
+            break;
+        }
+    }
+    options.reverse();
+    if options.len() >= 2 {
+        options.truncate(3);
+        return Some(AskQuestionCard {
+            id: format!("kickoff-{}", bot_handle.trim_start_matches('@')),
+            prompt: format!("Choose a next step for {bot_handle} (press 1 / 2 / 3):"),
+            options,
+            selected: 0,
+            answered: None,
+        });
+    }
+    None
 }
 
 /// Generate a proactive, self-initiated first message when a bot is spawned.
@@ -113,36 +275,121 @@ pub fn build_proactive_first_message(
         .take(180)
         .collect();
 
+    let files_str = if scan.top_entries.is_empty() {
+        "empty folder".to_string()
+    } else {
+        scan.top_entries.join(", ")
+    };
+    let readme_line = scan
+        .readme_excerpt
+        .as_deref()
+        .map(|r| format!("\n• README: *{r}*"))
+        .unwrap_or_default();
+
     let body = format!(
         "Hey! I'm **{} ({})** — your **{}**.\n\
-         I read my charter and scanned `{}` ({stack_str}).\n\n\
-         **What I own for you:**\n\
-         • {charter_preview}\n\
+         I read my instructions and scanned **`{}`** (`{}`) [{stack_str}].\n\n\
+         **Project Scan & Charter:**\n\
+         • Role Charter: {charter_preview}\n\
+         • Detected Files: `{files_str}`{readme_line}\n\
          • Active Org Board items visible: {open_tasks}\n\
          • {team_note}\n\n\
-         Ask me *\"what are you working on for me?\"* anytime, or pick a quick kickoff below:",
+         Press **`1`**, **`2`**, or **`3`** to launch your first task immediately (or type below):",
         bot.name,
         bot.handle,
         bot.role.label(),
         scan.project_name,
+        scan.root_path,
     );
 
     let thinking = format!(
-        "Read charter ({} chars) · Scanned {} ({} top entries, stack: {stack_str}) · Siblings: {} · Ready inside Warden sandbox.",
+        "Read charter ({} chars) · Scanned {} ({} entries: {files_str}, stack: {stack_str}) · Siblings: {} · Ready inside Warden sandbox.",
         bot.instructions.len(),
         scan.root_path,
         scan.top_entries.len(),
         siblings.len()
     );
 
+    let role_options = match bot.role {
+        BotRole::CodingBuilder => vec![
+            format!(
+                "Audit `{}` ({stack_str}) architecture, find top bugs & propose fixes",
+                scan.project_name
+            ),
+            format!(
+                "Run tests/build in `{}` and fix any failing checks",
+                scan.project_name
+            ),
+            format!(
+                "Inspect `{}` roadmap/README and build the highest-impact feature",
+                scan.project_name
+            ),
+        ],
+        BotRole::GrowthBot => vec![
+            format!(
+                "Scan `{}` README & features to craft launch positioning + X/LinkedIn hooks",
+                scan.project_name
+            ),
+            format!(
+                "Plan a 4-scene launch demo video storyboard for `{}`",
+                scan.project_name
+            ),
+            format!(
+                "Audit `{}` landing page/docs copy and propose 3 high-converting rewrites",
+                scan.project_name
+            ),
+        ],
+        BotRole::ResearchRea => vec![
+            format!(
+                "Deep-scan `{}` codebase & dependencies and write an architecture brief",
+                scan.project_name
+            ),
+            format!(
+                "Research top competitors & differentiators for `{}`",
+                scan.project_name
+            ),
+            format!(
+                "Identify performance, security, or UX gaps in `{}`",
+                scan.project_name
+            ),
+        ],
+        BotRole::Reviewer => vec![
+            format!(
+                "Review `{}` recent diffs, error handling, and security boundaries",
+                scan.project_name
+            ),
+            format!(
+                "Check `{}` test coverage and flag risky untested code paths",
+                scan.project_name
+            ),
+            format!(
+                "Audit `{}` performance hotspots & dead code cleanup opportunities",
+                scan.project_name
+            ),
+        ],
+        BotRole::Custom => vec![
+            format!(
+                "Scan `{}` completely and propose a prioritized first-week action plan for my role",
+                scan.project_name
+            ),
+            format!(
+                "Start executing the highest-value task for `{}` based on my charter",
+                scan.project_name
+            ),
+            format!(
+                "Align on goals for `{}` & ask 3 sharp clarifying questions first",
+                scan.project_name
+            ),
+        ],
+    };
+
     let ask_card = AskQuestionCard {
         id: format!("onboard-{}", bot.handle.trim_start_matches('@')),
-        prompt: format!("How should {} kick off first?", bot.handle),
-        options: vec![
-            "Audit the repo & propose a prioritized action plan".into(),
-            "Start executing top open tasks on /board".into(),
-            "Align on goals & ask me 3 clarifying questions first".into(),
-        ],
+        prompt: format!(
+            "Pick a first task for {} on `{}` (press 1 / 2 / 3 to run):",
+            bot.handle, scan.project_name
+        ),
+        options: role_options,
         selected: 0,
         answered: None,
     };
@@ -154,6 +401,8 @@ pub fn build_proactive_first_message(
         body,
         thinking: Some(thinking),
         thinking_expanded: false,
+        tool_calls: Vec::new(),
+        duration_ms: None,
         ask_card: Some(ask_card),
         is_user: false,
     }
@@ -230,6 +479,9 @@ mod tests {
             role: BotRole::Custom,
             pool: PoolState::Hot,
             runtime: "gemini".into(),
+            provider: "gemini".into(),
+            model: "gemini-2.5-pro".into(),
+            effort: "high".into(),
             worktree: ".".into(),
             rss_mib: 0.0,
             status_text: "Ready".into(),
@@ -242,6 +494,9 @@ mod tests {
             role: BotRole::CodingBuilder,
             pool: PoolState::Hot,
             runtime: "claude".into(),
+            provider: "claude".into(),
+            model: "claude-sonnet-4-6".into(),
+            effort: "high".into(),
             worktree: ".".into(),
             rss_mib: 0.0,
             status_text: "Ready".into(),

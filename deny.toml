@@ -1,5 +1,7 @@
 [licenses]
 confidence-threshold = 0.8
+# Third-party dependencies must be permissive. The workspace's own crates are
+# AGPL-3.0-only, allowed via the exception below (not for dependencies).
 allow = [
     "MIT",
     "Apache-2.0",
@@ -8,6 +10,17 @@ allow = [
     "ISC",
     "Unicode-3.0",
     "Zlib",
+]
+exceptions = [
+    { allow = ["AGPL-3.0-only"], crate = "quel-core" },
+    { allow = ["AGPL-3.0-only"], crate = "quel-mux" },
+    { allow = ["AGPL-3.0-only"], crate = "quel-rea" },
+    { allow = ["AGPL-3.0-only"], crate = "quel-tui" },
+    # Individually reviewed non-listed licenses (Windows-only / data-only deps).
+    { allow = ["BSL-1.0"], crate = "clipboard-win" },
+    { allow = ["BSL-1.0"], crate = "error-code" },
+    { allow = ["MPL-2.0"], crate = "option-ext" },
+    { allow = ["CDLA-Permissive-2.0"], crate = "webpki-roots" },
 ]
 
 [bans]

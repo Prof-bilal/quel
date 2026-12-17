@@ -1,3 +1,6 @@
+use crate::models::Bot;
+use crate::runtime::{STANDARD_TOOL_MANIFEST, filter_tool_manifest_for_bot};
+use crate::security::WardenPolicySpec;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,6 +36,7 @@ pub struct CompiledPrompt {
 /// `-> [3. Stable Turn History with Observation Masking (W=4)] -> [4. Volatile Tail (deltas + user query)]`
 ///
 /// Enforces Anthropic's hard cap of <= 4 cache breakpoints and minimum token thresholds.
+#[allow(clippy::too_many_arguments)]
 pub fn compile_cache_safe_prompt(
     provider: CacheProvider,
     mut tool_defs: Vec<String>,
@@ -73,8 +77,9 @@ pub fn compile_cache_safe_prompt(
         "{system_prompt}\n\n[TASTE_CONSTITUTION]\n{}\n\n[REPO_SKELETON]\n{repo_skeleton}",
         taste_rules.join("\n")
     );
-    let mark_sys =
-        provider == CacheProvider::Anthropic && breakpoints < 4 && static_sys.len() >= min_cache_chars;
+    let mark_sys = provider == CacheProvider::Anthropic
+        && breakpoints < 4
+        && static_sys.len() >= min_cache_chars;
     if mark_sys {
         breakpoints += 1;
     }
@@ -96,10 +101,7 @@ pub fn compile_cache_safe_prompt(
                 obs.tool_name, obs.summary_line
             ));
         } else {
-            history.push_str(&format!(
-                "--- {} ---\n{}\n",
-                obs.tool_name, obs.full_output
-            ));
+            history.push_str(&format!("--- {} ---\n{}\n", obs.tool_name, obs.full_output));
         }
     }
     let mark_hist =
@@ -129,6 +131,61 @@ pub fn compile_cache_safe_prompt(
         blocks,
         cache_breakpoints_used: breakpoints,
     }
+}
+
+/// Compile an explicit role boundary reminder matching the enforced `WardenPolicySpec::for_bot`
+/// and filtered tool manifest, so the model's system prompt mirrors its hard sandbox limits.
+pub fn build_role_boundary_prompt(bot: &Bot) -> String {
+    let policy = WardenPolicySpec::for_bot(Vec::new(), bot);
+    let allowed_tools: Vec<&str> = filter_tool_manifest_for_bot(bot)
+        .into_iter()
+        .map(|t| t.name)
+        .collect();
+    let denied_tools: Vec<&str> = STANDARD_TOOL_MANIFEST
+        .iter()
+        .map(|t| t.name)
+        .filter(|name| !allowed_tools.contains(name))
+        .collect();
+    let write_paths: Vec<String> = if policy.write_paths.is_empty() {
+        vec!["(none — strictly read-only)".into()]
+    } else {
+        policy
+            .write_paths
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect()
+    };
+
+    format!(
+        "=== ENFORCED ROLE & WARDEN BOUNDARY ===\n\
+         Bot: {} ({}) · Role: {}\n\
+         Read-Only Context Root: {}\n\
+         Allowed Write Paths: {}\n\
+         Shell Execution (run_shell): {}\n\
+         Allowed Tools: {}\n\
+         Denied Tools (strictly blocked): {}\n\
+         Never attempt to edit files outside Allowed Write Paths or invoke Denied Tools.",
+        bot.name,
+        bot.handle,
+        bot.role.label(),
+        bot.worktree,
+        write_paths.join(", "),
+        if policy.run_shell {
+            "ENABLED"
+        } else {
+            "DISABLED"
+        },
+        if allowed_tools.is_empty() {
+            "(none)".into()
+        } else {
+            allowed_tools.join(", ")
+        },
+        if denied_tools.is_empty() {
+            "(none)".into()
+        } else {
+            denied_tools.join(", ")
+        },
+    )
 }
 
 #[cfg(test)]

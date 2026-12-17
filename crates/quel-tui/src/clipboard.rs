@@ -1,0 +1,231 @@
+use base64::Engine as _;
+use quel_core::ChatMessage;
+use std::io::{self, Write};
+
+/// Format an OSC 52 clipboard write sequence (`\x1b]52;c;<base64>\x07`) for Ghostty, tmux, Herdr, and SSH.
+pub fn format_osc52(text: &str) -> String {
+    let b64 = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
+    format!("\x1b]52;c;{b64}\x07")
+}
+
+/// Strip leading TUI box-drawing characters (such as streaming `│ ` borders) from copied text
+/// while preserving intentional indentation.
+pub fn strip_box_borders(text: &str) -> String {
+    text.lines()
+        .map(|line| {
+            let trimmed_lead = line.trim_start_matches(' ');
+            if let Some(rest) = trimmed_lead
+                .strip_prefix("│ ")
+                .or_else(|| trimmed_lead.strip_prefix('│'))
+                .or_else(|| trimmed_lead.strip_prefix("┃ "))
+                .or_else(|| trimmed_lead.strip_prefix('┃'))
+            {
+                rest
+            } else {
+                line
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Format an entire chat thread as clean Markdown for `Y` full-thread copy.
+pub fn format_thread_as_markdown(messages: &[ChatMessage]) -> String {
+    let mut sections = Vec::new();
+    for msg in messages {
+        if msg.body.trim().is_empty() {
+            continue;
+        }
+        let author = if msg.is_user {
+            "You".to_string()
+        } else if !msg.handle.is_empty() {
+            msg.handle.clone()
+        } else {
+            msg.sender.clone()
+        };
+        let clean_body = strip_box_borders(&msg.body);
+        sections.push(format!("### {author}\n\n{clean_body}"));
+    }
+    sections.join("\n\n---\n\n")
+}
+
+/// Universal 3-layer clipboard writer:
+/// 1. Emits OSC 52 (`\x1b]52;c;<base64>\x07`) directly to stdout (Ghostty, tmux, Herdr, SSH).
+/// 2. Writes to OS clipboard via `arboard` on a background thread (never blocks TUI loop).
+/// 3. Falls back to `wl-copy` (Wayland/Hyprland) / `xclip` / `xsel` for persistent Linux clipboard.
+pub fn copy_to_clipboard(text: &str) {
+    let clean = strip_box_borders(text);
+    let seq = format_osc52(&clean);
+    let _ = io::stdout().write_all(seq.as_bytes());
+    let _ = io::stdout().flush();
+
+    let owned = clean;
+    std::thread::spawn(move || {
+        let arboard_ok = arboard::Clipboard::new()
+            .and_then(|mut cb| cb.set_text(owned.clone()))
+            .is_ok();
+
+        // On Wayland/Hyprland, arboard's clipboard selection vanishes when the Clipboard handle drops,
+        // so also invoke `wl-copy` (which forks a background selection owner) when WAYLAND_DISPLAY is set
+        // or when arboard could not open a display.
+        let need_helper = !arboard_ok || std::env::var_os("WAYLAND_DISPLAY").is_some();
+        if need_helper {
+            for (bin, args) in [
+                ("wl-copy", &[][..]),
+                ("xclip", &["-selection", "clipboard"][..]),
+                ("xsel", &["--clipboard", "--input"][..]),
+            ] {
+                if let Ok(mut child) = std::process::Command::new(bin)
+                    .args(args)
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                {
+                    if let Some(mut stdin) = child.stdin.take() {
+                        let _ = stdin.write_all(owned.as_bytes());
+                    }
+                    wait_with_timeout(&mut child, HELPER_TIMEOUT);
+                    break;
+                }
+            }
+        }
+    });
+}
+
+const HELPER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Wait for `child` up to `timeout`, then kill + reap it so helpers can never hang or zombie.
+fn wait_with_timeout(child: &mut std::process::Child, timeout: std::time::Duration) {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return;
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
+        }
+    }
+}
+
+/// Run a short-lived helper command to completion on a blocking thread with a hard timeout.
+fn run_with_timeout(bin: &str, args: &[&str]) -> Option<std::process::Output> {
+    use std::io::Read;
+    let mut child = std::process::Command::new(bin)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        buf
+    });
+    wait_with_timeout(&mut child, HELPER_TIMEOUT);
+    let status = child.wait().ok()?;
+    let stdout = reader.join().ok()?;
+    Some(std::process::Output {
+        status,
+        stdout,
+        stderr: Vec::new(),
+    })
+}
+
+/// Read text from the system clipboard (`arboard` with `wl-paste` / `xclip` fallback) for `Ctrl+V`.
+/// Every external helper is bounded by a 2s timeout so the TUI event loop can never freeze.
+pub fn read_clipboard_text() -> Option<String> {
+    if let Ok(mut cb) = arboard::Clipboard::new()
+        && let Ok(text) = cb.get_text()
+        && !text.is_empty()
+    {
+        return Some(text);
+    }
+    for (bin, args) in [
+        ("wl-paste", &["--no-newline"][..]),
+        ("xclip", &["-o", "-selection", "clipboard"][..]),
+        ("xsel", &["--clipboard", "--output"][..]),
+    ] {
+        if let Some(out) = run_with_timeout(bin, args)
+            && out.status.success()
+        {
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            if !text.is_empty() {
+                return Some(text);
+            }
+        }
+    }
+    None
+}
+
+/// Open `path` with `xdg-open` without blocking the event loop: the child is reaped (or killed
+/// after a timeout) on a background thread. Returns an error only if spawning fails.
+pub fn open_path_detached(path: &str) -> std::io::Result<()> {
+    let mut child = std::process::Command::new("xdg-open")
+        .arg(path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    std::thread::spawn(move || wait_with_timeout(&mut child, std::time::Duration::from_secs(10)));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn osc52_encodes_base64_with_bel_terminator() {
+        let seq = format_osc52("hello quel");
+        assert_eq!(seq, "\x1b]52;c;aGVsbG8gcXVlbA==\x07");
+    }
+
+    #[test]
+    fn strip_box_borders_removes_streaming_bars_without_touching_code() {
+        let raw = "  │ fn main() {\n  │     println!(\"hi\");\n  │ }";
+        assert_eq!(
+            strip_box_borders(raw),
+            "fn main() {\n    println!(\"hi\");\n}"
+        );
+    }
+
+    #[test]
+    fn formats_thread_as_clean_markdown() {
+        let msgs = vec![
+            ChatMessage {
+                sender: "You".into(),
+                handle: "@you".into(),
+                timestamp: "now".into(),
+                body: "Explain Rust ownership".into(),
+                thinking: None,
+                thinking_expanded: false,
+                tool_calls: Vec::new(),
+                duration_ms: None,
+                ask_card: None,
+                is_user: true,
+            },
+            ChatMessage {
+                sender: "Builder".into(),
+                handle: "@builder".into(),
+                timestamp: "now".into(),
+                body: "Each value has one owner.".into(),
+                thinking: None,
+                thinking_expanded: false,
+                tool_calls: Vec::new(),
+                duration_ms: None,
+                ask_card: None,
+                is_user: false,
+            },
+        ];
+        let md = format_thread_as_markdown(&msgs);
+        assert!(md.contains("### You\n\nExplain Rust ownership"));
+        assert!(md.contains("### @builder\n\nEach value has one owner."));
+        assert!(md.contains("---"));
+    }
+}

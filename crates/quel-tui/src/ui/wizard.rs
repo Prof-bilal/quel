@@ -65,7 +65,10 @@ pub fn render_create_bot_modal(
         let done_lines = vec![
             Line::from(""),
             Line::from(vec![
-                Span::styled("  ✓ Bot Spawned: ", theme::emerald_style().add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    "  ✓ Bot Spawned: ",
+                    theme::emerald_style().add_modifier(Modifier::BOLD),
+                ),
                 Span::styled(format!("{} ({handle})", w.name), theme::amber_bold()),
             ]),
             Line::from(""),
@@ -84,11 +87,17 @@ pub fn render_create_bot_modal(
             Line::from(""),
             Line::from(vec![
                 Span::styled("  [1] Chat now   ", theme::amber_bold()),
-                Span::styled("  [2] Assign task on Org Board   ", theme::emerald_style().add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    "  [2] Assign task on Org Board   ",
+                    theme::emerald_style().add_modifier(Modifier::BOLD),
+                ),
                 Span::styled("  [Esc] Close", theme::muted_style()),
             ]),
         ];
-        frame.render_widget(Paragraph::new(done_lines).wrap(Wrap { trim: false }), chunks[1]);
+        frame.render_widget(
+            Paragraph::new(done_lines).wrap(Wrap { trim: false }),
+            chunks[1],
+        );
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
                 " Press 1 to open Direct Chat, 2 for Org Board, or Esc to return",
@@ -110,7 +119,10 @@ pub fn render_create_bot_modal(
     }
 
     let footer = match w.step {
-        4 => " ↑↓ Move · Space Toggle Skill ($skill) · Enter/Tab Next · Shift+Tab Back · Esc Cancel",
+        3 => " ↑↓ Provider · ←→ Model · e Effort · Enter/Tab Next · Shift+Tab Back · Esc Cancel",
+        4 => {
+            " ↑↓ Move · Space Toggle Skill ($skill) · Enter/Tab Next · Shift+Tab Back · Esc Cancel"
+        }
         5 => " ↑↓ Move · Space Toggle Permission · Enter/Tab Next · Shift+Tab Back · Esc Cancel",
         6 => " Enter / y: Confirm & Spawn Bot · Shift+Tab Back · Esc Cancel",
         _ => " ↑↓ / Type to edit · Enter / Tab Next · Shift+Tab Back · Esc Cancel",
@@ -197,12 +209,17 @@ fn render_step_identity(
                 ),
             ]));
             // Record exact clickable hit-box for `[ + Browse ]` (row = area.y + 9)
-            let btn_x = area.x.saturating_add(4 + val.len() as u16 + if active { 1 } else { 0 } + 2);
+            let btn_x = area
+                .x
+                .saturating_add(4 + val.len() as u16 + if active { 1 } else { 0 } + 2);
             let btn_y = area.y.saturating_add(9);
             let btn_w = 14u16.min(area.x.saturating_add(area.width).saturating_sub(btn_x));
             btn_browse.set(Some(Rect::new(btn_x, btn_y, btn_w.max(14), 1)));
         } else {
-            lines.push(Line::from(Span::styled(format!("    {val}{caret} "), val_st)));
+            lines.push(Line::from(Span::styled(
+                format!("    {val}{caret} "),
+                val_st,
+            )));
         }
         lines.push(Line::from(""));
     }
@@ -220,7 +237,7 @@ fn render_step_rules(frame: &mut Frame, w: &CreateBotWizard, area: Rect) {
             theme::amber_bold(),
         )),
         Line::from(Span::styled(
-            "  Type directly to edit · Shift+Enter for newline · Enter to continue",
+            "  Type or Ctrl+V / Ctrl+Shift+V to paste · Ctrl+U clear · Shift+Enter newline · Enter next",
             theme::muted_style(),
         )),
         Line::from(""),
@@ -238,10 +255,11 @@ fn render_step_rules(frame: &mut Frame, w: &CreateBotWizard, area: Rect) {
 fn render_step_brain(frame: &mut Frame, w: &CreateBotWizard, area: Rect) {
     let mut lines = vec![
         Line::from(Span::styled(
-            "  Architect: Choose Detected Local Runtime / Provider",
+            "  Architect: Choose Provider (↑↓), Model (←→), and Reasoning Effort (e)",
             theme::amber_bold(),
         )),
         Line::from(""),
+        Line::from(Span::styled("  Provider / Runtime:", theme::muted_style())),
     ];
     for (idx, rt) in w.available_runtimes.iter().enumerate() {
         let sel = idx == w.brain_idx;
@@ -254,14 +272,41 @@ fn render_step_brain(frame: &mut Frame, w: &CreateBotWizard, area: Rect) {
         } else {
             Style::default().fg(theme::PRIMARY)
         };
-        lines.push(Line::from(Span::styled(
-            format!("  {marker}  {rt}"),
-            st,
-        )));
+        lines.push(Line::from(Span::styled(format!("  {marker}  {rt}"), st)));
     }
+
+    let models = w.models_for_selected_runtime();
+    let sel_model = w.selected_model();
+    lines.push(Line::from(""));
+    lines.push(Line::from(vec![
+        Span::styled("  Model [←/→]:   ", theme::muted_style()),
+        Span::styled(
+            format!(" ◀ {sel_model} ▶ "),
+            Style::default()
+                .fg(theme::BG)
+                .bg(theme::AMBER)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(
+                "  ({}/{})",
+                (w.model_idx % models.len().max(1)) + 1,
+                models.len().max(1)
+            ),
+            theme::muted_style(),
+        ),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled("  Effort [e]:    ", theme::muted_style()),
+        Span::styled(
+            w.selected_effort(),
+            theme::emerald_style().add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("  (low | medium | high | max)", theme::muted_style()),
+    ]));
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        "  You can also switch provider/model/effort anytime in chat via @provider, @model, @effort.",
+        "  Saved per-bot in quel.db. You can also change anytime via @provider, @model, @effort.",
         theme::muted_style(),
     )));
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
@@ -322,9 +367,21 @@ fn render_step_warden(frame: &mut Frame, w: &CreateBotWizard, area: Rect) {
             true,
             Some(w.powers.social_mode.label()),
         ),
-        ("Creative Power: imagegen (Imagen/FLUX/SVG)", w.powers.imagegen, None),
-        ("Creative Power: videogen (Veo/Kling/Wan)", w.powers.videogen, None),
-        ("Creative Power: videocreator (Remotion/FFmpeg)", w.powers.videocreator, None),
+        (
+            "Creative Power: imagegen (Imagen/FLUX/SVG)",
+            w.powers.imagegen,
+            None,
+        ),
+        (
+            "Creative Power: videogen (Veo/Kling/Wan)",
+            w.powers.videogen,
+            None,
+        ),
+        (
+            "Creative Power: videocreator (Remotion/FFmpeg)",
+            w.powers.videocreator,
+            None,
+        ),
     ];
 
     let mut left_lines = vec![
@@ -363,7 +420,10 @@ fn render_step_warden(frame: &mut Frame, w: &CreateBotWizard, area: Rect) {
         Span::styled("  Compute [c]: ", theme::muted_style()),
         Span::styled(w.compute_target.label(), theme::amber_bold()),
     ]));
-    frame.render_widget(Paragraph::new(left_lines).wrap(Wrap { trim: false }), cols[0]);
+    frame.render_widget(
+        Paragraph::new(left_lines).wrap(Wrap { trim: false }),
+        cols[0],
+    );
 
     let yaml_lines: Vec<Line> = w
         .generate_warden_yaml()
@@ -394,15 +454,28 @@ fn render_step_confirm(frame: &mut Frame, w: &CreateBotWizard, area: Rect) {
         Line::from(""),
         Line::from(vec![
             Span::styled("  Name / Handle:  ", theme::muted_style()),
-            Span::styled(format!("{} ({})", w.name, w.handle), Style::default().fg(theme::PRIMARY).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                format!("{} ({})", w.name, w.handle),
+                Style::default()
+                    .fg(theme::PRIMARY)
+                    .add_modifier(Modifier::BOLD),
+            ),
         ]),
         Line::from(vec![
             Span::styled("  Role:           ", theme::muted_style()),
             Span::styled(w.role().label(), theme::emerald_style()),
         ]),
         Line::from(vec![
-            Span::styled("  Runtime:        ", theme::muted_style()),
-            Span::styled(w.selected_runtime(), Style::default().fg(theme::AMBER)),
+            Span::styled("  Brain:          ", theme::muted_style()),
+            Span::styled(
+                format!(
+                    "{} · {} · {}",
+                    w.selected_runtime(),
+                    w.selected_model(),
+                    w.selected_effort()
+                ),
+                Style::default().fg(theme::AMBER),
+            ),
         ]),
         Line::from(vec![
             Span::styled("  Skills:         ", theme::muted_style()),
@@ -429,7 +502,10 @@ fn render_step_confirm(frame: &mut Frame, w: &CreateBotWizard, area: Rect) {
         ]),
         Line::from(vec![
             Span::styled("  Social Mode:    ", theme::muted_style()),
-            Span::styled(w.powers.social_mode.label(), Style::default().fg(theme::PRIMARY)),
+            Span::styled(
+                w.powers.social_mode.label(),
+                Style::default().fg(theme::PRIMARY),
+            ),
         ]),
         Line::from(vec![
             Span::styled("  Warden Secrets: ", theme::muted_style()),

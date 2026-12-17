@@ -1,3 +1,4 @@
+pub mod auth;
 pub mod commands;
 pub mod context;
 pub mod exec;
@@ -18,10 +19,26 @@ pub mod studio;
 pub mod traits;
 pub mod workflows;
 
+pub use auth::{
+    CLOUD_PROVIDER_SPECS, CloudProviderId, GEMINI_401_BACKOFF_SECS, OPENROUTER_KEYCHAIN_ALIAS,
+    OpenRouterAuthOutcome, PkceChallenge, ProviderAuthKind, ProviderAuthSpec,
+    build_openrouter_auth_url, complete_headless_openrouter_exchange,
+    detect_cloudflare_account_id_via_wrangler, is_ssh_session, is_valid_cloudflare_account_id,
+    open_provider_key_page, parse_wrangler_account_id, provider_auth_spec,
+    run_openrouter_pkce_flow, validate_and_save_provider_key,
+};
 pub use commands::{SLASH_COMMANDS, SlashCommand, filter_commands};
 pub use context::{
     AisSkillsLoader, CacheProvider, CompiledPrompt, RepoSpineReader, SkillLoadOutcome,
-    ToolObservation, compile_cache_safe_prompt, compress_tool_output, redact_secrets,
+    ToolObservation, build_role_boundary_prompt, compile_cache_safe_prompt, compress_tool_output,
+    redact_secrets,
+};
+pub use exec::box_init::{
+    TailscalePeer, discover_tailscale_linux_peers, parse_tailscale_status_json,
+};
+pub use exec::colab::{
+    ColabBootstrapPlan, ColabStatus, bootstrap_install_colab_cli, colab_auth_command,
+    colab_install_command, probe_colab_status,
 };
 pub use exec::{
     BackendError, COLAB_IDLE_STOP_SECS, ColabBurst, ExecOutput, ExecPolicy, ExecRequest,
@@ -29,8 +46,6 @@ pub use exec::{
     QuelBoxSpec, SshQuelBox, WardenLocal, generate_oracle_cloud_init, generate_ssh_bootstrap_cmd,
     route_placement,
 };
-pub use exec::box_init::{TailscalePeer, discover_tailscale_linux_peers, parse_tailscale_status_json};
-pub use exec::colab::{ColabStatus, colab_auth_command, colab_install_command, probe_colab_status};
 pub use lab::{
     CandidateResult, ModelCheckVerdict, RouteTier, TaskComplexity, evaluate_ab_match,
     route_model_tier,
@@ -39,25 +54,28 @@ pub use lessons::{
     ErrorRecoveryRule, Qlesson, default_lessons_dir, distill_session_to_qlesson,
     lookup_error_recovery, match_lessons_for_query, starter_lessons,
 };
-pub use orchestrator::{
-    DelegationError, DelegationHandoff, MAX_DELEGATION_DEPTH, ProjectScanSummary,
-    build_charter_status_context, build_delegation_handoff, build_proactive_first_message,
-    extract_mentioned_bots, scan_project_readonly,
-};
-pub use runtime::model_sync::canonical_provider_key;
-pub use runtime::slm_boost::{
-    boost_prompt_for_model, is_small_model, should_escalate_to_frontier,
-};
 pub use mcp_mux::{
     CURATED_MCP_CATALOG, CapabilityMeta, McpCatalogCategory, McpCatalogEntry, QuelMcpMux,
     RECOMMENDED_MAX_ACTIVE_MCPS, catalog_entry_to_plugin, check_mcp_bloat_warning,
     filter_mcp_catalog, find_mcp_catalog_entry,
 };
 pub use models::*;
+pub use orchestrator::{
+    DelegationError, DelegationHandoff, MAX_DELEGATION_DEPTH, ProjectScanSummary,
+    build_charter_status_context, build_delegation_handoff, build_kickoff_prompt,
+    build_proactive_first_message, extract_completion_summary, extract_mentioned_bots,
+    parse_ask_card_from_reply, scan_project_readonly,
+};
+pub use runtime::model_sync::canonical_provider_key;
+pub use runtime::slm_boost::{boost_prompt_for_model, is_small_model, should_escalate_to_frontier};
 pub use runtime::{
-    build_live_providers, default_model_for_provider, dispatch_cli_turn, find_in_path,
-    load_local_skill_content, models_for_provider, probe_local_runtimes, scan_local_skills,
-    sync_models_for_provider, tier1_http::Tier1OllamaClient,
+    CliSandbox, STANDARD_TOOL_MANIFEST, ToolCategory, ToolGuardDecision, ToolSpec,
+    UNSANDBOXED_BANNER, append_model_flag, append_permission_flags, build_launch_command,
+    build_live_providers, default_model_for_provider, dispatch_cli_turn,
+    dispatch_cli_turn_with_mode, dispatch_cli_turn_with_runner, filter_tool_manifest_for_bot,
+    filter_tool_names_for_bot, find_in_path, guard_tool_call_for_bot, load_local_skill_content,
+    models_for_provider, probe_local_runtimes, scan_local_skills, sync_models_for_provider,
+    tier1_http::Tier1OllamaClient,
 };
 pub use scheduler::SystemdUserScheduler;
 pub use secrets::KeychainSecretStore;
@@ -71,9 +89,11 @@ pub use studio::{
     NanoBananaResult, StoryboardScene, TtsEngine, VideoCreatorPlan, VideoGenProvider,
     VideoStylePreset, build_creative_director_prompt, build_videocreator_plan,
     detect_best_tts_engine, detect_video_style_preset, estimate_imagegen_cost,
-    estimate_videogen_cost, generate_cloudflare_flux_image, generate_huggingface_flux_image,
-    generate_nano_banana_image, generate_pollinations_flux_image, render_local_imagegen_svg,
-    resolve_gemini_api_key, scan_local_media_assets,
+    estimate_videogen_cost, generate_agnes_image_with_key, generate_cloudflare_flux_image,
+    generate_cloudflare_flux_image_with_creds, generate_huggingface_flux_image,
+    generate_huggingface_flux_image_with_token, generate_nano_banana_image,
+    generate_pollinations_flux_image, render_local_imagegen_svg, resolve_gemini_api_key,
+    scan_local_media_assets,
 };
 pub use traits::{ScheduledJob, SecretBackendKind, SecretError, SecretStore, TurnEvent};
 pub use workflows::{

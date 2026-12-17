@@ -5,6 +5,8 @@ pub use catalog::{
     catalog_entry_to_plugin, check_mcp_bloat_warning, filter_mcp_catalog, find_mcp_catalog_entry,
 };
 
+use crate::models::Bot;
+use crate::runtime::{ToolGuardDecision, guard_tool_call_for_bot};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -62,16 +64,61 @@ impl QuelMcpMux {
     }
 
     pub fn register_capability(&self, cap: CapabilityMeta) {
-        self.catalog.write().expect("catalog lock").push(cap);
+        self.catalog
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(cap);
     }
 
     pub fn allow_bot_capability(&self, bot_handle: &str, capability_id: &str) {
         self.bot_allowlist
             .write()
-            .expect("allowlist lock")
+            .unwrap_or_else(|e| e.into_inner())
             .entry(bot_handle.to_string())
             .or_default()
             .push(capability_id.to_string());
+    }
+
+    /// Filter registered capabilities against a bot's least-privilege role & powers.
+    pub fn filter_capabilities_for_bot(&self, bot: &Bot) -> Vec<CapabilityMeta> {
+        let catalog = self.catalog.read().unwrap_or_else(|e| e.into_inner());
+        catalog
+            .iter()
+            .filter(|cap| {
+                matches!(
+                    guard_tool_call_for_bot(bot, &cap.id, None),
+                    ToolGuardDecision::Allowed
+                )
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Runtime-guarded capability invocation for a bot, returning a structured `PermissionDenied`
+    /// JSON error if the tool or target path violates the bot's role policy.
+    pub fn call_capability_for_bot(
+        &self,
+        bot: &Bot,
+        capability_id: &str,
+        target_path: Option<&Path>,
+    ) -> Value {
+        if let ToolGuardDecision::PermissionDenied { tool, reason } =
+            guard_tool_call_for_bot(bot, capability_id, target_path)
+        {
+            return json!({
+                "error": "PermissionDenied",
+                "tool": tool,
+                "bot_handle": bot.handle,
+                "message": reason
+            });
+        }
+        self.dispatch_tool(
+            "call_capability",
+            &json!({
+                "bot_handle": bot.handle,
+                "capability_id": capability_id
+            }),
+        )
     }
 
     /// Handle a single JSON-RPC 2.0 request using the 4-tool progressive-disclosure contract.
@@ -113,7 +160,7 @@ impl QuelMcpMux {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_lowercase();
-        let catalog = self.catalog.read().expect("catalog lock");
+        let catalog = self.catalog.read().unwrap_or_else(|e| e.into_inner());
 
         match tool {
             "discover_capabilities" => {
@@ -131,7 +178,10 @@ impl QuelMcpMux {
             }
             "load_skill" => {
                 let skill_id = args.get("skill_id").and_then(|v| v.as_str()).unwrap_or("");
-                if let Some(cap) = catalog.iter().find(|c| c.kind == "skill" && c.id == skill_id) {
+                if let Some(cap) = catalog
+                    .iter()
+                    .find(|c| c.kind == "skill" && c.id == skill_id)
+                {
                     let content = cap.content.as_deref().unwrap_or("");
                     if let Some(expected_sha) = &cap.sha256 {
                         let actual = format!("{:x}", Sha256::digest(content.as_bytes()));
@@ -169,12 +219,18 @@ impl QuelMcpMux {
                 json!({ "tools": hits })
             }
             "call_capability" => {
-                let bot = args.get("bot_handle").and_then(|v| v.as_str()).unwrap_or("");
-                let cap_id = args.get("capability_id").and_then(|v| v.as_str()).unwrap_or("");
+                let bot = args
+                    .get("bot_handle")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let cap_id = args
+                    .get("capability_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
                 let allowed = self
                     .bot_allowlist
                     .read()
-                    .expect("allowlist lock")
+                    .unwrap_or_else(|e| e.into_inner())
                     .get(bot)
                     .is_some_and(|list| list.iter().any(|x| x == cap_id || x == "*"));
                 if !allowed {
@@ -222,10 +278,10 @@ impl QuelMcpMux {
         {
             let cred = stream.peer_cred()?;
             let my_uid = current_euid();
-            if let Some(uid) = my_uid {
-                if cred.uid() != uid {
-                    anyhow::bail!("rejected peer with uid {} (expected {})", cred.uid(), uid);
-                }
+            if let Some(uid) = my_uid
+                && cred.uid() != uid
+            {
+                anyhow::bail!("rejected peer with uid {} (expected {})", cred.uid(), uid);
             }
         }
 

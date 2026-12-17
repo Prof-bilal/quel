@@ -2,7 +2,9 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio_util::sync::CancellationToken;
 
 /// Detected Linux cgroup v2 & swap capabilities for the current user session.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -28,22 +30,21 @@ impl CgroupCaps {
             io: false,
             has_zram: false,
             zram_headroom_pct: 0.0,
-            reclaim_swappiness_supported: kernel_major_minor().is_some_and(|(maj, min)| {
-                maj > 6 || (maj == 6 && min >= 8)
-            }),
+            reclaim_swappiness_supported: kernel_major_minor()
+                .is_some_and(|(maj, min)| maj > 6 || (maj == 6 && min >= 8)),
             total_ram_mib: read_total_ram_mib().unwrap_or(8192),
         };
 
-        if let Some(ctrl_path) = user_cgroup_controllers_path() {
-            if let Ok(text) = std::fs::read_to_string(ctrl_path) {
-                for tok in text.split_whitespace() {
-                    match tok {
-                        "memory" => caps.memory = true,
-                        "cpu" => caps.cpu = true,
-                        "pids" => caps.pids = true,
-                        "io" => caps.io = true,
-                        _ => {}
-                    }
+        if let Some(ctrl_path) = user_cgroup_controllers_path()
+            && let Ok(text) = std::fs::read_to_string(ctrl_path)
+        {
+            for tok in text.split_whitespace() {
+                match tok {
+                    "memory" => caps.memory = true,
+                    "cpu" => caps.cpu = true,
+                    "pids" => caps.pids = true,
+                    "io" => caps.io = true,
+                    _ => {}
                 }
             }
         }
@@ -70,11 +71,7 @@ impl CgroupCaps {
 
     /// Recommended Hot worker cap based on detected host RAM (2 on <= 8 GiB, 3 on > 8 GiB).
     pub fn recommended_hot_cap(&self) -> usize {
-        if self.total_ram_mib <= 8_704 {
-            2
-        } else {
-            3
-        }
+        if self.total_ram_mib <= 8_704 { 2 } else { 3 }
     }
 
     /// Build the safe payload for cgroup v2 `memory.reclaim` based on swap topology.
@@ -163,6 +160,21 @@ impl HeavyCmdSemaphore {
         Ok(self.sem.clone().acquire_owned().await?)
     }
 
+    /// Acquire a heavy command slot, aborting immediately and returning `Ok(None)` if `cancel` fires.
+    pub async fn acquire_cancellable(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<Option<OwnedSemaphorePermit>> {
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Ok(None),
+            res = self.sem.clone().acquire_owned() => Ok(Some(res?)),
+        }
+    }
+
     pub fn active_slots(&self) -> usize {
         self.max_slots.saturating_sub(self.sem.available_permits())
     }
@@ -187,12 +199,120 @@ impl HeavyCmdSemaphore {
             "pytest",
             "docker build",
             "ffmpeg",
+            "colab",
             "make ",
             "ninja",
         ]
         .iter()
         .any(|pat| lower.contains(pat))
     }
+}
+
+/// Immediately `SIGKILL` the process group led by `pid` (children spawned with `process_group(0)`).
+/// Used when a turn task is aborted so grandchildren (e.g. `warden` -> `bwrap` -> CLI) never linger.
+pub fn kill_process_group(pid: u32) {
+    #[cfg(unix)]
+    {
+        // SAFETY: signalling a process group we created via `process_group(0)`; ESRCH is harmless.
+        unsafe {
+            libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+    }
+}
+
+/// Real memory (MiB) of `root_pid` plus all of its descendants, summing `Pss` from
+/// `/proc/<pid>/smaps_rollup` (falling back to `VmRSS`). `None` on non-Linux or if `root_pid` is gone.
+pub fn process_tree_mem_mib(root_pid: u32) -> Option<f32> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::collections::HashMap;
+        let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+        for entry in std::fs::read_dir("/proc").ok()?.flatten() {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|n| n.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+                continue;
+            };
+            // `pid (comm) S ppid ...` — comm may contain spaces/parens, so split after the last ')'.
+            let Some(rest) = stat.rsplit_once(')').map(|(_, r)| r) else {
+                continue;
+            };
+            if let Some(ppid) = rest
+                .split_whitespace()
+                .nth(1)
+                .and_then(|v| v.parse::<u32>().ok())
+            {
+                children.entry(ppid).or_default().push(pid);
+            }
+        }
+        if !std::path::Path::new(&format!("/proc/{root_pid}")).exists() {
+            return None;
+        }
+        let mut total_kib = 0u64;
+        let mut stack = vec![root_pid];
+        while let Some(pid) = stack.pop() {
+            total_kib += proc_mem_kib(pid);
+            if let Some(kids) = children.get(&pid) {
+                stack.extend(kids.iter().copied());
+            }
+        }
+        Some(total_kib as f32 / 1024.0)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = root_pid;
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn proc_mem_kib(pid: u32) -> u64 {
+    let field = |path: String, key: &str| -> Option<u64> {
+        std::fs::read_to_string(path)
+            .ok()?
+            .lines()
+            .find_map(|l| l.strip_prefix(key).map(parse_kib))
+    };
+    field(format!("/proc/{pid}/smaps_rollup"), "Pss:")
+        .or_else(|| field(format!("/proc/{pid}/status"), "VmRSS:"))
+        .unwrap_or(0)
+}
+
+/// Send `SIGINT` to the spawned child's process group (`killpg`), wait up to `grace`
+/// (e.g. 500 ms), and escalate to `SIGKILL` on the entire process group if it ignores `SIGINT`.
+pub async fn terminate_process_group(child: &mut tokio::process::Child, grace: Duration) {
+    #[cfg(unix)]
+    {
+        if let Some(pid) = child.id() {
+            let pgid = -(pid as libc::pid_t);
+            // SAFETY: sending SIGINT to the child's own process group (spawned with process_group(0)).
+            unsafe {
+                libc::kill(pgid, libc::SIGINT);
+            }
+            if tokio::time::timeout(grace, child.wait()).await.is_ok() {
+                return;
+            }
+            // Escalate to SIGKILL on the entire process group
+            unsafe {
+                libc::kill(pgid, libc::SIGKILL);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = grace;
+    }
+    let _ = child.kill().await;
+    let _ = child.wait().await;
 }
 
 /// Run best-effort cgroup v2 `memory.reclaim` on a blocking thread (never blocks Tokio reactor).
@@ -268,8 +388,8 @@ impl SleepInhibitor {
             if self.guard_fd.is_some() {
                 return;
             }
-            if let Ok(conn) = zbus::Connection::system().await {
-                if let Ok(reply) = conn
+            if let Ok(conn) = zbus::Connection::system().await
+                && let Ok(reply) = conn
                     .call_method(
                         Some("org.freedesktop.login1"),
                         "/org/freedesktop/login1",
@@ -278,11 +398,9 @@ impl SleepInhibitor {
                         &("sleep:idle", "quel", reason, "block"),
                     )
                     .await
-                {
-                    if let Ok(fd) = reply.body().deserialize::<zbus::zvariant::OwnedFd>() {
-                        self.guard_fd = Some(fd);
-                    }
-                }
+                && let Ok(fd) = reply.body().deserialize::<zbus::zvariant::OwnedFd>()
+            {
+                self.guard_fd = Some(fd);
             }
         }
         #[cfg(not(target_os = "linux"))]
@@ -344,7 +462,11 @@ fn parse_kib(s: &str) -> u64 {
 }
 
 fn read_u64(path: &PathBuf) -> Option<u64> {
-    std::fs::read_to_string(path).ok()?.trim().parse::<u64>().ok()
+    std::fs::read_to_string(path)
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()
 }
 
 #[cfg(test)]
@@ -355,7 +477,9 @@ mod tests {
     fn detects_host_caps_and_heavy_commands() {
         let caps = CgroupCaps::detect();
         assert!(caps.total_ram_mib > 0);
-        assert!(HeavyCmdSemaphore::is_heavy_command("cargo test --workspace"));
+        assert!(HeavyCmdSemaphore::is_heavy_command(
+            "cargo test --workspace"
+        ));
         assert!(!HeavyCmdSemaphore::is_heavy_command("git status"));
     }
 
@@ -384,6 +508,42 @@ mod tests {
         assert_eq!(
             with_zram.reclaim_payload(33_554_432).as_deref(),
             Some("33554432 swappiness=180")
+        );
+    }
+
+    #[tokio::test]
+    async fn heavy_semaphore_acquire_cancellable_aborts_cleanly() {
+        let sem = HeavyCmdSemaphore::new(1);
+        let permit = sem.acquire().await.unwrap();
+        assert_eq!(sem.active_slots(), 1);
+
+        let token = CancellationToken::new();
+        let cancel_clone = token.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            cancel_clone.cancel();
+        });
+
+        let res = sem.acquire_cancellable(&token).await.unwrap();
+        assert!(res.is_none());
+        drop(permit);
+        assert_eq!(sem.active_slots(), 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn terminate_process_group_escalates_sigint_to_sigkill() {
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.arg("-c")
+            .arg("trap '' INT; sleep 30")
+            .process_group(0)
+            .kill_on_drop(true);
+        let mut child = cmd.spawn().expect("spawn sh");
+        let start = std::time::Instant::now();
+        terminate_process_group(&mut child, Duration::from_millis(120)).await;
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "process group should be SIGKILLed promptly after grace period"
         );
     }
 }
