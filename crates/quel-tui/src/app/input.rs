@@ -297,10 +297,20 @@ impl App {
             return true;
         }
 
-        // 4. Click-to-focus Composer, Sidebar, or Main stage
+        // 4. Click-to-focus Composer, Sidebar, or Main stage (and removable attachment chips)
         if hit(self.composer_rect.get()) {
             self.mouse_selection = None;
             self.focus = FocusPane::Composer;
+            let clicked_chip = self
+                .attachment_chip_rects
+                .borrow()
+                .iter()
+                .position(|r| hit(Some(*r)));
+            if let Some(idx) = clicked_chip
+                && let Some(removed) = self.remove_composer_attachment(idx)
+            {
+                self.state.status_toast = Some(format!("Removed attachment {}", removed.label));
+            }
             return true;
         }
         if self.sidebar_open && hit(self.sidebar_rect.get()) {
@@ -542,6 +552,7 @@ impl App {
                     });
                     self.active_project_idx = self.state.projects.len().saturating_sub(1);
                 }
+                self.reload_workspace_threads_for_active_project();
                 self.refresh_studio_assets();
                 self.state.status_toast = Some(format!("Active project -> {name} ({chosen})"));
             }
@@ -572,8 +583,40 @@ impl App {
             return;
         }
 
-        // Global Ctrl+V paste (works in all modals, masked key prompts, and composer even if terminal doesn't emit Event::Paste)
-        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('v') {
+        // Global Ctrl+I attaches the latest image detected by /watch-downloads
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('i') | KeyCode::Char('I'))
+            && let Some(path) = self.last_watched_image.take()
+        {
+            let label = self.attach_composer_image(path);
+            self.focus = FocusPane::Composer;
+            self.state.status_toast = Some(format!("Attached watched image {label}"));
+            return;
+        }
+
+        // Global Ctrl+V / Alt+V paste (works in all modals, masked key prompts, and composer even if terminal doesn't emit Event::Paste)
+        let is_paste_key = (key.modifiers.contains(KeyModifiers::CONTROL)
+            || key.modifiers.contains(KeyModifiers::ALT))
+            && matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V'));
+        if is_paste_key {
+            let modal_open = self.help_open
+                || self.pending_destructive_command.is_some()
+                || self.pending_quick_spawn.is_some()
+                || self.thread_switcher_open
+                || self.folder_picker.is_some()
+                || self.mcp_connect_modal.is_some()
+                || self.provider_auth_prompt.is_some()
+                || self.skill_wizard.is_some()
+                || self.schedule_wizard.is_some()
+                || self.wizard.is_some();
+            if !modal_open && self.focus == FocusPane::Composer {
+                let attach_dir = self.active_project_dir().join(".quel/attachments");
+                if let Some(path) = clipboard::save_clipboard_image_to(&attach_dir) {
+                    let label = self.attach_composer_image(path);
+                    self.state.status_toast = Some(format!("Attached image {label}"));
+                    return;
+                }
+            }
             if let Some(text) = clipboard::read_clipboard_text() {
                 self.handle_paste(&text);
             }
@@ -591,9 +634,21 @@ impl App {
             return;
         }
 
-        // Interactive Agent Execution Approval Modal (`approve-edits` mode)
-        if self.pending_exec_approval.is_some() {
-            self.handle_exec_approval_modal_key(key);
+        // Destructive slash command [y/N] confirmation modal
+        if self.pending_destructive_command.is_some() {
+            self.handle_destructive_confirm_key(key);
+            return;
+        }
+
+        // Unknown-@handle Quick-Spawn confirmation (Create & run @handle? [Enter / Esc])
+        if self.pending_quick_spawn.is_some() {
+            self.handle_quick_spawn_key(key);
+            return;
+        }
+
+        // Quick Thread Switcher overlay (/thread list)
+        if self.thread_switcher_open {
+            self.handle_thread_switcher_key(key);
             return;
         }
 
@@ -717,6 +772,8 @@ impl App {
         if key.code == KeyCode::Esc {
             if self.slash_popup_open {
                 self.slash_popup_open = false;
+                self.slash_selected = 0;
+                self.slash_explicitly_selected = false;
                 return;
             }
             if let Some(tid) = self.focused_thread_id()
@@ -741,12 +798,13 @@ impl App {
             return;
         }
 
-        // Global Alt+P: cycle agent permission level (`plan` -> `approve-edits` -> `auto` -> `full`)
+        // Global Alt+P: cycle agent permission level
         if key.modifiers.contains(KeyModifiers::ALT) && key.code == KeyCode::Char('p') {
-            self.permission_mode = self.permission_mode.next();
+            let next = self.permission_mode.next();
+            self.set_permission_mode(next);
             self.state.status_toast = Some(format!(
-                "Permission mode -> {} (Alt+P to cycle · /mode <plan|approve-edits|auto|full>)",
-                self.permission_mode.label()
+                "Permission mode -> {} (Shift+Tab / Alt+P to cycle)",
+                self.permission_mode.badge_label()
             ));
             return;
         }
@@ -799,6 +857,41 @@ impl App {
             return;
         }
 
+        // Inline per-action approval card quick keys (1, 2, 3) when card is active
+        if self.pending_action_approval.is_some()
+            && !self.slash_popup_open
+            && (self.focus != FocusPane::Composer || self.composer_text().is_empty())
+        {
+            match key.code {
+                KeyCode::Char('1') => {
+                    self.resolve_inline_action_approval(1);
+                    return;
+                }
+                KeyCode::Char('2') => {
+                    self.resolve_inline_action_approval(2);
+                    return;
+                }
+                KeyCode::Char('3') => {
+                    self.resolve_inline_action_approval(3);
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        // Global Shift+Tab (BackTab or Tab+SHIFT across all Linux terminals) cycles PermissionMode
+        let is_shift_tab = key.code == KeyCode::BackTab
+            || (key.code == KeyCode::Tab && key.modifiers.contains(KeyModifiers::SHIFT));
+        if is_shift_tab && !self.slash_popup_open {
+            let next = self.permission_mode.next();
+            self.set_permission_mode(next);
+            self.state.status_toast = Some(format!(
+                "Permission mode -> {} (Shift+Tab to cycle)",
+                self.permission_mode.badge_label()
+            ));
+            return;
+        }
+
         // Global Tab focus cycle (when slash popup is closed; skips hidden sidebar!)
         if key.code == KeyCode::Tab && !self.slash_popup_open {
             self.focus = match (self.focus, self.sidebar_open) {
@@ -806,15 +899,6 @@ impl App {
                 (FocusPane::Main, _) => FocusPane::Composer,
                 (FocusPane::Composer, true) => FocusPane::Sidebar,
                 (FocusPane::Composer, false) => FocusPane::Main,
-            };
-            return;
-        }
-        if key.code == KeyCode::BackTab && !self.slash_popup_open {
-            self.focus = match (self.focus, self.sidebar_open) {
-                (FocusPane::Sidebar, _) => FocusPane::Composer,
-                (FocusPane::Main, true) => FocusPane::Sidebar,
-                (FocusPane::Main, false) => FocusPane::Composer,
-                (FocusPane::Composer, _) => FocusPane::Main,
             };
             return;
         }
@@ -1496,7 +1580,8 @@ impl App {
                     }
                 }
                 KeyCode::Char('i') => {
-                    self.studio_image_provider = self.studio_image_provider.next();
+                    let next = self.studio_image_provider.next();
+                    self.set_studio_image_provider(next);
                     let est = estimate_imagegen_cost(self.studio_image_provider, 1);
                     self.state.status_toast = Some(format!(
                         "imagegen -> {} (~${:.3} · {})",
@@ -1510,7 +1595,8 @@ impl App {
                     ));
                 }
                 KeyCode::Char('v') => {
-                    self.studio_video_provider = self.studio_video_provider.next();
+                    let next = self.studio_video_provider.next();
+                    self.set_studio_video_provider(next);
                     let est = estimate_videogen_cost(self.studio_video_provider, 5);
                     self.state.status_toast = Some(format!(
                         "videogen -> {} (~${:.2}/5s · {})",
@@ -1714,26 +1800,31 @@ impl App {
             match key.code {
                 KeyCode::Esc => {
                     self.slash_popup_open = false;
+                    self.slash_explicitly_selected = false;
                     return;
                 }
                 KeyCode::Up => {
                     self.slash_selected = self.slash_selected.saturating_sub(1);
+                    self.slash_explicitly_selected = true;
                     return;
                 }
                 KeyCode::Down => {
                     if !options.is_empty() && self.slash_selected + 1 < options.len() {
                         self.slash_selected += 1;
                     }
+                    self.slash_explicitly_selected = true;
                     return;
                 }
                 KeyCode::PageUp => {
                     self.slash_selected = self.slash_selected.saturating_sub(10);
+                    self.slash_explicitly_selected = true;
                     return;
                 }
                 KeyCode::PageDown => {
                     if !options.is_empty() {
                         self.slash_selected = (self.slash_selected + 10).min(options.len() - 1);
                     }
+                    self.slash_explicitly_selected = true;
                     return;
                 }
                 KeyCode::Tab | KeyCode::Enter => {
@@ -1741,33 +1832,71 @@ impl App {
                         let raw = self.composer_text();
                         if key.code == KeyCode::Enter && (raw.contains(' ') || options.is_empty()) {
                             self.slash_popup_open = false;
+                            self.slash_explicitly_selected = false;
                             self.execute_slash_command(&raw);
                             self.clear_composer();
                         } else if let Some(opt) = options.get(self.slash_selected) {
-                            self.slash_popup_open = false;
                             if key.code == KeyCode::Tab
                                 || matches!(
                                     opt.value.as_str(),
                                     "/imagegen" | "/raw-img" | "/videogen" | "/videocreator"
                                 )
                             {
+                                self.slash_popup_open = false;
+                                self.slash_explicitly_selected = false;
                                 self.composer_lines = vec![format!("{} ", opt.value)];
                                 self.composer_row = 0;
-                                self.state.status_toast = Some(format!(
-                                    "Type your idea after `{} ` and press Enter (Research -> Plan -> Generate)",
-                                    opt.value
-                                ));
+                                if matches!(
+                                    opt.value.as_str(),
+                                    "/imagegen" | "/raw-img" | "/videogen" | "/videocreator"
+                                ) {
+                                    self.state.status_toast = Some(format!(
+                                        "Type your idea after `{} ` and press Enter (Research -> Plan -> Generate)",
+                                        opt.value
+                                    ));
+                                }
                             } else {
-                                self.execute_slash_command(&opt.value);
-                                self.clear_composer();
+                                let matched_cmd = quel_core::find_command_exact(&opt.value);
+                                let query_tok = raw.split_whitespace().next().unwrap_or("");
+                                let rank = matched_cmd
+                                    .and_then(|c| quel_core::command_match_rank(c, query_tok));
+                                let is_exact = rank.is_some_and(|r| r <= 1);
+                                let is_name_or_alias = rank.is_some_and(|r| r <= 5);
+                                let is_destructive = matched_cmd.is_some_and(|c| c.destructive);
+
+                                if !self.slash_explicitly_selected && !is_name_or_alias {
+                                    // Never let a description-text match become the primary Enter target
+                                    self.slash_popup_open = false;
+                                    self.slash_explicitly_selected = false;
+                                    self.execute_slash_command(&raw);
+                                    self.clear_composer();
+                                } else if is_destructive
+                                    && !is_exact
+                                    && !self.slash_explicitly_selected
+                                {
+                                    // Destructive commands must never auto-select from a fuzzy match
+                                    self.state.status_toast = Some(format!(
+                                        "Destructive command `{}` requires exact name or ↑/↓/Tab selection",
+                                        opt.value
+                                    ));
+                                } else {
+                                    self.slash_popup_open = false;
+                                    self.slash_explicitly_selected = false;
+                                    self.execute_slash_command(&opt.value);
+                                    self.clear_composer();
+                                }
                             }
                         }
                         return;
                     }
                     // Non-slash inline popups (@bot, $skill, @provider, @model, @effort):
-                    // If empty or Enter pressed when last token already matches an option, close & submit!
-                    let raw = self.composer_text();
-                    let last_tok = raw.split_whitespace().last().unwrap_or("");
+                    // If empty or Enter pressed when active line's last token already matches an option, close & submit!
+                    let active_line = self
+                        .composer_lines
+                        .get(self.composer_row)
+                        .map(|s| s.as_str())
+                        .unwrap_or("");
+                    let last_tok = active_line.split_whitespace().last().unwrap_or("");
                     let exact_match = options
                         .iter()
                         .any(|o| o.value.eq_ignore_ascii_case(last_tok));
@@ -1790,13 +1919,17 @@ impl App {
             KeyCode::Esc => {
                 self.focus = FocusPane::Main;
             }
-            KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => {
+            KeyCode::Enter
+                if key
+                    .modifiers
+                    .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) =>
+            {
                 self.composer_lines.push(String::new());
                 self.composer_row += 1;
             }
             KeyCode::Enter => {
                 let text = self.composer_text().trim().to_string();
-                if !text.is_empty() {
+                if !text.is_empty() || !self.composer_attachments.is_empty() {
                     if text.starts_with('/') || text == "?" {
                         self.execute_slash_command(&text);
                     } else {
@@ -1806,6 +1939,15 @@ impl App {
                 }
             }
             KeyCode::Backspace => {
+                if self.composer_text().is_empty() && !self.composer_attachments.is_empty() {
+                    if let Some(removed) =
+                        self.remove_composer_attachment(self.composer_attachments.len() - 1)
+                    {
+                        self.state.status_toast =
+                            Some(format!("Removed attachment {}", removed.label));
+                    }
+                    return;
+                }
                 if let Some(line) = self.composer_lines.get_mut(self.composer_row)
                     && line.pop().is_none()
                     && self.composer_row > 0
@@ -1829,43 +1971,75 @@ impl App {
         }
     }
 
-    pub(super) fn handle_exec_approval_modal_key(&mut self, key: KeyEvent) {
-        let Some(req) = self.pending_exec_approval.take() else {
+    pub(super) fn handle_quick_spawn_key(&mut self, key: KeyEvent) {
+        let Some(pending) = self.pending_quick_spawn.take() else {
             return;
         };
         match key.code {
-            KeyCode::Char('y') | KeyCode::Enter => {
-                // Allow once: grant workspace Auto permissions for this approved turn
-                self.dispatch_prepared_turn(req, PermissionMode::Auto);
+            KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
+                let role_hint = pending.handle.trim_start_matches('@');
+                let bot = self.quick_spawn_specialist_bot(role_hint, Some(&pending.handle));
+                self.state.status_toast = Some(format!(
+                    "Spawned {} {} ({}) — running in thread",
+                    bot.resolved_avatar(),
+                    bot.handle,
+                    bot.role.label()
+                ));
+                self.send_chat_message(pending.prompt);
             }
-            KeyCode::Char('a') => {
-                self.permission_mode = PermissionMode::Auto;
-                self.dispatch_prepared_turn(req, PermissionMode::Auto);
-            }
-            KeyCode::Char('f') => {
-                self.permission_mode = PermissionMode::Full;
-                self.dispatch_prepared_turn(req, PermissionMode::Full);
-            }
-            KeyCode::Char('p') => {
-                self.dispatch_prepared_turn(req, PermissionMode::Plan);
-            }
-            KeyCode::Char('n') | KeyCode::Esc => {
-                let list = if req.thread_id == "team" {
-                    &mut self.state.team_messages
-                } else {
-                    &mut self.state.direct_messages
-                };
-                if let Some(last) = list.last_mut()
-                    && !last.is_user
-                    && last.body.trim().is_empty()
-                {
-                    last.body = "[denied by user]".into();
-                }
-                self.emit_osc(Osc7501State::Idle);
-                self.state.status_toast = Some("Denied agent execution".into());
+            KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+                self.state.status_toast =
+                    Some(format!("Cancelled creating {}", pending.handle));
             }
             _ => {
-                self.pending_exec_approval = Some(req);
+                self.pending_quick_spawn = Some(pending);
+            }
+        }
+    }
+
+    pub(super) fn handle_thread_switcher_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.thread_switcher_open = false;
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.thread_switcher_cursor = self.thread_switcher_cursor.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if self.thread_switcher_cursor + 1 < self.workspace_threads.len() {
+                    self.thread_switcher_cursor += 1;
+                }
+            }
+            KeyCode::Enter => {
+                let idx = self.thread_switcher_cursor;
+                self.thread_switcher_open = false;
+                self.switch_workspace_thread_by_index(idx);
+            }
+            KeyCode::Char(c @ '1'..='9') => {
+                let idx = (c as u8 - b'1') as usize;
+                if idx < self.workspace_threads.len() {
+                    self.thread_switcher_open = false;
+                    self.switch_workspace_thread_by_index(idx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn handle_destructive_confirm_key(&mut self, key: KeyEvent) {
+        let Some(raw) = self.pending_destructive_command.take() else {
+            return;
+        };
+        match key.code {
+            KeyCode::Char('y') | KeyCode::Char('Y') => {
+                self.execute_confirmed_slash_command(&raw);
+            }
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc | KeyCode::Enter => {
+                let cmd = raw.split_whitespace().next().unwrap_or(&raw);
+                self.state.status_toast = Some(format!("Cancelled {cmd}"));
+            }
+            _ => {
+                self.pending_destructive_command = Some(raw);
             }
         }
     }

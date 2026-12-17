@@ -173,6 +173,7 @@ mod tests {
                 status_text: "Ready".into(),
                 instructions: "CEO".into(),
                 powers: BotPowers::default(),
+                avatar: "◈".into(),
             },
             Bot {
                 name: "CTO".into(),
@@ -188,6 +189,7 @@ mod tests {
                 status_text: "Ready".into(),
                 instructions: "CTO".into(),
                 powers: BotPowers::default(),
+                avatar: "◈".into(),
             },
         ]
     }

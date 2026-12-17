@@ -77,6 +77,7 @@ impl QuelState {
                     status_text: "Patching crates/quel-tui/src/ui.rs".into(),
                     instructions: BotRole::CodingBuilder.default_rules().into(),
                     powers: BotPowers::default(),
+                    avatar: BotRole::CodingBuilder.default_avatar().into(),
                 },
                 Bot {
                     name: "Reviewer".into(),
@@ -95,6 +96,7 @@ impl QuelState {
                         edit_worktree: false,
                         ..BotPowers::default()
                     },
+                    avatar: BotRole::Reviewer.default_avatar().into(),
                 },
                 Bot {
                     name: "REA-Scout".into(),
@@ -114,6 +116,7 @@ impl QuelState {
                         web_trend_radar: true,
                         ..BotPowers::default()
                     },
+                    avatar: BotRole::ResearchRea.default_avatar().into(),
                 },
                 Bot {
                     name: "X-Growth".into(),
@@ -136,6 +139,7 @@ impl QuelState {
                         daily_publish_cap: 3,
                         ..BotPowers::default()
                     },
+                    avatar: BotRole::GrowthBot.default_avatar().into(),
                 },
             ],
             team_messages: vec![

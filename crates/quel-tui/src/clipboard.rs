@@ -1,6 +1,8 @@
 use base64::Engine as _;
 use quel_core::ChatMessage;
 use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Format an OSC 52 clipboard write sequence (`\x1b]52;c;<base64>\x07`) for Ghostty, tmux, Herdr, and SSH.
 pub fn format_osc52(text: &str) -> String {
@@ -112,7 +114,7 @@ fn wait_with_timeout(child: &mut std::process::Child, timeout: std::time::Durati
 }
 
 /// Run a short-lived helper command to completion on a blocking thread with a hard timeout.
-fn run_with_timeout(bin: &str, args: &[&str]) -> Option<std::process::Output> {
+fn run_with_timeout_ms(bin: &str, args: &[&str], timeout: std::time::Duration) -> Option<std::process::Output> {
     use std::io::Read;
     let mut child = std::process::Command::new(bin)
         .args(args)
@@ -127,7 +129,7 @@ fn run_with_timeout(bin: &str, args: &[&str]) -> Option<std::process::Output> {
         let _ = stdout.read_to_end(&mut buf);
         buf
     });
-    wait_with_timeout(&mut child, HELPER_TIMEOUT);
+    wait_with_timeout(&mut child, timeout);
     let status = child.wait().ok()?;
     let stdout = reader.join().ok()?;
     Some(std::process::Output {
@@ -135,6 +137,10 @@ fn run_with_timeout(bin: &str, args: &[&str]) -> Option<std::process::Output> {
         stdout,
         stderr: Vec::new(),
     })
+}
+
+fn run_with_timeout(bin: &str, args: &[&str]) -> Option<std::process::Output> {
+    run_with_timeout_ms(bin, args, HELPER_TIMEOUT)
 }
 
 /// Read text from the system clipboard (`arboard` with `wl-paste` / `xclip` fallback) for `Ctrl+V`.
@@ -161,6 +167,89 @@ pub fn read_clipboard_text() -> Option<String> {
         }
     }
     None
+}
+
+/// Read an image from the system clipboard (`arboard`, `wl-paste --type image/png`, or
+/// `xclip -selection clipboard -t image/png -o`) and save it as `.quel/attachments/<uuid>.png`.
+#[allow(dead_code)]
+pub fn read_clipboard_image() -> Option<PathBuf> {
+    save_clipboard_image_to(Path::new(".quel/attachments"))
+}
+
+/// Read an image from the system clipboard and save it as `<uuid>.png` inside `attachments_dir`.
+pub fn save_clipboard_image_to(attachments_dir: &Path) -> Option<PathBuf> {
+    let png_bytes = read_clipboard_png_bytes()?;
+    std::fs::create_dir_all(attachments_dir).ok()?;
+    let path = attachments_dir.join(format!("{}.png", next_attachment_uuid()));
+    std::fs::write(&path, &png_bytes).ok()?;
+    Some(path)
+}
+
+fn read_clipboard_png_bytes() -> Option<Vec<u8>> {
+    let image_probe_timeout = std::time::Duration::from_millis(500);
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        // Fast Wayland probe: check `--list-types` first so text clipboards return in <10ms
+        if let Some(types) = run_with_timeout_ms("wl-paste", &["--list-types"], image_probe_timeout)
+            && types.status.success()
+            && String::from_utf8_lossy(&types.stdout).contains("image/png")
+            && let Some(out) =
+                run_with_timeout_ms("wl-paste", &["--type", "image/png"], HELPER_TIMEOUT)
+            && out.status.success()
+            && out.stdout.starts_with(b"\x89PNG\r\n\x1a\n")
+        {
+            return Some(out.stdout);
+        }
+    } else if std::env::var_os("DISPLAY").is_some()
+        && let Some(out) = run_with_timeout_ms(
+            "xclip",
+            &["-selection", "clipboard", "-t", "image/png", "-o"],
+            image_probe_timeout,
+        )
+        && out.status.success()
+        && out.stdout.starts_with(b"\x89PNG\r\n\x1a\n")
+    {
+        return Some(out.stdout);
+    }
+
+    if let Ok(mut cb) = arboard::Clipboard::new()
+        && let Ok(img) = cb.get_image()
+        && img.width > 0
+        && img.height > 0
+        && let Some(rgba) =
+            image::RgbaImage::from_raw(img.width as u32, img.height as u32, img.bytes.into_owned())
+    {
+        let mut buf = std::io::Cursor::new(Vec::new());
+        if image::DynamicImage::ImageRgba8(rgba)
+            .write_to(&mut buf, image::ImageFormat::Png)
+            .is_ok()
+        {
+            let bytes = buf.into_inner();
+            if !bytes.is_empty() {
+                return Some(bytes);
+            }
+        }
+    }
+    None
+}
+
+fn next_attachment_uuid() -> String {
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id() as u128;
+    let hi = (nanos >> 64) as u64 ^ ((pid as u64) << 16) ^ seq;
+    let lo = nanos as u64 ^ seq.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    format!(
+        "{:08x}-{:04x}-4{:03x}-{:04x}-{:012x}",
+        (hi >> 32) as u32,
+        ((hi >> 16) & 0xffff) as u16,
+        (hi & 0x0fff) as u16,
+        ((lo >> 48) as u16 & 0x3fff) | 0x8000,
+        lo & 0x0000_ffff_ffff_ffff,
+    )
 }
 
 /// Open `path` with `mpv` (for video files if installed) or `xdg-open`, without blocking the event loop.

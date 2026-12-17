@@ -1,7 +1,8 @@
 pub mod migrator;
 
 use crate::models::{
-    ApprovalItem, ApprovalStatus, Bot, BotPowers, BotRole, ChatMessage, PoolState, ToolCallRecord,
+    ApprovalItem, ApprovalStatus, Bot, BotPowers, BotRole, ChatMessage, PoolState, ThreadArtifact,
+    ToolCallRecord, WorkspaceThread,
 };
 use crate::traits::ScheduledJob;
 use anyhow::{Context, Result};
@@ -75,6 +76,11 @@ impl QuelStore {
             "ALTER TABLE bots ADD COLUMN provider TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE bots ADD COLUMN model TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE bots ADD COLUMN effort TEXT NOT NULL DEFAULT 'high'",
+            "ALTER TABLE bots ADD COLUMN avatar TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE threads ADD COLUMN project_path TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE threads ADD COLUMN default_bot_handle TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE threads ADD COLUMN title TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE threads ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE messages ADD COLUMN tool_calls_json TEXT NOT NULL DEFAULT '[]'",
             "ALTER TABLE messages ADD COLUMN duration_ms INTEGER",
         ];
@@ -90,7 +96,20 @@ impl QuelStore {
             "CREATE TABLE IF NOT EXISTS kv_settings (
                 key   TEXT PRIMARY KEY,
                 value TEXT NOT NULL
-            );",
+            );
+            CREATE TABLE IF NOT EXISTS thread_artifacts (
+                id                  TEXT PRIMARY KEY,
+                thread_id           TEXT NOT NULL,
+                path                TEXT NOT NULL,
+                kind                TEXT NOT NULL,
+                prompt              TEXT NOT NULL DEFAULT '',
+                style_type          TEXT NOT NULL DEFAULT '',
+                provider            TEXT NOT NULL DEFAULT '',
+                parent_artifact_id  TEXT,
+                created_at          INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_thread_artifacts_thread
+                ON thread_artifacts(thread_id, created_at DESC);",
         )?;
         Ok(())
     }
@@ -142,9 +161,14 @@ impl QuelStore {
         } else {
             bot.effort.clone()
         };
+        let avatar = if bot.avatar.trim().is_empty() {
+            bot.role.default_avatar_for_bot(&bot.handle).to_string()
+        } else {
+            bot.avatar.trim().to_string()
+        };
         let persisted_id: String = conn.query_row(
-            "INSERT INTO bots (id, name, handle, role, pool_state, runtime, provider, model, effort, worktree_path, instructions, powers_json, warden_yaml, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14)
+            "INSERT INTO bots (id, name, handle, role, pool_state, runtime, provider, model, effort, worktree_path, instructions, powers_json, warden_yaml, avatar, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?15)
              ON CONFLICT(handle) DO UPDATE SET
                 name = excluded.name,
                 role = excluded.role,
@@ -157,6 +181,7 @@ impl QuelStore {
                 instructions = excluded.instructions,
                 powers_json = excluded.powers_json,
                 warden_yaml = excluded.warden_yaml,
+                avatar = excluded.avatar,
                 updated_at = excluded.updated_at
              RETURNING id",
             params![
@@ -173,6 +198,7 @@ impl QuelStore {
                 bot.instructions,
                 powers_json,
                 warden_yaml,
+                avatar,
                 now
             ],
             |row| row.get(0),
@@ -183,10 +209,11 @@ impl QuelStore {
     pub fn list_bots(&self) -> Result<Vec<Bot>> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn.prepare(
-            "SELECT name, handle, role, pool_state, runtime, provider, model, effort, worktree_path, instructions, powers_json
+            "SELECT name, handle, role, pool_state, runtime, provider, model, effort, worktree_path, instructions, powers_json, avatar
              FROM bots ORDER BY created_at ASC",
         )?;
         let rows = stmt.query_map([], |row| {
+            let handle: String = row.get(1)?;
             let role_s: String = row.get(2)?;
             let pool_s: String = row.get(3)?;
             let runtime: String = row.get(4)?;
@@ -194,6 +221,7 @@ impl QuelStore {
             let raw_model: String = row.get(6)?;
             let raw_effort: String = row.get(7)?;
             let powers_s: String = row.get(10)?;
+            let raw_avatar: String = row.get(11)?;
             let role: BotRole = serde_json::from_str(&role_s).unwrap_or(BotRole::Custom);
             let pool: PoolState = serde_json::from_str(&pool_s).unwrap_or(PoolState::Cold);
             let powers: BotPowers = serde_json::from_str(&powers_s).unwrap_or_default();
@@ -212,9 +240,14 @@ impl QuelStore {
             } else {
                 raw_effort
             };
+            let avatar = if raw_avatar.trim().is_empty() {
+                role.default_avatar_for_bot(&handle).to_string()
+            } else {
+                raw_avatar
+            };
             Ok(Bot {
                 name: row.get(0)?,
-                handle: row.get(1)?,
+                handle,
                 role,
                 pool,
                 runtime,
@@ -226,6 +259,7 @@ impl QuelStore {
                 status_text: "Loaded from quel.db".into(),
                 instructions: row.get(9)?,
                 powers,
+                avatar,
             })
         })?;
         Ok(rows.filter_map(|r| r.ok()).collect())
@@ -319,6 +353,126 @@ impl QuelStore {
         let mut msgs: Vec<ChatMessage> = rows.filter_map(|r| r.ok()).collect();
         msgs.reverse();
         Ok(msgs)
+    }
+
+    pub fn create_workspace_thread(
+        &self,
+        project_path: &str,
+        default_bot_handle: &str,
+        title: Option<&str>,
+    ) -> Result<WorkspaceThread> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Utc::now().timestamp();
+        let id = format!("thread:{}", Uuid::now_v7());
+        let clean_title = title
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("New thread")
+            .to_string();
+        conn.execute(
+            "INSERT INTO threads (id, kind, project_path, default_bot_handle, title, created_at, updated_at)
+             VALUES (?1, 'direct', ?2, ?3, ?4, ?5, ?5)",
+            params![id, project_path, default_bot_handle, clean_title, now],
+        )?;
+        Ok(WorkspaceThread {
+            id,
+            project_path: project_path.to_string(),
+            default_bot_handle: default_bot_handle.to_string(),
+            title: clean_title,
+            created_at: now,
+            updated_at: now,
+        })
+    }
+
+    pub fn list_workspace_threads(&self, project_path: &str) -> Result<Vec<WorkspaceThread>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare(
+            "SELECT id, project_path, default_bot_handle, title, created_at, updated_at
+             FROM threads WHERE project_path = ?1 ORDER BY created_at ASC, rowid ASC",
+        )?;
+        let rows = stmt.query_map(params![project_path], |row| {
+            Ok(WorkspaceThread {
+                id: row.get(0)?,
+                project_path: row.get(1)?,
+                default_bot_handle: row.get(2)?,
+                title: row.get(3)?,
+                created_at: row.get(4)?,
+                updated_at: row.get(5)?,
+            })
+        })?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    pub fn rename_workspace_thread(&self, thread_id: &str, new_title: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Utc::now().timestamp();
+        let rows = conn.execute(
+            "UPDATE threads SET title = ?1, updated_at = ?2 WHERE id = ?3",
+            params![new_title.trim(), now, thread_id],
+        )?;
+        Ok(rows > 0)
+    }
+
+    pub fn ensure_default_workspace_thread(
+        &self,
+        project_path: &str,
+        default_bot_handle: &str,
+    ) -> Result<WorkspaceThread> {
+        let existing = self.list_workspace_threads(project_path)?;
+        if let Some(first) = existing.into_iter().next() {
+            return Ok(first);
+        }
+        self.create_workspace_thread(project_path, default_bot_handle, Some("default"))
+    }
+
+    pub fn save_thread_artifact(&self, artifact: &ThreadArtifact) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "INSERT OR REPLACE INTO thread_artifacts
+             (id, thread_id, path, kind, prompt, style_type, provider, parent_artifact_id, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                artifact.id,
+                artifact.thread_id,
+                artifact.path,
+                artifact.kind,
+                artifact.prompt,
+                artifact.style_type,
+                artifact.provider,
+                artifact.parent_artifact_id,
+                artifact.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_latest_thread_artifacts(
+        &self,
+        thread_id: &str,
+        limit: usize,
+    ) -> Result<Vec<ThreadArtifact>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare(
+            "SELECT id, thread_id, path, kind, prompt, style_type, provider, parent_artifact_id, created_at
+             FROM thread_artifacts
+             WHERE thread_id = ?1
+             ORDER BY created_at DESC, rowid DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![thread_id, limit as i64], |row| {
+            Ok(ThreadArtifact {
+                id: row.get(0)?,
+                thread_id: row.get(1)?,
+                path: row.get(2)?,
+                kind: row.get(3)?,
+                prompt: row.get(4)?,
+                style_type: row.get(5)?,
+                provider: row.get(6)?,
+                parent_artifact_id: row.get(7)?,
+                created_at: row.get(8)?,
+            })
+        })?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
     }
 
     pub fn decide_approval(&self, approval_id: &str, status: ApprovalStatus) -> Result<()> {
@@ -507,6 +661,7 @@ mod tests {
             status_text: "Ready".into(),
             instructions: "Own positioning".into(),
             powers: BotRole::GrowthBot.default_powers(),
+            avatar: "🚀".into(),
         };
         store.save_bot(&bot, "yaml").unwrap();
         store.set_setting("last_active_bot", "@marketing").unwrap();
@@ -516,6 +671,13 @@ mod tests {
         assert_eq!(loaded[0].provider, "gemini");
         assert_eq!(loaded[0].model, "gemini-2.5-pro");
         assert_eq!(loaded[0].effort, "max");
+        assert_eq!(loaded[0].avatar, "🚀");
+        assert_eq!(BotRole::CodingBuilder.default_avatar(), "⚡");
+        assert_eq!(BotRole::GrowthBot.default_avatar(), "🎨");
+        assert_eq!(BotRole::ResearchRea.default_avatar(), "🔬");
+        assert_eq!(BotRole::Reviewer.default_avatar(), "🛡");
+        assert_eq!(BotRole::Custom.default_avatar(), "🤖");
+        assert_eq!(BotRole::Custom.default_avatar_for_bot("@lead-coord"), "◈");
         assert_eq!(
             store.get_setting("last_active_bot").unwrap().as_deref(),
             Some("@marketing")
@@ -563,5 +725,84 @@ mod tests {
         assert_eq!(loaded[0].tool_calls[0].name, "read_file");
         assert_eq!(loaded[0].tool_calls[1].duration_ms, Some(28));
         assert_eq!(loaded[0].duration_ms, Some(1820));
+    }
+
+    #[test]
+    fn workspace_threads_crud_and_backward_compat() {
+        let store = QuelStore::open_in_memory().unwrap();
+        // Legacy message stored without workspace thread metadata remains readable
+        let legacy_msg = ChatMessage {
+            sender: "You".into(),
+            handle: "@you".into(),
+            timestamp: "now".into(),
+            body: "legacy hello".into(),
+            thinking: None,
+            thinking_expanded: false,
+            tool_calls: Vec::new(),
+            duration_ms: None,
+            ask_card: None,
+            is_user: true,
+        };
+        store
+            .append_message("direct:@builder", "direct", &legacy_msg, None)
+            .unwrap();
+        assert_eq!(
+            store.list_messages("direct:@builder", 10).unwrap().len(),
+            1
+        );
+
+        let t1 = store
+            .ensure_default_workspace_thread("/tmp/proj", "@builder")
+            .unwrap();
+        assert_eq!(t1.title, "default");
+
+        let t2 = store
+            .create_workspace_thread("/tmp/proj", "@builder", Some("Fix bwrap"))
+            .unwrap();
+        assert_eq!(t2.title, "Fix bwrap");
+
+        assert!(store.rename_workspace_thread(&t2.id, "Fix bwrap mounts").unwrap());
+        let listed = store.list_workspace_threads("/tmp/proj").unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].id, t1.id);
+        assert_eq!(listed[1].title, "Fix bwrap mounts");
+    }
+
+    #[test]
+    fn thread_artifacts_persist_and_link_parent() {
+        let store = QuelStore::open_in_memory().unwrap();
+        let parent = ThreadArtifact {
+            id: "art-1".into(),
+            thread_id: "direct:@builder".into(),
+            path: "/tmp/hero.png".into(),
+            kind: "generated_image".into(),
+            prompt: "Dark slate hero card".into(),
+            style_type: "x_launch_card".into(),
+            provider: "Gemini".into(),
+            parent_artifact_id: None,
+            created_at: 100,
+        };
+        store.save_thread_artifact(&parent).unwrap();
+
+        let child = ThreadArtifact {
+            id: "art-2".into(),
+            thread_id: "direct:@builder".into(),
+            path: "/tmp/hero-bright.png".into(),
+            kind: "edited_image".into(),
+            prompt: "add brightness".into(),
+            style_type: "x_launch_card".into(),
+            provider: "local-pixel-edit".into(),
+            parent_artifact_id: Some("art-1".into()),
+            created_at: 101,
+        };
+        store.save_thread_artifact(&child).unwrap();
+
+        let latest = store
+            .list_latest_thread_artifacts("direct:@builder", 3)
+            .unwrap();
+        assert_eq!(latest.len(), 2);
+        assert_eq!(latest[0].id, "art-2");
+        assert_eq!(latest[0].parent_artifact_id.as_deref(), Some("art-1"));
+        assert_eq!(latest[1].id, "art-1");
     }
 }

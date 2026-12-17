@@ -14,7 +14,8 @@ const STEP_LABELS: &[&str] = &[
     "4. Brain",
     "5. Skills",
     "6. Warden",
-    "7. Spawn",
+    "7. Avatar",
+    "8. Spawn",
 ];
 
 pub fn render_create_bot_modal(
@@ -115,6 +116,7 @@ pub fn render_create_bot_modal(
         3 => render_step_brain(frame, w, chunks[1]),
         4 => render_step_skills(frame, w, chunks[1]),
         5 => render_step_warden(frame, w, chunks[1]),
+        6 => render_step_avatar(frame, w, chunks[1]),
         _ => render_step_confirm(frame, w, chunks[1]),
     }
 
@@ -124,7 +126,8 @@ pub fn render_create_bot_modal(
             " ↑↓ Move · Space Toggle Skill ($skill) · Enter/Tab Next · Shift+Tab Back · Esc Cancel"
         }
         5 => " ↑↓ Move · Space Toggle Permission · Enter/Tab Next · Shift+Tab Back · Esc Cancel",
-        6 => " Enter / y: Confirm & Spawn Bot · Shift+Tab Back · Esc Cancel",
+        6 => " ↑↓/←→ Pick Avatar · Type Custom Glyph · Enter/Tab Next · Shift+Tab Back · Esc Cancel",
+        7 => " Enter / y: Confirm & Spawn Bot · Shift+Tab Back · Esc Cancel",
         _ => " ↑↓ / Type to edit · Enter / Tab Next · Shift+Tab Back · Esc Cancel",
     };
     frame.render_widget(
@@ -445,7 +448,69 @@ fn render_step_warden(frame: &mut Frame, w: &CreateBotWizard, area: Rect) {
     );
 }
 
+fn render_step_avatar(frame: &mut Frame, w: &CreateBotWizard, area: Rect) {
+    let preview_glyph = if w.avatar.trim().is_empty() {
+        w.role().default_avatar_for_bot(&w.handle)
+    } else {
+        w.avatar.trim()
+    };
+    let mut lines = vec![
+        Line::from(Span::styled(
+            "  Choose an avatar / emblem for this bot (or type a custom symbol):",
+            theme::amber_bold(),
+        )),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("  ╭─────╮  ", theme::amber_bold()),
+            Span::styled(
+                format!("{} ({})", w.name, w.handle),
+                Style::default()
+                    .fg(theme::PRIMARY)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("  │ ", theme::amber_bold()),
+            Span::styled(format!("{preview_glyph:<3}"), theme::amber_bold()),
+            Span::styled(" │  ", theme::amber_bold()),
+            Span::styled(
+                format!("Custom override: [{}█]", w.avatar),
+                theme::emerald_style(),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("  ╰─────╯  ", theme::amber_bold()),
+            Span::styled(w.role().label(), theme::muted_style()),
+        ]),
+        Line::from(""),
+    ];
+
+    for (idx, (glyph, label)) in quel_core::AVATAR_PRESETS.iter().enumerate() {
+        let sel = idx == w.avatar_cursor;
+        let marker = if sel { "▸ " } else { "  " };
+        let st = if sel {
+            theme::amber_bold()
+        } else {
+            Style::default().fg(theme::PRIMARY)
+        };
+        lines.push(Line::from(vec![
+            Span::styled(format!("  {marker}{glyph}  "), st),
+            Span::styled(*label, if sel { st } else { theme::muted_style() }),
+        ]));
+    }
+
+    frame.render_widget(
+        Paragraph::new(lines).wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
 fn render_step_confirm(frame: &mut Frame, w: &CreateBotWizard, area: Rect) {
+    let preview_glyph = if w.avatar.trim().is_empty() {
+        w.role().default_avatar_for_bot(&w.handle)
+    } else {
+        w.avatar.trim()
+    };
     let lines = vec![
         Line::from(Span::styled(
             "  Architect: Ready to save & spawn your bot?",
@@ -455,7 +520,7 @@ fn render_step_confirm(frame: &mut Frame, w: &CreateBotWizard, area: Rect) {
         Line::from(vec![
             Span::styled("  Name / Handle:  ", theme::muted_style()),
             Span::styled(
-                format!("{} ({})", w.name, w.handle),
+                format!("{preview_glyph} {} ({})", w.name, w.handle),
                 Style::default()
                     .fg(theme::PRIMARY)
                     .add_modifier(Modifier::BOLD),

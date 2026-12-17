@@ -503,6 +503,10 @@ async fn main() -> Result<()> {
                     let job_thread_id = thread_id.clone();
                     let job = tokio::spawn(async move {
                         use quel_core::SecretStore;
+                        let (_, prompt) = quel_core::direct_image_prompt(
+                            &prompt,
+                            quel_core::ImageStyleArchetype::Auto,
+                        );
                         let gen_fut = async {
                             match provider {
                                 quel_core::ImageGenProvider::PollinationsFluxFree => {
@@ -994,6 +998,7 @@ async fn main() -> Result<()> {
                             };
                             // Only the focused thread's visible list is touched; always persisted per thread.
                             app.complete_image_turn(&thread_id, msg);
+                            app.record_generated_thread_artifact(&thread_id, &path, &model);
                             app.register_generated_studio_asset(&path, &model, bytes);
                             app.state.status_toast = Some(format!("✓ {model} saved {path} — open /dev-studio & press [o]"));
                         }
@@ -1132,6 +1137,11 @@ async fn main() -> Result<()> {
             }
             _ = tokio::time::sleep(toast_wait.unwrap_or_default()), if toast_wait.is_some() && !busy => {
                 if app.expire_toast_if_needed() {
+                    terminal.draw(|f| ui::render(f, &app))?;
+                }
+            }
+            _ = tokio::time::sleep(std::time::Duration::from_secs(2)), if app.watch_downloads_enabled => {
+                if app.poll_watched_downloads().is_some() {
                     terminal.draw(|f| ui::render(f, &app))?;
                 }
             }

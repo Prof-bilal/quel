@@ -2,8 +2,12 @@ use super::*;
 
 impl App {
     pub fn active_popup_options(&self) -> Vec<PopupOption> {
-        let text = self.composer_text();
-        let last_tok = text.split_whitespace().last().unwrap_or("");
+        let active_line = self
+            .composer_lines
+            .get(self.composer_row)
+            .map(|s| s.as_str())
+            .unwrap_or("");
+        let last_tok = active_line.split_whitespace().last().unwrap_or("");
         match self.popup_kind {
             ComposerPopupKind::Slash => self
                 .filtered_slash_commands()
@@ -220,14 +224,23 @@ impl App {
                     return;
                 }
                 _ => {
-                    // Bot @selection: if standalone, switch active bot + sync brain; if mid-sentence, keep `@bot ` for delegation
+                    // Bot @selection: if standalone on single line (non-shared), switch active bot + sync brain;
+                    // otherwise keep `@bot ` inline in the prompt (start, middle, or end of any line)
+                    let is_shared = self.active_thread_idx > 0
+                        || matches!(self.state.screen, Screen::TeamChat);
+                    let is_single_line = self.composer_lines.len() <= 1;
                     if let Some(line) = self.composer_lines.get_mut(self.composer_row) {
                         if let Some(pos) = line.rfind(|c: char| c.is_whitespace()) {
-                            // Mid-sentence mention -> keep `@bot ` for inter-bot delegation
                             line.truncate(pos + 1);
                             line.push_str(&format!("{value} "));
                             self.state.status_toast =
-                                Some(format!("Mentioned {value} for delegation"));
+                                Some(format!("Mentioned {value} in prompt"));
+                            return;
+                        } else if !is_single_line || is_shared {
+                            line.clear();
+                            line.push_str(&format!("{value} "));
+                            self.state.status_toast =
+                                Some(format!("Mentioned {value} in prompt"));
                             return;
                         } else {
                             // Standalone `@bot` switch -> clear input and sync brain
@@ -330,9 +343,15 @@ impl App {
     }
 
     pub(super) fn sync_slash_popup(&mut self) {
+        self.slash_explicitly_selected = false;
         let text = self.composer_text();
-        let last_tok = text.split_whitespace().last().unwrap_or("");
-        let trailing_space = text.ends_with(' ');
+        let active_line = self
+            .composer_lines
+            .get(self.composer_row)
+            .map(|s| s.as_str())
+            .unwrap_or("");
+        let last_tok = active_line.split_whitespace().last().unwrap_or("");
+        let trailing_space = active_line.ends_with(char::is_whitespace);
 
         if text.starts_with('/') && !text.contains('\n') && !text.contains(' ') {
             self.popup_kind = ComposerPopupKind::Slash;
@@ -382,6 +401,17 @@ impl App {
 
     pub fn execute_slash_command(&mut self, raw: &str) {
         let trimmed = raw.trim();
+        let cmd = trimmed.split_whitespace().next().unwrap_or("").to_lowercase();
+        if quel_core::find_command_exact(&cmd).is_some_and(|c| c.destructive) {
+            self.pending_destructive_command = Some(trimmed.to_string());
+            self.state.status_toast = Some(format!("Confirm destructive command `{cmd}`? [y/N]"));
+            return;
+        }
+        self.execute_confirmed_slash_command(trimmed);
+    }
+
+    pub fn execute_confirmed_slash_command(&mut self, raw: &str) {
+        let trimmed = raw.trim();
         let mut parts = trimmed.split_whitespace();
         let cmd = parts.next().unwrap_or("").to_lowercase();
         let arg = parts.next();
@@ -391,11 +421,32 @@ impl App {
         self.list_cursor = 0;
 
         match cmd.as_str() {
-            "/create-bot" | "/new" => {
+            "/create-bot" | "/new" | "/bot" => {
                 self.open_wizard(arg);
                 self.state.status_toast = Some("Launched interactive /create-bot wizard".into());
             }
-            "/delete-bot" | "/rm" | "/remove-bot" => {
+            "/spawn" => {
+                let role_arg = arg.unwrap_or("").trim();
+                let rest: Vec<&str> = parts.collect();
+                let task = rest.join(" ").trim().to_string();
+                if role_arg.is_empty() {
+                    self.state.status_toast =
+                        Some("Usage: /spawn <role> <task> (e.g. /spawn reviewer audit src/)".into());
+                } else {
+                    let bot = self.quick_spawn_specialist_bot(role_arg, None);
+                    let handle = bot.handle.clone();
+                    if task.is_empty() {
+                        self.state.status_toast = Some(format!(
+                            "Spawned {} {handle} ({})",
+                            bot.resolved_avatar(),
+                            bot.role.label()
+                        ));
+                    } else {
+                        self.send_chat_message(format!("{handle} {task}"));
+                    }
+                }
+            }
+            "/delete-bot" | "/delete" | "/rm" | "/remove-bot" => {
                 let target = arg
                     .map(|s| s.to_string())
                     .or_else(|| match &self.state.screen {
@@ -408,6 +459,19 @@ impl App {
                     self.state.status_toast =
                         Some("Usage: /delete-bot @handle (or press x on a bot in Sidebar)".into());
                 }
+            }
+            "/clear" => {
+                self.clear_active_chat_messages();
+                self.state.status_toast = Some("Cleared current chat messages".into());
+            }
+            "/reset" => {
+                if let Some(tid) = self.focused_thread_id()
+                    && self.thread_runs.contains_key(&tid)
+                {
+                    self.cancel_thread_turn(&tid);
+                }
+                self.clear_active_chat_messages();
+                self.state.status_toast = Some("Reset current session".into());
             }
             "/chat" | "/dm" => {
                 let handle = arg
@@ -425,6 +489,43 @@ impl App {
                     "Direct 1-on-1 chat with {handle} ({}/{})",
                     self.active_provider, self.active_model
                 ));
+            }
+            "/thread" | "/threads" => {
+                let sub = arg.map(|s| s.to_lowercase());
+                let rest: Vec<&str> = parts.collect();
+                let tail = rest.join(" ");
+                match sub.as_deref() {
+                    Some("new") | Some("create") | Some("branch") => {
+                        let title = if tail.trim().is_empty() {
+                            None
+                        } else {
+                            Some(tail.as_str())
+                        };
+                        self.create_workspace_thread(title);
+                    }
+                    Some("switch") | Some("go") | Some("select") => {
+                        if tail.trim().is_empty() {
+                            self.thread_switcher_cursor = self.active_thread_idx;
+                            self.thread_switcher_open = true;
+                        } else {
+                            self.switch_workspace_thread(&tail);
+                        }
+                    }
+                    Some("rename") => {
+                        self.rename_active_workspace_thread(&tail);
+                    }
+                    Some("list") | None => {
+                        self.thread_switcher_cursor = self.active_thread_idx;
+                        self.thread_switcher_open = true;
+                        self.state.status_toast = Some(format!(
+                            "Workspace threads ({}) · ↑↓ Enter to switch",
+                            self.workspace_threads.len()
+                        ));
+                    }
+                    Some(other) => {
+                        self.switch_workspace_thread(other);
+                    }
+                }
             }
             "/team" | "/room" => {
                 self.state.screen = Screen::TeamChat;
@@ -550,6 +651,116 @@ impl App {
                     "Dev Studio ({} assets) · [1]Brief [2]Bible [3]Storyboard [4]Render [5]Publish",
                     self.state.studio_assets.len()
                 ));
+            }
+            "/watch-downloads" | "/watch" => {
+                let enable = match arg.map(|s| s.to_lowercase()).as_deref() {
+                    Some("on") | Some("start") | Some("true") => true,
+                    Some("off") | Some("stop") | Some("false") => false,
+                    _ => !self.watch_downloads_enabled,
+                };
+                self.set_watch_downloads(enable);
+            }
+            "/image" => {
+                let mut idea_parts: Vec<&str> = Vec::new();
+                if let Some(first) = arg {
+                    idea_parts.push(first);
+                }
+                idea_parts.extend(parts);
+                let raw_args = idea_parts.join(" ");
+                let (req_arch, raw_idea) = parse_image_command_args(&raw_args);
+                if raw_idea.trim().is_empty() {
+                    self.focus = FocusPane::Composer;
+                    self.composer_lines = vec!["/image --type auto ".into()];
+                    self.composer_row = 0;
+                    self.slash_popup_open = false;
+                    self.state.status_toast = Some(
+                        "Usage: /image [--type auto|technical|informative|diagram|editorial|ui-mockup|photo] <prompt>".into(),
+                    );
+                } else {
+                    let (resolved_arch, directed_prompt) =
+                        direct_image_prompt(&raw_idea, req_arch);
+                    if !matches!(
+                        self.state.screen,
+                        Screen::DirectChat { .. } | Screen::TeamChat
+                    ) {
+                        if let Some(bh) = self.resolved_active_bot() {
+                            self.load_direct_history(&bh);
+                            self.state.screen = Screen::DirectChat { bot_handle: bh };
+                        } else {
+                            self.state.screen = Screen::TeamChat;
+                        }
+                    }
+                    let tid = match &self.state.screen {
+                        Screen::DirectChat { bot_handle } => {
+                            self.active_thread_key_for_bot(bot_handle)
+                        }
+                        _ => "team".into(),
+                    };
+                    let user_msg = ChatMessage {
+                        sender: "You".into(),
+                        handle: "@you".into(),
+                        timestamp: "just now".into(),
+                        body: format!("/image --type {} {raw_idea}", resolved_arch.label()),
+                        thinking: None,
+                        thinking_expanded: false,
+                        tool_calls: Vec::new(),
+                        duration_ms: None,
+                        ask_card: None,
+                        is_user: true,
+                    };
+                    self.push_message_to_thread(&tid, user_msg);
+                    self.auto_follow = true;
+                    if let Some(tx) = self.dispatch_tx.clone() {
+                        self.last_dispatched_image_meta.insert(
+                            tid.clone(),
+                            (
+                                directed_prompt.clone(),
+                                resolved_arch.label().to_string(),
+                                self.studio_image_provider.label().to_string(),
+                            ),
+                        );
+                        let (turn_id, cancel) = self.allocate_turn_token();
+                        let out_dir = self.active_project_dir().join(".quel/media/images");
+                        let cancel_for_run = cancel.clone();
+                        let _ = tx.send(BackendDispatch::GenerateImage {
+                            turn_id,
+                            cancel,
+                            thread_id: tid.clone(),
+                            prompt: directed_prompt,
+                            provider: self.studio_image_provider,
+                            out_dir,
+                        });
+                        self.active_turns += 1;
+                        self.thread_runs.insert(
+                            tid.clone(),
+                            ThreadRunState::new(
+                                self.studio_image_provider.label().into(),
+                                None,
+                                false,
+                            )
+                            .bind_turn(turn_id, cancel_for_run),
+                        );
+                        self.record_tool_started(
+                            &tid,
+                            "generate_image".into(),
+                            format!(
+                                "{} · {}",
+                                resolved_arch.label(),
+                                self.studio_image_provider.label()
+                            ),
+                        );
+                        self.state.status_toast = Some(format!(
+                            "Generating {} image via {}...",
+                            resolved_arch.label(),
+                            self.studio_image_provider.label()
+                        ));
+                    } else {
+                        self.state.status_toast = Some(format!(
+                            "Directed [{}] prompt ready (connect live mode to render)",
+                            resolved_arch.label()
+                        ));
+                    }
+                }
             }
             "/raw-img" => {
                 let mut idea_parts: Vec<&str> = Vec::new();
@@ -694,13 +905,12 @@ impl App {
                     Some("Providers · syncing live models (r: rescan · b: backend)".into());
             }
             "/mode" | "/perm" | "/permissions" => {
-                if let Some(m) = arg.and_then(PermissionMode::from_str_loose) {
-                    self.permission_mode = m;
-                } else {
-                    self.permission_mode = self.permission_mode.next();
-                }
+                let next = arg
+                    .and_then(PermissionMode::from_str_loose)
+                    .unwrap_or_else(|| self.permission_mode.next());
+                self.set_permission_mode(next);
                 self.state.status_toast = Some(format!(
-                    "Permission mode -> {} (Alt+P to cycle · plan | approve-edits | auto | full)",
+                    "Permission mode -> {} (Shift+Tab / Alt+P to cycle · plan | manual | auto-accept-edits | full-access)",
                     self.permission_mode.label()
                 ));
             }
@@ -719,6 +929,23 @@ impl App {
             }
             _ => {
                 self.state.status_toast = Some(format!("Unknown command: {cmd} (try /help)"));
+            }
+        }
+    }
+
+    fn clear_active_chat_messages(&mut self) {
+        match &self.state.screen {
+            Screen::DirectChat { bot_handle } => {
+                self.state.direct_messages.clear();
+                self.thread_messages_cache
+                    .remove(&format!("direct:{bot_handle}"));
+            }
+            Screen::TeamChat => {
+                self.state.team_messages.clear();
+                self.thread_messages_cache.remove("team");
+            }
+            _ => {
+                self.state.direct_messages.clear();
             }
         }
     }

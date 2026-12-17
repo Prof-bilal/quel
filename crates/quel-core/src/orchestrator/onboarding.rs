@@ -487,6 +487,7 @@ mod tests {
             status_text: "Ready".into(),
             instructions: "Own sales, positioning, and all project decisions.".into(),
             powers: BotPowers::default(),
+            avatar: "◈".into(),
         };
         let cto = Bot {
             name: "CTO".into(),
@@ -502,6 +503,7 @@ mod tests {
             status_text: "Ready".into(),
             instructions: "Own engineering architecture.".into(),
             powers: BotPowers::default(),
+            avatar: "◈".into(),
         };
         let msg = build_proactive_first_message(&ceo, &[ceo.clone(), cto], &[]);
         assert_eq!(msg.handle, "@ceo");

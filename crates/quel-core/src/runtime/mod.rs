@@ -377,7 +377,13 @@ fn apply_runtime_profile(rt_lower: &str, bin_path: &Path, spec: &mut WardenPolic
                 "OPENAI_PROJECT_ID",
                 "CODEX_HOME",
             ],
-            &[".codex", ".config/codex", ".cache/codex"],
+            &[
+                ".codex",
+                ".config/codex",
+                ".cache/codex",
+                ".local/share/codex",
+                ".local/state/codex",
+            ],
         ),
         "gemini" => (
             &[
@@ -387,6 +393,7 @@ fn apply_runtime_profile(rt_lower: &str, bin_path: &Path, spec: &mut WardenPolic
                 "www.googleapis.com",
                 "accounts.google.com",
                 "aiplatform.googleapis.com",
+                "play.googleapis.com",
             ],
             &[
                 "GEMINI_API_KEY",
@@ -396,12 +403,19 @@ fn apply_runtime_profile(rt_lower: &str, bin_path: &Path, spec: &mut WardenPolic
                 "GOOGLE_GENAI_USE_VERTEXAI",
                 "GEMINI_MODEL",
             ],
-            &[".gemini", ".config/gemini", ".cache/gemini"],
+            &[
+                ".gemini",
+                ".config/gemini",
+                ".cache/gemini",
+                ".local/share/gemini",
+                ".local/state/gemini",
+            ],
         ),
         "opencode" => (
             &[
                 "opencode.ai",
                 "api.opencode.ai",
+                "models.opencode.ai",
                 "models.dev",
                 "api.anthropic.com",
                 "claude.ai",
@@ -448,23 +462,61 @@ fn apply_runtime_profile(rt_lower: &str, bin_path: &Path, spec: &mut WardenPolic
                 "oauth2.googleapis.com",
                 "cloudcode-pa.googleapis.com",
                 "daily-cloudcode-pa.sandbox.googleapis.com",
+                "accounts.google.com",
+                "www.googleapis.com",
+                "antigravity.google",
+                "play.googleapis.com",
             ],
-            &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
-            &[".gemini", ".config/antigravity"],
+            &[
+                "GEMINI_API_KEY",
+                "GOOGLE_API_KEY",
+                "ANTIGRAVITY_API_KEY",
+                "GOOGLE_CLOUD_PROJECT",
+            ],
+            &[
+                ".gemini",
+                ".config/antigravity",
+                ".cache/antigravity",
+                ".local/share/antigravity",
+                ".local/state/antigravity",
+            ],
         ),
         "kiro" | "kiro-cli" => (
             &[
                 "q.us-east-1.amazonaws.com",
                 "oidc.us-east-1.amazonaws.com",
                 "sso.us-east-1.amazonaws.com",
+                "codewhisperer.us-east-1.amazonaws.com",
+                "cognito-idp.us-east-1.amazonaws.com",
             ],
             &[],
-            &[".kiro", ".config/kiro", ".local/share/amazon-q"],
+            &[
+                ".kiro",
+                ".config/kiro",
+                ".config/kiro-cli",
+                ".local/share/kiro-cli",
+                ".cache/kiro-cli",
+                ".local/state/kiro-cli",
+                ".local/share/amazon-q",
+            ],
         ),
         "devin" | "devin acp" => (
-            &["api.devin.ai", "app.devin.ai"],
-            &["DEVIN_API_KEY"],
-            &[".devin", ".config/devin"],
+            &[
+                "api.devin.ai",
+                "app.devin.ai",
+                "static.devin.ai",
+                "server.codeium.com",
+                "api.codeium.com",
+                "unleash.codeium.com",
+            ],
+            &["DEVIN_API_KEY", "CODEIUM_API_KEY"],
+            &[
+                ".devin",
+                ".config/devin",
+                ".local/share/devin",
+                ".cache/devin",
+                ".local/state/devin",
+            ],
         ),
         "qwen" => (
             &[
@@ -507,6 +559,7 @@ fn apply_runtime_profile(rt_lower: &str, bin_path: &Path, spec: &mut WardenPolic
         "XDG_DATA_HOME",
         "XDG_CACHE_HOME",
         "XDG_STATE_HOME",
+        "DBUS_SESSION_BUS_ADDRESS",
         "NO_COLOR",
         "SSL_CERT_FILE",
         "SSL_CERT_DIR",
@@ -629,6 +682,46 @@ fn apply_runtime_profile(rt_lower: &str, bin_path: &Path, spec: &mut WardenPolic
             }
         }
     }
+
+    // Bind ONLY the single D-Bus session bus Unix socket (e.g. `/run/user/1000/bus`) so Linux
+    // Secret Service / OS keyring-backed OAuth tokens (`agy`, `claude`, `codex`, `devin`, `kiro`)
+    // stay logged in inside Warden without mounting `$XDG_RUNTIME_DIR` (Wayland/SSH agent sockets)
+    // or `~/.local/share/keyrings`.
+    if let Ok(addr) = std::env::var("DBUS_SESSION_BUS_ADDRESS")
+        && let Some(sock) = parse_dbus_session_socket(&addr)
+        && sock.exists()
+        && let Some(clean) = canonicalize_mount_path(&sock)
+    {
+        if !spec.read_paths.contains(&clean) {
+            spec.read_paths.push(clean.clone());
+        }
+        if !spec.write_paths.contains(&clean) {
+            spec.write_paths.push(clean);
+        }
+    }
+}
+
+/// Extract a safe Unix socket path from `DBUS_SESSION_BUS_ADDRESS` (e.g. `unix:path=/run/user/1000/bus`).
+/// Only allows paths under `/run/user/` or `/tmp/` with no parent traversal.
+fn parse_dbus_session_socket(addr: &str) -> Option<PathBuf> {
+    for entry in addr.split(';') {
+        let Some(rest) = entry.trim().strip_prefix("unix:") else {
+            continue;
+        };
+        for part in rest.split(',') {
+            let Some(raw) = part.trim().strip_prefix("path=") else {
+                continue;
+            };
+            if raw.is_empty() || raw.contains("..") {
+                continue;
+            }
+            let p = PathBuf::from(raw);
+            if p.starts_with("/run/user") || p.starts_with("/tmp") {
+                return Some(p);
+            }
+        }
+    }
+    None
 }
 
 /// Build the process to spawn. With a runner the CLI is launched through
@@ -689,7 +782,7 @@ pub async fn dispatch_cli_turn(
         system_prompt,
         user_prompt,
         &CliSandbox::new(worktree, warden_policy),
-        PermissionMode::Auto,
+        PermissionMode::AutoAcceptEdits,
         tx,
         CancellationToken::new(),
     )
@@ -789,10 +882,15 @@ pub async fn dispatch_cli_turn_with_runner(
             vec!["chat".into(), "--no-interactive".into()],
             false,
         ),
-        "agy" | "antigravity" => (&["agy", "antigravity"], vec!["-p".into()], false),
+        "agy" | "antigravity" => (&["agy", "antigravity"], vec![], true),
         "opencode" => (
             &["opencode"],
-            vec!["run".into(), "--format".into(), "json".into()],
+            vec![
+                "run".into(),
+                "--standalone".into(),
+                "--format".into(),
+                "json".into(),
+            ],
             false,
         ),
         "qwen" => (&["qwen"], vec![], true),
@@ -1288,7 +1386,7 @@ pub fn guard_tool_call_for_bot(
 }
 
 /// Append native CLI permission flags so non-interactive agent turns honor Quel's `PermissionMode`
-/// (`plan`, `approve-edits`, `auto`, `full`) and active project directory instead of auto-rejecting tools.
+/// (`plan`, `manual`, `auto-accept-edits`, `full-access`) and active project directory instead of auto-rejecting tools.
 pub fn append_permission_flags(
     rt_lower: &str,
     mode: PermissionMode,
@@ -1308,17 +1406,17 @@ pub fn append_permission_flags(
                     args.push("--permission-mode".into());
                     args.push("plan".into());
                 }
-                PermissionMode::ApproveEdits => {
+                PermissionMode::Manual => {
                     args.push("--permission-mode".into());
-                    args.push("acceptEdits".into());
+                    args.push("default".into());
                 }
-                PermissionMode::Auto => {
+                PermissionMode::AutoAcceptEdits => {
                     args.push("--permission-mode".into());
                     args.push("acceptEdits".into());
                     args.push("--allowedTools".into());
-                    args.push("Bash,Read,Edit,Write,Glob,Grep".into());
+                    args.push("Read,Edit,Write,Glob,Grep".into());
                 }
-                PermissionMode::Full => {
+                PermissionMode::FullAccess => {
                     args.push("--dangerously-skip-permissions".into());
                 }
             }
@@ -1328,10 +1426,10 @@ pub fn append_permission_flags(
                 args.push("--sandbox".into());
                 args.push("read-only".into());
             }
-            PermissionMode::ApproveEdits | PermissionMode::Auto => {
+            PermissionMode::Manual | PermissionMode::AutoAcceptEdits => {
                 args.push("--full-auto".into());
             }
-            PermissionMode::Full => {
+            PermissionMode::FullAccess => {
                 args.push("--dangerously-bypass-approvals-and-sandbox".into());
             }
         },
@@ -1340,11 +1438,11 @@ pub fn append_permission_flags(
                 args.push("--approval-mode".into());
                 args.push("plan".into());
             }
-            PermissionMode::ApproveEdits | PermissionMode::Auto => {
+            PermissionMode::Manual | PermissionMode::AutoAcceptEdits => {
                 args.push("--approval-mode".into());
                 args.push("auto_edit".into());
             }
-            PermissionMode::Full => {
+            PermissionMode::FullAccess => {
                 args.push("--yolo".into());
             }
         },
@@ -1360,21 +1458,21 @@ pub fn append_permission_flags(
                     args.push("--mode".into());
                     args.push("plan".into());
                 }
-                PermissionMode::ApproveEdits => {
+                PermissionMode::Manual => {
+                    args.push("--mode".into());
+                    args.push("manual".into());
+                }
+                PermissionMode::AutoAcceptEdits => {
                     args.push("--mode".into());
                     args.push("accept-edits".into());
                 }
-                PermissionMode::Auto => {
-                    args.push("--mode".into());
-                    args.push("auto".into());
-                }
-                PermissionMode::Full => {
+                PermissionMode::FullAccess => {
                     args.push("--dangerously-skip-permissions".into());
                 }
             }
         }
         "kiro" | "kiro-cli" => {
-            if matches!(mode, PermissionMode::Auto | PermissionMode::Full) {
+            if matches!(mode, PermissionMode::AutoAcceptEdits | PermissionMode::FullAccess) {
                 args.push("--trust-all-tools".into());
             }
         }
@@ -1883,7 +1981,7 @@ mod sandbox_tests {
             "",
             "hello",
             &sb,
-            PermissionMode::Auto,
+            PermissionMode::AutoAcceptEdits,
             tx,
             CancellationToken::new(),
         )
@@ -1914,6 +2012,7 @@ mod sandbox_tests {
             "smoke",
         )
         .unwrap();
+        cmd.env("XDG_STATE_HOME", &wt);
         let out = cmd.output().await.unwrap();
         let _ = std::fs::remove_file(pol.unwrap());
         let _ = std::fs::remove_dir_all(&wt);
@@ -1922,6 +2021,81 @@ mod sandbox_tests {
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
+        if !out.status.success()
+            && (text.contains("Creating new namespace failed")
+                || text.contains("Function not implemented"))
+        {
+            eprintln!("bwrap user namespaces unavailable in this container — skipping: {text}");
+            return;
+        }
         assert!(out.status.success(), "warden run failed: {text}");
+    }
+
+    #[test]
+    fn parse_dbus_session_socket_accepts_only_safe_unix_paths() {
+        assert_eq!(
+            parse_dbus_session_socket("unix:path=/run/user/1000/bus"),
+            Some(PathBuf::from("/run/user/1000/bus"))
+        );
+        assert_eq!(
+            parse_dbus_session_socket("unix:path=/run/user/1000/bus,guid=abcdef"),
+            Some(PathBuf::from("/run/user/1000/bus"))
+        );
+        assert_eq!(
+            parse_dbus_session_socket("unix:path=/tmp/dbus-12345"),
+            Some(PathBuf::from("/tmp/dbus-12345"))
+        );
+        assert_eq!(parse_dbus_session_socket("tcp:host=127.0.0.1,port=1234"), None);
+        assert_eq!(parse_dbus_session_socket("unix:path=/etc/passwd"), None);
+        assert_eq!(parse_dbus_session_socket("unix:path=/run/user/1000/../../etc/shadow"), None);
+    }
+
+    #[test]
+    fn runtime_profiles_include_auth_hosts_and_dbus_env_without_secret_leaks() {
+        let wt = tmp_worktree();
+        for (rt, expected_hosts) in [
+            (
+                "agy",
+                &[
+                    "accounts.google.com",
+                    "oauth2.googleapis.com",
+                    "www.googleapis.com",
+                    "antigravity.google",
+                    "play.googleapis.com",
+                ][..],
+            ),
+            (
+                "devin",
+                &[
+                    "api.devin.ai",
+                    "server.codeium.com",
+                    "unleash.codeium.com",
+                    "static.devin.ai",
+                ][..],
+            ),
+            ("opencode", &["opencode.ai", "models.opencode.ai"][..]),
+            (
+                "kiro-cli",
+                &["q.us-east-1.amazonaws.com", "oidc.us-east-1.amazonaws.com"][..],
+            ),
+        ] {
+            let mut spec = coder_policy(&wt);
+            apply_runtime_profile(rt, Path::new("/usr/bin/env"), &mut spec);
+            for h in expected_hosts {
+                assert!(
+                    spec.allow_hosts.iter().any(|x| x == h),
+                    "{rt} missing required host `{h}`"
+                );
+            }
+            assert!(
+                spec.allow_env.iter().any(|e| e == "DBUS_SESSION_BUS_ADDRESS"),
+                "{rt} missing DBUS_SESSION_BUS_ADDRESS for keyring auth"
+            );
+            let yaml = spec.to_yaml();
+            for secret in [".ssh", ".gnupg", ".aws", ".env", "keyrings"] {
+                assert!(!yaml.contains(secret), "{rt} policy leaks {secret}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&wt);
     }
 }

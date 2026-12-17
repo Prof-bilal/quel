@@ -82,6 +82,7 @@ pub fn import_ui_v1_json(store: &QuelStore, path: &Path) -> Result<ImportReport>
                     shared_mcp: false,
                     ..BotPowers::default()
                 },
+                avatar: BotRole::Custom.default_avatar().into(),
             };
             store.save_bot(&bot, "# Imported legacy bot — deny by default")?;
             imported += 1;

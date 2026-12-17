@@ -27,12 +27,15 @@ pub use auth::{
     open_provider_key_page, parse_wrangler_account_id, provider_auth_spec,
     run_openrouter_pkce_flow, validate_and_save_provider_key,
 };
-pub use commands::{SLASH_COMMANDS, SlashCommand, filter_commands};
+pub use commands::{
+    SLASH_COMMANDS, SlashCommand, command_match_rank, filter_commands, find_command_exact,
+};
 pub use context::{
-    AisSkillsLoader, CacheProvider, CompiledPrompt, ExtractedImageGen, QuelImageGenRequest,
-    RepoSpineReader, SkillLoadOutcome, ToolObservation, build_creative_director_system_rule,
-    build_role_boundary_prompt, compile_cache_safe_prompt, compress_tool_output,
-    extract_quel_image_gen_blocks, redact_secrets,
+    AisSkillsLoader, CacheProvider, CompiledPrompt, CreateBotActionSpec, CreateBotPowersSpec,
+    ExtractedCreateBots, ExtractedImageGen, QuelImageGenRequest, RepoSpineReader, SkillLoadOutcome,
+    ToolObservation, build_creative_director_system_rule, build_role_boundary_prompt,
+    build_validated_bot_from_spec, compile_cache_safe_prompt, compress_tool_output,
+    extract_quel_create_bot_actions, extract_quel_image_gen_blocks, redact_secrets,
 };
 pub use exec::box_init::{
     TailscalePeer, discover_tailscale_linux_peers, parse_tailscale_status_json,
@@ -88,24 +91,26 @@ pub use store::QuelStore;
 pub use studio::{
     AspectPreset, CLOUDFLARE_STUDIO_CATALOG, COLAB_STUDIO_CATALOG, CaptionBeat,
     CloudflareStudioBackend, ColabCliStudioBackend, CreativePowerKind,
-    DEFAULT_HIGGSFIELD_REFERRAL_URL, ExportArtifact, GEMINI_NANO_BANANA_3_ID,
+    DEFAULT_HIGGSFIELD_REFERRAL_URL, ExportArtifact, FollowUpImageRoute, GEMINI_NANO_BANANA_3_ID,
     GEMINI_STUDIO_CATALOG, GeminiStudioBackend, HIGGSFIELD_CATALOG, HIGGSFIELD_CLI_PACKAGE,
     HIGGSFIELD_KEYCHAIN_ALIAS, HIGGSFIELD_MCP_URL, HiggsfieldAuthMode, HiggsfieldBackend,
-    HostStudioRunner, ImageGenProvider, LOCAL_STUDIO_CATALOG, LicenseClass, LocalStudioBackend,
-    MediaBackend, MediaBackendError, MediaCostEstimate, MediaKind, MediaOutput, MediaRequest,
-    NanoBananaModel, NanoBananaResult, PositioningBrief, ResolutionPreset, SafeZone, ShotKind,
-    StoryboardScene, StoryboardShot, StudioBible, StudioModelEntry, StudioProject, StudioRouter,
-    StudioRouterConfig, StudioTier, TtsEngine, VideoCreatorPlan, VideoGenProvider,
-    VideoStylePreset, VisualAnchor, VoiceProfile, build_creative_director_prompt,
-    build_dual_export_ffmpeg_args, build_keyframe_ffmpeg_args, build_videocreator_plan,
-    classify_model_license, compile_karaoke_ass, detect_best_tts_engine,
-    detect_video_style_preset, estimate_imagegen_cost, estimate_videogen_cost, format_ass_time,
-    full_studio_catalog, generate_agnes_image_with_key, generate_cloudflare_flux_image,
-    generate_cloudflare_flux_image_with_creds, generate_huggingface_flux_image,
-    generate_huggingface_flux_image_with_token, generate_nano_banana_image,
-    generate_pollinations_flux_image, higgsfield_referral_url, parse_vtt_to_beats,
-    render_local_imagegen_svg, resolve_gemini_api_key, sanitize_segment, scan_local_media_assets,
-    studio_project_root, validate_studio_path,
+    HostStudioRunner, ImageGenProvider, ImageStyleArchetype, LOCAL_STUDIO_CATALOG, LicenseClass,
+    LocalStudioBackend, MediaBackend, MediaBackendError, MediaCostEstimate, MediaKind, MediaOutput,
+    MediaRequest, NanoBananaModel, NanoBananaResult, PixelEditOp, PositioningBrief,
+    ResolutionPreset, SafeZone, ShotKind, StoryboardScene, StoryboardShot, StudioBible,
+    StudioModelEntry, StudioProject, StudioRouter, StudioRouterConfig, StudioTier, TtsEngine,
+    VideoCreatorPlan, VideoGenProvider, VideoStylePreset, VisualAnchor, VoiceProfile,
+    apply_pixel_edits_to_file, build_creative_director_prompt, build_dual_export_ffmpeg_args,
+    build_keyframe_ffmpeg_args, build_videocreator_plan, classify_follow_up_image_edit,
+    classify_image_archetype, classify_model_license, compile_karaoke_ass, detect_best_tts_engine,
+    detect_video_style_preset, direct_image_prompt, estimate_imagegen_cost,
+    estimate_videogen_cost, format_ass_time, full_studio_catalog, generate_agnes_image_with_key,
+    generate_cloudflare_flux_image, generate_cloudflare_flux_image_with_creds,
+    generate_huggingface_flux_image, generate_huggingface_flux_image_with_token,
+    generate_nano_banana_image, generate_pollinations_flux_image, higgsfield_referral_url,
+    parse_image_command_args, parse_vtt_to_beats, render_local_imagegen_svg,
+    resolve_gemini_api_key, sanitize_segment, scan_local_media_assets,
+    scan_watch_folders_for_new_images, studio_project_root, validate_studio_path,
 };
 pub use traits::{ScheduledJob, SecretBackendKind, SecretError, SecretStore, TurnEvent};
 pub use workflows::{

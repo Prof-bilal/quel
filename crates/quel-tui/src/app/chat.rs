@@ -1,6 +1,85 @@
 use super::*;
 
+pub fn parse_all_mentions(text: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for raw_tok in text.split_whitespace() {
+        let cleaned = raw_tok
+            .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '@' && c != '-' && c != '_')
+            .to_lowercase();
+        if !cleaned.starts_with('@') || cleaned.len() < 2 {
+            continue;
+        }
+        if matches!(
+            cleaned.as_str(),
+            "@provider" | "@model" | "@effort" | "@you"
+        ) {
+            continue;
+        }
+        if !found.iter().any(|existing: &String| existing == &cleaned) {
+            found.push(cleaned);
+        }
+    }
+    found
+}
+
+pub fn has_sequential_cues(text: &str) -> bool {
+    let low = format!(" {} ", text.to_lowercase());
+    low.contains(" then ")
+        || low.contains(", then ")
+        || low.contains(" after ")
+        || low.contains(" -> ")
+        || low.contains(" followed by ")
+        || low.contains(" and review")
+        || low.contains(" and audit")
+        || low.contains(" and check")
+}
+
+pub fn find_unknown_mention(text: &str, bots: &[Bot]) -> Option<String> {
+    parse_all_mentions(text).into_iter().find(|mention| {
+        !bots
+            .iter()
+            .any(|b| b.handle.eq_ignore_ascii_case(mention))
+    })
+}
+
 impl App {
+    pub fn quick_spawn_specialist_bot(
+        &mut self,
+        role_hint: &str,
+        explicit_handle: Option<&str>,
+    ) -> Bot {
+        let handle = explicit_handle
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("@{}", role_hint.trim().trim_start_matches('@')));
+        let name = handle.trim_start_matches('@').to_string();
+        let spec = CreateBotActionSpec {
+            name,
+            handle,
+            role: role_hint.to_string(),
+            instructions: String::new(),
+            avatar: String::new(),
+            powers: None,
+            provider: Some(self.active_provider.clone()),
+            model: Some(self.active_model.clone()),
+        };
+        let worktree = self.active_project_dir().to_string_lossy().into_owned();
+        let (bot, policy) = build_validated_bot_from_spec(
+            &spec,
+            &self.state.bots,
+            &worktree,
+            &self.active_provider,
+            &self.active_model,
+        );
+        if let Some(store) = &self.store {
+            let _ = store.save_bot(&bot, &policy.to_yaml());
+        }
+        self.state.bots.push(bot.clone());
+        self.first_run_setup = false;
+        if let Some(proj) = self.state.projects.first_mut() {
+            proj.active_bots = self.state.bots.len();
+        }
+        bot
+    }
     /// Append a message to a thread (updating visible buffer if focused, in-memory cache, and SQLite).
     pub fn push_message_to_thread(&mut self, thread_id: &str, msg: ChatMessage) {
         let is_visible = self.thread_matches_active_direct(thread_id);
@@ -257,11 +336,88 @@ impl App {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_thread_artifact(
+        &mut self,
+        thread_id: &str,
+        path: &str,
+        kind: &str,
+        prompt: &str,
+        style_type: &str,
+        provider: &str,
+        parent_artifact_id: Option<String>,
+    ) -> ThreadArtifact {
+        let seq = self.turn_seq.wrapping_add(1);
+        self.turn_seq = seq;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let art = ThreadArtifact {
+            id: format!("art-{now}-{seq}"),
+            thread_id: thread_id.to_string(),
+            path: path.to_string(),
+            kind: kind.to_string(),
+            prompt: prompt.to_string(),
+            style_type: style_type.to_string(),
+            provider: provider.to_string(),
+            parent_artifact_id,
+            created_at: now,
+        };
+        let entry = self
+            .thread_artifacts_cache
+            .entry(thread_id.to_string())
+            .or_default();
+        entry.insert(0, art.clone());
+        if let Some(store) = &self.store {
+            let _ = store.save_thread_artifact(&art);
+        }
+        art
+    }
+
+    pub fn record_generated_thread_artifact(&mut self, thread_id: &str, path: &str, model: &str) {
+        let (prompt, style_type, provider) = self
+            .last_dispatched_image_meta
+            .remove(thread_id)
+            .unwrap_or_else(|| (String::new(), "generated".into(), model.to_string()));
+        self.record_thread_artifact(
+            thread_id,
+            path,
+            "generated_image",
+            &prompt,
+            &style_type,
+            &provider,
+            None,
+        );
+    }
+
+    pub fn latest_thread_artifacts(&self, thread_id: &str, limit: usize) -> Vec<ThreadArtifact> {
+        if let Some(cached) = self.thread_artifacts_cache.get(thread_id)
+            && !cached.is_empty()
+        {
+            return cached.iter().take(limit).cloned().collect();
+        }
+        if let Some(store) = &self.store {
+            return store
+                .list_latest_thread_artifacts(thread_id, limit)
+                .unwrap_or_default();
+        }
+        Vec::new()
+    }
+
     fn dispatch_engineered_image_gen(&mut self, thread_id: &str, req: QuelImageGenRequest) -> bool {
         let Some(tx) = self.dispatch_tx.clone() else {
             return false;
         };
         let summary = Self::format_image_gen_summary(&req);
+        self.last_dispatched_image_meta.insert(
+            thread_id.to_string(),
+            (
+                req.prompt.clone(),
+                req.image_type.clone(),
+                self.studio_image_provider.label().to_string(),
+            ),
+        );
         let (turn_id, cancel) = self.allocate_turn_token();
         let out_dir = self.active_project_dir().join(".quel/media/images");
         let cancel_for_run = cancel.clone();
@@ -328,16 +484,16 @@ impl App {
     }
 
     pub(super) fn load_direct_history(&mut self, handle: &str) {
-        let tid = format!("direct:{handle}");
+        let tid = self.active_thread_key_for_bot(handle);
         if let Some(cached) = self.thread_messages_cache.get(&tid)
-            && !cached.is_empty()
+            && (!cached.is_empty() || self.active_thread_idx > 0)
         {
             self.state.direct_messages = cached.clone();
             return;
         }
         if let Some(store) = &self.store {
             let mut msgs = store.list_messages(&tid, 100).unwrap_or_default();
-            if msgs.is_empty() {
+            if msgs.is_empty() && self.active_thread_idx == 0 {
                 let legacy_tid = format!("dm:{handle}");
                 msgs = store.list_messages(&legacy_tid, 100).unwrap_or_default();
             }
@@ -349,6 +505,22 @@ impl App {
     }
 
     pub(super) fn send_chat_message(&mut self, text: String) {
+        self.rotate_tip();
+        let attachments = std::mem::take(&mut self.composer_attachments);
+        let full_text = if attachments.is_empty() {
+            text
+        } else {
+            let mut out = text.trim_end().to_string();
+            if !out.is_empty() {
+                out.push_str("\n\n");
+            }
+            out.push_str("[Attached images]");
+            for att in &attachments {
+                out.push_str(&format!("\n- {}", att.path.display()));
+            }
+            out
+        };
+        let text = full_text;
         let user_msg = ChatMessage {
             sender: "You".into(),
             handle: "@you".into(),
@@ -363,11 +535,13 @@ impl App {
         };
 
         let (caller_thread_id, caller_bot_handle) = match self.state.screen.clone() {
-            Screen::DirectChat { bot_handle } => (format!("direct:{bot_handle}"), bot_handle),
+            Screen::DirectChat { bot_handle } => {
+                (self.active_thread_key_for_bot(&bot_handle), bot_handle)
+            }
             Screen::Entry if self.active_bot.is_some() => {
                 let bh = self.active_bot.clone().unwrap();
                 self.open_direct_chat(&bh);
-                (format!("direct:{bh}"), bh)
+                (self.active_thread_key_for_bot(&bh), bh)
             }
             _ => {
                 self.state.screen = Screen::TeamChat;
@@ -381,9 +555,145 @@ impl App {
 
         self.push_message_to_thread(&caller_thread_id, user_msg);
 
-        // Split-Thread `@botname` Delegation:
-        // If another bot `@bot2` is mentioned inside `direct:@bot1` (or `team`), keep caller thread clean
-        // with a compact Handoff Card, and execute `@bot2` inside its own `direct:@bot2` thread!
+        // Record any pasted image attachments as thread artifacts so follow-ups can reference/edit them
+        for att in &attachments {
+            let p_str = att.path.to_string_lossy().into_owned();
+            self.record_thread_artifact(
+                &caller_thread_id,
+                &p_str,
+                "pasted_image",
+                &text,
+                "attachment",
+                "clipboard",
+                None,
+            );
+        }
+
+        // Smart follow-up image edit router: pixel-level tweaks run locally (<100ms, $0);
+        // semantic edits pass prior prompt + image path + edit delta to the active image driver.
+        if attachments.is_empty()
+            && let Some(latest_art) = self.latest_thread_artifacts(&caller_thread_id, 1).into_iter().next()
+        {
+            match classify_follow_up_image_edit(&text, Some(&latest_art)) {
+                Some(FollowUpImageRoute::PixelTweaks(ops)) => {
+                    let src = std::path::PathBuf::from(&latest_art.path);
+                    let stem = src
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("image");
+                    let ext = src.extension().and_then(|s| s.to_str()).unwrap_or("png");
+                    let dst = src.parent().unwrap_or(std::path::Path::new(".")).join(format!(
+                        "{stem}-edit-{}.{ext}",
+                        self.turn_seq.wrapping_add(1)
+                    ));
+                    match apply_pixel_edits_to_file(&src, &dst, &ops) {
+                        Ok(()) => {
+                            let dst_str = dst.to_string_lossy().into_owned();
+                            let child = self.record_thread_artifact(
+                                &caller_thread_id,
+                                &dst_str,
+                                "edited_image",
+                                &text,
+                                &latest_art.style_type,
+                                "local-pixel-edit",
+                                Some(latest_art.id.clone()),
+                            );
+                            let reply = ChatMessage {
+                                sender: caller_bot_handle.trim_start_matches('@').to_string(),
+                                handle: caller_bot_handle.clone(),
+                                timestamp: "now".into(),
+                                body: format!(
+                                    "Applied local pixel adjustment (`{}`) in <100ms ($0).\n\nSaved updated image to `{}` (linked to `{}`).",
+                                    text.trim(),
+                                    child.path,
+                                    latest_art.id
+                                ),
+                                thinking: None,
+                                thinking_expanded: false,
+                                tool_calls: vec![ToolCallRecord {
+                                    name: "pixel_edit".into(),
+                                    summary: dst_str.clone(),
+                                    ok: Some(true),
+                                    duration_ms: Some(12),
+                                }],
+                                duration_ms: Some(12),
+                                ask_card: None,
+                                is_user: false,
+                            };
+                            self.push_message_to_thread(&caller_thread_id, reply);
+                            self.state.status_toast =
+                                Some(format!("✓ Saved pixel-edited image {dst_str}"));
+                            return;
+                        }
+                        Err(err) => {
+                            self.state.status_toast =
+                                Some(format!("Local pixel edit skipped ({err})"));
+                        }
+                    }
+                }
+                Some(FollowUpImageRoute::SemanticEdit {
+                    base_path,
+                    prior_prompt,
+                    edit_delta,
+                }) if self.dispatch_tx.is_some() => {
+                    let combined_prompt = if prior_prompt.trim().is_empty() {
+                        format!("Edit image `{base_path}`: {edit_delta}")
+                    } else {
+                        format!(
+                            "{prior_prompt}. Apply edit based on `{base_path}`: {edit_delta}"
+                        )
+                    };
+                    let _ = self.dispatch_engineered_image_gen(
+                        &caller_thread_id,
+                        QuelImageGenRequest {
+                            image_type: latest_art.style_type.clone(),
+                            aspect_ratio: String::new(),
+                            prompt: combined_prompt,
+                            rationale: format!("Follow-up semantic edit: {edit_delta}"),
+                        },
+                    );
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        // Unknown-@handle quick-spawn check
+        if let Some(unknown) = find_unknown_mention(&text, &self.state.bots) {
+            self.pending_quick_spawn = Some(PendingQuickSpawn {
+                handle: unknown.clone(),
+                prompt: text,
+                thread_id: caller_thread_id,
+            });
+            self.state.status_toast = Some(format!("Create & run {unknown}? [Enter / Esc]"));
+            return;
+        }
+
+        let all_mentions = extract_mentioned_bots(&text, &self.state.bots, None);
+        let is_shared_thread = caller_thread_id == "team"
+            || caller_thread_id.starts_with("thread:")
+            || all_mentions.len() >= 2;
+
+        if is_shared_thread && !all_mentions.is_empty() {
+            if all_mentions.len() >= 2 && has_sequential_cues(&text) {
+                let first_bot = all_mentions[0].clone();
+                for next_bot in all_mentions.iter().skip(1) {
+                    self.sequential_bot_queue.push_back((
+                        caller_thread_id.clone(),
+                        next_bot.clone(),
+                        text.clone(),
+                    ));
+                }
+                self.dispatch_bot_in_shared_thread(&caller_thread_id, &first_bot, &text);
+                return;
+            }
+            for target_bot in &all_mentions {
+                self.dispatch_bot_in_shared_thread(&caller_thread_id, target_bot, &text);
+            }
+            return;
+        }
+
+        // Split-Thread `@botname` Delegation (1-on-1 DM on default thread):
         let mentioned_targets =
             extract_mentioned_bots(&text, &self.state.bots, Some(&caller_bot_handle));
         let mut target_thread_id = caller_thread_id.clone();
@@ -663,6 +973,17 @@ impl App {
                 project_dir.display(),
             ));
 
+            let recent_artifacts = self.latest_thread_artifacts(&target_thread_id, 3);
+            if !recent_artifacts.is_empty() {
+                system_prompt.push_str("\n=== THREAD ARTIFACTS (LATEST 3) ===\n");
+                for art in &recent_artifacts {
+                    system_prompt.push_str(&format!(
+                        "- [{}] path={} | style={} | provider={} | prompt=\"{}\"\n",
+                        art.kind, art.path, art.style_type, art.provider, art.prompt
+                    ));
+                }
+            }
+
             // Enforce role-based read-only permission mode when bot cannot edit worktree
             let effective_perm = if let Some(ref bot) = bot_opt {
                 let policy = WardenPolicySpec::for_bot(Vec::new(), bot);
@@ -689,16 +1010,7 @@ impl App {
                 is_kickoff: false,
             };
 
-            if effective_perm == PermissionMode::ApproveEdits {
-                self.pending_exec_approval = Some(prepared);
-                self.emit_osc(Osc7501State::NeedsApproval { count: 1 });
-                self.state.status_toast = Some(
-                    "Approve agent execution? [y] Allow Once · [a] Auto · [f] Full · [p] Plan · [n] Deny"
-                        .into(),
-                );
-            } else {
-                self.dispatch_prepared_turn(prepared, effective_perm);
-            }
+            self.dispatch_prepared_turn(prepared, effective_perm);
             return;
         }
 
@@ -727,6 +1039,144 @@ impl App {
             bot: active_target_handle,
             task: text,
         });
+    }
+
+    pub fn dispatch_bot_in_shared_thread(
+        &mut self,
+        thread_id: &str,
+        bot_handle: &str,
+        prompt: &str,
+    ) {
+        let bot_opt = self
+            .state
+            .bots
+            .iter()
+            .find(|b| b.handle.eq_ignore_ascii_case(bot_handle))
+            .cloned();
+        let active_target_handle = bot_opt
+            .as_ref()
+            .map(|b| b.handle.clone())
+            .unwrap_or_else(|| bot_handle.to_string());
+        let (runtime, model, effort) = if let Some(ref bot) = bot_opt {
+            let prov = if !bot.provider.trim().is_empty() {
+                bot.provider.clone()
+            } else {
+                bot.runtime.clone()
+            };
+            let mdl = if !bot.model.trim().is_empty() {
+                bot.model.clone()
+            } else {
+                default_model_for_provider(&prov).to_string()
+            };
+            let eff = if !bot.effort.trim().is_empty() {
+                bot.effort.clone()
+            } else {
+                "high".to_string()
+            };
+            (prov, mdl, eff)
+        } else {
+            (
+                self.active_provider.clone(),
+                self.active_model.clone(),
+                self.active_effort.clone(),
+            )
+        };
+
+        if self.dispatch_tx.is_some() {
+            let mut system_prompt = if let Some(ref bot) = bot_opt {
+                let mut sp = build_charter_status_context(
+                    bot,
+                    &self.state.bots,
+                    &self.state.kanban_tasks,
+                    &self.state.approvals,
+                );
+                sp.push_str("\n\n");
+                sp.push_str(&build_role_boundary_prompt(bot));
+                sp
+            } else {
+                "You are a Quel AI agent.".into()
+            };
+            let active_dir = self.active_project_dir();
+            let project_dir = bot_opt
+                .as_ref()
+                .map(|b| std::path::PathBuf::from(&b.worktree))
+                .filter(|p| p.is_dir() && p != std::path::Path::new("."))
+                .unwrap_or_else(|| active_dir.clone());
+            let recent_artifacts = self.latest_thread_artifacts(thread_id, 3);
+            if !recent_artifacts.is_empty() {
+                system_prompt.push_str("\n\n=== THREAD ARTIFACTS (LATEST 3) ===\n");
+                for art in &recent_artifacts {
+                    system_prompt.push_str(&format!(
+                        "- [{}] path={} | style={} | provider={} | prompt=\"{}\"\n",
+                        art.kind, art.path, art.style_type, art.provider, art.prompt
+                    ));
+                }
+            }
+
+            let placeholder = ChatMessage {
+                sender: active_target_handle.trim_start_matches('@').to_string(),
+                handle: active_target_handle.clone(),
+                timestamp: "now".into(),
+                body: String::new(),
+                thinking: None,
+                thinking_expanded: false,
+                tool_calls: Vec::new(),
+                duration_ms: None,
+                ask_card: None,
+                is_user: false,
+            };
+            if thread_id == "team" {
+                self.state.team_messages.push(placeholder);
+            } else {
+                self.thread_messages_cache
+                    .entry(thread_id.to_string())
+                    .or_default()
+                    .push(placeholder.clone());
+                if self.thread_matches_active_direct(thread_id) {
+                    self.state.direct_messages.push(placeholder);
+                }
+            }
+
+            let effective_perm = if let Some(ref bot) = bot_opt {
+                let policy = WardenPolicySpec::for_bot(Vec::new(), bot);
+                if !bot.powers.edit_worktree && !policy.run_shell {
+                    PermissionMode::Plan
+                } else {
+                    self.permission_mode
+                }
+            } else {
+                self.permission_mode
+            };
+
+            let prepared = PendingExecutionApproval {
+                thread_id: thread_id.to_string(),
+                bot_handle: active_target_handle,
+                runtime,
+                model,
+                effort,
+                cwd: project_dir,
+                system_prompt,
+                user_prompt: prompt.to_string(),
+                original_text: prompt.to_string(),
+                delegation_origin: None,
+                is_kickoff: false,
+            };
+            self.dispatch_prepared_turn(prepared, effective_perm);
+        } else {
+            let reply = ChatMessage {
+                sender: active_target_handle.trim_start_matches('@').to_string(),
+                handle: active_target_handle,
+                timestamp: "now".into(),
+                body: format!("Acknowledged (demo) in shared thread: \"{prompt}\""),
+                thinking: None,
+                thinking_expanded: false,
+                tool_calls: Vec::new(),
+                duration_ms: Some(40),
+                ask_card: None,
+                is_user: false,
+            };
+            self.push_message_to_thread(thread_id, reply);
+        }
     }
 
     /// Auto-dispatch a real read-only / draft-only kickoff turn immediately after spawning a bot.
@@ -909,7 +1359,9 @@ impl App {
             return matches!(self.state.screen, Screen::TeamChat);
         }
         match &self.state.screen {
-            Screen::DirectChat { bot_handle } => format!("direct:{bot_handle}") == thread_id,
+            Screen::DirectChat { bot_handle } => {
+                self.active_thread_key_for_bot(bot_handle) == thread_id
+            }
             _ => false,
         }
     }
@@ -958,6 +1410,35 @@ impl App {
     }
 
     pub fn record_tool_started(&mut self, thread_id: &str, name: String, summary: String) {
+        let lower_name = name.to_lowercase();
+        let maybe_action = if matches!(
+            lower_name.as_str(),
+            "edit" | "write" | "edit_file" | "write_file" | "patch" | "str_replace" | "notebook_edit"
+        ) {
+            Some(PendingActionKind::FileEdit {
+                path: summary.clone(),
+                diff_preview: format!("~ {name} {summary}"),
+            })
+        } else if matches!(
+            lower_name.as_str(),
+            "bash" | "shell" | "run_command" | "exec" | "terminal"
+        ) {
+            Some(PendingActionKind::ShellCommand {
+                command: summary.clone(),
+            })
+        } else {
+            None
+        };
+        if let Some(action) = maybe_action {
+            let bot_handle = thread_id
+                .strip_prefix("direct:")
+                .or_else(|| thread_id.strip_prefix("dm:"))
+                .map(str::to_string)
+                .or_else(|| self.resolved_active_bot())
+                .unwrap_or_else(|| "@bot".into());
+            let _ = self.request_action_approval(thread_id.to_string(), bot_handle, action);
+        }
+
         let run = self
             .thread_runs
             .entry(thread_id.to_string())
@@ -1082,8 +1563,9 @@ impl App {
             .unwrap_or("@bot")
             .to_string();
 
-        // Extract and strip any `<quel_image_gen>...</quel_image_gen>` blocks emitted by the bot.
+        // Extract and strip any `<quel_image_gen>...</quel_image_gen>` and `[[QUEL_CREATE_BOT: ...]]` blocks.
         let extracted_images = extract_quel_image_gen_blocks(&full_text);
+        let extracted_bots = extract_quel_create_bot_actions(&extracted_images.cleaned_text);
         for req in &extracted_images.requests {
             run_tools.push(ToolCallRecord {
                 name: "generate_image".into(),
@@ -1093,8 +1575,54 @@ impl App {
             });
         }
 
+        let mut created_bot_cards: Vec<String> = Vec::new();
+        if !extracted_bots.specs.is_empty() {
+            let worktree = self.active_project_dir().to_string_lossy().into_owned();
+            let def_prov = self.active_provider.clone();
+            let def_mod = self.active_model.clone();
+            for spec in &extracted_bots.specs {
+                let (bot, policy) = build_validated_bot_from_spec(
+                    spec,
+                    &self.state.bots,
+                    &worktree,
+                    &def_prov,
+                    &def_mod,
+                );
+                let warden_yaml = policy.to_yaml();
+                if let Some(store) = &self.store {
+                    let _ = store.save_bot(&bot, &warden_yaml);
+                }
+                let access_tag = if !bot.powers.edit_worktree && !policy.run_shell {
+                    "read-only"
+                } else if bot.powers.edit_worktree && !policy.run_shell {
+                    "edits"
+                } else {
+                    "edits + shell"
+                };
+                let card_line = format!(
+                    "✨ Created {} {} ({} · {}) — ready to use",
+                    bot.resolved_avatar(),
+                    bot.handle,
+                    bot.role.label(),
+                    access_tag
+                );
+                run_tools.push(ToolCallRecord {
+                    name: "create_bot".into(),
+                    summary: format!("{} ({})", bot.handle, access_tag),
+                    ok: Some(true),
+                    duration_ms: None,
+                });
+                created_bot_cards.push(card_line);
+                self.state.bots.push(bot);
+                self.first_run_setup = false;
+            }
+            if let Some(proj) = self.state.projects.first_mut() {
+                proj.active_bots = self.state.bots.len();
+            }
+        }
+
         // Separate leading short narration lines into collapsible `thinking` only if no explicit thinking arrived
-        let paragraphs: Vec<&str> = extracted_images
+        let paragraphs: Vec<&str> = extracted_bots
             .cleaned_text
             .split("\n\n")
             .map(|p| p.trim())
@@ -1113,8 +1641,15 @@ impl App {
                 paragraphs[split_at].to_string(),
             )
         } else {
-            (None, extracted_images.cleaned_text)
+            (None, extracted_bots.cleaned_text)
         };
+
+        if !created_bot_cards.is_empty() {
+            if !final_body.is_empty() {
+                final_body.push_str("\n\n");
+            }
+            final_body.push_str(&created_bot_cards.join("\n"));
+        }
 
         if !extracted_images.requests.is_empty() {
             let mut direction_lines = Vec::new();
@@ -1161,29 +1696,35 @@ impl App {
             }
         };
 
+        fn pick_target(msgs: &mut [ChatMessage]) -> Option<&mut ChatMessage> {
+            // Prefer the earliest unfinished empty non-user placeholder (for parallel multi-bot runs)
+            if let Some(pos) = msgs
+                .iter()
+                .position(|m| !m.is_user && m.body.trim().is_empty())
+            {
+                return msgs.get_mut(pos);
+            }
+            msgs.last_mut().filter(|m| !m.is_user)
+        }
         let mut persisted_msg: Option<ChatMessage> = None;
         if thread_id == "team" {
-            if let Some(last) = self.state.team_messages.last_mut()
-                && !last.is_user
-            {
-                finalize_msg(last);
-                persisted_msg = Some(last.clone());
+            if let Some(target) = pick_target(&mut self.state.team_messages) {
+                finalize_msg(target);
+                persisted_msg = Some(target.clone());
             }
         } else {
             if let Some(cache) = self.thread_messages_cache.get_mut(thread_id)
-                && let Some(last) = cache.last_mut()
-                && !last.is_user
+                && let Some(target) = pick_target(cache)
             {
-                finalize_msg(last);
-                persisted_msg = Some(last.clone());
+                finalize_msg(target);
+                persisted_msg = Some(target.clone());
             }
             if is_visible_thread
-                && let Some(last) = self.state.direct_messages.last_mut()
-                && !last.is_user
+                && let Some(target) = pick_target(&mut self.state.direct_messages)
             {
-                finalize_msg(last);
+                finalize_msg(target);
                 if persisted_msg.is_none() {
-                    persisted_msg = Some(last.clone());
+                    persisted_msg = Some(target.clone());
                 }
             }
             if persisted_msg.is_none() {
@@ -1238,6 +1779,19 @@ impl App {
 
         self.active_turns = self.active_turns.saturating_sub(1);
         self.refresh_studio_assets();
+
+        if self
+            .sequential_bot_queue
+            .front()
+            .is_some_and(|(tid, _, _)| tid == thread_id)
+            && let Some((tid, next_bot, orig_task)) = self.sequential_bot_queue.pop_front()
+        {
+            let chained_prompt = format!(
+                "{orig_task}\n\n[Previous bot output]\n{final_body}"
+            );
+            self.dispatch_bot_in_shared_thread(&tid, &next_bot, &chained_prompt);
+            return;
+        }
 
         if !extracted_images.requests.is_empty() {
             let mut reqs = extracted_images.requests.into_iter();

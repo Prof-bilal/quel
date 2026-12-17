@@ -208,6 +208,7 @@ mod tests {
             status_text: String::new(),
             instructions: String::new(),
             powers: BotRole::CodingBuilder.default_powers(),
+            avatar: BotRole::CodingBuilder.default_avatar().into(),
         }
     }
 

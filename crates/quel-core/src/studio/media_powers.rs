@@ -75,6 +75,29 @@ impl ImageGenProvider {
             Self::LocalBrandSvg => Self::PollinationsFluxFree,
         }
     }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::PollinationsFluxFree => "pollinations",
+            Self::NanoBananaFlash => "nano_banana_flash",
+            Self::NanoBananaLite => "nano_banana_lite",
+            Self::NanoBananaPro => "nano_banana_pro",
+            Self::AgnesImage21Flash => "agnes_21_flash",
+            Self::AgnesImage20Flash => "agnes_20_flash",
+            Self::HuggingFaceFluxFree => "huggingface_flux",
+            Self::CloudflareFluxFree => "cloudflare_flux",
+            Self::FluxKontext => "flux_kontext",
+            Self::LocalBrandSvg => "local_svg",
+        }
+    }
+
+    pub fn from_str_loose(s: &str) -> Option<Self> {
+        let low = s.trim().to_lowercase();
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|p| p.key() == low || p.label().eq_ignore_ascii_case(s.trim()))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -123,6 +146,198 @@ impl VideoGenProvider {
             Self::GoogleVeo => Self::HyperFrames,
         }
     }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::HyperFrames => "hyperframes",
+            Self::Remotion => "remotion",
+            Self::SeedanceWan => "seedance_wan",
+            Self::Kling => "kling",
+            Self::GoogleVeo => "google_veo",
+        }
+    }
+
+    pub fn from_str_loose(s: &str) -> Option<Self> {
+        let low = s.trim().to_lowercase();
+        Self::ALL.iter().copied().find(|p| p.key() == low)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ImageStyleArchetype {
+    Auto,
+    Technical,
+    Informative,
+    Diagram,
+    Editorial,
+    UiMockup,
+    Photo,
+}
+
+impl ImageStyleArchetype {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Technical => "technical",
+            Self::Informative => "informative",
+            Self::Diagram => "diagram",
+            Self::Editorial => "editorial",
+            Self::UiMockup => "ui-mockup",
+            Self::Photo => "photo",
+        }
+    }
+
+    pub fn from_str_loose(s: &str) -> Option<Self> {
+        match s.trim().to_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "technical" | "tech" | "schematic" | "blueprint" => Some(Self::Technical),
+            "informative" | "info" | "infographic" => Some(Self::Informative),
+            "diagram" | "flow" | "flowchart" | "architecture" => Some(Self::Diagram),
+            "editorial" | "hero" | "poster" | "blog" => Some(Self::Editorial),
+            "ui-mockup" | "ui" | "mockup" | "wireframe" | "screen" => Some(Self::UiMockup),
+            "photo" | "photorealistic" | "realistic" | "camera" => Some(Self::Photo),
+            _ => None,
+        }
+    }
+}
+
+/// Parse `/image [--type <type>] <prompt>` into `(archetype, remaining_prompt)`.
+pub fn parse_image_command_args(raw_args: &str) -> (ImageStyleArchetype, String) {
+    let tokens: Vec<&str> = raw_args.split_whitespace().collect();
+    let mut archetype = ImageStyleArchetype::Auto;
+    let mut rest = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        if tok.eq_ignore_ascii_case("--type") {
+            if let Some(val) = tokens.get(i + 1)
+                && let Some(parsed) = ImageStyleArchetype::from_str_loose(val)
+            {
+                archetype = parsed;
+                i += 2;
+                continue;
+            }
+        } else if let Some(val) = tok
+            .strip_prefix("--type=")
+            .or_else(|| tok.strip_prefix("--TYPE="))
+            && let Some(parsed) = ImageStyleArchetype::from_str_loose(val)
+        {
+            archetype = parsed;
+            i += 1;
+            continue;
+        }
+        rest.push(tok);
+        i += 1;
+    }
+    (archetype, rest.join(" "))
+}
+
+/// Classify `Auto` into a concrete `ImageStyleArchetype` from prompt intent.
+pub fn classify_image_archetype(
+    prompt: &str,
+    requested: ImageStyleArchetype,
+) -> ImageStyleArchetype {
+    if requested != ImageStyleArchetype::Auto {
+        return requested;
+    }
+    let low = prompt.to_lowercase();
+    if low.contains("diagram")
+        || low.contains("flowchart")
+        || low.contains("sequence")
+        || low.contains("pipeline")
+        || low.contains("state machine")
+        || low.contains("architecture")
+    {
+        ImageStyleArchetype::Diagram
+    } else if low.contains("ui")
+        || low.contains("mockup")
+        || low.contains("dashboard")
+        || low.contains("wireframe")
+        || low.contains("screen")
+        || low.contains("interface")
+    {
+        ImageStyleArchetype::UiMockup
+    } else if low.contains("infographic")
+        || low.contains("comparison")
+        || low.contains("benchmark")
+        || low.contains("cheat sheet")
+        || low.contains("breakdown")
+        || low.contains("explainer")
+    {
+        ImageStyleArchetype::Informative
+    } else if low.contains("schematic")
+        || low.contains("blueprint")
+        || low.contains("kernel")
+        || low.contains("bwrap")
+        || low.contains("sandbox")
+        || low.contains("hardware")
+        || low.contains("circuit")
+    {
+        ImageStyleArchetype::Technical
+    } else if low.contains("photo")
+        || low.contains("portrait")
+        || low.contains("35mm")
+        || low.contains("bokeh")
+        || low.contains("camera")
+        || low.contains("studio shot")
+    {
+        ImageStyleArchetype::Photo
+    } else {
+        ImageStyleArchetype::Editorial
+    }
+}
+
+/// Lightweight prompt-director step: classifies `Auto` and rewrites a raw request into a concrete,
+/// non-generic visual prompt with composition, color palette, typography rules, and negative constraints.
+pub fn direct_image_prompt(
+    raw_prompt: &str,
+    requested: ImageStyleArchetype,
+) -> (ImageStyleArchetype, String) {
+    let resolved = classify_image_archetype(raw_prompt, requested);
+    let clean_raw = raw_prompt.trim();
+    if clean_raw.contains("Negative constraints:") {
+        return (resolved, clean_raw.to_string());
+    }
+    let (composition, palette, typography) = match resolved {
+        ImageStyleArchetype::Technical => (
+            "Orthographic crisp technical schematic with clean isometric callout lines and generous whitespace",
+            "Matte graphite #141518, blueprint slate #3B516B, crisp white #ECEEF2, warm amber #FFBD4E highlights",
+            "Monospace sans labels, max 3-4 words per callout, sharp 1px leader lines, zero overlapping text",
+        ),
+        ImageStyleArchetype::Informative => (
+            "Structured 3-zone visual explainer / bento grid with clear hierarchy and numbered focal anchors",
+            "Deep slate #121316 background, card surface #191B20, emerald #4ADE80 & amber #FFBD4E accents",
+            "Bold geometric sans headline (<=5 words), clean tabular sublabels, high-contrast legibility",
+        ),
+        ImageStyleArchetype::Diagram => (
+            "Clean left-to-right vector architecture diagram with rounded nodes and orthogonal directional arrows",
+            "Off-white #F8FAFC or deep charcoal #121316 canvas, cobalt #3B82F6, emerald #10B981, subtle #262932 strokes",
+            "Crisp node titles (1-3 words max), clear directional flow labels, zero clutter",
+        ),
+        ImageStyleArchetype::Editorial => (
+            "Minimalist editorial hero composition with 40% clean negative space and strong single focal silhouette",
+            "Warm charcoal #141518, muted stone #828A99, signature amber #FFBD4E rim light",
+            "No embedded body paragraphs; if title is needed use a single ultra-clean 2-4 word display mark",
+        ),
+        ImageStyleArchetype::UiMockup => (
+            "Flat crisp product UI mockup framed cleanly on a calm studio backdrop with sharp 1px hairlines",
+            "Graphite #121316 & #191B20 surfaces, #ECEEF2 text, #60A5FA & #FFBD4E active states",
+            "Authentic UI micro-typography, aligned columns, realistic data density, zero lorem ipsum",
+        ),
+        ImageStyleArchetype::Photo => (
+            "Authentic 35mm editorial photography, natural directional key light, subtle shallow depth of field",
+            "True-to-life filmic color grading, rich shadows, warm skin/material highlights, zero oversaturation",
+            "Zero overlaid text or captions",
+        ),
+        ImageStyleArchetype::Auto => unreachable!(),
+    };
+
+    let directed = format!(
+        "{clean_raw}. Style archetype: {}. Composition: {composition}. Color palette: {palette}. Typography rules: {typography}. Negative constraints: no generic glowing purple/cyan AI brain clichés, no garbled watermark text, no cluttered busy background, no plastic 3D stock look.",
+        resolved.label()
+    );
+    (resolved, directed)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

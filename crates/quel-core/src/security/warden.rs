@@ -284,10 +284,8 @@ pub fn canonicalize_mount_path(path: &Path) -> Option<PathBuf> {
 
 fn contains_forbidden_mount_component(path: &Path) -> bool {
     path.components().any(|c| {
-        matches!(
-            c.as_os_str().to_string_lossy().as_ref(),
-            ".ssh" | ".gnupg" | ".aws"
-        )
+        let s = c.as_os_str().to_string_lossy();
+        matches!(s.as_ref(), ".ssh" | ".gnupg" | ".aws" | ".env") || s.starts_with(".env.")
     })
 }
 
@@ -693,6 +691,7 @@ mod tests {
             status_text: "Ready".into(),
             instructions: "Own launch assets".into(),
             powers: BotRole::GrowthBot.default_powers(),
+            avatar: BotRole::GrowthBot.default_avatar().into(),
         };
 
         let spec = WardenPolicySpec::for_bot(vec!["gemini".into()], &mkt);

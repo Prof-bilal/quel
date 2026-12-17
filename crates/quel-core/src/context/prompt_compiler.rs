@@ -259,6 +259,273 @@ pub fn build_creative_director_system_rule(bot: &Bot) -> Option<String> {
     ))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct CreateBotActionSpec {
+    pub name: String,
+    pub handle: String,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub instructions: String,
+    #[serde(default)]
+    pub avatar: String,
+    #[serde(default)]
+    pub powers: Option<CreateBotPowersSpec>,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct CreateBotPowersSpec {
+    #[serde(default = "default_true")]
+    pub read_repo: bool,
+    #[serde(default)]
+    pub edit_worktree: bool,
+    #[serde(default)]
+    pub run_shell: bool,
+    #[serde(default = "default_true")]
+    pub shared_mcp: bool,
+    #[serde(default)]
+    pub web_trend_radar: bool,
+    #[serde(default)]
+    pub imagegen: bool,
+    #[serde(default)]
+    pub videogen: bool,
+    #[serde(default)]
+    pub videocreator: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractedCreateBots {
+    pub specs: Vec<CreateBotActionSpec>,
+    pub cleaned_text: String,
+}
+
+/// Find the byte index right after the matching `}` of a JSON object starting at `start_brace`.
+fn find_matching_json_brace(s: &str, start_brace: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (rel_idx, ch) in s[start_brace..].char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_string {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(start_brace + rel_idx + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Extract and strip `[[QUEL_CREATE_BOT: {...}]]` structured bot-creation actions from a reply.
+pub fn extract_quel_create_bot_actions(reply: &str) -> ExtractedCreateBots {
+    const PREFIX: &str = "[[QUEL_CREATE_BOT:";
+    let mut specs = Vec::new();
+    let mut cleaned = String::with_capacity(reply.len());
+    let mut cursor = 0;
+
+    while let Some(rel_start) = reply[cursor..].find(PREFIX) {
+        let abs_start = cursor + rel_start;
+        cleaned.push_str(&reply[cursor..abs_start]);
+        let after_prefix = abs_start + PREFIX.len();
+        let trimmed_offset = reply[after_prefix..].len() - reply[after_prefix..].trim_start().len();
+        let json_start = after_prefix + trimmed_offset;
+
+        if reply[json_start..].starts_with('{')
+            && let Some(json_end) = find_matching_json_brace(reply, json_start)
+        {
+            let after_json = &reply[json_end..];
+            let ws_len = after_json.len() - after_json.trim_start().len();
+            if after_json[ws_len..].starts_with("]]") {
+                let block_end = json_end + ws_len + 2;
+                if let Ok(spec) =
+                    serde_json::from_str::<CreateBotActionSpec>(&reply[json_start..json_end])
+                {
+                    specs.push(spec);
+                    cursor = block_end;
+                    continue;
+                }
+            }
+        }
+
+        cleaned.push_str(PREFIX);
+        cursor = after_prefix;
+    }
+    cleaned.push_str(&reply[cursor..]);
+    let collapsed = cleaned.trim().to_string();
+    ExtractedCreateBots {
+        specs,
+        cleaned_text: collapsed,
+    }
+}
+
+fn parse_bot_role_loose(raw: &str) -> crate::models::BotRole {
+    let low = raw.trim().to_lowercase();
+    if low.contains("review") || low.contains("sec") || low.contains("audit") {
+        crate::models::BotRole::Reviewer
+    } else if low.contains("research") || low.contains("rea") || low.contains("doc") {
+        crate::models::BotRole::ResearchRea
+    } else if low.contains("growth") || low.contains("market") || low.contains("studio") {
+        crate::models::BotRole::GrowthBot
+    } else if low.contains("build") || low.contains("cod") || low.contains("dev") {
+        crate::models::BotRole::CodingBuilder
+    } else {
+        crate::models::BotRole::Custom
+    }
+}
+
+fn normalize_and_dedup_handle(
+    raw_handle: &str,
+    fallback_name: &str,
+    existing_bots: &[Bot],
+) -> String {
+    let base_src = if raw_handle.trim().trim_start_matches('@').is_empty() {
+        fallback_name
+    } else {
+        raw_handle
+    };
+    let slug: String = base_src
+        .trim()
+        .trim_start_matches('@')
+        .to_lowercase()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let base_slug = slug.trim_matches('-');
+    let base = if base_slug.is_empty() {
+        "@bot".to_string()
+    } else {
+        format!("@{base_slug}")
+    };
+
+    let mut candidate = base.clone();
+    let mut suffix = 2usize;
+    while existing_bots
+        .iter()
+        .any(|b| b.handle.eq_ignore_ascii_case(&candidate))
+    {
+        candidate = format!("{base}-{suffix}");
+        suffix += 1;
+    }
+    candidate
+}
+
+/// Validate a `CreateBotActionSpec` into a concrete `Bot` and least-privilege `WardenPolicySpec`.
+pub fn build_validated_bot_from_spec(
+    spec: &CreateBotActionSpec,
+    existing_bots: &[Bot],
+    default_worktree: &str,
+    default_provider: &str,
+    default_model: &str,
+) -> (Bot, WardenPolicySpec) {
+    let role = parse_bot_role_loose(&spec.role);
+    let handle = normalize_and_dedup_handle(&spec.handle, &spec.name, existing_bots);
+    let name = if spec.name.trim().is_empty() {
+        handle.trim_start_matches('@').to_string()
+    } else {
+        spec.name.trim().to_string()
+    };
+
+    let mut powers = role.default_powers();
+    if let Some(p) = &spec.powers {
+        powers.read_repo = p.read_repo;
+        powers.shared_mcp = p.shared_mcp;
+        powers.web_trend_radar = p.web_trend_radar;
+        powers.imagegen = p.imagegen;
+        powers.videogen = p.videogen;
+        powers.videocreator = p.videocreator;
+        if matches!(
+            role,
+            crate::models::BotRole::CodingBuilder | crate::models::BotRole::Custom
+        ) {
+            powers.edit_worktree = p.edit_worktree;
+            powers.run_shell = p.run_shell;
+        } else {
+            powers.edit_worktree = false;
+            powers.run_shell = false;
+        }
+    }
+
+    let provider = spec
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_provider)
+        .to_string();
+    let model = spec
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| crate::runtime::default_model_for_provider(&provider).to_string());
+    let model = if model.trim().is_empty() {
+        default_model.to_string()
+    } else {
+        model
+    };
+
+    let instructions = if spec.instructions.trim().is_empty() {
+        role.default_rules().to_string()
+    } else {
+        spec.instructions.trim().to_string()
+    };
+    let avatar = if spec.avatar.trim().is_empty() {
+        role.default_avatar_for_bot(&handle).to_string()
+    } else {
+        spec.avatar.trim().to_string()
+    };
+
+    let bot = Bot {
+        name,
+        handle,
+        role,
+        pool: crate::models::PoolState::Cold,
+        runtime: provider.clone(),
+        provider,
+        model,
+        effort: "high".into(),
+        worktree: default_worktree.to_string(),
+        rss_mib: 0.0,
+        status_text: "Ready".into(),
+        instructions,
+        powers,
+        avatar,
+    };
+    let policy = WardenPolicySpec::for_bot(Vec::new(), &bot);
+    (bot, policy)
+}
+
 /// Compile an explicit role boundary reminder matching the enforced `WardenPolicySpec::for_bot`
 /// and filtered tool manifest, so the model's system prompt mirrors its hard sandbox limits.
 pub fn build_role_boundary_prompt(bot: &Bot) -> String {
@@ -317,6 +584,15 @@ pub fn build_role_boundary_prompt(bot: &Bot) -> String {
         out.push_str("\n\n");
         out.push_str(&director_rule);
     }
+
+    out.push_str(
+        "\n\n=== BOT CREATION ACTION PROTOCOL ===\n\
+         When the user asks you to create or spawn one or more specialized bots (e.g. \"create a Rust security reviewer bot and a docs writer bot\"), \
+         NEVER ask the user to write system instructions or open the manual wizard. \
+         Instead, emit one `[[QUEL_CREATE_BOT: {...}]]` JSON block per bot with complete tailored `instructions` and least-privilege `powers`:\n\
+         [[QUEL_CREATE_BOT: {\"name\":\"Security Reviewer\",\"handle\":\"@sec-review\",\"role\":\"Reviewer\",\"avatar\":\"🛡\",\"instructions\":\"Audit Rust code for safety, secrets, and sandbox policy violations. Read-only.\",\"powers\":{\"read_repo\":true,\"edit_worktree\":false,\"run_shell\":false,\"shared_mcp\":true}}]]\n\
+         Quel validates, persists, and spawns each bot automatically with a strict Warden sandbox.",
+    );
 
     out
 }
@@ -379,6 +655,7 @@ mod tests {
                 web_trend_radar: true,
                 ..BotPowers::default()
             },
+            avatar: BotRole::GrowthBot.default_avatar().into(),
         };
 
         let boundary = build_role_boundary_prompt(&bot);
@@ -437,5 +714,48 @@ Let me know if you want a 9:16 Reels variant too.\n\n\
         assert!(!extracted.cleaned_text.contains("Editorial Swiss tech launch card"));
         assert!(extracted.cleaned_text.contains("Here is the launch visual plan"));
         assert!(extracted.cleaned_text.contains("Let me know if you want a 9:16 Reels variant too."));
+    }
+
+    #[test]
+    fn extracts_create_bot_actions_dedups_handles_and_enforces_least_privilege() {
+        let reply = "Creating your bots now.\n\n\
+            [[QUEL_CREATE_BOT: {\"name\":\"Sec Review\",\"handle\":\"@sec-review\",\"role\":\"Reviewer\",\"avatar\":\"🛡\",\"instructions\":\"Audit Rust code for security flaws.\",\"powers\":{\"read_repo\":true,\"edit_worktree\":true,\"run_shell\":true,\"shared_mcp\":true}}]]\n\n\
+            All set!";
+        let extracted = extract_quel_create_bot_actions(reply);
+        assert_eq!(extracted.specs.len(), 1);
+        assert!(!extracted.cleaned_text.contains("QUEL_CREATE_BOT"));
+        assert!(extracted.cleaned_text.contains("Creating your bots now."));
+        assert!(extracted.cleaned_text.contains("All set!"));
+
+        let existing = vec![Bot {
+            name: "Existing".into(),
+            handle: "@sec-review".into(),
+            role: crate::models::BotRole::Reviewer,
+            pool: crate::models::PoolState::Cold,
+            runtime: "claude".into(),
+            provider: "claude".into(),
+            model: "claude-sonnet-4-6".into(),
+            effort: "high".into(),
+            worktree: "/tmp/proj".into(),
+            rss_mib: 0.0,
+            status_text: "Ready".into(),
+            instructions: "Existing".into(),
+            powers: crate::models::BotPowers::default(),
+            avatar: "🛡".into(),
+        }];
+
+        let (bot, policy) = build_validated_bot_from_spec(
+            &extracted.specs[0],
+            &existing,
+            "/tmp/proj",
+            "claude",
+            "claude-sonnet-4-6",
+        );
+        assert_eq!(bot.handle, "@sec-review-2");
+        assert_eq!(bot.role, crate::models::BotRole::Reviewer);
+        assert!(!bot.powers.edit_worktree);
+        assert!(!bot.powers.run_shell);
+        assert!(policy.write_paths.is_empty());
+        assert!(!policy.run_shell);
     }
 }
