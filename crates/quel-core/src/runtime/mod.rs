@@ -413,6 +413,9 @@ fn apply_runtime_profile(rt_lower: &str, bin_path: &Path, spec: &mut WardenPolic
         ),
         "opencode" => (
             &[
+                // `opencode run --standalone` talks to its own private loopback server on a
+                // random port; Warden's proxy answers 403 for hosts not allowed.
+                "127.0.0.1",
                 "opencode.ai",
                 "api.opencode.ai",
                 "models.opencode.ai",
@@ -2073,7 +2076,7 @@ mod sandbox_tests {
                     "static.devin.ai",
                 ][..],
             ),
-            ("opencode", &["opencode.ai", "models.opencode.ai"][..]),
+            ("opencode", &["127.0.0.1", "opencode.ai", "models.opencode.ai"][..]),
             (
                 "kiro-cli",
                 &["q.us-east-1.amazonaws.com", "oidc.us-east-1.amazonaws.com"][..],
