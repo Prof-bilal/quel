@@ -10,7 +10,9 @@
 
 > **Under development:** Quel is an early preview (`0.1.0`). Commands, screens, storage formats, and provider integrations can change. Test it in a workspace you can recover before using it on important work.
 
-No screenshot is checked in yet. Run `cargo run -p quel-tui -- --demo` to try the terminal UI without API keys.
+![Quel TUI demo: Team Chat with streaming bot replies, an inline approval card, and a diff preview](docs/assets/quel-tui-preview.png)
+
+*Quel demo mode (`cargo run -p quel-tui -- --demo`): Team Chat with streaming bot replies, an inline approval card, and a diff preview.*
 
 ## Why Quel is different
 
