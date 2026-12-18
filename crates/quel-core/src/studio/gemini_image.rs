@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, bail};
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -47,21 +48,64 @@ pub fn resolve_gemini_api_key() -> Option<String> {
 }
 
 /// Build the official Gemini `generateContent` JSON payload for Nano Banana image generation.
-pub fn build_nano_banana_request_body(prompt: &str) -> Value {
-    json!({
-        "contents": [{
-            "parts": [{ "text": prompt }]
-        }],
-        "generationConfig": {
-            "responseModalities": ["IMAGE", "TEXT"]
-        }
-    })
+/// Reference images are sent as `inlineData` parts before the text prompt so the model edits/composites
+/// the exact attached subject instead of generating a generic stock image.
+pub fn build_nano_banana_request_body(
+    prompt: &str,
+    reference_images: &[PathBuf],
+    aspect_ratio: Option<&str>,
+) -> Result<Value> {
+    let mut parts = Vec::new();
+    for path in reference_images.iter().take(4) {
+        let Some(mime) = image_mime_for_path(path) else {
+            continue;
+        };
+        let Ok(bytes) = std::fs::read(path) else {
+            continue;
+        };
+        let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+        parts.push(json!({
+            "inlineData": {
+                "mimeType": mime,
+                "data": data
+            }
+        }));
+    }
+    parts.push(json!({ "text": prompt }));
+
+    let mut generation_config = json!({ "responseModalities": ["IMAGE", "TEXT"] });
+    if let Some(ar) = aspect_ratio.map(str::trim).filter(|ar| !ar.is_empty()) {
+        generation_config["imageConfig"] = json!({ "aspectRatio": ar });
+    }
+
+    Ok(json!({
+        "contents": [{ "parts": parts }],
+        "generationConfig": generation_config
+    }))
 }
 
-/// Extract `(mime_type, raw_image_bytes, optional_text_caption)` from a Gemini `generateContent` JSON response.
-pub fn extract_image_from_gemini_response(
-    resp: &Value,
-) -> Result<(String, Vec<u8>, Option<String>)> {
+fn image_mime_for_path(path: &Path) -> Option<&'static str> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())?;
+    match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractedGeminiImage {
+    pub mime_type: String,
+    pub bytes: Vec<u8>,
+    pub caption: Option<String>,
+}
+
+/// Extract image MIME type, raw bytes, and optional caption from a Gemini `generateContent` JSON response.
+pub fn extract_image_from_gemini_response(resp: &Value) -> Result<ExtractedGeminiImage> {
     let parts = resp
         .pointer("/candidates/0/content/parts")
         .and_then(|p| p.as_array())
@@ -95,11 +139,11 @@ pub fn extract_image_from_gemini_response(
         bail!("Nano Banana returned no image: {msg}");
     };
     let bytes = decode_base64(&b64)?;
-    Ok((
-        img_mime.unwrap_or_else(|| "image/png".into()),
+    Ok(ExtractedGeminiImage {
+        mime_type: img_mime.unwrap_or_else(|| "image/png".into()),
         bytes,
         caption,
-    ))
+    })
 }
 
 /// Generate a real raster PNG/JPEG image using Gemini Nano Banana 3 REST API and save to `out_dir`.
@@ -108,25 +152,26 @@ pub async fn generate_nano_banana_image(
     model: NanoBananaModel,
     api_key: &str,
     out_dir: &Path,
+    reference_images: &[PathBuf],
+    aspect_ratio: Option<&str>,
 ) -> Result<NanoBananaResult> {
     let url = format!(
         "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent",
         model.api_id()
     );
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(90))
-        .build()?;
+    let client = crate::http::shared_http_client();
+    let req_body = build_nano_banana_request_body(prompt, reference_images, aspect_ratio)?;
+    let resp = send_nano_banana_request(&client, &url, api_key, &req_body).await?;
 
-    let resp = client
-        .post(&url)
-        .header("x-goog-api-key", api_key)
-        .json(&build_nano_banana_request_body(prompt))
-        .send()
-        .await
-        .context("failed calling Gemini Nano Banana API")?;
-
-    let status = resp.status();
-    let body_text = resp.text().await.unwrap_or_default();
+    let mut status = resp.status();
+    let mut body_text = resp.text().await.unwrap_or_default();
+    // Some models reject imageConfig; retry cleanly without aspectRatio on HTTP 400.
+    if status == reqwest::StatusCode::BAD_REQUEST && aspect_ratio.is_some() {
+        let fallback_body = build_nano_banana_request_body(prompt, reference_images, None)?;
+        let resp = send_nano_banana_request(&client, &url, api_key, &fallback_body).await?;
+        status = resp.status();
+        body_text = resp.text().await.unwrap_or_default();
+    }
     if !status.is_success() {
         bail!(
             "Gemini Nano Banana API error ({status}): {}",
@@ -136,7 +181,11 @@ pub async fn generate_nano_banana_image(
 
     let json_val: Value = serde_json::from_str(&body_text)
         .context("failed parsing Gemini Nano Banana JSON response")?;
-    let (mime, bytes, caption) = extract_image_from_gemini_response(&json_val)?;
+    let ExtractedGeminiImage {
+        mime_type: mime,
+        bytes,
+        caption,
+    } = extract_image_from_gemini_response(&json_val)?;
 
     let ext = if mime.contains("jpeg") || mime.contains("jpg") {
         "jpg"
@@ -159,6 +208,23 @@ pub async fn generate_nano_banana_image(
         caption,
         bytes_written: bytes.len(),
     })
+}
+
+async fn send_nano_banana_request(
+    client: &reqwest::Client,
+    url: &str,
+    api_key: &str,
+    body: &Value,
+) -> Result<reqwest::Response> {
+    crate::http::send_with_transient_retry(|| {
+        client
+            .post(url)
+            .timeout(Duration::from_secs(90))
+            .header("x-goog-api-key", api_key)
+            .json(body)
+    })
+    .await
+    .context("failed calling Gemini Nano Banana API")
 }
 
 /// Minimal pure-Rust URL percent-encoder for prompt query paths.
@@ -191,14 +257,12 @@ pub async fn generate_pollinations_flux_image(
     let url = format!(
         "https://image.pollinations.ai/prompt/{encoded}?model=flux&width={width}&height={height}&seed={seed}&nologo=true"
     );
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(90))
-        .build()?;
-    let resp = client
-        .get(&url)
-        .send()
-        .await
-        .context("failed calling Pollinations FLUX endpoint")?;
+    let client = crate::http::shared_http_client();
+    let resp = crate::http::send_with_transient_retry(|| {
+        client.get(&url).timeout(Duration::from_secs(90))
+    })
+    .await
+    .context("failed calling Pollinations FLUX endpoint")?;
     let status = resp.status();
     if !status.is_success() {
         let body = resp.text().await.unwrap_or_default();
@@ -251,16 +315,17 @@ pub async fn generate_huggingface_flux_image_with_token(
     out_dir: &Path,
 ) -> Result<NanoBananaResult> {
     let url = "https://router.huggingface.co/hf-inference/models/black-forest-labs/FLUX.1-schnell";
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(90))
-        .build()?;
-    let resp = client
-        .post(url)
-        .bearer_auth(token.trim())
-        .json(&json!({ "inputs": prompt.trim() }))
-        .send()
-        .await
-        .context("failed calling Hugging Face FLUX.1-schnell")?;
+    let client = crate::http::shared_http_client();
+    let req_body = json!({ "inputs": prompt.trim() });
+    let resp = crate::http::send_with_transient_retry(|| {
+        client
+            .post(url)
+            .timeout(Duration::from_secs(90))
+            .bearer_auth(token.trim())
+            .json(&req_body)
+    })
+    .await
+    .context("failed calling Hugging Face FLUX.1-schnell")?;
     let status = resp.status();
     if !status.is_success() {
         let err = resp.text().await.unwrap_or_default();
@@ -287,17 +352,56 @@ pub async fn generate_huggingface_flux_image_with_token(
     })
 }
 
+/// Cloudflare Workers AI FLUX enforces `maxLength: 2048` on `/prompt` (HTTP 400 code 5006).
+pub const CLOUDFLARE_MAX_PROMPT_CHARS: usize = 2048;
+
+/// Clamp a prompt to Cloudflare's 2048-character limit, breaking cleanly at a word boundary
+/// when possible so UTF-8 boundaries and prompt readability are preserved.
+pub fn clamp_cloudflare_prompt(prompt: &str) -> String {
+    let trimmed = prompt.trim();
+    if trimmed.chars().count() <= CLOUDFLARE_MAX_PROMPT_CHARS {
+        return trimmed.to_string();
+    }
+    let truncated: String = trimmed.chars().take(CLOUDFLARE_MAX_PROMPT_CHARS).collect();
+    if let Some(pos) = truncated.rfind(char::is_whitespace)
+        && pos >= truncated.len() / 2
+    {
+        return truncated[..pos].trim_end().to_string();
+    }
+    truncated.trim_end().to_string()
+}
+
+/// Build the Cloudflare Workers AI `@cf/black-forest-labs/flux-1-schnell` JSON payload.
+/// Uses `"steps": 4` (Cloudflare rejects `"num_steps"` with HTTP 400 code 5006) and clamps
+/// `prompt` to `<= 2048` chars.
+pub fn build_cloudflare_flux_request_body(prompt: &str) -> Value {
+    json!({
+        "prompt": clamp_cloudflare_prompt(prompt),
+        "steps": 4
+    })
+}
+
 /// Generate a FREE FLUX.1-schnell raster image via Cloudflare Workers AI.
 pub async fn generate_cloudflare_flux_image(
     prompt: &str,
     out_dir: &Path,
 ) -> Result<NanoBananaResult> {
-    let account = std::env::var("CF_ACCOUNT_ID").context(
-        "Cloudflare Account ID & API Token not saved yet. Press [k] in /dev-studio or open https://dash.cloudflare.com/profile/api-tokens",
-    )?;
-    let token = std::env::var("CF_API_TOKEN").context(
-        "Cloudflare API Token not saved yet. Press [k] in /dev-studio or open https://dash.cloudflare.com/profile/api-tokens",
-    )?;
+    let account = std::env::var("CF_ACCOUNT_ID")
+        .or_else(|_| std::env::var("CLOUDFLARE_ACCOUNT_ID"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .context(
+            "Cloudflare Account ID & API Token not saved yet. Press [k] in /dev-studio or open https://dash.cloudflare.com/profile/api-tokens",
+        )?;
+    let token = std::env::var("CF_API_TOKEN")
+        .or_else(|_| std::env::var("CLOUDFLARE_API_TOKEN"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .context(
+            "Cloudflare API Token not saved yet. Press [k] in /dev-studio or open https://dash.cloudflare.com/profile/api-tokens",
+        )?;
     generate_cloudflare_flux_image_with_creds(prompt, &account, &token, out_dir).await
 }
 
@@ -311,16 +415,17 @@ pub async fn generate_cloudflare_flux_image_with_creds(
         "https://api.cloudflare.com/client/v4/accounts/{}/ai/run/@cf/black-forest-labs/flux-1-schnell",
         account.trim()
     );
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(90))
-        .build()?;
-    let resp = client
-        .post(&url)
-        .bearer_auth(token.trim())
-        .json(&json!({ "prompt": prompt.trim(), "num_steps": 4 }))
-        .send()
-        .await
-        .context("failed calling Cloudflare Workers AI FLUX")?;
+    let client = crate::http::shared_http_client();
+    let req_body = build_cloudflare_flux_request_body(prompt);
+    let resp = crate::http::send_with_transient_retry(|| {
+        client
+            .post(&url)
+            .timeout(Duration::from_secs(90))
+            .bearer_auth(token.trim())
+            .json(&req_body)
+    })
+    .await
+    .context("failed calling Cloudflare Workers AI FLUX")?;
     let status = resp.status();
     let val: Value = resp
         .json()
@@ -358,20 +463,21 @@ pub async fn generate_agnes_image_with_key(
     out_dir: &Path,
 ) -> Result<NanoBananaResult> {
     let url = "https://apihub.agnes-ai.com/v1/images/generations";
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(180))
-        .build()?;
-    let resp = client
-        .post(url)
-        .bearer_auth(api_key.trim())
-        .json(&json!({
-            "model": model_id,
-            "prompt": prompt.trim(),
-            "size": "1024x1024",
-        }))
-        .send()
-        .await
-        .context("failed calling Agnes AI image generation API")?;
+    let client = crate::http::shared_http_client();
+    let req_body = json!({
+        "model": model_id,
+        "prompt": prompt.trim(),
+        "size": "1024x1024",
+    });
+    let resp = crate::http::send_with_transient_retry(|| {
+        client
+            .post(url)
+            .timeout(Duration::from_secs(180))
+            .bearer_auth(api_key.trim())
+            .json(&req_body)
+    })
+    .await
+    .context("failed calling Agnes AI image generation API")?;
     let status = resp.status();
     let val: Value = resp
         .json()
@@ -445,7 +551,12 @@ mod tests {
 
     #[test]
     fn builds_payload_and_decodes_inline_png() {
-        let req = build_nano_banana_request_body("A warm editorial illustration of a solo founder");
+        let req = build_nano_banana_request_body(
+            "A warm editorial illustration of a solo founder",
+            &[],
+            None,
+        )
+        .unwrap();
         assert_eq!(
             req.pointer("/generationConfig/responseModalities/0")
                 .and_then(|v| v.as_str()),
@@ -463,9 +574,68 @@ mod tests {
                 }
             }]
         });
-        let (mime, bytes, caption) = extract_image_from_gemini_response(&fake_resp).unwrap();
-        assert_eq!(mime, "image/png");
-        assert_eq!(bytes, b"PNGDATA");
-        assert_eq!(caption.as_deref(), Some("Generated editorial hero"));
+        let extracted = extract_image_from_gemini_response(&fake_resp).unwrap();
+        assert_eq!(extracted.mime_type, "image/png");
+        assert_eq!(extracted.bytes, b"PNGDATA");
+        assert_eq!(
+            extracted.caption.as_deref(),
+            Some("Generated editorial hero")
+        );
+    }
+
+    #[test]
+    fn embeds_reference_inline_data_before_text_and_sets_aspect_ratio() {
+        let tmp = std::env::temp_dir().join(format!("quel-gemini-ref-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let png = tmp.join("subject.png");
+        std::fs::write(&png, b"PNGDATA").unwrap();
+        let missing = tmp.join("missing.jpg");
+        let body = build_nano_banana_request_body(
+            "Create a bold YouTube thumbnail with this person",
+            &[png.clone(), missing],
+            Some("16:9"),
+        )
+        .unwrap();
+        let parts = body
+            .pointer("/contents/0/parts")
+            .and_then(|v| v.as_array())
+            .unwrap();
+        assert_eq!(parts.len(), 2, "missing files must be skipped cleanly");
+        assert_eq!(parts[0]["inlineData"]["mimeType"], "image/png");
+        assert_eq!(parts[0]["inlineData"]["data"], "UE5HREFUQQ==");
+        assert_eq!(
+            parts[1]["text"].as_str(),
+            Some("Create a bold YouTube thumbnail with this person")
+        );
+        assert_eq!(
+            body.pointer("/generationConfig/imageConfig/aspectRatio")
+                .and_then(|v| v.as_str()),
+            Some("16:9")
+        );
+        let no_ar = build_nano_banana_request_body("plain", &[], None).unwrap();
+        assert!(no_ar.pointer("/generationConfig/imageConfig").is_none());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cloudflare_flux_request_body_uses_steps_never_num_steps() {
+        let body = build_cloudflare_flux_request_body("  minimalist dark graphite hero card  ");
+        assert_eq!(
+            body.get("prompt").and_then(|v| v.as_str()),
+            Some("minimalist dark graphite hero card")
+        );
+        assert_eq!(body.get("steps").and_then(|v| v.as_u64()), Some(4));
+        assert!(body.get("num_steps").is_none());
+        let raw = serde_json::to_string(&body).unwrap();
+        assert!(raw.contains("\"steps\":4"));
+        assert!(!raw.contains("num_steps"));
+
+        // Prompts exceeding Cloudflare's 2048-char limit must be clamped cleanly
+        let long_prompt = "editorial swiss typography ".repeat(120);
+        assert!(long_prompt.chars().count() > CLOUDFLARE_MAX_PROMPT_CHARS);
+        let clamped_body = build_cloudflare_flux_request_body(&long_prompt);
+        let clamped_prompt = clamped_body.get("prompt").and_then(|v| v.as_str()).unwrap();
+        assert!(clamped_prompt.chars().count() <= CLOUDFLARE_MAX_PROMPT_CHARS);
+        assert!(!clamped_prompt.is_empty());
     }
 }

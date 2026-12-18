@@ -24,6 +24,7 @@ pub enum CloudProviderId {
     FalAi,
     Replicate,
     GoogleColabGpu,
+    Higgsfield,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,6 +128,16 @@ pub const CLOUD_PROVIDER_SPECS: &[ProviderAuthSpec] = &[
         auth_kind: ProviderAuthKind::ColabBootstrap,
         key_hint: "uv tool install google-colab-cli + colab login",
     },
+    ProviderAuthSpec {
+        id: CloudProviderId::Higgsfield,
+        slug: "higgsfield",
+        label: "Higgsfield Pro (Soul 2.0 / Cinema / Kling · BYO Key or MCP OAuth)",
+        keychain_alias: crate::studio::HIGGSFIELD_KEYCHAIN_ALIAS,
+        secondary_alias: None,
+        deep_link_url: crate::studio::DEFAULT_HIGGSFIELD_REFERRAL_URL,
+        auth_kind: ProviderAuthKind::DeepLinkApiKey,
+        key_hint: "HIGGSFIELD_API_KEY (or @higgsfield/cli MCP OAuth)",
+    },
 ];
 
 pub fn provider_auth_spec(id: CloudProviderId) -> &'static ProviderAuthSpec {
@@ -139,6 +150,11 @@ pub fn provider_auth_spec(id: CloudProviderId) -> &'static ProviderAuthSpec {
 /// Open the exact provider API key creation page in the user's default browser.
 pub fn open_provider_key_page(id: CloudProviderId) -> Result<&'static str> {
     let spec = provider_auth_spec(id);
+    if id == CloudProviderId::Higgsfield {
+        let referral = crate::studio::higgsfield_referral_url();
+        webbrowser::open(&referral)?;
+        return Ok(spec.deep_link_url);
+    }
     webbrowser::open(spec.deep_link_url)?;
     Ok(spec.deep_link_url)
 }
@@ -194,14 +210,11 @@ pub async fn validate_and_save_provider_key(
     }
 
     let spec = provider_auth_spec(id);
-    let http = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(15))
-        .build()?;
+    let http = crate::http::shared_http_client();
 
     match id {
         CloudProviderId::GoogleAiStudio => {
-            ping_gemini_with_activation_retry(&http, &trimmed, &cancel).await?;
+            ping_gemini_with_activation_retry(http, &trimmed, &cancel).await?;
         }
         CloudProviderId::AgnesAi => {
             let resp = http
@@ -209,7 +222,7 @@ pub async fn validate_and_save_provider_key(
                 .bearer_auth(trimmed.as_str())
                 .send()
                 .await?;
-            if resp.status().as_u16() == 401 || resp.status().as_u16() == 403 {
+            if !resp.status().is_success() {
                 anyhow::bail!("Agnes AI rejected API key (HTTP {})", resp.status());
             }
         }
@@ -264,7 +277,7 @@ pub async fn validate_and_save_provider_key(
                 .header("Authorization", format!("Key {}", trimmed.as_str()))
                 .send()
                 .await?;
-            if resp.status().as_u16() == 401 || resp.status().as_u16() == 403 {
+            if !resp.status().is_success() {
                 anyhow::bail!("fal.ai rejected API key (HTTP {})", resp.status());
             }
         }
@@ -291,6 +304,16 @@ pub async fn validate_and_save_provider_key(
         CloudProviderId::GoogleColabGpu => {
             anyhow::bail!("Colab GPU uses `colab login` OAuth2 bootstrap, not an API key");
         }
+        CloudProviderId::Higgsfield => {
+            let resp = http
+                .get("https://platform.higgsfield.ai/v1/models")
+                .bearer_auth(trimmed.as_str())
+                .send()
+                .await?;
+            if !resp.status().is_success() {
+                anyhow::bail!("Higgsfield rejected API key (HTTP {})", resp.status());
+            }
+        }
     }
 
     store
@@ -307,13 +330,13 @@ async fn ping_gemini_with_activation_retry(
     api_key: &str,
     cancel: &CancellationToken,
 ) -> Result<()> {
-    let url = format!("https://generativelanguage.googleapis.com/v1beta/models?key={api_key}");
+    let url = "https://generativelanguage.googleapis.com/v1beta/models";
     let mut attempt = 0usize;
     loop {
         let resp = tokio::select! {
             biased;
             _ = cancel.cancelled() => anyhow::bail!("Google AI Studio validation cancelled"),
-            r = http.get(&url).send() => r?,
+            r = http.get(url).header("x-goog-api-key", api_key).send() => r?,
         };
         if resp.status().is_success() {
             return Ok(());

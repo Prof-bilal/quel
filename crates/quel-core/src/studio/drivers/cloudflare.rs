@@ -3,11 +3,19 @@ use crate::traits::SecretStore;
 use anyhow::{Context, Result};
 use base64::Engine as _;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 /// Free Edge Tier daily allowance on Cloudflare Workers AI.
 pub const CLOUDFLARE_FREE_NEURONS_PER_DAY: u32 = 10_000;
+
+/// Map an image aspect ratio to Cloudflare FLUX.2 pixel dimensions (safe 256-1920 range).
+pub fn dimensions_for_aspect_ratio(aspect_ratio: Option<&str>) -> (u32, u32) {
+    match aspect_ratio.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("9:16") => (720, 1280),
+        Some("1:1") => (1024, 1024),
+        _ => (1280, 720),
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CloudflareModel {
@@ -41,12 +49,9 @@ impl Default for CloudflareWorkersAiDriver {
 
 impl CloudflareWorkersAiDriver {
     pub fn new() -> Self {
-        let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(90))
-            .build()
-            .expect("reqwest client");
-        Self { http }
+        Self {
+            http: crate::http::shared_http_client().clone(),
+        }
     }
 
     pub fn endpoint_url(account_id: &str, model: CloudflareModel) -> String {
@@ -57,25 +62,74 @@ impl CloudflareWorkersAiDriver {
         )
     }
 
-    /// Build the Workers AI request JSON payload (supports multi-ref base64 images on `flux-2-klein-4b`).
+    /// Build the legacy Workers AI JSON payload for `flux-1-schnell` (FLUX.2 requires multipart).
     pub fn build_payload(
         model: CloudflareModel,
         prompt: &str,
-        reference_images_b64: &[String],
+        _reference_images_b64: &[String],
     ) -> Result<serde_json::Value> {
         assert_commercial_safe_model(model.model_id())?;
-        if model.supports_multi_ref() && !reference_images_b64.is_empty() {
-            Ok(serde_json::json!({
-                "prompt": prompt,
-                "reference_images": reference_images_b64,
-                "num_steps": 4,
-            }))
-        } else {
-            Ok(serde_json::json!({
-                "prompt": prompt,
-                "num_steps": 4,
-            }))
+        Ok(serde_json::json!({
+            "prompt": crate::studio::gemini_image::clamp_cloudflare_prompt(prompt),
+            "steps": 4,
+        }))
+    }
+
+    /// Build the multipart/form-data request body required by Workers AI FLUX.2 models.
+    /// Reference images are sent as binary `input_image_0` .. `input_image_3` fields.
+    pub fn build_multipart_request(
+        model: CloudflareModel,
+        prompt: &str,
+        reference_paths: &[PathBuf],
+        width: u32,
+        height: u32,
+    ) -> Result<(Vec<u8>, String)> {
+        assert_commercial_safe_model(model.model_id())?;
+        let boundary = format!("quel-{}", uuid::Uuid::new_v4().simple());
+        let clamped = crate::studio::gemini_image::clamp_cloudflare_prompt(prompt);
+        let mut body = Vec::new();
+        push_multipart_text(&mut body, &boundary, "prompt", &clamped);
+        push_multipart_text(
+            &mut body,
+            &boundary,
+            "width",
+            &width.clamp(256, 1920).to_string(),
+        );
+        push_multipart_text(
+            &mut body,
+            &boundary,
+            "height",
+            &height.clamp(256, 1920).to_string(),
+        );
+        let mut idx = 0usize;
+        for path in reference_paths {
+            if idx >= 4 {
+                break;
+            }
+            let Ok(bytes) = std::fs::read(path) else {
+                continue;
+            };
+            if bytes.is_empty() {
+                continue;
+            }
+            let mime = sniff_image_mime(&bytes, path);
+            let filename = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("reference.jpg")
+                .replace(['"', '\r', '\n'], "_");
+            body.extend_from_slice(
+                format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"input_image_{idx}\"; filename=\"{filename}\"\r\nContent-Type: {mime}\r\n\r\n"
+                )
+                .as_bytes(),
+            );
+            body.extend_from_slice(&bytes);
+            body.extend_from_slice(b"\r\n");
+            idx += 1;
         }
+        body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+        Ok((body, format!("multipart/form-data; boundary={boundary}")))
     }
 
     /// Generate an image using Cloudflare Workers AI credentials stored strictly in the OS keychain.
@@ -101,23 +155,24 @@ impl CloudflareWorkersAiDriver {
             .map_err(|e| anyhow::anyhow!("keychain error: {e}"))?
             .context("Cloudflare Account ID not found in OS keychain — configure in /providers")?;
 
-        let mut refs_b64 = Vec::new();
-        if model.supports_multi_ref() {
-            for p in reference_paths {
-                if let Ok(bytes) = std::fs::read(p) {
-                    refs_b64.push(base64::engine::general_purpose::STANDARD.encode(bytes));
-                }
-            }
-        }
-
         let url = Self::endpoint_url(&account_id, model);
-        let payload = Self::build_payload(model, prompt, &refs_b64)?;
+        let (body_bytes, content_type) = if model.supports_multi_ref() {
+            let (width, height) = dimensions_for_aspect_ratio(None);
+            Self::build_multipart_request(model, prompt, reference_paths, width, height)?
+        } else {
+            let payload = Self::build_payload(model, prompt, &[])?;
+            (
+                serde_json::to_vec(&payload)?,
+                "application/json".to_string(),
+            )
+        };
 
         let send_fut = self
             .http
             .post(&url)
             .bearer_auth(token.as_str())
-            .json(&payload)
+            .header(reqwest::header::CONTENT_TYPE, content_type)
+            .body(body_bytes)
             .send();
 
         let resp = tokio::select! {
@@ -157,12 +212,85 @@ mod tests {
         );
         assert!(url.ends_with("/ai/run/@cf/black-forest-labs/flux-2-klein-4b"));
 
-        let payload = CloudflareWorkersAiDriver::build_payload(
+        let tmp = std::env::temp_dir().join(format!("quel-cf-ref-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let img = tmp.join("ref.jpg");
+        std::fs::write(&img, b"\xff\xd8\xff\xe0fake-jpeg").unwrap();
+        let (body, content_type) = CloudflareWorkersAiDriver::build_multipart_request(
             CloudflareModel::Flux2Klein4B,
             "Founder at terminal desk",
-            &["AAAA".into()],
+            std::slice::from_ref(&img),
+            1280,
+            720,
         )
         .unwrap();
-        assert_eq!(payload["reference_images"][0], "AAAA");
+        assert!(content_type.starts_with("multipart/form-data; boundary="));
+        let body_str = String::from_utf8_lossy(&body);
+        assert!(body_str.contains("name=\"prompt\""));
+        assert!(body_str.contains("name=\"width\""));
+        assert!(body_str.contains("name=\"height\""));
+        assert!(body_str.contains("name=\"input_image_0\"; filename=\"ref.jpg\""));
+        assert!(body_str.contains("Content-Type: image/jpeg"));
+        assert!(body_str.contains("fake-jpeg"));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn flux2_multipart_honors_vertical_and_square_aspect_ratios() {
+        for (aspect, expected_w, expected_h) in [
+            (Some("9:16"), 720, 1280),
+            (Some("1:1"), 1024, 1024),
+            (Some("16:9"), 1280, 720),
+            (None, 1280, 720),
+        ] {
+            let (width, height) = dimensions_for_aspect_ratio(aspect);
+            assert_eq!((width, height), (expected_w, expected_h));
+            let (body, _) = CloudflareWorkersAiDriver::build_multipart_request(
+                CloudflareModel::Flux2Klein4B,
+                "Bold vertical thumbnail",
+                &[],
+                width,
+                height,
+            )
+            .unwrap();
+            let body_str = String::from_utf8_lossy(&body);
+            assert!(body_str.contains(&format!(
+                "name=\"width\"\r\n\r\n{expected_w}\r\n"
+            )));
+            assert!(body_str.contains(&format!(
+                "name=\"height\"\r\n\r\n{expected_h}\r\n"
+            )));
+        }
+    }
+}
+
+fn push_multipart_text(body: &mut Vec<u8>, boundary: &str, name: &str, value: &str) {
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+        )
+        .as_bytes(),
+    );
+}
+
+fn sniff_image_mime(bytes: &[u8], path: &Path) -> &'static str {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return "image/png";
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return "image/jpeg";
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return "image/webp";
+    }
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("png") => "image/png",
+        Some("webp") => "image/webp",
+        _ => "image/jpeg",
     }
 }

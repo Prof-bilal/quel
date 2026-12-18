@@ -8,4 +8,5 @@ pub use delegation::{
 pub use onboarding::{
     ProjectScanSummary, build_charter_status_context, build_kickoff_prompt,
     build_proactive_first_message, parse_ask_card_from_reply, scan_project_readonly,
+    scan_project_readonly_light,
 };

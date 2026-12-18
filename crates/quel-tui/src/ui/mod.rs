@@ -44,18 +44,31 @@ pub fn render(frame: &mut Frame, app: &App) {
     };
 
     // Right column: Main Stage (top) + AGY-style Double-Hairline Chat Bar (bottom)
+    let composer_inner_w = right_col.width.saturating_sub(4);
+    let input_h = composer_input_height(&app.composer_text(), composer_inner_w.saturating_sub(2));
+    let chips_h: u16 = if app.composer_attachments.is_empty() {
+        0
+    } else {
+        1
+    };
+    let composer_total_h = (5 + input_h + chips_h).min(area.height.saturating_sub(8).max(6));
     let right_rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Min(8),    // Stage (or Split PTY)
-            Constraint::Length(5), // Double-hairline chat bar + right-bottom @bot · model · effort
+            Constraint::Min(8),                   // Stage (or Split PTY)
+            Constraint::Length(composer_total_h), // Chips (optional) + double-hairline chat bar
         ])
         .split(right_col);
 
     app.main_rect.set(Some(right_rows[0]));
     app.composer_rect.set(Some(right_rows[1]));
 
-    if app.split_pty_open && !matches!(app.state.screen, Screen::Pty { .. }) {
+    if app.split_pty_open
+        && !matches!(
+            app.state.screen,
+            Screen::Pty { .. } | Screen::Playground { .. }
+        )
+    {
         let split = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
@@ -92,8 +105,14 @@ pub fn render(frame: &mut Frame, app: &App) {
     if let Some(prompt) = &app.provider_auth_prompt {
         render_provider_auth_modal(frame, prompt, area);
     }
-    if let Some(req) = &app.pending_exec_approval {
-        render_exec_approval_modal(frame, req, area);
+    if let Some(cmd) = &app.pending_destructive_command {
+        render_destructive_confirm_modal(frame, cmd, area);
+    }
+    if let Some(qs) = &app.pending_quick_spawn {
+        render_quick_spawn_modal(frame, &qs.handle, area);
+    }
+    if app.thread_switcher_open {
+        render_thread_switcher_modal(frame, app, area);
     }
     if let Some(fp) = &app.folder_picker {
         folder_picker::render_folder_picker_modal(
@@ -115,6 +134,10 @@ pub fn render(frame: &mut Frame, app: &App) {
 /// Snapshot the rendered plain text strictly inside `main_rect` (never including sidebar or composer)
 /// for mouse click-and-drag copy, and visually highlight any active drag selection.
 fn capture_main_pane_and_highlight_selection(frame: &mut Frame, app: &App, main_rect: Rect) {
+    // Only snapshot buffer cells when a mouse drag selection is active (avoids per-frame full-pane cloning).
+    if app.mouse_selection.is_none() {
+        return;
+    }
     let buf = frame.buffer_mut();
     let mut lines = Vec::with_capacity(main_rect.height as usize);
     let sel_norm = app
@@ -154,6 +177,7 @@ fn render_top_bar(frame: &mut Frame, app: &App, area: Rect) {
         Screen::DirectChat { bot_handle } => bot_handle.as_str(),
         Screen::Approve => "approvals",
         Screen::Pty { .. } => "pty",
+        Screen::Playground { .. } => "playground",
         Screen::Board => "board",
         Screen::Vault => "vault",
         Screen::Plugins => "mcp",
@@ -304,16 +328,22 @@ fn render_sidebar(frame: &mut Frame, app: &App, area: Rect) {
                     } else {
                         Style::default().fg(theme::PRIMARY)
                     };
+                    let bot_obj = app.state.bots.iter().find(|b| b.handle == *handle);
+                    let avatar = bot_obj
+                        .map(|b| b.resolved_avatar())
+                        .unwrap_or("🤖");
+                    let avatar_color = bot_obj
+                        .map(bot_avatar_color)
+                        .unwrap_or(theme::PRIMARY);
                     let mut spans = vec![
                         Span::styled(format!("   {dot} "), Style::default().fg(pool_color(*pool))),
+                        Span::styled(
+                            format!("{avatar} "),
+                            Style::default().fg(avatar_color),
+                        ),
                         Span::styled(handle.clone(), handle_style),
                     ];
-                    let rss = app
-                        .state
-                        .bots
-                        .iter()
-                        .find(|b| b.handle == *handle)
-                        .map_or(0.0, |b| b.rss_mib);
+                    let rss = bot_obj.map_or(0.0, |b| b.rss_mib);
                     if is_working {
                         spans.push(Span::styled(
                             format!(" {} Working", app.spinner_glyph()),
@@ -328,6 +358,32 @@ fn render_sidebar(frame: &mut Frame, app: &App, area: Rect) {
                             " •",
                             theme::emerald_style().add_modifier(Modifier::BOLD),
                         ));
+                    }
+                    Line::from(spans)
+                }
+                SidebarNode::Playground {
+                    session_id,
+                    title,
+                    alive,
+                    unread,
+                } => {
+                    let is_active = app.active_playground_id() == Some(session_id.as_str());
+                    let dot_style = if *alive {
+                        theme::emerald_style()
+                    } else {
+                        theme::muted_style()
+                    };
+                    let title_style = if selected || is_active {
+                        theme::amber_bold()
+                    } else {
+                        Style::default().fg(theme::PRIMARY)
+                    };
+                    let mut spans = vec![
+                        Span::styled(if *alive { "   ● " } else { "   ○ " }, dot_style),
+                        Span::styled(title.clone(), title_style),
+                    ];
+                    if *unread {
+                        spans.push(Span::styled(" •", theme::amber_bold()));
                     }
                     Line::from(spans)
                 }
@@ -372,6 +428,9 @@ fn render_main_stage(frame: &mut Frame, app: &App, area: Rect) {
         }
         Screen::Approve => phase3::render_approve(frame, app, area, focused),
         Screen::Pty { .. } => phase3::render_pty_pane(frame, app, area, focused),
+        Screen::Playground { session_id } => {
+            render_playground_stage(frame, app, session_id, area, focused)
+        }
         Screen::Board => phase3::render_board(frame, app, area, focused),
         Screen::Vault => phase3::render_vault(frame, app, area, focused),
         Screen::Plugins => phase3::render_plugins(frame, app, area, focused),
@@ -385,6 +444,61 @@ fn render_main_stage(frame: &mut Frame, app: &App, area: Rect) {
         Screen::Connect => connect::render_connect_screen(frame, app, area, focused),
         Screen::Lessons => lessons::render_lessons_screen(frame, app, area, focused),
     }
+}
+
+/// Soft-wrap composer text at `inner_width.max(10)` display columns, preserving explicit newlines.
+pub fn wrap_composer_lines(text: &str, inner_width: u16) -> Vec<String> {
+    use unicode_width::UnicodeWidthChar as _;
+
+    let max_w = (inner_width as usize).max(10);
+    let mut out = Vec::new();
+    for raw_line in text.split('\n') {
+        if raw_line.is_empty() {
+            out.push(String::new());
+            continue;
+        }
+        let mut current = String::new();
+        let mut current_w = 0usize;
+        let mut last_space_byte: Option<usize> = None;
+
+        for ch in raw_line.chars() {
+            let cw = ch.width().unwrap_or(1);
+            if current_w + cw > max_w && !current.is_empty() {
+                if let Some(sp_idx) = last_space_byte
+                    && sp_idx > 0
+                {
+                    let prefix = current[..sp_idx].to_string();
+                    let remainder = current[sp_idx..].trim_start().to_string();
+                    out.push(prefix);
+                    current = remainder;
+                    current_w = current
+                        .chars()
+                        .map(|c| c.width().unwrap_or(1))
+                        .sum();
+                    last_space_byte = current.rfind(char::is_whitespace);
+                } else {
+                    out.push(std::mem::take(&mut current));
+                    current_w = 0;
+                    last_space_byte = None;
+                }
+            }
+            if ch.is_whitespace() {
+                last_space_byte = Some(current.len());
+            }
+            current.push(ch);
+            current_w += cw;
+        }
+        out.push(current);
+    }
+    if out.is_empty() {
+        out.push(String::new());
+    }
+    out
+}
+
+/// Auto-grow composer input height from 1 up to 6 lines as text wraps or newlines are added.
+pub fn composer_input_height(text: &str, inner_width: u16) -> u16 {
+    (wrap_composer_lines(text, inner_width).len().clamp(1, 6)) as u16
 }
 
 /// Exact AGY CLI-style minimal double-hairline chat bar:
@@ -404,16 +518,64 @@ fn render_composer(frame: &mut Frame, app: &App, area: Rect) {
         return;
     }
 
+    let raw_text = app.composer_text();
+    let has_chips = !app.composer_attachments.is_empty();
+    let chips_h: u16 = if has_chips { 1 } else { 0 };
+    let max_input_h = inner.height.saturating_sub(4 + chips_h).clamp(1, 6);
+    let wrapped = wrap_composer_lines(&raw_text, inner.width.saturating_sub(2));
+    let input_h = (wrapped.len() as u16).clamp(1, max_input_h);
+
+    let mut constraints = Vec::with_capacity(7);
+    if has_chips {
+        constraints.push(Constraint::Length(1)); // Attachment chips bar
+    }
+    constraints.push(Constraint::Length(1)); // Top hairline
+    constraints.push(Constraint::Length(input_h)); // Multi-line wrapped input
+    constraints.push(Constraint::Length(1)); // Bottom hairline
+    constraints.push(Constraint::Length(1)); // Quiet status + @bot · model · effort
+    constraints.push(Constraint::Length(1)); // Subtle dim rotating Tips bar
+    constraints.push(Constraint::Min(0));
+
     let rows = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1), // Top hairline
-            Constraint::Length(1), // Input line
-            Constraint::Length(1), // Bottom hairline
-            Constraint::Length(1), // Quiet status (left) + @bot · model · effort (right)
-            Constraint::Min(0),
-        ])
+        .constraints(constraints)
         .split(inner);
+
+    let mut row_idx = 0usize;
+    {
+        let mut rects = app.attachment_chip_rects.borrow_mut();
+        rects.clear();
+        if has_chips {
+            let chip_area = rows[row_idx];
+            row_idx += 1;
+            let mut spans = Vec::new();
+            let mut x_cursor = chip_area.x;
+            for (idx, att) in app.composer_attachments.iter().enumerate() {
+                if idx > 0 {
+                    spans.push(Span::raw(" "));
+                    x_cursor = x_cursor.saturating_add(1);
+                }
+                let chip_text = format!("[📎 {} ×]", att.label);
+                let chip_w = unicode_width::UnicodeWidthStr::width(chip_text.as_str()) as u16;
+                rects.push(Rect::new(x_cursor, chip_area.y, chip_w, 1));
+                x_cursor = x_cursor.saturating_add(chip_w);
+                spans.push(Span::styled(
+                    chip_text,
+                    Style::default()
+                        .fg(theme::PRIMARY)
+                        .bg(theme::SURFACE)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            }
+            frame.render_widget(Paragraph::new(Line::from(spans)), chip_area);
+        }
+    }
+
+    let top_hairline_row = rows[row_idx];
+    let input_row = rows[row_idx + 1];
+    let bottom_hairline_row = rows[row_idx + 2];
+    let meta_row = rows[row_idx + 3];
+    let tip_row = rows[row_idx + 4];
 
     let line_color = if focused {
         theme::HAIRLINE_ACTIVE
@@ -426,11 +588,9 @@ fn render_composer(frame: &mut Frame, app: &App, area: Rect) {
             rule.clone(),
             Style::default().fg(line_color),
         ))),
-        rows[0],
+        top_hairline_row,
     );
 
-    let raw_text = app.composer_text();
-    let display_text = raw_text.replace('\n', " ↵ ");
     let prompt_glyph = Span::styled(
         "> ",
         Style::default()
@@ -441,7 +601,7 @@ fn render_composer(frame: &mut Frame, app: &App, area: Rect) {
             })
             .add_modifier(Modifier::BOLD),
     );
-    let input_line = if display_text.is_empty() {
+    let rendered_lines: Vec<Line> = if raw_text.is_empty() {
         let placeholder = match app.resolved_active_bot() {
             Some(b) => format!("Message {b}, type @ to switch bot, or / for commands..."),
             None => "Type @ to pick a bot, / for commands, or ask anything...".into(),
@@ -453,40 +613,52 @@ fn render_composer(frame: &mut Frame, app: &App, area: Rect) {
         if focused {
             spans.insert(1, Span::styled("█", Style::default().fg(theme::PRIMARY)));
         }
-        Line::from(spans)
+        vec![Line::from(spans)]
     } else {
-        let mut spans = vec![
-            prompt_glyph,
-            Span::styled(display_text, Style::default().fg(theme::PRIMARY)),
-        ];
-        if focused {
-            spans.push(Span::styled("█", Style::default().fg(theme::PRIMARY)));
-        }
-        Line::from(spans)
+        let last_idx = wrapped.len().saturating_sub(1);
+        wrapped
+            .iter()
+            .enumerate()
+            .map(|(i, line_str)| {
+                let mut spans = Vec::new();
+                if i == 0 {
+                    spans.push(prompt_glyph.clone());
+                } else {
+                    spans.push(Span::raw("  "));
+                }
+                spans.push(Span::styled(
+                    line_str.clone(),
+                    Style::default().fg(theme::PRIMARY),
+                ));
+                if focused && i == last_idx {
+                    spans.push(Span::styled("█", Style::default().fg(theme::PRIMARY)));
+                }
+                Line::from(spans)
+            })
+            .collect()
     };
-    let h_scroll = if raw_text.is_empty() {
-        0
-    } else {
-        input_line
-            .width()
-            .saturating_sub(rows[1].width.saturating_sub(1) as usize)
-            .min(u16::MAX as usize) as u16
-    };
-    frame.render_widget(Paragraph::new(input_line).scroll((0, h_scroll)), rows[1]);
+    let v_scroll = rendered_lines
+        .len()
+        .saturating_sub(input_row.height as usize)
+        .min(u16::MAX as usize) as u16;
+    frame.render_widget(
+        Paragraph::new(rendered_lines).scroll((v_scroll, 0)),
+        input_row,
+    );
 
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
             rule,
             Style::default().fg(line_color),
         ))),
-        rows[2],
+        bottom_hairline_row,
     );
 
     // Bottom metadata strip: left = quiet toast/hints, right = @bot · model · effort
     let meta = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(52), Constraint::Percentage(48)])
-        .split(rows[3]);
+        .split(meta_row);
 
     let default_hint =
         if app.focus == FocusPane::Main && matches!(app.state.screen, Screen::DirectChat { .. }) {
@@ -514,17 +686,38 @@ fn render_composer(frame: &mut Frame, app: &App, area: Rect) {
     right_spans.push(Span::styled(" · ", theme::muted_style()));
     let perm_style = match app.permission_mode {
         quel_core::PermissionMode::Plan => theme::muted_style(),
-        quel_core::PermissionMode::ApproveEdits => theme::amber_bold(),
-        quel_core::PermissionMode::Auto => theme::emerald_style().add_modifier(Modifier::BOLD),
-        quel_core::PermissionMode::Full => theme::coral_style().add_modifier(Modifier::BOLD),
+        quel_core::PermissionMode::Manual => theme::amber_bold(),
+        quel_core::PermissionMode::AutoAcceptEdits => {
+            theme::emerald_style().add_modifier(Modifier::BOLD)
+        }
+        quel_core::PermissionMode::FullAccess => theme::coral_style().add_modifier(Modifier::BOLD),
     };
     right_spans.push(Span::styled(
-        format!("[{}]", app.permission_mode.label()),
+        format!("[{}]", app.permission_mode.badge_label()),
         perm_style,
     ));
+    if app.allow_unsandboxed {
+        right_spans.push(Span::styled(" ", theme::muted_style()));
+        right_spans.push(Span::styled(
+            "[UNSANDBOXED]",
+            theme::coral_style().add_modifier(Modifier::BOLD),
+        ));
+    } else if app.sandbox_network_mode == quel_core::SandboxNetworkMode::Strict {
+        right_spans.push(Span::styled(" ", theme::muted_style()));
+        right_spans.push(Span::styled("[strict-net]", theme::amber_bold()));
+    }
     frame.render_widget(
         Paragraph::new(Line::from(right_spans).right_aligned()),
         meta[1],
+    );
+
+    // Subtle dim 1-line rotating Tips bar
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            app.current_footer_tip(),
+            theme::muted_style().add_modifier(Modifier::DIM),
+        ))),
+        tip_row,
     );
 }
 
@@ -536,13 +729,21 @@ fn render_slash_popup(frame: &mut Frame, app: &App, composer_area: Rect) {
     let y = composer_area.y.saturating_sub(height).max(1);
     let popup_area = Rect::new(composer_area.x + 2, y, width, height);
 
-    let popup_title = match app.popup_kind {
-        ComposerPopupKind::Slash => "Commands",
-        ComposerPopupKind::AtTrigger => "Select Bot or Control (@)",
-        ComposerPopupKind::Skill => "Attach Skill ($)",
-        ComposerPopupKind::Provider => "Provider",
-        ComposerPopupKind::Model => "Model",
-        ComposerPopupKind::Effort => "Effort",
+    let popup_title: String = match app.popup_kind {
+        ComposerPopupKind::Slash => "Commands".into(),
+        ComposerPopupKind::AtTrigger => "Select Bot or Control (@)".into(),
+        ComposerPopupKind::Skill => "Attach Skill ($)".into(),
+        ComposerPopupKind::Provider => "Provider".into(),
+        ComposerPopupKind::Model => {
+            let (matched, total) = app.model_popup_counts();
+            match app.model_popup_query() {
+                Some(q) if !q.is_empty() => {
+                    format!("Model · \"{q}\" ({matched} / {total} models · ↑↓ PgUp/PgDn)")
+                }
+                _ => format!("Model ({matched} / {total} models · type to filter · ↑↓ PgUp/PgDn)"),
+            }
+        }
+        ComposerPopupKind::Effort => "Effort".into(),
     };
 
     frame.render_widget(Clear, popup_area);
@@ -575,7 +776,7 @@ fn render_slash_popup(frame: &mut Frame, app: &App, composer_area: Rect) {
             .collect()
     };
 
-    let list = List::new(items).block(theme::modal_block(popup_title));
+    let list = List::new(items).block(theme::modal_block(&popup_title));
     frame.render_widget(list, popup_area);
 }
 
@@ -745,97 +946,22 @@ fn render_provider_auth_modal(
     );
 }
 
-/// Interactive Agent Execution & Command Approval Modal (`approve-edits` mode).
-fn render_exec_approval_modal(
-    frame: &mut Frame,
-    req: &crate::app::PendingExecutionApproval,
-    area: Rect,
-) {
-    let modal_h = 15u16;
-    let modal_w = area.width.saturating_sub(8).clamp(56, 88);
-    let x = area.x + area.width.saturating_sub(modal_w) / 2;
-    let y = area.y + area.height.saturating_sub(modal_h) / 2;
-    let modal = Rect::new(x, y, modal_w, modal_h.min(area.height));
-
-    frame.render_widget(Clear, modal);
-
-    let preview: String = req.original_text.chars().take(120).collect();
-    let lines = vec![
-        Line::from(""),
-        Line::from(vec![
-            Span::styled("  Project:  ", theme::muted_style()),
-            Span::styled(
-                req.cwd.display().to_string(),
-                theme::emerald_style().add_modifier(Modifier::BOLD),
-            ),
-        ]),
-        Line::from(vec![
-            Span::styled("  Agent:    ", theme::muted_style()),
-            Span::styled(&req.bot_handle, theme::amber_bold()),
-            Span::styled(
-                format!(" ({} · {})", req.runtime, req.model),
-                Style::default().fg(theme::PRIMARY),
-            ),
-        ]),
-        Line::from(vec![
-            Span::styled("  Task:     ", theme::muted_style()),
-            Span::styled(preview, Style::default().fg(theme::PRIMARY)),
-        ]),
-        Line::from(""),
-        Line::from(vec![
-            Span::styled(
-                "  [y / Enter] ",
-                theme::emerald_style().add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                "Allow Once (grant workspace read/edit/shell for this turn)",
-                Style::default().fg(theme::PRIMARY),
-            ),
-        ]),
-        Line::from(vec![
-            Span::styled("  [a]         ", theme::emerald_style()),
-            Span::styled(
-                "Switch to `auto` (auto-approve workspace edits & dev tools)",
-                Style::default().fg(theme::PRIMARY),
-            ),
-        ]),
-        Line::from(vec![
-            Span::styled(
-                "  [f]         ",
-                theme::coral_style().add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                "Switch to `full` (unrestricted autonomous execution)",
-                Style::default().fg(theme::PRIMARY),
-            ),
-        ]),
-        Line::from(vec![
-            Span::styled("  [p]         ", theme::amber_bold()),
-            Span::styled(
-                "Run in `plan` (read-only analysis, zero edits/commands)",
-                Style::default().fg(theme::PRIMARY),
-            ),
-        ]),
-        Line::from(vec![
-            Span::styled("  [n / Esc]   ", theme::muted_style()),
-            Span::styled("Deny & cancel", theme::muted_style()),
-        ]),
-        Line::from(""),
-        Line::from(Span::styled(
-            "  Tip: Press Alt+P anytime or run /mode <plan|approve-edits|auto|full>",
-            theme::muted_style(),
-        )),
-    ];
-
-    frame.render_widget(
-        Paragraph::new(lines)
-            .block(theme::modal_block(format!(
-                "Approve Agent Execution · {}",
-                req.bot_handle
-            )))
-            .wrap(Wrap { trim: false }),
-        modal,
-    );
+pub fn bot_avatar_color(bot: &quel_core::Bot) -> ratatui::style::Color {
+    use ratatui::style::Color;
+    match bot.resolved_avatar() {
+        "⚡" => theme::AMBER,
+        "🎨" | "✦" => Color::Rgb(0xF4, 0x72, 0xB6),
+        "🔬" | "🧠" => theme::PROMPT_BLUE,
+        "🛡" | "🦉" => theme::EMERALD,
+        "◈" => Color::Rgb(0xA7, 0x8B, 0xFA),
+        _ => match bot.role {
+            quel_core::BotRole::CodingBuilder => theme::AMBER,
+            quel_core::BotRole::GrowthBot => Color::Rgb(0xF4, 0x72, 0xB6),
+            quel_core::BotRole::ResearchRea => theme::PROMPT_BLUE,
+            quel_core::BotRole::Reviewer => theme::EMERALD,
+            quel_core::BotRole::Custom => theme::PRIMARY,
+        },
+    }
 }
 
 pub fn word_wrapped_line_count(lines: &[Line<'_>], width: u16) -> usize {
@@ -850,7 +976,7 @@ pub fn word_wrapped_line_count(lines: &[Line<'_>], width: u16) -> usize {
         let mut row_count = 1usize;
         let mut col = 0usize;
         for segment in text.split_inclusive(|c: char| c.is_whitespace()) {
-            let seg_w = segment.chars().count();
+            let seg_w = unicode_width::UnicodeWidthStr::width(segment);
             if col > 0 && col + seg_w > max_w {
                 row_count += 1;
                 col = 0;
@@ -866,6 +992,198 @@ pub fn word_wrapped_line_count(lines: &[Line<'_>], width: u16) -> usize {
         total += row_count;
     }
     total
+}
+
+fn render_playground_stage(
+    frame: &mut Frame,
+    app: &App,
+    session_id: &str,
+    area: Rect,
+    focused: bool,
+) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Min(3)])
+        .split(area);
+
+    // Top Playground Tab Strip: `[1] freebuff ●  [2] shell ●  [+ New]`
+    let sessions = app.pty_manager.ordered_sessions();
+    let mut tab_spans: Vec<Span> = vec![Span::raw(" ")];
+    for (idx, sess) in sessions.iter().enumerate() {
+        let is_active = sess.id == session_id;
+        let dot = if sess.is_alive() { "●" } else { "○" };
+        let label = format!("[{}] {} ", idx + 1, sess.title);
+        let style = if is_active {
+            theme::amber_bold()
+        } else {
+            Style::default().fg(theme::PRIMARY)
+        };
+        tab_spans.push(Span::styled(label, style));
+        tab_spans.push(Span::styled(
+            dot,
+            if sess.is_alive() {
+                theme::emerald_style()
+            } else {
+                theme::muted_style()
+            },
+        ));
+        if sess.is_unread() && !is_active {
+            tab_spans.push(Span::styled("•", theme::amber_bold()));
+        }
+        tab_spans.push(Span::raw("  "));
+    }
+    tab_spans.push(Span::styled("[+ New: Alt+N]", theme::muted_style()));
+
+    let tab_cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
+        .split(chunks[0]);
+    frame.render_widget(
+        Paragraph::new(Line::from(tab_spans)).style(Style::default().bg(theme::SURFACE)),
+        tab_cols[0],
+    );
+    let hint = if focused {
+        "PTY FOCUSED · Ctrl+G/F2 detach · Ctrl+Shift+W close · Alt+1-9 tabs "
+    } else {
+        "DETACHED (running) · Ctrl+G/F2 focus PTY · Alt+1-9 tabs "
+    };
+    frame.render_widget(
+        Paragraph::new(
+            Line::from(Span::styled(
+                hint,
+                if focused {
+                    theme::emerald_style()
+                } else {
+                    theme::amber_bold()
+                },
+            ))
+            .right_aligned(),
+        )
+        .style(Style::default().bg(theme::SURFACE)),
+        tab_cols[1],
+    );
+
+    let border_style = Style::default().fg(if focused {
+        theme::AMBER
+    } else {
+        theme::BORDER
+    });
+    if let Some(sess) = app.pty_manager.get(session_id) {
+        let title = format!(
+            " {} ({}) · {} ",
+            sess.title,
+            sess.command,
+            if sess.is_alive() { "running" } else { "exited" }
+        );
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(border_style)
+            .title(title);
+        if let Ok(parser) = sess.parser.lock() {
+            let pseudo_term = tui_term::widget::PseudoTerminal::new(parser.screen()).block(block);
+            frame.render_widget(pseudo_term, chunks[1]);
+        }
+    } else {
+        let empty = Paragraph::new(
+            "  No active playground session. Press Alt+N or run `/pty shell` / `/pty freebuff`.",
+        )
+        .style(theme::muted_style())
+        .block(Block::default().borders(Borders::ALL).border_style(border_style));
+        frame.render_widget(empty, chunks[1]);
+    }
+}
+
+fn render_thread_switcher_modal(frame: &mut Frame, app: &App, area: Rect) {
+    let modal_h = (app.workspace_threads.len() as u16 + 5).clamp(7, 16);
+    let modal_w = area.width.saturating_sub(8).clamp(52, 76).min(area.width);
+    let x = area.x + area.width.saturating_sub(modal_w) / 2;
+    let y = area.y + area.height.saturating_sub(modal_h) / 2;
+    let modal = Rect::new(x, y, modal_w, modal_h.min(area.height));
+
+    frame.render_widget(Clear, modal);
+    let mut lines = vec![Line::from("")];
+    for (idx, t) in app.workspace_threads.iter().enumerate() {
+        let sel = idx == app.thread_switcher_cursor;
+        let active = idx == app.active_thread_idx;
+        let marker = if sel { "▸ " } else { "  " };
+        let active_tag = if active { " ●" } else { "" };
+        let st = if sel {
+            theme::amber_bold()
+        } else {
+            Style::default().fg(theme::PRIMARY)
+        };
+        lines.push(Line::from(vec![
+            Span::styled(format!("  {marker}#{} ", idx + 1), st),
+            Span::styled(t.title.clone(), st),
+            Span::styled(
+                format!("  ({}){active_tag}", t.default_bot_handle),
+                theme::muted_style(),
+            ),
+        ]));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "  ↑↓ / 1-9: Switch · Enter: Open · /thread new [title] · Esc: Close",
+        theme::muted_style(),
+    )));
+    let p = Paragraph::new(lines)
+        .wrap(Wrap { trim: false })
+        .block(theme::modal_block(" Workspace Threads (/thread) "));
+    frame.render_widget(p, modal);
+}
+
+fn render_quick_spawn_modal(frame: &mut Frame, handle: &str, area: Rect) {
+    let modal_h = 7u16;
+    let modal_w = area.width.saturating_sub(8).clamp(48, 68).min(area.width);
+    let x = area.x + area.width.saturating_sub(modal_w) / 2;
+    let y = area.y + area.height.saturating_sub(modal_h) / 2;
+    let modal = Rect::new(x, y, modal_w, modal_h.min(area.height));
+
+    frame.render_widget(Clear, modal);
+    let lines = vec![
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("  Create & run ", Style::default().fg(theme::PRIMARY)),
+            Span::styled(handle, theme::amber_bold()),
+            Span::styled("? ", Style::default().fg(theme::PRIMARY)),
+            Span::styled("[Enter / Esc]", theme::emerald_style().add_modifier(Modifier::BOLD)),
+        ]),
+        Line::from(Span::styled(
+            "  Auto-creates specialist bot with tailored rules & runs in this thread.",
+            theme::muted_style(),
+        )),
+    ];
+    let p = Paragraph::new(lines)
+        .wrap(Wrap { trim: false })
+        .block(theme::modal_block(" Quick-Spawn Bot "));
+    frame.render_widget(p, modal);
+}
+
+fn render_destructive_confirm_modal(frame: &mut Frame, cmd: &str, area: Rect) {
+    let modal_h = 8u16;
+    let modal_w = area.width.saturating_sub(8).clamp(48, 72).min(area.width);
+    let x = area.x + area.width.saturating_sub(modal_w) / 2;
+    let y = area.y + area.height.saturating_sub(modal_h) / 2;
+    let modal = Rect::new(x, y, modal_w, modal_h.min(area.height));
+
+    frame.render_widget(Clear, modal);
+    let lines = vec![
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("  Destructive command: ", theme::muted_style()),
+            Span::styled(cmd, theme::amber_bold()),
+        ]),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("  Proceed? ", Style::default().fg(theme::PRIMARY)),
+            Span::styled("[y/N]", theme::amber_bold()),
+            Span::styled("  (y: Confirm · n / Esc / Enter: Cancel)", theme::muted_style()),
+        ]),
+    ];
+    let p = Paragraph::new(lines)
+        .wrap(Wrap { trim: false })
+        .block(theme::modal_block(" Confirm Destructive Command "));
+    frame.render_widget(p, modal);
 }
 
 pub fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {

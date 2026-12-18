@@ -29,13 +29,14 @@ impl App {
             status_text: format!("Ready ({runtime}/{model})"),
             instructions: BotRole::CodingBuilder.default_rules().into(),
             powers: BotRole::CodingBuilder.default_powers(),
+            avatar: BotRole::CodingBuilder.default_avatar().into(),
         };
         let yaml = WardenPolicySpec::for_bot(Vec::new(), &bot).to_yaml();
         if let Some(store) = &self.store {
             let _ = store.save_bot(&bot, &yaml);
         }
         self.state.bots.push(bot.clone());
-        if let Some(proj) = self.state.projects.first_mut() {
+        if let Some(proj) = self.state.projects.get_mut(self.active_project_idx) {
             proj.active_bots = self.state.bots.len();
         }
         self.first_run_setup = false;
@@ -97,12 +98,12 @@ impl App {
                 self.state.status_toast = Some("Cancelled /create-bot wizard".into());
                 return;
             }
-            KeyCode::Right if w.step != 1 && w.step != 2 && w.step != 3 => {
-                if w.step < 6 {
+            KeyCode::Right if w.step != 1 && w.step != 2 && w.step != 3 && w.step != 6 => {
+                if w.step < 7 {
                     w.step += 1;
                 }
             }
-            KeyCode::Left if w.step != 1 && w.step != 2 && w.step != 3 => {
+            KeyCode::Left if w.step != 1 && w.step != 2 && w.step != 3 && w.step != 6 => {
                 w.step = w.step.saturating_sub(1);
             }
             KeyCode::BackTab => {
@@ -115,12 +116,14 @@ impl App {
                         w.role_idx = w.role_idx.saturating_sub(1);
                         w.instructions = w.role().default_rules().to_string();
                         w.powers = w.role().default_powers();
+                        w.avatar = w.role().default_avatar_for_bot(&w.handle).to_string();
                     }
                     KeyCode::Down | KeyCode::Char('j') => {
                         if w.role_idx + 1 < BotRole::ALL.len() {
                             w.role_idx += 1;
                             w.instructions = w.role().default_rules().to_string();
                             w.powers = w.role().default_powers();
+                            w.avatar = w.role().default_avatar_for_bot(&w.handle).to_string();
                         }
                     }
                     KeyCode::Enter | KeyCode::Tab => w.step = 1,
@@ -270,7 +273,43 @@ impl App {
                     KeyCode::Enter | KeyCode::Tab => w.step = 6,
                     _ => {}
                 },
-                // Step 7: Confirm & Spawn
+                // Step 7: Choose Avatar (presets + custom override)
+                6 => match key.code {
+                    KeyCode::Up | KeyCode::Left => {
+                        w.avatar_cursor = w.avatar_cursor.saturating_sub(1);
+                        if let Some((glyph, _)) =
+                            quel_core::AVATAR_PRESETS.get(w.avatar_cursor)
+                        {
+                            w.avatar = (*glyph).to_string();
+                        }
+                    }
+                    KeyCode::Down | KeyCode::Right => {
+                        if w.avatar_cursor + 1 < quel_core::AVATAR_PRESETS.len() {
+                            w.avatar_cursor += 1;
+                            if let Some((glyph, _)) =
+                                quel_core::AVATAR_PRESETS.get(w.avatar_cursor)
+                            {
+                                w.avatar = (*glyph).to_string();
+                            }
+                        }
+                    }
+                    KeyCode::Backspace => {
+                        w.avatar.pop();
+                    }
+                    KeyCode::Enter | KeyCode::Tab => w.step = 7,
+                    KeyCode::Char(c)
+                        if !key
+                            .modifiers
+                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                    {
+                        if w.avatar.chars().count() >= 4 {
+                            w.avatar.clear();
+                        }
+                        w.avatar.push(c);
+                    }
+                    _ => {}
+                },
+                // Step 8: Confirm & Spawn
                 _ => match key.code {
                     KeyCode::Enter | KeyCode::Char('y') => {
                         if !w.handle.starts_with('@') {

@@ -73,23 +73,73 @@ pub enum OpenRouterAuthOutcome {
     Cancelled,
 }
 
+/// Percent-decode a URL query parameter value (handles `%XX` and `+` as space).
+pub fn percent_decode_query(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                    out.push((hi << 4) | lo);
+                    i += 3;
+                } else {
+                    out.push(b'%');
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 /// Parse `code` and optional `state` query parameters from an HTTP request line
-/// such as `GET /callback?code=abc123&state=xyz HTTP/1.1`.
+/// such as `GET /callback?code=abc123&state=xyz HTTP/1.1` (URL-decoding values).
 pub fn parse_callback_query(request_line: &str) -> Option<(String, Option<String>)> {
     let target = request_line.split_whitespace().nth(1)?;
-    let query = target.split_once('?')?.1;
+    let (path, query) = target.split_once('?')?;
+    if path != "/callback" && !path.is_empty() && path != "/" {
+        return None;
+    }
     let mut code = None;
     let mut state = None;
     for pair in query.split('&') {
         if let Some((k, v)) = pair.split_once('=') {
+            let decoded = percent_decode_query(v);
             match k {
-                "code" if !v.is_empty() => code = Some(v.to_string()),
-                "state" if !v.is_empty() => state = Some(v.to_string()),
+                "code" if !decoded.is_empty() => code = Some(decoded),
+                "state" if !decoded.is_empty() => state = Some(decoded),
                 _ => {}
             }
         }
     }
     code.map(|c| (c, state))
+}
+
+/// Validate that the callback returned the exact expected CSRF `state` token.
+pub fn validate_callback_state(returned_state: Option<&str>, expected_state: &str) -> Result<()> {
+    if returned_state != Some(expected_state) {
+        anyhow::bail!("OpenRouter OAuth CSRF state mismatch or missing state");
+    }
+    Ok(())
 }
 
 /// Exchange an OpenRouter OAuth authorization `code` + PKCE `code_verifier` for an `sk-or-...` API key.
@@ -125,11 +175,8 @@ pub async fn complete_headless_openrouter_exchange(
     code_verifier: &str,
     store: &dyn SecretStore,
 ) -> Result<String> {
-    let http = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(20))
-        .build()?;
-    let key = exchange_openrouter_code(&http, code.trim(), code_verifier).await?;
+    let http = crate::http::shared_http_client();
+    let key = exchange_openrouter_code(http, code.trim(), code_verifier).await?;
     let prefix: String = key.chars().take(10).collect();
     store
         .set(OPENROUTER_KEYCHAIN_ALIAS, key)
@@ -165,44 +212,58 @@ pub async fn run_openrouter_pkce_flow(
 
     let _ = webbrowser::open(&auth_url);
 
-    let accept_res = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => return Ok(OpenRouterAuthOutcome::Cancelled),
-        res = tokio::time::timeout(Duration::from_secs(180), listener.accept()) => res,
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
+    let (code, mut stream) = loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            anyhow::bail!("OpenRouter OAuth callback timed out after 180s");
+        }
+        let accept_res = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Ok(OpenRouterAuthOutcome::Cancelled),
+            res = tokio::time::timeout(remaining, listener.accept()) => res,
+        };
+
+        let (mut stream, _) = accept_res
+            .context("OpenRouter OAuth callback timed out after 180s")?
+            .context("failed to accept local OAuth callback")?;
+
+        let mut buf = [0u8; 4096];
+        let n = stream.read(&mut buf).await?;
+        let req_str = String::from_utf8_lossy(&buf[..n]);
+        let first_line = req_str.lines().next().unwrap_or("");
+        let req_target = first_line.split_whitespace().nth(1).unwrap_or("");
+        let req_path = req_target.split('?').next().unwrap_or("");
+
+        // Ignore browser auxiliary requests such as `/favicon.ico` and keep waiting for `/callback`.
+        if req_path != "/callback" && req_path != "/" {
+            let resp = "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nNot Found";
+            let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = stream.shutdown().await;
+            continue;
+        }
+
+        let Some((code, returned_state)) = parse_callback_query(first_line) else {
+            let resp = "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nMissing OAuth code parameter.";
+            let _ = stream.write_all(resp.as_bytes()).await;
+            anyhow::bail!("OpenRouter callback missing `code` query parameter");
+        };
+
+        if validate_callback_state(returned_state.as_deref(), &pkce.state).is_err() {
+            let resp = "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nOAuth state mismatch.";
+            let _ = stream.write_all(resp.as_bytes()).await;
+            anyhow::bail!("OpenRouter OAuth CSRF state mismatch or missing state");
+        }
+
+        break (code, stream);
     };
-
-    let (mut stream, _) = accept_res
-        .context("OpenRouter OAuth callback timed out after 180s")?
-        .context("failed to accept local OAuth callback")?;
-
-    let mut buf = [0u8; 4096];
-    let n = stream.read(&mut buf).await?;
-    let req_str = String::from_utf8_lossy(&buf[..n]);
-    let first_line = req_str.lines().next().unwrap_or("");
-
-    let Some((code, returned_state)) = parse_callback_query(first_line) else {
-        let resp = "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nMissing OAuth code parameter.";
-        let _ = stream.write_all(resp.as_bytes()).await;
-        anyhow::bail!("OpenRouter callback missing `code` query parameter");
-    };
-
-    if let Some(st) = returned_state
-        && st != pkce.state
-    {
-        let resp = "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nOAuth state mismatch.";
-        let _ = stream.write_all(resp.as_bytes()).await;
-        anyhow::bail!("OpenRouter OAuth CSRF state mismatch");
-    }
 
     let html = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n<!doctype html><html><body style=\"background:#141518;color:#E6E8EC;font-family:monospace;padding:3rem;\"><h2 style=\"color:#FFBD4E;\">Quel Dev Studio Connected</h2><p>OpenRouter API key received and saved to your OS keychain. You can close this tab and return to Quel.</p></body></html>";
     let _ = stream.write_all(html.as_bytes()).await;
     let _ = stream.shutdown().await;
 
-    let http = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(20))
-        .build()?;
-    let key = exchange_openrouter_code(&http, &code, &pkce.verifier).await?;
+    let http = crate::http::shared_http_client();
+    let key = exchange_openrouter_code(http, &code, &pkce.verifier).await?;
     let key_prefix: String = key.chars().take(10).collect();
 
     store
@@ -236,9 +297,17 @@ mod tests {
 
     #[test]
     fn parses_callback_code_and_state() {
-        let line = "GET /callback?code=or_code_999&state=abc_state HTTP/1.1";
+        let line = "GET /callback?code=or%20code%2F999&state=abc_state HTTP/1.1";
         let (code, state) = parse_callback_query(line).expect("should parse callback");
-        assert_eq!(code, "or_code_999");
+        assert_eq!(code, "or code/999");
         assert_eq!(state.as_deref(), Some("abc_state"));
+
+        // Non-callback paths like /favicon.ico return None
+        assert!(parse_callback_query("GET /favicon.ico HTTP/1.1").is_none());
+
+        // Strict CSRF state validation rejects missing or mismatched state
+        assert!(validate_callback_state(Some("abc_state"), "abc_state").is_ok());
+        assert!(validate_callback_state(None, "abc_state").is_err());
+        assert!(validate_callback_state(Some("wrong"), "abc_state").is_err());
     }
 }

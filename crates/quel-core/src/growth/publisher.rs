@@ -2,7 +2,6 @@ use crate::models::SocialPublishMode;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::time::Duration;
 
 pub const BUFFER_GRAPHQL_URL: &str = "https://api.buffer.com";
 /// Buffer Free plan allows 10 active scheduled posts/channel; keep 1-slot headroom = 9.
@@ -166,13 +165,8 @@ pub struct BufferGraphQlClient {
 
 impl BufferGraphQlClient {
     pub fn new() -> Self {
-        let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(30))
-            .build()
-            .expect("reqwest buffer client");
         Self {
-            http,
+            http: crate::http::shared_http_client().clone(),
             endpoint: BUFFER_GRAPHQL_URL.into(),
         }
     }

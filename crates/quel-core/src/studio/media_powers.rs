@@ -75,6 +75,29 @@ impl ImageGenProvider {
             Self::LocalBrandSvg => Self::PollinationsFluxFree,
         }
     }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::PollinationsFluxFree => "pollinations",
+            Self::NanoBananaFlash => "nano_banana_flash",
+            Self::NanoBananaLite => "nano_banana_lite",
+            Self::NanoBananaPro => "nano_banana_pro",
+            Self::AgnesImage21Flash => "agnes_21_flash",
+            Self::AgnesImage20Flash => "agnes_20_flash",
+            Self::HuggingFaceFluxFree => "huggingface_flux",
+            Self::CloudflareFluxFree => "cloudflare_flux",
+            Self::FluxKontext => "flux_kontext",
+            Self::LocalBrandSvg => "local_svg",
+        }
+    }
+
+    pub fn from_str_loose(s: &str) -> Option<Self> {
+        let low = s.trim().to_lowercase();
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|p| p.key() == low || p.label().eq_ignore_ascii_case(s.trim()))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -123,6 +146,290 @@ impl VideoGenProvider {
             Self::GoogleVeo => Self::HyperFrames,
         }
     }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::HyperFrames => "hyperframes",
+            Self::Remotion => "remotion",
+            Self::SeedanceWan => "seedance_wan",
+            Self::Kling => "kling",
+            Self::GoogleVeo => "google_veo",
+        }
+    }
+
+    pub fn from_str_loose(s: &str) -> Option<Self> {
+        let low = s.trim().to_lowercase();
+        Self::ALL.iter().copied().find(|p| p.key() == low)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ImageStyleArchetype {
+    Auto,
+    Technical,
+    Informative,
+    Diagram,
+    Editorial,
+    UiMockup,
+    Photo,
+    Thumbnail,
+}
+
+impl ImageStyleArchetype {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Technical => "technical",
+            Self::Informative => "informative",
+            Self::Diagram => "diagram",
+            Self::Editorial => "editorial",
+            Self::UiMockup => "ui-mockup",
+            Self::Photo => "photo",
+            Self::Thumbnail => "thumbnail",
+        }
+    }
+
+    pub fn from_str_loose(s: &str) -> Option<Self> {
+        match s.trim().to_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "technical" | "tech" | "schematic" | "blueprint" => Some(Self::Technical),
+            "informative" | "info" | "infographic" => Some(Self::Informative),
+            "diagram" | "flow" | "flowchart" | "architecture" => Some(Self::Diagram),
+            "editorial" | "hero" | "poster" | "blog" => Some(Self::Editorial),
+            "ui-mockup" | "ui" | "mockup" | "wireframe" | "screen" => Some(Self::UiMockup),
+            "photo" | "photorealistic" | "realistic" | "camera" => Some(Self::Photo),
+            "thumbnail" | "youtube-thumbnail" | "yt-thumbnail" | "yt" | "cover" | "banner"
+            | "vlog" => Some(Self::Thumbnail),
+            _ => None,
+        }
+    }
+}
+
+/// Parse `/image [--type <type>] <prompt>` into `(archetype, remaining_prompt)`.
+pub fn parse_image_command_args(raw_args: &str) -> (ImageStyleArchetype, String) {
+    let tokens: Vec<&str> = raw_args.split_whitespace().collect();
+    let mut archetype = ImageStyleArchetype::Auto;
+    let mut rest = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        if tok.eq_ignore_ascii_case("--type") {
+            if let Some(val) = tokens.get(i + 1)
+                && let Some(parsed) = ImageStyleArchetype::from_str_loose(val)
+            {
+                archetype = parsed;
+                i += 2;
+                continue;
+            }
+        } else if let Some(val) = tok
+            .strip_prefix("--type=")
+            .or_else(|| tok.strip_prefix("--TYPE="))
+            && let Some(parsed) = ImageStyleArchetype::from_str_loose(val)
+        {
+            archetype = parsed;
+            i += 1;
+            continue;
+        }
+        rest.push(tok);
+        i += 1;
+    }
+    (archetype, rest.join(" "))
+}
+
+/// Classify `Auto` into a concrete `ImageStyleArchetype` from prompt intent.
+pub fn classify_image_archetype(
+    prompt: &str,
+    requested: ImageStyleArchetype,
+) -> ImageStyleArchetype {
+    if requested != ImageStyleArchetype::Auto {
+        return requested;
+    }
+    let low = prompt.to_lowercase();
+    if low.contains("thumbnail")
+        || low.contains("youtube")
+        || contains_word(&low, "yt")
+        || contains_word(&low, "cover")
+        || contains_word(&low, "banner")
+        || contains_word(&low, "vlog")
+        || VERTICAL_WORDS.iter().any(|w| contains_word(&low, w))
+    {
+        ImageStyleArchetype::Thumbnail
+    } else if low.contains("diagram")
+        || low.contains("flowchart")
+        || low.contains("sequence")
+        || low.contains("pipeline")
+        || low.contains("state machine")
+        || low.contains("architecture")
+    {
+        ImageStyleArchetype::Diagram
+    } else if low.contains("ui")
+        || low.contains("mockup")
+        || low.contains("dashboard")
+        || low.contains("wireframe")
+        || low.contains("screen")
+        || low.contains("interface")
+    {
+        ImageStyleArchetype::UiMockup
+    } else if low.contains("infographic")
+        || low.contains("comparison")
+        || low.contains("benchmark")
+        || low.contains("cheat sheet")
+        || low.contains("breakdown")
+        || low.contains("explainer")
+    {
+        ImageStyleArchetype::Informative
+    } else if low.contains("schematic")
+        || low.contains("blueprint")
+        || low.contains("kernel")
+        || low.contains("bwrap")
+        || low.contains("sandbox")
+        || low.contains("hardware")
+        || low.contains("circuit")
+    {
+        ImageStyleArchetype::Technical
+    } else if low.contains("photo")
+        || low.contains("portrait")
+        || low.contains("35mm")
+        || low.contains("bokeh")
+        || low.contains("camera")
+        || low.contains("studio shot")
+    {
+        ImageStyleArchetype::Photo
+    } else {
+        ImageStyleArchetype::Editorial
+    }
+}
+
+fn contains_word(low: &str, word: &str) -> bool {
+    low.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| tok == word)
+}
+
+const VERTICAL_WORDS: &[&str] = &[
+    "reel", "reels", "short", "shorts", "story", "stories", "vertical",
+];
+
+/// Explicit prompt aspect intent, in precedence order: vertical -> square -> landscape.
+fn explicit_aspect_ratio(prompt: &str) -> Option<&'static str> {
+    let low = prompt.to_lowercase();
+    if low.contains("9:16") || VERTICAL_WORDS.iter().any(|w| contains_word(&low, w)) {
+        return Some("9:16");
+    }
+    if low.contains("1:1") || contains_word(&low, "avatar") || contains_word(&low, "square") {
+        return Some("1:1");
+    }
+    if low.contains("16:9") {
+        return Some("16:9");
+    }
+    None
+}
+
+/// Resolve an image aspect ratio from prompt intent; Thumbnail defaults to 16:9 only when no explicit ratio is given.
+pub fn resolve_image_aspect_ratio(
+    prompt: &str,
+    requested: ImageStyleArchetype,
+) -> Option<&'static str> {
+    if let Some(ratio) = explicit_aspect_ratio(prompt) {
+        return Some(ratio);
+    }
+    if classify_image_archetype(prompt, requested) == ImageStyleArchetype::Thumbnail {
+        return Some("16:9");
+    }
+    None
+}
+
+pub const REFERENCE_IMAGE_LOCK: &str = "REFERENCE IMAGE LOCK: Use the EXACT person, facial identity, expression, object, logo, or screenshot shown in the attached reference image(s). Do NOT replace the subject with a generic person or stock asset. Cut out / integrate the exact reference subject cleanly with matched lighting, crisp edges, and strong foreground-background separation.";
+
+/// Lightweight prompt-director step: classifies `Auto` and rewrites a raw request into a concrete,
+/// non-generic visual prompt with composition, color palette, typography rules, and negative constraints.
+pub fn direct_image_prompt(
+    raw_prompt: &str,
+    requested: ImageStyleArchetype,
+) -> (ImageStyleArchetype, String) {
+    direct_image_prompt_with_refs(raw_prompt, requested, false)
+}
+
+/// Prompt director with an optional strict subject-lock prefix when reference images are attached.
+pub fn direct_image_prompt_with_refs(
+    raw_prompt: &str,
+    requested: ImageStyleArchetype,
+    has_refs: bool,
+) -> (ImageStyleArchetype, String) {
+    let resolved = classify_image_archetype(raw_prompt, requested);
+    let clean_raw = raw_prompt.trim();
+    if clean_raw.contains("Negative constraints:") {
+        let body = clean_raw.to_string();
+        let directed = if has_refs && !body.contains("REFERENCE IMAGE LOCK:") {
+            format!("{REFERENCE_IMAGE_LOCK}\n{body}")
+        } else {
+            body
+        };
+        return (resolved, directed);
+    }
+    let (composition, palette, typography) = match resolved {
+        ImageStyleArchetype::Technical => (
+            "Orthographic crisp technical schematic with clean isometric callout lines and generous whitespace",
+            "Matte graphite #141518, blueprint slate #3B516B, crisp white #ECEEF2, warm amber #FFBD4E highlights",
+            "Monospace sans labels, max 3-4 words per callout, sharp 1px leader lines, zero overlapping text",
+        ),
+        ImageStyleArchetype::Informative => (
+            "Structured 3-zone visual explainer / bento grid with clear hierarchy and numbered focal anchors",
+            "Deep slate #121316 background, card surface #191B20, emerald #4ADE80 & amber #FFBD4E accents",
+            "Bold geometric sans headline (<=5 words), clean tabular sublabels, high-contrast legibility",
+        ),
+        ImageStyleArchetype::Diagram => (
+            "Clean left-to-right vector architecture diagram with rounded nodes and orthogonal directional arrows",
+            "Off-white #F8FAFC or deep charcoal #121316 canvas, cobalt #3B82F6, emerald #10B981, subtle #262932 strokes",
+            "Crisp node titles (1-3 words max), clear directional flow labels, zero clutter",
+        ),
+        ImageStyleArchetype::Editorial => (
+            "Minimalist editorial hero composition with 40% clean negative space and strong single focal silhouette",
+            "Warm charcoal #141518, muted stone #828A99, signature amber #FFBD4E rim light",
+            "No embedded body paragraphs; if title is needed use a single ultra-clean 2-4 word display mark",
+        ),
+        ImageStyleArchetype::UiMockup => (
+            "Flat crisp product UI mockup framed cleanly on a calm studio backdrop with sharp 1px hairlines",
+            "Graphite #121316 & #191B20 surfaces, #ECEEF2 text, #60A5FA & #FFBD4E active states",
+            "Authentic UI micro-typography, aligned columns, realistic data density, zero lorem ipsum",
+        ),
+        ImageStyleArchetype::Photo => (
+            "Authentic 35mm editorial photography, natural directional key light, subtle shallow depth of field",
+            "True-to-life filmic color grading, rich shadows, warm skin/material highlights, zero oversaturation",
+            "Zero overlaid text or captions",
+        ),
+        ImageStyleArchetype::Thumbnail => {
+            match explicit_aspect_ratio(clean_raw) {
+                Some("9:16") => (
+                    "High-impact 9:16 vertical Shorts/Reels thumbnail framing with a clear hero foreground subject anchored on the upper or lower third, dramatic rim lighting, and clean background depth separation",
+                    "Punchy high-contrast color palette with saturated focal accents and deep clean shadows — zero stock-photo flatness",
+                    "At most 2-4 huge ultra-legible bold words only if text is requested; zero cluttered tiny text",
+                ),
+                Some("1:1") => (
+                    "High-impact 1:1 square thumbnail framing with a clear centered or rule-of-thirds foreground subject, dramatic rim lighting and clean background depth separation",
+                    "Punchy high-contrast color palette with saturated focal accents and deep clean shadows — zero stock-photo flatness",
+                    "At most 2-4 huge ultra-legible bold words only if text is requested; zero cluttered tiny text",
+                ),
+                _ => (
+                    "High-impact 16:9 YouTube thumbnail framing with a clear foreground subject anchored on the left or right third, dramatic rim lighting and clean background depth separation",
+                    "Punchy high-contrast color palette with saturated focal accents and deep clean shadows — zero stock-photo flatness",
+                    "At most 2-4 huge ultra-legible bold words only if text is requested; zero cluttered tiny text",
+                ),
+            }
+        }
+        ImageStyleArchetype::Auto => unreachable!(),
+    };
+
+    let directed = format!(
+        "{clean_raw}. Style archetype: {}. Composition: {composition}. Color palette: {palette}. Typography rules: {typography}. Negative constraints: no generic glowing purple/cyan AI brain clichés, no garbled watermark text, no cluttered busy background, no plastic 3D stock look.",
+        resolved.label()
+    );
+    let directed = if has_refs && !directed.contains("REFERENCE IMAGE LOCK:") {
+        format!("{REFERENCE_IMAGE_LOCK}\n{directed}")
+    } else {
+        directed
+    };
+    (resolved, directed)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -417,44 +724,20 @@ pub fn build_videocreator_plan(
     }
 }
 
-/// Scan `.quel/media/images/` and `.quel/media/clips/` on disk so `/dev-studio` always shows
-/// real generated SVGs, PNGs, JPGs, WebPs, and MP4s created by bots in any chat!
+/// Scan `.quel/media/images/`, `.quel/media/clips/`, `.quel/media/`, and `studio/**` on disk
+/// so `/dev-studio` always shows real generated SVGs, PNGs, JPGs, WebPs, and MP4s!
 pub fn scan_local_media_assets(workspace_root: &Path) -> Vec<crate::models::StudioAsset> {
     let dirs = [
         workspace_root.join(".quel/media/images"),
         workspace_root.join(".quel/media/clips"),
         workspace_root.join(".quel/media"),
+        workspace_root.join("studio"),
     ];
     let mut found: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
     let mut seen = std::collections::HashSet::new();
 
     for dir in dirs {
-        if let Ok(rd) = std::fs::read_dir(&dir) {
-            for entry in rd.flatten() {
-                let p = entry.path();
-                if !p.is_file() {
-                    continue;
-                }
-                let ext = p
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .map(|e| e.to_lowercase())
-                    .unwrap_or_default();
-                if !matches!(
-                    ext.as_str(),
-                    "svg" | "png" | "jpg" | "jpeg" | "webp" | "mp4" | "webm" | "mov"
-                ) {
-                    continue;
-                }
-                if seen.insert(p.clone()) {
-                    let mtime = entry
-                        .metadata()
-                        .and_then(|m| m.modified())
-                        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-                    found.push((mtime, p));
-                }
-            }
-        }
+        scan_media_dir_bounded(&dir, 4, &mut seen, &mut found);
     }
 
     // Newest first
@@ -463,56 +746,101 @@ pub fn scan_local_media_assets(workspace_root: &Path) -> Vec<crate::models::Stud
     found
         .into_iter()
         .enumerate()
-        .map(|(idx, (_, path))| {
-            let fname = path
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| "asset".into());
-            let ext = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("file")
-                .to_uppercase();
-            let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-            let kb = (bytes as f64) / 1024.0;
-            let rel_or_abs = path.to_string_lossy().to_string();
-
-            let mut preview = vec![
-                "┏━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓".into(),
-                format!(
-                    "┃  [{}]  {:<41}┃",
-                    ext,
-                    fname.chars().take(41).collect::<String>()
-                ),
-                format!("┃  Size: {:<8.1} KiB                              ┃", kb),
-                "┃  Press [o] to open in system viewer (xdg-open)   ┃".into(),
-                "┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛".into(),
-            ];
-            if ext == "SVG"
-                && let Ok(raw) = std::fs::read_to_string(&path)
-            {
-                preview.push(String::new());
-                preview.push("SVG Source Preview:".into());
-                for line in raw.lines().take(8) {
-                    preview.push(line.chars().take(72).collect());
-                }
-            }
-
-            crate::models::StudioAsset {
-                id: format!("M-{:02}", idx + 1),
-                title: fname,
-                kind: format!("{ext} ({kb:.1} KiB)"),
-                resolution: if matches!(ext.as_str(), "MP4" | "WEBM" | "MOV") {
-                    "Video".into()
-                } else {
-                    "Image".into()
-                },
-                protocol: format!("Press [o] -> xdg-open {rel_or_abs}"),
-                preview_art: preview,
-                metadata: rel_or_abs,
-            }
-        })
+        .map(|(idx, (_, path))| studio_asset_from_path(idx, path))
         .collect()
+}
+
+fn scan_media_dir_bounded(
+    dir: &Path,
+    depth: u8,
+    seen: &mut std::collections::HashSet<PathBuf>,
+    found: &mut Vec<(std::time::SystemTime, PathBuf)>,
+) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            if depth > 0 {
+                scan_media_dir_bounded(&p, depth - 1, seen, found);
+            }
+            continue;
+        }
+        if !p.is_file() {
+            continue;
+        }
+        let ext = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_lowercase())
+            .unwrap_or_default();
+        if !matches!(
+            ext.as_str(),
+            "svg" | "png" | "jpg" | "jpeg" | "webp" | "mp4" | "webm" | "mov"
+        ) {
+            continue;
+        }
+        let dedup_key = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+        if seen.insert(dedup_key) {
+            let mtime = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            found.push((mtime, p));
+        }
+    }
+}
+
+pub fn studio_asset_from_path(idx: usize, path: PathBuf) -> crate::models::StudioAsset {
+    let fname = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "asset".into());
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("file")
+        .to_uppercase();
+    let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    let kb = (bytes as f64) / 1024.0;
+    let rel_or_abs = path.to_string_lossy().to_string();
+
+    let mut preview = vec![
+        "┏━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓".into(),
+        format!(
+            "┃  [{}]  {:<41}┃",
+            ext,
+            fname.chars().take(41).collect::<String>()
+        ),
+        format!("┃  Size: {:<8.1} KiB                              ┃", kb),
+        "┃  Press [o] to open in system viewer (xdg-open)   ┃".into(),
+        "┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛".into(),
+    ];
+    if ext == "SVG"
+        && let Ok(raw) = std::fs::read_to_string(&path)
+    {
+        preview.push(String::new());
+        preview.push("SVG Source Preview:".into());
+        for line in raw.lines().take(8) {
+            preview.push(line.chars().take(72).collect());
+        }
+    }
+
+    crate::models::StudioAsset {
+        id: format!("M-{:02}", idx + 1),
+        title: fname,
+        kind: format!("{ext} ({kb:.1} KiB)"),
+        resolution: if matches!(ext.as_str(), "MP4" | "WEBM" | "MOV") {
+            "Video".into()
+        } else {
+            "Image".into()
+        },
+        protocol: format!("Press [o] -> xdg-open {rel_or_abs}"),
+        preview_art: preview,
+        metadata: rel_or_abs.clone(),
+        path: Some(std::path::PathBuf::from(rel_or_abs)),
+    }
 }
 
 /// Execute `$0` local `imagegen` (pure-Rust SVG) and save to `<out_dir>/<slug>.svg`.
@@ -555,6 +883,54 @@ mod tests {
         let paid_vid = estimate_videogen_cost(VideoGenProvider::GoogleVeo, 10);
         assert!(paid_vid.requires_approval);
         assert!(paid_vid.est_usd >= 0.70);
+    }
+
+    #[test]
+    fn thumbnail_classification_aspect_ratio_and_reference_lock() {
+        let prompt = "add my pic and create a youtube thumbnail";
+        assert_eq!(
+            classify_image_archetype(prompt, ImageStyleArchetype::Auto),
+            ImageStyleArchetype::Thumbnail
+        );
+        assert_eq!(
+            resolve_image_aspect_ratio(prompt, ImageStyleArchetype::Auto),
+            Some("16:9")
+        );
+        assert_eq!(
+            resolve_image_aspect_ratio(
+                "make a youtube short vertical cover",
+                ImageStyleArchetype::Auto
+            ),
+            Some("9:16")
+        );
+        assert_eq!(
+            resolve_image_aspect_ratio(
+                "square 1:1 YouTube thumbnail",
+                ImageStyleArchetype::Auto
+            ),
+            Some("1:1")
+        );
+        assert_eq!(
+            resolve_image_aspect_ratio("16:9 product diagram", ImageStyleArchetype::Auto),
+            Some("16:9")
+        );
+        let (_, square_directed) = direct_image_prompt_with_refs(
+            "square 1:1 YouTube thumbnail",
+            ImageStyleArchetype::Auto,
+            true,
+        );
+        assert!(square_directed.contains("High-impact 1:1 square thumbnail framing"));
+        let (resolved, directed) =
+            direct_image_prompt_with_refs(prompt, ImageStyleArchetype::Auto, true);
+        assert_eq!(resolved, ImageStyleArchetype::Thumbnail);
+        assert!(directed.starts_with("REFERENCE IMAGE LOCK:"));
+        assert!(directed.contains("Use the EXACT person"));
+        assert!(directed.contains("High-impact 16:9 YouTube thumbnail framing"));
+        assert!(directed.contains("zero stock-photo flatness"));
+        assert!(directed.contains("2-4 huge ultra-legible bold words"));
+        let (_, no_refs) =
+            direct_image_prompt_with_refs("technical kernel diagram", ImageStyleArchetype::Auto, false);
+        assert!(!no_refs.contains("REFERENCE IMAGE LOCK"));
     }
 
     #[test]

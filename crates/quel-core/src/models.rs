@@ -6,40 +6,52 @@ use serde::{Deserialize, Serialize};
 pub enum PermissionMode {
     /// Read-only planning & analysis (no file writes or shell mutations).
     Plan,
-    /// Interactive approval modal before running agent tool/command turns.
+    /// Ask on every file edit or shell command.
+    Manual,
+    /// Auto-accept file edits inside worktree; ask only on shell commands / risky tools.
     #[default]
-    ApproveEdits,
-    /// Auto-approve safe workspace reads/edits & standard dev tools inside the active project.
-    Auto,
-    /// Full autonomous execution (bypass CLI permission prompts inside active project).
-    Full,
+    AutoAcceptEdits,
+    /// Auto-accept edits + shell inside Warden sandbox.
+    FullAccess,
 }
 
 impl PermissionMode {
     pub fn label(self) -> &'static str {
         match self {
             Self::Plan => "plan",
-            Self::ApproveEdits => "approve-edits",
-            Self::Auto => "auto",
-            Self::Full => "full",
+            Self::Manual => "manual",
+            Self::AutoAcceptEdits => "auto-accept-edits",
+            Self::FullAccess => "full-access",
+        }
+    }
+
+    pub fn badge_label(self) -> &'static str {
+        match self {
+            Self::Plan => "⏸ plan",
+            Self::Manual => "✋ manual",
+            Self::AutoAcceptEdits => "⏵⏵ accept edits",
+            Self::FullAccess => "⚡ full access",
         }
     }
 
     pub fn next(self) -> Self {
         match self {
-            Self::Plan => Self::ApproveEdits,
-            Self::ApproveEdits => Self::Auto,
-            Self::Auto => Self::Full,
-            Self::Full => Self::Plan,
+            Self::Plan => Self::Manual,
+            Self::Manual => Self::AutoAcceptEdits,
+            Self::AutoAcceptEdits => Self::FullAccess,
+            Self::FullAccess => Self::Plan,
         }
     }
 
     pub fn from_str_loose(s: &str) -> Option<Self> {
         match s.trim().to_lowercase().as_str() {
             "plan" | "readonly" | "read-only" => Some(Self::Plan),
-            "approve" | "approve-edits" | "ask" => Some(Self::ApproveEdits),
-            "auto" | "auto-edit" | "auto-edits" => Some(Self::Auto),
-            "full" | "yolo" | "bypass" => Some(Self::Full),
+            "manual" | "approve" | "approve-edits" | "ask" => Some(Self::Manual),
+            "auto" | "auto-edit" | "auto-edits" | "auto-accept" | "auto-accept-edits"
+            | "auto_accept_edits" | "autoacceptedits" => Some(Self::AutoAcceptEdits),
+            "full" | "full-access" | "full_access" | "fullaccess" | "yolo" | "bypass" => {
+                Some(Self::FullAccess)
+            }
             _ => None,
         }
     }
@@ -52,6 +64,7 @@ pub enum Screen {
     DirectChat { bot_handle: String },
     Approve,
     Pty { bot_handle: String },
+    Playground { session_id: String },
     Board,
     Vault,
     Plugins,
@@ -129,6 +142,21 @@ pub enum BotRole {
     Custom,
 }
 
+pub const AVATAR_PRESETS: &[(&str, &str)] = &[
+    ("⚡", "Builder · Lightning"),
+    ("🎨", "Studio / Design · Palette"),
+    ("🔬", "Research · Microscope"),
+    ("🛡", "Reviewer / Security · Shield"),
+    ("◈", "Lead / Coordinator · Diamond"),
+    ("🤖", "Custom · Robot"),
+    ("🚀", "Launch · Rocket"),
+    ("🧠", "Architect · Brain"),
+    ("🦊", "Agile · Fox"),
+    ("🦉", "Auditor · Owl"),
+    ("⚙", "Systems · Gear"),
+    ("✦", "Creative · Spark"),
+];
+
 impl BotRole {
     pub const ALL: &'static [BotRole] = &[
         BotRole::CodingBuilder,
@@ -137,6 +165,30 @@ impl BotRole {
         BotRole::GrowthBot,
         BotRole::Custom,
     ];
+
+    pub fn default_avatar(self) -> &'static str {
+        match self {
+            BotRole::CodingBuilder => "⚡",
+            BotRole::Reviewer => "🛡",
+            BotRole::ResearchRea => "🔬",
+            BotRole::GrowthBot => "🎨",
+            BotRole::Custom => "🤖",
+        }
+    }
+
+    pub fn default_avatar_for_bot(self, handle: &str) -> &'static str {
+        let lower = handle.to_lowercase();
+        if lower.contains("lead")
+            || lower.contains("coord")
+            || lower.contains("ceo")
+            || lower.contains("cto")
+            || lower.contains("arch")
+        {
+            "◈"
+        } else {
+            self.default_avatar()
+        }
+    }
 
     pub fn label(self) -> &'static str {
         match self {
@@ -348,6 +400,41 @@ pub struct Bot {
     pub status_text: String,
     pub instructions: String,
     pub powers: BotPowers,
+    #[serde(default)]
+    pub avatar: String,
+}
+
+impl Bot {
+    pub fn resolved_avatar(&self) -> &str {
+        if self.avatar.trim().is_empty() {
+            self.role.default_avatar_for_bot(&self.handle)
+        } else {
+            self.avatar.trim()
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadArtifact {
+    pub id: String,
+    pub thread_id: String,
+    pub path: String,
+    pub kind: String,
+    pub prompt: String,
+    pub style_type: String,
+    pub provider: String,
+    pub parent_artifact_id: Option<String>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceThread {
+    pub id: String,
+    pub project_path: String,
+    pub default_bot_handle: String,
+    pub title: String,
+    pub created_at: i64,
+    pub updated_at: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -538,6 +625,27 @@ pub struct StudioAsset {
     pub protocol: String,
     pub preview_art: Vec<String>,
     pub metadata: String,
+    pub path: Option<std::path::PathBuf>,
+}
+
+impl StudioAsset {
+    /// Return the real filesystem path for this asset (never `"Saved to ..."`).
+    pub fn resolved_path(&self) -> Option<String> {
+        if let Some(p) = &self.path {
+            return Some(p.to_string_lossy().into_owned());
+        }
+        let trimmed = self.metadata.trim();
+        if let Some(rest) = trimmed.strip_prefix("Saved to ") {
+            let clean = rest.trim();
+            if !clean.is_empty() {
+                return Some(clean.to_string());
+            }
+        }
+        if trimmed.contains('/') || trimmed.ends_with(".png") || trimmed.ends_with(".svg") || trimmed.ends_with(".mp4") {
+            return Some(trimmed.to_string());
+        }
+        None
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -587,6 +695,8 @@ pub struct CreateBotWizard {
     pub powers: BotPowers,
     pub power_cursor: usize,
     pub compute_target: ComputeTarget,
+    pub avatar: String,
+    pub avatar_cursor: usize,
     pub field_focus: usize, // used on step 1 (name/handle/worktree)
     pub spawned_handle: Option<String>,
 }
@@ -648,6 +758,11 @@ impl CreateBotWizard {
             0
         };
         let role = BotRole::ALL[role_idx];
+        let default_av = role.default_avatar_for_bot(&handle).to_string();
+        let avatar_cursor = AVATAR_PRESETS
+            .iter()
+            .position(|(glyph, _)| *glyph == default_av)
+            .unwrap_or(0);
 
         Self {
             step: 0,
@@ -669,6 +784,8 @@ impl CreateBotWizard {
             powers: role.default_powers(),
             power_cursor: 0,
             compute_target: ComputeTarget::Local,
+            avatar: default_av,
+            avatar_cursor,
             field_focus: 0,
             spawned_handle: None,
         }
@@ -770,6 +887,13 @@ impl CreateBotWizard {
             ),
             instructions,
             powers: self.powers.clone(),
+            avatar: if self.avatar.trim().is_empty() {
+                self.role()
+                    .default_avatar_for_bot(&self.handle)
+                    .to_string()
+            } else {
+                self.avatar.trim().to_string()
+            },
         }
     }
 }

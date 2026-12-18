@@ -3,7 +3,6 @@ use crate::studio::drivers::assert_commercial_safe_model;
 use crate::traits::SecretStore;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 pub const GEMINI_NANO_BANANA_3_MODEL: &str = "gemini-nano-banana-3";
@@ -32,23 +31,19 @@ impl Default for GeminiBatchDriver {
 
 impl GeminiBatchDriver {
     pub fn new() -> Self {
-        let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(120))
-            .build()
-            .expect("reqwest client");
+        let http = crate::http::shared_http_client().clone();
         Self { http }
     }
 
-    pub fn build_endpoint(model: &str, use_batch_api: bool, api_key: &str) -> Result<String> {
+    pub fn build_endpoint(model: &str, use_batch_api: bool) -> Result<String> {
         assert_commercial_safe_model(model)?;
         if use_batch_api {
             Ok(format!(
-                "https://generativelanguage.googleapis.com/v1beta/models/{model}:batchGenerateContent?key={api_key}"
+                "https://generativelanguage.googleapis.com/v1beta/models/{model}:batchGenerateContent"
             ))
         } else {
             Ok(format!(
-                "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+                "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
             ))
         }
     }
@@ -64,7 +59,7 @@ impl GeminiBatchDriver {
             .await
             .map_err(|e| anyhow::anyhow!("keychain error: {e}"))?
             .context("Google AI Studio key not found in OS keychain — configure in /providers")?;
-        let url = Self::build_endpoint(GEMINI_NANO_BANANA_3_MODEL, true, &key)?;
+        let url = Self::build_endpoint(GEMINI_NANO_BANANA_3_MODEL, true)?;
         let requests: Vec<serde_json::Value> = prompts
             .iter()
             .map(|p| {
@@ -77,7 +72,12 @@ impl GeminiBatchDriver {
             })
             .collect();
         let body = serde_json::json!({ "requests": requests });
-        let fut = self.http.post(&url).json(&body).send();
+        let fut = self
+            .http
+            .post(&url)
+            .header("x-goog-api-key", key.as_str())
+            .json(&body)
+            .send();
         let resp = tokio::select! {
             biased;
             _ = cancel.cancelled() => anyhow::bail!("Gemini Batch API request cancelled"),
@@ -100,11 +100,7 @@ impl Default for OpenRouterStudioDriver {
 
 impl OpenRouterStudioDriver {
     pub fn new() -> Self {
-        let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(60))
-            .build()
-            .expect("reqwest client");
+        let http = crate::http::shared_http_client().clone();
         Self { http }
     }
 
@@ -169,11 +165,7 @@ impl Default for FalAiDriver {
 
 impl FalAiDriver {
     pub fn new() -> Self {
-        let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(120))
-            .build()
-            .expect("reqwest client");
+        let http = crate::http::shared_http_client().clone();
         Self { http }
     }
 
@@ -228,11 +220,7 @@ impl Default for ReplicateDriver {
 
 impl ReplicateDriver {
     pub fn new() -> Self {
-        let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(120))
-            .build()
-            .expect("reqwest client");
+        let http = crate::http::shared_http_client().clone();
         Self { http }
     }
 
@@ -281,11 +269,7 @@ impl Default for AgnesAiDriver {
 
 impl AgnesAiDriver {
     pub fn new() -> Self {
-        let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(180))
-            .build()
-            .expect("reqwest client");
+        let http = crate::http::shared_http_client().clone();
         Self { http }
     }
 
@@ -354,8 +338,9 @@ mod tests {
     #[test]
     fn gemini_batch_agnes_and_fal_auth_headers_match_spec() {
         let batch_url =
-            GeminiBatchDriver::build_endpoint(GEMINI_NANO_BANANA_3_MODEL, true, "testkey").unwrap();
+            GeminiBatchDriver::build_endpoint(GEMINI_NANO_BANANA_3_MODEL, true).unwrap();
         assert!(batch_url.contains("gemini-nano-banana-3:batchGenerateContent"));
+        assert!(!batch_url.contains("?key="));
         assert_eq!(FalAiDriver::auth_header_value("fal_123"), "Key fal_123");
 
         let agnes_payload = AgnesAiDriver::build_payload(

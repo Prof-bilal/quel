@@ -2,7 +2,6 @@ use crate::traits::TurnEvent;
 use anyhow::Result;
 use serde::Deserialize;
 use serde_json::json;
-use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -36,13 +35,8 @@ struct OllamaChunkMsg {
 
 impl Tier1OllamaClient {
     pub fn new(base_url: impl Into<String>) -> Self {
-        let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(3))
-            .timeout(Duration::from_secs(120))
-            .build()
-            .expect("reqwest client");
         Self {
-            http,
+            http: crate::http::shared_http_client().clone(),
             base_url: base_url.into().trim_end_matches('/').to_string(),
         }
     }

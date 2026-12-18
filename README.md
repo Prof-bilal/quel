@@ -1,62 +1,179 @@
 # Quel
 
-**A local-first terminal multi-agent studio written in Rust (`ratatui`).**
-Built to run 10+ AI coding, research and growth agents on an 8 GB Linux laptop.
+![Status: Under Development](https://img.shields.io/badge/status-under%20development-orange)
+![Rust](https://img.shields.io/badge/Rust-2024-orange?logo=rust)
+![License: AGPL-3.0-only](https://img.shields.io/badge/license-AGPL--3.0--only-blue)
 
-<!-- TODO: add a fresh capture at docs/assets/quel-tui-preview.png after the next TUI capture, then embed:
-![Quel TUI](docs/assets/quel-tui-preview.png) -->
-_Screenshot placeholder: `docs/assets/quel-tui-preview.png` (coming after the next TUI capture)._
+**A local-first terminal multi-agent studio written in Rust (`ratatui`).**<br>
+**Designed to run 10+ AI coding, research, and growth agents on an 8 GB Linux laptop.**<br>
+**Every agent runs inside Warden, while agent-lean keeps memory use low.**
 
-## Benchmarks
+> **Under development:** Quel is an early preview (`0.1.0`). Commands, screens, storage formats, and provider integrations can change. Test it in a workspace you can recover before using it on important work.
 
-Measured on 7.2 GiB RAM, Linux x86_64, using `/proc/<pid>/smaps_rollup` PSS across process trees
-(source: [bench/BENCHMARK_REPORT.md](bench/BENCHMARK_REPORT.md)). The numbers are for the
-`omarchy_botd` proof-of-concept daemon that Quel's runtime design is based on, not for the full TUI.
+![Quel TUI demo: Team Chat with streaming bot replies, an inline approval card, and a diff preview](docs/assets/quel-tui-preview.png)
 
-| Component | PSS (MB) | Processes |
-|---|---:|---:|
-| Rust daemon, idle (hibernated) | 0.00 | 0 |
-| Rust daemon, awake, 10 bot actors | 0.47 | 1 |
-| `bwrap` sandbox | 0.40 | 2 |
-| `tmux` server (1 PTY) | 1.90 | 2 |
-| Python 3 minimal HTTP server | 10.89 | 1 |
-| Node.js minimal HTTP server | 47.48 | 1 |
-| Chromium headless, 1 blank tab | 261.89 | 13 |
+*Quel demo mode (`cargo run -p quel-tui -- --demo`): Team Chat with streaming bot replies, an inline approval card, and a diff preview.*
 
-**Reproduce:** scripts are in [bench/](bench/) (`run_bench.py`, `probe_freebuff.sh`, `competitor_bench.py`).
-Some contain absolute paths that you must edit for your machine.
+## Why Quel is different
+
+| Common approach | Quel's difference |
+|---|---|
+| Cloud-only agent platforms and SaaS workspaces | Local-first terminal app. Your repository, files, SQLite state, and keys stay on your machine. No telemetry and no required cloud control plane. |
+| Electron / Node multi-agent desktop apps | Written in Rust with `ratatui`. One small terminal binary, no bundled browser or JavaScript runtime. |
+| Single-agent CLI wrappers | One workspace with Team Chat, per-bot direct chats, workspace threads, parallel bot turns, artifacts, and inline approvals. |
+| Scripts that run coding CLIs with permissions skipped | Warden runs each agent fail-closed inside an allowlist sandbox. Filesystem and secret isolation stay strict. Files like `.ssh`, `.gnupg`, `.aws`, and `.env` are blocked or masked. |
+| Separate chat, image, and media tools | Built-in Studio commands share prompts, reference images, aspect ratios, artifacts, and approval rules with the rest of the workspace. |
+| Tools that ignore small-memory machines | Worker pool state tracking, idle reclaim hooks, Warden memory/time limits, and local-model support target 8 GB laptops. |
+
+Quel is built for developers, researchers, and solo creators who want several agents on one machine without giving up control of their files or API keys.
+
+## Current implementation
+
+### Terminal workspace
+
+- **Team Chat and direct bot chats** with workspace threads: `/thread new`, `/thread list`, `/thread switch`, `/thread rename`.
+- **Parallel bot turns** in one thread using `@bot` mentions. Each turn streams independently and can be cancelled with `Esc` or `Ctrl+C`.
+- **Streaming activity header** with live phase status. Press `t` to expand or collapse thinking and tool details.
+- **Inline approval cards** with diff previews and shell commands. Use `↑`/`↓` + `Enter`, `1`/`2`/`3`, or `Esc` to resolve.
+- **Permission modes:** Plan, Manual, Auto-Accept Edits, and Full Access. `Shift+Tab` cycles modes. `y`, `n`, and `d` approve, reject, or open the diff when an approval is ready.
+- **Readable Markdown output:** width-capped wrapping, hanging indents for bullets and numbered lists, white bold headings, cool inline code chips, `*italic*`, and wrapped code blocks.
+- **Ask-question cards**, inline Warden egress-block cards, and per-thread image artifacts.
+- **Model and provider controls:** `@model`, `@provider`, `@effort`, and masked API-key prompts with OS keychain storage.
+- **Slash commands:** `/help` shows the live command list. Main commands include `/create-bot`, `/spawn`, `/delete-bot`, `/clear`, `/reset`, `/chat`, `/thread`, `/team`, `/approve`, `/pty`, `/providers`, `/settings`, `/sandbox`, `/image`, `/raw-img`, `/imagegen`, `/videogen`, `/videocreator`, `/dev-studio`, `/lab`, `/skills`, `/create-skill`, `/workflows`, `/schedule`, `/connect`, `/lessons`, `/board`, `/vault`, `/plugins`, `/market-yourself`, and `/home`.
+
+Some secondary screens are early versions of planned modules. See [Roadmap](#under-development-and-roadmap).
+
+### Agents, runtimes, and storage
+
+- **Bot roles:** Coding Builder, Reviewer, Research/REA, Growth Bot, and Custom.
+- **Bot creation wizard** via `/create-bot` with role, avatar, runtime, permissions, and worktree settings.
+- **Local CLI runtime adapters:** Claude Code, Codex, Gemini, Kiro, OpenCode, Ollama, and related local/ACP runtimes. Models can be synced from local config or provider APIs.
+- **Per-bot Warden policy:** Coding bots can edit inside their worktree only when enabled. Reviewer and Plan modes stay read-only. Research and Growth roles get narrow write paths.
+- **SQLite WAL store:** `$XDG_DATA_HOME/quel/quel.db` (usually `~/.local/share/quel/quel.db`). The folder is created with mode `0700` and the database with mode `0600`.
+- **Scheduling helpers:** generate `systemd --user` units for scheduled bots and run jobs with `quel --run-job <id>`.
+- **Compute helpers:** `quel box cloud-init` prints an Oracle/VPS cloud-init helper. Colab GPU burst probe and bootstrap helpers are included.
+- **Skills and MCP catalog:** local skill scanning, skill creation with SHA-256 lockfile verification, and a shared MCP catalog with progressive-disclosure tools.
+
+### Warden sandbox
+
+Quel refuses to launch CLI agent turns without Warden unless the user explicitly opts out with `--allow-unsandboxed` or `QUEL_ALLOW_UNSANDBOXED=1`.
+
+- **Fail-closed by default:** missing or unready Warden blocks agent launch.
+- **Allowlist filesystem policy:** mounts and write paths are canonicalized and sanitized. Parent traversal, sensitive filenames, and symlinks to secret targets are rejected.
+- **Worktree secret scan:** sensitive files such as `.env`, private keys, and credential files block launch. Existing secret files are masked from the sandbox.
+- **Strict secret boundary:** `~/.ssh`, `~/.gnupg`, `~/.aws`, browser data, and other host secret paths are never mounted.
+- **Network modes:** `Dev` is the default and allows standard package registries, VCS, and common LLM/media HTTPS hosts while keeping filesystem isolation strict. `Strict` is opt-in with `/sandbox strict` and allows only the active runtime's hosts plus saved workspace overrides.
+- **Workspace egress controls:** `/sandbox hosts` lists saved hosts. `/sandbox clear` removes them.
+- **Limits:** default per-turn timeout is 3600 seconds; per-policy memory limits default to 2048 MB (3072 MB for video-enabled bots).
+- **No stealth bypass:** unsandboxed mode shows a clear warning in the UI.
+
+### Local and cloud providers
+
+- **CLI agents:** local CLI tools through their own authentication, scoped by Warden.
+- **Local models:** Ollama and other local endpoints, including Tier-1 HTTP support.
+- **Cloud LLM keys:** stored in the OS keychain through `KeychainSecretStore`, with a RAM-only fallback session store when keychain access is unavailable. Keys are entered through masked prompts and never written to logs.
+- **Image generation providers:** Pollinations FLUX, Gemini Nano Banana Flash/Lite/Pro, Agnes AI 2.1/2.0 Flash, Hugging Face FLUX, Cloudflare Workers AI FLUX, FLUX.2/Kontext, and local SVG.
+- **Reference-image editing:** composer image attachments are forwarded as reference images when the provider supports multimodal input. Prompts can reuse recent thread image artifacts. Gemini Nano Banana receives `inlineData` reference parts, and Cloudflare FLUX.2 sends multipart reference images.
+- **Aspect ratios:** `16:9`, `9:16`, and `1:1` are resolved from prompt intent. Thumbnail prompts default to `16:9`; vertical and square prompts override it.
+- **Prompt director:** `/image` writes directed prompts with style archetypes (`auto`, `technical`, `informative`, `diagram`, `editorial`, `ui-mockup`, `photo`, and thumbnail detection). `/raw-img` bypasses the director.
+
+### Benchmarks
+
+Current TUI measurements are recorded in [docs/BENCHMARK_REPORT.md](docs/BENCHMARK_REPORT.md), measured on Linux x86_64 with a stripped release binary (`6.17 MiB`):
+
+| Metric | Measured |
+|---|---:|
+| Cold startup (`--render-check`, 20 runs median) | **6.45 ms** |
+| Idle memory (`smaps_rollup` PSS) | **3.76 MiB** (6.23 MiB RSS) |
+| Idle CPU | **0.0%** |
+| Omarchy JSON status (`quel status --json`) | Valid JSON output |
+
+Reproduce from the repository root:
+
+```bash
+cargo build --release --workspace
+python3 scripts/benchmark-tui.py --binary target/release/quel --runs 20 --idle-secs 10.0 --output docs/BENCHMARK_REPORT.md
+```
+
+Earlier `omarchy_botd` proof-of-concept daemon measurements are in [bench/BENCHMARK_REPORT.md](bench/BENCHMARK_REPORT.md). They are not full-TUI measurements.
+
+## Under development and roadmap
+
+Quel is a working early implementation, not a finished product. The following areas are planned or partial. Treat the linked design documents as design goals, not shipped features.
+
+| Area | Status | Design notes |
+|---|---|---|
+| Org kernel, Kanban tickets, role packs | Early UI / planned | [docs/QUEL_V2_DIFFERENTIATION_BLUEPRINT.md](docs/QUEL_V2_DIFFERENTIATION_BLUEPRINT.md) |
+| AgentTube `.qlesson` compilation and replay | Starter library and UI entry exist; compiler/replay workflow is still developing | [docs/QUEL_V2_DIFFERENTIATION_BLUEPRINT.md](docs/QUEL_V2_DIFFERENTIATION_BLUEPRINT.md) |
+| Experimental Lab A/B scoreboard | Early screen and model-check helpers; full arena workflow is planned | [docs/QUEL_V4_QUALITY_AND_SECURITY_LABS.md](docs/QUEL_V4_QUALITY_AND_SECURITY_LABS.md) |
+| REA reverse-engineering tab | `quel-rea` crate and Lab entry exist; guided app/web workflows are planned | [docs/REA_STUDIO_PLAN.md](docs/REA_STUDIO_PLAN.md) |
+| Proactive Taste Graph and Morning Brief | Planned | [docs/QUEL_V3_MOAT_AND_ARCHITECTURE.md](docs/QUEL_V3_MOAT_AND_ARCHITECTURE.md) |
+| Dual-mode low-memory native UI | Planned; current UI is the `ratatui` terminal app | [docs/QUEL_V3_MOAT_AND_ARCHITECTURE.md](docs/QUEL_V3_MOAT_AND_ARCHITECTURE.md) |
+| Full social publishing integrations | Planned / partial | [docs/CREATOR_AND_SOCIAL_HUB.md](docs/CREATOR_AND_SOCIAL_HUB.md) |
 
 ## Architecture
 
 | Crate | Role |
 |---|---|
-| `quel-tui` | `ratatui` UI and the `quel` binary |
-| `quel-core` | Bots, orchestrator, runtimes, store, auth |
-| `quel-mux` | PTY/process multiplexing and resource governor |
-| `quel-rea` | Reverse-engineering / analysis tooling |
+| `quel-tui` | `ratatui` terminal UI and the `quel` binary |
+| `quel-core` | Bots, orchestrator, runtimes, Warden policy, SQLite store, auth, Studio, skills, scheduling |
+| `quel-mux` | PTY/process multiplexing, ring buffers, ACP support, worker pool and memory governor |
+| `quel-rea` | Reverse-engineering and analysis tooling |
 
-**Warden** sandboxes every agent process (fail-closed, allowlist policy). **agent-lean** is the
-memory-lean agent-runtime approach that keeps many agents within a small RAM budget.
+## Requirements
+
+- Linux is the primary target. Warden uses Linux sandboxing and the UI targets a modern terminal.
+- Rust stable toolchain with Rust 2024 edition support.
+- `pkg-config` and `libdbus-1-dev` on Debian/Ubuntu for keyring/D-Bus support:
+  ```bash
+  sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config
+  ```
+- A [Warden](https://github.com/Prof-bilal/Warden) binary on `PATH` for live agent turns. Check readiness with `warden doctor`.
 
 ## Quickstart
 
 ```bash
 git clone https://github.com/Prof-bilal/quel && cd quel
-cargo run -p quel-tui              # real mode
 cargo run -p quel-tui -- --demo    # demo mode, no keys needed
+cargo run -p quel-tui              # live mode with local SQLite state
 ```
+
+Other CLI entry points from the current binary:
+
+```bash
+cargo run -p quel-tui -- --render-check          # headless render smoke check
+cargo run -p quel-tui -- status --json           # Omarchy/Waybar status JSON
+cargo run -p quel-tui -- box cloud-init          # Oracle/VPS cloud-init helper
+cargo run -p quel-tui -- --run-job <job-id>      # one-shot scheduled job runner
+```
+
+`--allow-unsandboxed` and `QUEL_ALLOW_UNSANDBOXED=1` exist only as explicit escape hatches when Warden is unavailable. Do not use them for normal work.
+
+### Useful controls
 
 | Key / command | Action |
 |---|---|
-| `/create-bot` | Create a bot with the wizard |
-| `@botname` | Address a bot |
-| `@model` | Choose the model |
-| `t` | Toggle thinking / tool details |
-| `Esc` | Cancel |
+| `?` | Open help with keyboard shortcuts and slash commands |
+| `/` | Open the slash-command palette |
+| `@` | Pick a bot, model, provider, or effort |
+| `$` | Attach a skill |
+| `t` | Expand or collapse thinking and tool details |
+| `Shift+Tab` | Cycle permission modes |
+| `y` / `n` / `d` | Approve, reject, or view a diff |
+| `Esc` | Cancel the active turn or close a popup |
+| `Ctrl+B` | Toggle the sidebar |
+| `Ctrl+P` | Toggle the split PTY pane |
+| `Ctrl+I` | Attach a saved image |
+| `G` / `End` | Follow the chat from the bottom |
+| `F2` | Select and copy text from the main pane |
+
+## Development and docs
+
+- [CONTRIBUTING.md](CONTRIBUTING.md): local setup, project layout, checks, and pull request rules.
+- [SECURITY.md](SECURITY.md): vulnerability reporting and the Warden/secret security model.
+- [docs/](docs/): design notes, research, benchmarks, and historical plans. Some documents describe future work.
 
 ## License
 
 Open-source use is under **AGPL-3.0-only** (see [LICENSE](LICENSE)). Commercial licensing is available
 separately for organizations that cannot comply with AGPL-3.0.
-
-See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).

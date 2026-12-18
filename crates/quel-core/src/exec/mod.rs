@@ -4,6 +4,11 @@ pub mod local;
 pub mod offload;
 pub mod ssh_box;
 
+/// POSIX-safe single-quote escaping for shell arguments (`'foo'\''bar'`).
+pub fn posix_single_quote(arg: &str) -> String {
+    format!("'{}'", arg.replace('\'', "'\\''"))
+}
+
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -25,14 +30,16 @@ impl ExecPolicy {
             worktree,
             read_only_paths: vec![
                 PathBuf::from("/usr"),
+                PathBuf::from("/bin"),
                 PathBuf::from("/lib"),
                 PathBuf::from("/lib64"),
                 PathBuf::from("/etc/ssl/certs"),
+                PathBuf::from("/etc/ca-certificates"),
             ],
             allow_hosts: Vec::new(),
             allow_env: vec!["PATH".into(), "HOME".into(), "TERM".into()],
             memory_mb: 1024,
-            timeout_secs: 300,
+            timeout_secs: 3600,
         }
     }
 }

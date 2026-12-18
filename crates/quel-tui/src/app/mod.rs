@@ -36,9 +36,41 @@ impl MouseTextSelection {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DevStudioTab {
-    Gallery,
+    Brief,
+    Bible,
     Storyboard,
-    KeysAndModels,
+    Render,
+    Publish,
+}
+
+/// Lazy single-frame `ratatui-image` preview cache (max 960x540, dropped on screen leave).
+pub struct StudioPreviewCache {
+    pub source_path: std::path::PathBuf,
+    pub protocol: ratatui_image::protocol::StatefulProtocol,
+}
+
+impl StudioPreviewCache {
+    pub fn load_capped(path: &std::path::Path) -> Option<Self> {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())?;
+        if !matches!(ext.as_str(), "png" | "jpg" | "jpeg") {
+            return None;
+        }
+        let img = image::open(path).ok()?;
+        let capped = if img.width() > 960 || img.height() > 540 {
+            img.thumbnail(960, 540)
+        } else {
+            img
+        };
+        let picker = ratatui_image::picker::Picker::halfblocks();
+        let protocol = picker.new_resize_protocol(capped);
+        Some(Self {
+            source_path: path.to_path_buf(),
+            protocol,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,6 +146,9 @@ pub struct DelegationOrigin {
 
 #[derive(Debug, Clone)]
 pub struct ThreadRunState {
+    pub thread_id: String,
+    pub bot_handle: String,
+    pub placeholder_idx: Option<usize>,
     pub spinner_tick: usize,
     pub started_at: std::time::Instant,
     pub runtime_label: String,
@@ -123,9 +158,13 @@ pub struct ThreadRunState {
     pub tool_started_at: Vec<std::time::Instant>,
     pub delegation_origin: Option<DelegationOrigin>,
     pub is_kickoff: bool,
-    /// Backend turn id + token of the run (set by `bind_turn`) so cancel/failure can be targeted per thread.
+    /// Backend turn id + token of the run (set by `bind_turn`) so cancel/failure can be targeted per turn.
     pub turn_id: u64,
     pub cancel: Option<CancellationToken>,
+    /// Original prepared turn request so Warden egress-block inline cards can retry cleanly.
+    pub retry_request: Option<(Box<PendingExecutionApproval>, PermissionMode)>,
+    /// Interactive question captured from a headless CLI `question` / `AskUserQuestion` tool call.
+    pub captured_ask_card: Option<AskQuestionCard>,
 }
 
 impl ThreadRunState {
@@ -135,12 +174,36 @@ impl ThreadRunState {
         self
     }
 
+    pub fn with_retry(
+        mut self,
+        req: PendingExecutionApproval,
+        mode: PermissionMode,
+    ) -> Self {
+        self.retry_request = Some((Box::new(req), mode));
+        self
+    }
+
+    pub fn with_target(
+        mut self,
+        thread_id: impl Into<String>,
+        bot_handle: impl Into<String>,
+        placeholder_idx: Option<usize>,
+    ) -> Self {
+        self.thread_id = thread_id.into();
+        self.bot_handle = bot_handle.into();
+        self.placeholder_idx = placeholder_idx;
+        self
+    }
+
     pub fn new(
         runtime_label: String,
         delegation_origin: Option<DelegationOrigin>,
         is_kickoff: bool,
     ) -> Self {
         Self {
+            thread_id: String::new(),
+            bot_handle: String::new(),
+            placeholder_idx: None,
             spinner_tick: 0,
             started_at: std::time::Instant::now(),
             runtime_label,
@@ -152,6 +215,152 @@ impl ThreadRunState {
             is_kickoff,
             turn_id: 0,
             cancel: None,
+            retry_request: None,
+            captured_ask_card: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CachedMessageRender {
+    pub body_len: usize,
+    pub body_hash: u64,
+    pub thinking_expanded: bool,
+    pub tools_len: usize,
+    pub duration_ms: Option<u64>,
+    pub width: u16,
+    pub lines: Vec<ratatui::text::Line<'static>>,
+    pub wrapped_height: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingQuickSpawn {
+    pub handle: String,
+    pub prompt: String,
+    pub thread_id: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum PendingActionKind {
+    FileEdit {
+        path: String,
+        diff_preview: String,
+    },
+    ShellCommand {
+        command: String,
+    },
+    CreatePrivilegedBot {
+        bot: Box<Bot>,
+        warden_yaml: String,
+        access_tag: String,
+    },
+    WardenEgressBlocked {
+        host: String,
+        runtime: String,
+        project_key: String,
+        retry_request: Option<(Box<PendingExecutionApproval>, PermissionMode)>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingActionApproval {
+    pub thread_id: String,
+    pub bot_handle: String,
+    pub kind: PendingActionKind,
+    /// 0-based highlighted option in the 3-choice inline approval card.
+    pub selected: usize,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct SessionAllowlist {
+    pub allow_edits: bool,
+    pub allowed_command_prefixes: Vec<String>,
+}
+
+pub fn is_dangerous_command(cmd: &str) -> bool {
+    let trimmed = cmd.trim();
+    if trimmed.contains("&&")
+        || trimmed.contains("||")
+        || trimmed.contains(';')
+        || trimmed.contains('|')
+        || trimmed.contains("$(")
+        || trimmed.contains('`')
+    {
+        return true;
+    }
+    let first = trimmed.split_whitespace().next().unwrap_or("");
+    let bin = std::path::Path::new(first)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(first);
+    matches!(
+        bin,
+        "rm" | "rmdir" | "sudo" | "su" | "dd" | "mkfs" | "fdisk" | "chmod" | "chown" | "shutdown"
+            | "reboot" | "kill" | "pkill" | "killall"
+    )
+}
+
+/// Extract a scoped command prefix (e.g. `cargo test --workspace` -> `cargo test`, `ls -la` -> `ls`)
+/// for session allowlisting. Returns `None` for dangerous/chained commands so they are never wildcard-unlocked.
+pub fn command_prefix_for_allowlist(cmd: &str) -> Option<String> {
+    if is_dangerous_command(cmd) {
+        return None;
+    }
+    let mut parts = cmd.split_whitespace();
+    let first = parts.next()?;
+    if let Some(second) = parts.next()
+        && !second.starts_with('-')
+        && !second.contains('/')
+        && !second.contains("://")
+    {
+        Some(format!("{first} {second}"))
+    } else {
+        Some(first.to_string())
+    }
+}
+
+impl SessionAllowlist {
+    pub fn is_command_allowed(&self, cmd: &str) -> bool {
+        if is_dangerous_command(cmd) {
+            return false;
+        }
+        let trimmed = cmd.trim();
+        self.allowed_command_prefixes.iter().any(|prefix| {
+            trimmed == prefix || trimmed.starts_with(&format!("{prefix} "))
+        })
+    }
+
+    pub fn allow_command_prefix(&mut self, cmd: &str) -> Option<String> {
+        let prefix = command_prefix_for_allowlist(cmd)?;
+        if !self.allowed_command_prefixes.contains(&prefix) {
+            self.allowed_command_prefixes.push(prefix.clone());
+        }
+        Some(prefix)
+    }
+
+    pub fn is_allowed(&self, mode: PermissionMode, kind: &PendingActionKind) -> bool {
+        if matches!(
+            kind,
+            PendingActionKind::CreatePrivilegedBot { .. }
+                | PendingActionKind::WardenEgressBlocked { .. }
+        ) {
+            return false;
+        }
+        match mode {
+            PermissionMode::Plan => false,
+            PermissionMode::FullAccess => true,
+            PermissionMode::AutoAcceptEdits => match kind {
+                PendingActionKind::FileEdit { .. } => true,
+                PendingActionKind::ShellCommand { command } => self.is_command_allowed(command),
+                PendingActionKind::CreatePrivilegedBot { .. }
+                | PendingActionKind::WardenEgressBlocked { .. } => false,
+            },
+            PermissionMode::Manual => match kind {
+                PendingActionKind::FileEdit { .. } => self.allow_edits,
+                PendingActionKind::ShellCommand { command } => self.is_command_allowed(command),
+                PendingActionKind::CreatePrivilegedBot { .. }
+                | PendingActionKind::WardenEgressBlocked { .. } => false,
+            },
         }
     }
 }
@@ -188,6 +397,7 @@ pub enum BackendDispatch {
         warden_policy: WardenPolicySpec,
         /// Explicit user opt-in (`--allow-unsandboxed`) to run on the host when warden is unavailable.
         allow_unsandboxed: bool,
+        sandbox_network_mode: SandboxNetworkMode,
         permission_mode: PermissionMode,
         system_prompt: String,
         user_prompt: String,
@@ -212,6 +422,8 @@ pub enum BackendDispatch {
         prompt: String,
         provider: ImageGenProvider,
         out_dir: std::path::PathBuf,
+        reference_images: Vec<std::path::PathBuf>,
+        aspect_ratio: Option<String>,
     },
     StartOpenRouterPkce {
         cancel: CancellationToken,
@@ -233,6 +445,15 @@ pub enum BackendDispatch {
     ProbeCloudKeyStatuses,
     DeleteProviderKey {
         provider: CloudProviderId,
+    },
+    ReadClipboard {
+        attach_dir: std::path::PathBuf,
+        try_image: bool,
+    },
+    SetWatchDownloads {
+        enabled: bool,
+        dirs: Vec<std::path::PathBuf>,
+        attach_dir: std::path::PathBuf,
     },
 }
 
@@ -272,6 +493,12 @@ pub enum SidebarNode {
         handle: String,
         pool: PoolState,
     },
+    Playground {
+        session_id: String,
+        title: String,
+        alive: bool,
+        unread: bool,
+    },
 }
 
 /// Visible marker appended to a partial reply when the user cancels a running turn.
@@ -288,6 +515,19 @@ fn tag_cancelled(last: &mut ChatMessage) {
     }
 }
 
+pub const FOOTER_TIPS: &[&str] = &[
+    "Tip: Shift+Tab switches permission mode · Ctrl+V pastes screenshots · @bot joins mid-chat · /thread new to branch",
+    "Tip: Press t in chat to expand/collapse Thinking & tool pills · y copies · c copies code",
+    "Tip: Shift+Enter / Alt+Enter inserts a newline · Enter sends · /clear resets thread",
+    "Tip: /connect for Colab GPU & VPS · /lab for ModelCheck A/B · /help for all shortcuts",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComposerAttachment {
+    pub label: String,
+    pub path: std::path::PathBuf,
+}
+
 pub struct App {
     pub state: QuelState,
     pub focus: FocusPane,
@@ -300,9 +540,16 @@ pub struct App {
     // Composer & inline popup state (/, $, @provider, @model, @effort)
     pub composer_lines: Vec<String>,
     pub composer_row: usize,
+    pub composer_attachments: Vec<ComposerAttachment>,
+    pub attachment_seq: usize,
+    pub attachment_chip_rects: std::cell::RefCell<Vec<ratatui::layout::Rect>>,
+    pub tip_index: usize,
     pub slash_popup_open: bool,
     pub popup_kind: ComposerPopupKind,
     pub slash_selected: usize,
+    pub slash_explicitly_selected: bool,
+    pub pending_destructive_command: Option<String>,
+    pub pending_quick_spawn: Option<PendingQuickSpawn>,
 
     // Active chat bot / project / provider / model / effort controls
     pub active_project_idx: usize,
@@ -311,12 +558,16 @@ pub struct App {
     pub active_model: String,
     pub active_effort: String,
     pub permission_mode: PermissionMode,
-    pub pending_exec_approval: Option<PendingExecutionApproval>,
+    pub sandbox_network_mode: SandboxNetworkMode,
+    pub session_allowlist: SessionAllowlist,
+    pub pending_action_approval: Option<PendingActionApproval>,
+    pub pending_egress_queue: std::collections::VecDeque<PendingActionApproval>,
+    pub workspace_warden_allow_hosts: std::collections::HashMap<(String, String), Vec<String>>,
     pub synced_models: std::collections::HashMap<String, Vec<String>>,
     pub sidebar_open: bool,
 
-    // Interactive TTY handoff (e.g. `freebuff` running in its own native terminal)
-    pub pending_tty_handoff: Option<(String, Vec<String>)>,
+    // Multi-session concurrent background PTY playground manager (replaces blocking TTY handoff)
+    pub pty_manager: crate::pty_manager::PtyManager,
 
     // Modals & split pane
     pub help_open: bool,
@@ -334,6 +585,13 @@ pub struct App {
     pub studio_tab: DevStudioTab,
     pub studio_asset_filter: DevStudioAssetFilter,
     pub studio_key_cursor: usize,
+    pub studio_project: quel_core::StudioProject,
+    pub studio_aspect_9x16: bool,
+    pub studio_selected_shot: usize,
+    pub studio_preview_cache: std::cell::RefCell<Option<StudioPreviewCache>>,
+    pub watch_downloads_enabled: bool,
+    pub watch_downloads_seen: std::collections::HashSet<std::path::PathBuf>,
+    pub last_watched_image: Option<std::path::PathBuf>,
     pub connected_cloud_providers: std::collections::HashSet<CloudProviderId>,
     pub split_pty_open: bool,
     pub active_pty_idx: usize,
@@ -356,10 +614,10 @@ pub struct App {
     // Phase 1 real backend wiring (None in --demo mode)
     pub store: Option<QuelStore>,
     pub dispatch_tx: Option<mpsc::UnboundedSender<BackendDispatch>>,
+    pub studio_assets_tx: Option<mpsc::UnboundedSender<Vec<StudioAsset>>>,
     pub first_run_setup: bool,
 
-    // Running / Thinking animation state (ONLY ticks while active_turns > 0 or thread_runs non-empty -> 0.0% idle CPU)
-    pub active_turns: usize,
+    // Running / Thinking animation state (derived strictly from `thread_runs` -> 0.0% idle CPU, zero drift)
     pub spinner_tick: usize,
     pub turn_seq: u64,
     pub active_turn_ids: std::collections::HashSet<u64>,
@@ -367,11 +625,23 @@ pub struct App {
     pub pending_osc_7501: Option<Osc7501State>,
     pub toast_expires_at: Option<std::time::Instant>,
 
-    // Per-thread parallel run state, per-thread message cache, unread badges & delegation jump target
-    pub thread_runs: std::collections::HashMap<String, ThreadRunState>,
+    // Per-turn parallel run state keyed by `turn_id` (so parallel `@a @b` in the same thread never collide),
+    // per-thread message cache, unread badges, project scan cache & delegation jump target
+    pub thread_runs: std::collections::HashMap<u64, ThreadRunState>,
     pub thread_messages_cache: std::collections::HashMap<String, Vec<ChatMessage>>,
+    pub markdown_render_cache:
+        std::cell::RefCell<std::collections::HashMap<(String, usize), CachedMessageRender>>,
+    pub project_scan_cache: std::collections::HashMap<std::path::PathBuf, quel_core::ProjectScanSummary>,
+    pub thread_artifacts_cache: std::collections::HashMap<String, Vec<ThreadArtifact>>,
+    pub last_dispatched_image_meta: std::collections::HashMap<String, (String, String, String)>,
     pub unread_threads: std::collections::HashSet<String>,
+    pub workspace_threads: Vec<WorkspaceThread>,
+    pub active_thread_idx: usize,
+    pub thread_switcher_open: bool,
+    pub thread_switcher_cursor: usize,
     pub last_delegation_target: Option<String>,
+    pub pending_image_gen_queue: std::collections::VecDeque<(String, QuelImageGenRequest)>,
+    pub sequential_bot_queue: std::collections::VecDeque<(String, String, String)>,
 
     // Mouse drag selection, Alt+M / F2 toggle & 3-layer clipboard copy
     pub mouse_capture_enabled: bool,
@@ -403,19 +673,30 @@ impl App {
             collapsed_sections: Vec::new(),
             composer_lines: vec![String::new()],
             composer_row: 0,
+            composer_attachments: Vec::new(),
+            attachment_seq: 0,
+            attachment_chip_rects: std::cell::RefCell::new(Vec::new()),
+            tip_index: 0,
             slash_popup_open: false,
             popup_kind: ComposerPopupKind::Slash,
             slash_selected: 0,
+            slash_explicitly_selected: false,
+            pending_destructive_command: None,
+            pending_quick_spawn: None,
             active_project_idx: 0,
             active_bot: Some("@builder".into()),
             active_provider: "claude".into(),
             active_model: "claude-sonnet-4-6".into(),
             active_effort: "high".into(),
-            permission_mode: PermissionMode::ApproveEdits,
-            pending_exec_approval: None,
+            permission_mode: PermissionMode::AutoAcceptEdits,
+            sandbox_network_mode: SandboxNetworkMode::Dev,
+            session_allowlist: SessionAllowlist::default(),
+            pending_action_approval: None,
+            pending_egress_queue: std::collections::VecDeque::new(),
+            workspace_warden_allow_hosts: std::collections::HashMap::new(),
             synced_models: std::collections::HashMap::new(),
             sidebar_open: true,
-            pending_tty_handoff: None,
+            pty_manager: crate::pty_manager::PtyManager::default(),
             help_open: false,
             wizard: None,
             skill_wizard: None,
@@ -428,9 +709,16 @@ impl App {
             lesson_domain_idx: 0,
             studio_image_provider: ImageGenProvider::PollinationsFluxFree,
             studio_video_provider: VideoGenProvider::HyperFrames,
-            studio_tab: DevStudioTab::Gallery,
+            studio_tab: DevStudioTab::Render,
             studio_asset_filter: DevStudioAssetFilter::All,
             studio_key_cursor: 0,
+            studio_project: quel_core::StudioProject::new("@marketing", "launch-reel"),
+            studio_aspect_9x16: false,
+            studio_selected_shot: 0,
+            studio_preview_cache: std::cell::RefCell::new(None),
+            watch_downloads_enabled: false,
+            watch_downloads_seen: std::collections::HashSet::new(),
+            last_watched_image: None,
             connected_cloud_providers: std::collections::HashSet::new(),
             split_pty_open: false,
             active_pty_idx: 0,
@@ -447,8 +735,8 @@ impl App {
             sidebar_rect: std::cell::Cell::new(None),
             store: None,
             dispatch_tx: None,
+            studio_assets_tx: None,
             first_run_setup: false,
-            active_turns: 0,
             spinner_tick: 0,
             turn_seq: 0,
             active_turn_ids: std::collections::HashSet::new(),
@@ -457,8 +745,25 @@ impl App {
             toast_expires_at: None,
             thread_runs: std::collections::HashMap::new(),
             thread_messages_cache: std::collections::HashMap::new(),
+            markdown_render_cache: std::cell::RefCell::new(std::collections::HashMap::new()),
+            project_scan_cache: std::collections::HashMap::new(),
+            thread_artifacts_cache: std::collections::HashMap::new(),
+            last_dispatched_image_meta: std::collections::HashMap::new(),
             unread_threads: std::collections::HashSet::new(),
+            workspace_threads: vec![WorkspaceThread {
+                id: "default".into(),
+                project_path: ".".into(),
+                default_bot_handle: "@builder".into(),
+                title: "default".into(),
+                created_at: 0,
+                updated_at: 0,
+            }],
+            active_thread_idx: 0,
+            thread_switcher_open: false,
+            thread_switcher_cursor: 0,
             last_delegation_target: None,
+            pending_image_gen_queue: std::collections::VecDeque::new(),
+            sequential_bot_queue: std::collections::VecDeque::new(),
             mouse_capture_enabled: true,
             pending_mouse_capture_toggle: None,
             pending_clipboard_copy: None,
@@ -490,6 +795,7 @@ impl App {
             })
             .collect();
 
+        let saved_sandbox_mode = load_sandbox_network_mode(&store);
         let default_provider = state
             .providers
             .first()
@@ -534,6 +840,43 @@ impl App {
             )
         });
 
+        let active_proj_path = state
+            .projects
+            .first()
+            .map(|p| p.path.clone())
+            .unwrap_or_else(|| ".".into());
+        let default_bot_for_thread = state
+            .bots
+            .first()
+            .map(|b| b.handle.clone())
+            .unwrap_or_else(|| "@builder".into());
+        let mut workspace_threads = store
+            .list_workspace_threads(&active_proj_path)
+            .unwrap_or_default();
+        if workspace_threads.is_empty()
+            && let Ok(t) =
+                store.ensure_default_workspace_thread(&active_proj_path, &default_bot_for_thread)
+        {
+            workspace_threads.push(t);
+        }
+        let saved_permission_mode = store
+            .get_setting("permission_mode")
+            .ok()
+            .flatten()
+            .and_then(|s| PermissionMode::from_str_loose(&s))
+            .unwrap_or(PermissionMode::AutoAcceptEdits);
+        let saved_studio_image_provider = store
+            .get_setting("studio_image_provider")
+            .ok()
+            .flatten()
+            .and_then(|s| ImageGenProvider::from_str_loose(&s))
+            .unwrap_or(ImageGenProvider::PollinationsFluxFree);
+        let saved_studio_video_provider = store
+            .get_setting("studio_video_provider")
+            .ok()
+            .flatten()
+            .and_then(|s| VideoGenProvider::from_str_loose(&s))
+            .unwrap_or(VideoGenProvider::HyperFrames);
         let saved_last_bot = store.get_setting("last_active_bot").ok().flatten();
         let initial_bot_obj = saved_last_bot
             .as_deref()
@@ -592,19 +935,30 @@ impl App {
             collapsed_sections: Vec::new(),
             composer_lines: vec![String::new()],
             composer_row: 0,
+            composer_attachments: Vec::new(),
+            attachment_seq: 0,
+            attachment_chip_rects: std::cell::RefCell::new(Vec::new()),
+            tip_index: 0,
             slash_popup_open: false,
             popup_kind: ComposerPopupKind::Slash,
             slash_selected: 0,
+            slash_explicitly_selected: false,
+            pending_destructive_command: None,
+            pending_quick_spawn: None,
             active_project_idx: 0,
             active_bot: initial_bot,
             active_provider: initial_provider,
             active_model: initial_model,
             active_effort: initial_effort,
-            permission_mode: PermissionMode::ApproveEdits,
-            pending_exec_approval: None,
+            permission_mode: saved_permission_mode,
+            sandbox_network_mode: saved_sandbox_mode,
+            session_allowlist: SessionAllowlist::default(),
+            pending_action_approval: None,
+            pending_egress_queue: std::collections::VecDeque::new(),
+            workspace_warden_allow_hosts: std::collections::HashMap::new(),
             synced_models: std::collections::HashMap::new(),
             sidebar_open: true,
-            pending_tty_handoff: None,
+            pty_manager: crate::pty_manager::PtyManager::default(),
             help_open: false,
             wizard: None,
             skill_wizard: None,
@@ -615,11 +969,18 @@ impl App {
             connect: default_connect,
             lessons: starter_lessons(),
             lesson_domain_idx: 0,
-            studio_image_provider: ImageGenProvider::PollinationsFluxFree,
-            studio_video_provider: VideoGenProvider::HyperFrames,
-            studio_tab: DevStudioTab::Gallery,
+            studio_image_provider: saved_studio_image_provider,
+            studio_video_provider: saved_studio_video_provider,
+            studio_tab: DevStudioTab::Render,
             studio_asset_filter: DevStudioAssetFilter::All,
             studio_key_cursor: 0,
+            studio_project: quel_core::StudioProject::new("@marketing", "launch-reel"),
+            studio_aspect_9x16: false,
+            studio_selected_shot: 0,
+            studio_preview_cache: std::cell::RefCell::new(None),
+            watch_downloads_enabled: false,
+            watch_downloads_seen: std::collections::HashSet::new(),
+            last_watched_image: None,
             connected_cloud_providers: std::collections::HashSet::new(),
             split_pty_open: false,
             active_pty_idx: 0,
@@ -636,8 +997,8 @@ impl App {
             sidebar_rect: std::cell::Cell::new(None),
             store: Some(store),
             dispatch_tx: Some(dispatch_tx),
+            studio_assets_tx: None,
             first_run_setup,
-            active_turns: 0,
             spinner_tick: 0,
             turn_seq: 0,
             active_turn_ids: std::collections::HashSet::new(),
@@ -646,8 +1007,18 @@ impl App {
             toast_expires_at: None,
             thread_runs: std::collections::HashMap::new(),
             thread_messages_cache: std::collections::HashMap::new(),
+            markdown_render_cache: std::cell::RefCell::new(std::collections::HashMap::new()),
+            project_scan_cache: std::collections::HashMap::new(),
+            thread_artifacts_cache: std::collections::HashMap::new(),
+            last_dispatched_image_meta: std::collections::HashMap::new(),
             unread_threads: std::collections::HashSet::new(),
+            workspace_threads,
+            active_thread_idx: 0,
+            thread_switcher_open: false,
+            thread_switcher_cursor: 0,
             last_delegation_target: None,
+            pending_image_gen_queue: std::collections::VecDeque::new(),
+            sequential_bot_queue: std::collections::VecDeque::new(),
             mouse_capture_enabled: true,
             pending_mouse_capture_toggle: None,
             pending_clipboard_copy: None,
@@ -706,11 +1077,8 @@ impl App {
                 let plan = ColabBootstrapPlan::detect();
                 if plan.has_colab {
                     let (bin, args) = colab_auth_command();
-                    self.pending_tty_handoff = Some((
-                        bin.to_string(),
-                        args.into_iter().map(String::from).collect(),
-                    ));
-                    self.state.status_toast = Some("Launching `colab login` OAuth2...".into());
+                    let args_vec: Vec<String> = args.into_iter().map(String::from).collect();
+                    self.spawn_playground("colab", bin, args_vec);
                 } else if let Some(tx) = self.dispatch_tx.clone() {
                     let (_tid, cancel) = self.allocate_turn_token();
                     let _ = tx.send(BackendDispatch::BootstrapColabCli { cancel });
@@ -750,7 +1118,35 @@ impl App {
         if let Some(idx) = self.state.projects.iter().position(|p| p.name == name) {
             self.active_project_idx = idx;
         }
+        self.reload_workspace_threads_for_active_project();
         self.refresh_studio_assets();
+    }
+
+    pub fn reload_workspace_threads_for_active_project(&mut self) {
+        let proj_path = self.active_project_dir().to_string_lossy().into_owned();
+        let default_bot = self
+            .resolved_active_bot()
+            .unwrap_or_else(|| "@builder".to_string());
+        if let Some(store) = &self.store {
+            let mut threads = store.list_workspace_threads(&proj_path).unwrap_or_default();
+            if threads.is_empty()
+                && let Ok(t) = store.ensure_default_workspace_thread(&proj_path, &default_bot)
+            {
+                threads.push(t);
+            }
+            self.workspace_threads = threads;
+        } else {
+            self.workspace_threads = vec![WorkspaceThread {
+                id: "default".into(),
+                project_path: proj_path,
+                default_bot_handle: default_bot,
+                title: "default".into(),
+                created_at: 0,
+                updated_at: 0,
+            }];
+        }
+        self.active_thread_idx = 0;
+        self.thread_switcher_cursor = 0;
     }
 
     pub fn filtered_studio_assets(&self) -> Vec<&StudioAsset> {
@@ -761,12 +1157,18 @@ impl App {
             .collect()
     }
 
-    /// Bot handles whose own `direct:<handle>` thread is currently running a turn.
+    /// Bot handles currently running a turn (in either their `direct:<handle>` or a shared thread).
     pub fn running_bot_handles(&self) -> std::collections::HashSet<String> {
-        self.thread_runs
-            .keys()
-            .filter_map(|t| t.strip_prefix("direct:").map(str::to_string))
-            .collect()
+        let mut out = std::collections::HashSet::new();
+        for run in self.thread_runs.values() {
+            if !run.bot_handle.is_empty() {
+                out.insert(run.bot_handle.clone());
+            }
+            if let Some(h) = run.thread_id.strip_prefix("direct:") {
+                out.insert(h.to_string());
+            }
+        }
+        out
     }
 
     /// Reconcile `quel-mux` Hot/Warm/Cold tiers with real running threads and copy them (plus
@@ -781,12 +1183,20 @@ impl App {
         changed
     }
 
-    /// Sample real RSS/PSS of running CLI process trees (called from the existing busy tick only).
-    pub fn sample_pool_rss(&mut self) -> bool {
+    /// Return `(bot_handle, pid)` pairs for in-flight workers so RSS sampling runs off-thread.
+    pub fn in_flight_pool_pids(&self) -> Vec<(String, u32)> {
+        self.pool
+            .as_ref()
+            .map(|p| p.in_flight_pids())
+            .unwrap_or_default()
+    }
+
+    /// Apply off-thread `/proc` RSS/PSS readings onto the sidebar `Bot` rows.
+    pub fn apply_pool_rss_samples(&mut self, samples: &[(String, f32)]) -> bool {
         let Some(pool) = self.pool.as_mut() else {
             return false;
         };
-        let changed = pool.sample_rss();
+        let changed = pool.apply_rss_samples(samples);
         pool.apply_to_bots(&mut self.state.bots);
         changed
     }
@@ -811,34 +1221,109 @@ impl App {
         Some((cold, caps))
     }
 
+    pub fn active_turn_count(&self) -> usize {
+        self.thread_runs.len()
+    }
+
     pub fn is_busy(&self) -> bool {
-        self.active_turns > 0 || !self.thread_runs.is_empty()
+        !self.thread_runs.is_empty()
+    }
+
+    pub fn has_running_turn_in_thread(&self, thread_id: &str) -> bool {
+        self.thread_runs.values().any(|r| r.thread_id == thread_id)
+    }
+
+    pub fn latest_run_for_thread(&self, thread_id: &str) -> Option<&ThreadRunState> {
+        self.thread_runs
+            .values()
+            .filter(|r| r.thread_id == thread_id)
+            .max_by_key(|r| (r.started_at, r.turn_id))
+    }
+
+    pub fn run_for_thread_message(
+        &self,
+        thread_id: &str,
+        msg_idx: usize,
+        total_msgs: usize,
+    ) -> Option<&ThreadRunState> {
+        if let Some(run) = self
+            .thread_runs
+            .values()
+            .find(|r| r.thread_id == thread_id && r.placeholder_idx == Some(msg_idx))
+        {
+            return Some(run);
+        }
+        if msg_idx + 1 == total_msgs {
+            return self
+                .thread_runs
+                .values()
+                .filter(|r| r.thread_id == thread_id && r.placeholder_idx.is_none())
+                .max_by_key(|r| (r.started_at, r.turn_id));
+        }
+        None
+    }
+
+    pub(crate) fn latest_turn_id_for_thread(&self, thread_id: &str) -> Option<u64> {
+        self.thread_runs
+            .iter()
+            .filter(|(_, r)| r.thread_id == thread_id)
+            .max_by_key(|(id, r)| (r.started_at, **id))
+            .map(|(id, _)| *id)
     }
 
     pub fn is_bot_working(&self, handle: &str) -> bool {
-        self.thread_runs.contains_key(&format!("direct:{handle}"))
+        let direct_tid = format!("direct:{handle}");
+        self.thread_runs
+            .values()
+            .any(|r| r.bot_handle == handle || r.thread_id == direct_tid)
+    }
+
+    /// Single-source read accessor for DirectChat messages (prefers `thread_messages_cache`,
+    /// falling back to `state.direct_messages` only if populated directly in unit tests).
+    pub fn direct_messages_for_thread(&self, thread_id: &str) -> &[ChatMessage] {
+        if let Some(cached) = self.thread_messages_cache.get(thread_id) {
+            cached.as_slice()
+        } else {
+            &self.state.direct_messages
+        }
+    }
+
+    /// Return cached lightweight `ProjectScanSummary` for `dir` (never opens `.codeatlas/context.db`).
+    pub fn cached_project_scan(&mut self, dir: &std::path::Path) -> quel_core::ProjectScanSummary {
+        if let Some(cached) = self.project_scan_cache.get(dir) {
+            return cached.clone();
+        }
+        let summary = quel_core::scan_project_readonly_light(&dir.to_string_lossy());
+        self.project_scan_cache
+            .insert(dir.to_path_buf(), summary.clone());
+        summary
     }
 
     pub fn is_bot_unread(&self, handle: &str) -> bool {
-        self.unread_threads.contains(&format!("direct:{handle}"))
+        let direct = format!("direct:{handle}");
+        let active = self.active_thread_key_for_bot(handle);
+        self.unread_threads.contains(&direct) || self.unread_threads.contains(&active)
     }
 
     pub fn active_run_summary(&self) -> (String, f32) {
         let current_tid = match &self.state.screen {
-            Screen::DirectChat { bot_handle } => Some(format!("direct:{bot_handle}")),
+            Screen::DirectChat { bot_handle } => Some(self.active_thread_key_for_bot(bot_handle)),
             Screen::TeamChat => Some("team".to_string()),
             _ => None,
         };
         if let Some(tid) = current_tid
-            && let Some(run) = self.thread_runs.get(&tid)
+            && let Some(run) = self.latest_run_for_thread(&tid)
         {
-            return (
-                run.runtime_label.clone(),
-                run.started_at.elapsed().as_secs_f32(),
-            );
+            let count = self.active_turn_count();
+            let label = if count > 1 {
+                format!("{} (+{} more)", run.runtime_label, count - 1)
+            } else {
+                run.runtime_label.clone()
+            };
+            return (label, run.started_at.elapsed().as_secs_f32());
         }
         if let Some(run) = self.thread_runs.values().next() {
-            let count = self.thread_runs.len();
+            let count = self.active_turn_count();
             let label = if count > 1 {
                 format!("{} (+{} more)", run.runtime_label, count - 1)
             } else {
@@ -925,9 +1410,126 @@ impl App {
     /// Thread id of the chat currently focused in the main pane.
     pub fn focused_thread_id(&self) -> Option<String> {
         match &self.state.screen {
-            Screen::DirectChat { bot_handle } => Some(format!("direct:{bot_handle}")),
+            Screen::DirectChat { bot_handle } => Some(self.active_thread_key_for_bot(bot_handle)),
             Screen::TeamChat => Some("team".to_string()),
             _ => None,
+        }
+    }
+
+    pub fn active_workspace_thread(&self) -> Option<(usize, &WorkspaceThread)> {
+        self.workspace_threads
+            .get(self.active_thread_idx)
+            .map(|t| (self.active_thread_idx + 1, t))
+    }
+
+    pub fn active_thread_key_for_bot(&self, bot_handle: &str) -> String {
+        if self.active_thread_idx > 0
+            && let Some(t) = self.workspace_threads.get(self.active_thread_idx)
+        {
+            return t.id.clone();
+        }
+        format!("direct:{bot_handle}")
+    }
+
+    pub fn create_workspace_thread(&mut self, title: Option<&str>) {
+        let proj_path = self.active_project_dir().to_string_lossy().into_owned();
+        let default_bot = self
+            .resolved_active_bot()
+            .unwrap_or_else(|| "@builder".to_string());
+        let created = if let Some(store) = &self.store {
+            store
+                .create_workspace_thread(&proj_path, &default_bot, title)
+                .ok()
+        } else {
+            None
+        }
+        .unwrap_or_else(|| {
+            let n = self.workspace_threads.len() + 1;
+            let clean = title
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("Thread #{n}"));
+            WorkspaceThread {
+                id: format!("thread:demo-{n}"),
+                project_path: proj_path,
+                default_bot_handle: default_bot.clone(),
+                title: clean,
+                created_at: 0,
+                updated_at: 0,
+            }
+        });
+        let label = created.title.clone();
+        self.workspace_threads.push(created);
+        let new_idx = self.workspace_threads.len() - 1;
+        self.switch_workspace_thread_by_index(new_idx);
+        self.state.status_toast = Some(format!(
+            "Created & switched to thread #{} ({label})",
+            new_idx + 1
+        ));
+    }
+
+    pub fn switch_workspace_thread_by_index(&mut self, idx: usize) {
+        if idx >= self.workspace_threads.len() {
+            return;
+        }
+        self.active_thread_idx = idx;
+        self.thread_switcher_cursor = idx;
+        self.main_scroll = 0;
+        self.auto_follow = true;
+        self.pending_action_approval = None;
+
+        let bot_handle = self
+            .resolved_active_bot()
+            .unwrap_or_else(|| "@builder".to_string());
+        if !matches!(self.state.screen, Screen::DirectChat { .. }) {
+            self.state.screen = Screen::DirectChat {
+                bot_handle: bot_handle.clone(),
+            };
+        }
+        self.load_direct_history(&bot_handle);
+        if let Some((num, t)) = self.active_workspace_thread() {
+            self.state.status_toast = Some(format!("Switched to thread #{num} · {}", t.title));
+        }
+    }
+
+    pub fn switch_workspace_thread(&mut self, target: &str) {
+        let trimmed = target.trim();
+        if let Ok(n) = trimmed.parse::<usize>()
+            && n >= 1
+            && n <= self.workspace_threads.len()
+        {
+            self.switch_workspace_thread_by_index(n - 1);
+            return;
+        }
+        let lower = trimmed.to_lowercase();
+        if let Some(idx) = self
+            .workspace_threads
+            .iter()
+            .position(|t| t.id == trimmed || t.title.to_lowercase().contains(&lower))
+        {
+            self.switch_workspace_thread_by_index(idx);
+        } else {
+            self.state.status_toast = Some(format!("Thread not found: {trimmed}"));
+        }
+    }
+
+    pub fn rename_active_workspace_thread(&mut self, new_title: &str) {
+        let clean = new_title.trim();
+        if clean.is_empty() {
+            self.state.status_toast = Some("Usage: /thread rename <title>".into());
+            return;
+        }
+        if let Some(t) = self.workspace_threads.get_mut(self.active_thread_idx) {
+            t.title = clean.to_string();
+            let tid = t.id.clone();
+            if let Some(store) = &self.store {
+                let _ = store.rename_workspace_thread(&tid, clean);
+            }
+            self.state.status_toast = Some(format!(
+                "Renamed thread #{} -> {clean}",
+                self.active_thread_idx + 1
+            ));
         }
     }
 
@@ -948,10 +1550,21 @@ impl App {
     }
 
     pub fn advance_spinner(&mut self) {
+        if !self.is_busy() {
+            return;
+        }
         self.spinner_tick = self.spinner_tick.wrapping_add(1);
         for run in self.thread_runs.values_mut() {
             run.spinner_tick = run.spinner_tick.wrapping_add(1);
         }
+    }
+
+    pub fn rotate_tip(&mut self) {
+        self.tip_index = (self.tip_index + 1) % FOOTER_TIPS.len();
+    }
+
+    pub fn current_footer_tip(&self) -> &'static str {
+        FOOTER_TIPS[self.tip_index % FOOTER_TIPS.len()]
     }
 
     pub fn spinner_glyph(&self) -> &'static str {
@@ -970,10 +1583,32 @@ impl App {
         if let Some(store) = &self.store {
             let _ = store.delete_bot(&handle);
         }
-        if let Some(proj) = self.state.projects.first_mut() {
+        if let Some(proj) = self.state.projects.get_mut(self.active_project_idx) {
             proj.active_bots = self.state.bots.len();
         }
         if self.state.bots.len() < before {
+            // Cancel any running turns for this bot and clean up caches/unread badges/active_bot.
+            let direct_tid = format!("direct:{handle}");
+            if self.has_running_turn_in_thread(&direct_tid) {
+                self.cancel_thread_turn(&direct_tid);
+            }
+            let bot_turn_tids: Vec<String> = self
+                .thread_runs
+                .values()
+                .filter(|r| r.bot_handle == handle)
+                .map(|r| r.thread_id.clone())
+                .collect();
+            for tid in bot_turn_tids {
+                self.cancel_thread_turn(&tid);
+            }
+            self.thread_messages_cache.remove(&direct_tid);
+            self.thread_artifacts_cache.remove(&direct_tid);
+            self.unread_threads.remove(&direct_tid);
+            self.sequential_bot_queue
+                .retain(|(_, bot, _)| bot != &handle);
+            if self.active_bot.as_deref() == Some(handle.as_str()) {
+                self.active_bot = self.state.bots.first().map(|b| b.handle.clone());
+            }
             if matches!(&self.state.screen, Screen::DirectChat { bot_handle } if bot_handle == &handle)
             {
                 self.state.direct_messages.clear();
@@ -1004,8 +1639,414 @@ impl App {
     pub fn clear_composer(&mut self) {
         self.composer_lines = vec![String::new()];
         self.composer_row = 0;
+        self.composer_attachments.clear();
         self.slash_popup_open = false;
         self.slash_selected = 0;
+        self.slash_explicitly_selected = false;
+    }
+
+    pub fn attach_composer_image(&mut self, path: std::path::PathBuf) -> String {
+        self.attachment_seq += 1;
+        let label = format!("paste-{}.png", self.attachment_seq);
+        self.composer_attachments
+            .push(ComposerAttachment { label: label.clone(), path });
+        label
+    }
+
+    pub fn remove_composer_attachment(&mut self, idx: usize) -> Option<ComposerAttachment> {
+        if idx < self.composer_attachments.len() {
+            Some(self.composer_attachments.remove(idx))
+        } else {
+            None
+        }
+    }
+
+    pub fn set_permission_mode(&mut self, mode: PermissionMode) {
+        self.permission_mode = mode;
+        if let Some(store) = &self.store {
+            let _ = store.set_setting("permission_mode", mode.label());
+        }
+    }
+
+    pub fn set_studio_image_provider(&mut self, provider: ImageGenProvider) {
+        self.studio_image_provider = provider;
+        if let Some(store) = &self.store {
+            let _ = store.set_setting("studio_image_provider", provider.key());
+        }
+    }
+
+    pub fn set_studio_video_provider(&mut self, provider: VideoGenProvider) {
+        self.studio_video_provider = provider;
+        if let Some(store) = &self.store {
+            let _ = store.set_setting("studio_video_provider", provider.key());
+        }
+    }
+
+    pub fn watch_dirs(&self) -> Vec<std::path::PathBuf> {
+        let mut dirs_vec = Vec::new();
+        if let Some(home) = std::env::var_os("HOME") {
+            dirs_vec.push(std::path::PathBuf::from(home).join("Downloads"));
+        }
+        dirs_vec.push(self.active_project_dir().join(".quel/inbox"));
+        dirs_vec
+    }
+
+    pub fn set_watch_downloads(&mut self, enabled: bool) {
+        self.watch_downloads_enabled = enabled;
+        let dirs = self.watch_dirs();
+        let attach_dir = self.active_project_dir().join(".quel/attachments");
+        if enabled {
+            for dir in &dirs {
+                if let Ok(entries) = std::fs::read_dir(dir) {
+                    for e in entries.flatten() {
+                        let p = e.path();
+                        if p.is_file() {
+                            self.watch_downloads_seen.insert(p);
+                        }
+                    }
+                }
+            }
+            self.state.status_toast = Some(
+                "Downloads watcher ON (monitoring ~/Downloads & .quel/inbox)".into(),
+            );
+        } else {
+            self.state.status_toast = Some("Downloads watcher OFF".into());
+        }
+        if let Some(tx) = &self.dispatch_tx {
+            let _ = tx.send(BackendDispatch::SetWatchDownloads {
+                enabled,
+                dirs,
+                attach_dir,
+            });
+        }
+    }
+
+    pub fn notify_watched_download_image(&mut self, path: std::path::PathBuf) {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("image.png");
+        self.last_watched_image = Some(path.clone());
+        self.state.status_toast = Some(format!(
+            "New image in Downloads: {name} — press Ctrl+I to attach"
+        ));
+    }
+
+    pub fn is_action_auto_allowed(&self, kind: &PendingActionKind) -> bool {
+        self.session_allowlist.is_allowed(self.permission_mode, kind)
+    }
+
+    /// Request per-action approval inline in the chat stream if not auto-allowed by the active
+    /// `PermissionMode` or `SessionAllowlist`. Returns `true` if immediately allowed.
+    pub fn request_action_approval(
+        &mut self,
+        thread_id: String,
+        bot_handle: String,
+        kind: PendingActionKind,
+    ) -> bool {
+        if self.is_action_auto_allowed(&kind) {
+            return true;
+        }
+        self.pending_action_approval = Some(PendingActionApproval {
+            thread_id,
+            bot_handle,
+            kind,
+            selected: 0,
+        });
+        self.auto_follow = true;
+        self.emit_osc(Osc7501State::NeedsApproval { count: 1 });
+        false
+    }
+
+    /// Capture an interactive question emitted by a headless CLI (`opencode` `question`,
+    /// `claude` `AskUserQuestion`) so it renders as a clickable/quick-key card in the chat stream.
+    pub fn record_turn_ask_card(&mut self, turn_id: u64, thread_id: &str, card: AskQuestionCard) {
+        if let Some(run) = self.thread_runs.get_mut(&turn_id) {
+            run.captured_ask_card = Some(card);
+        } else if let Some(fallback_id) = self.latest_turn_id_for_thread(thread_id)
+            && let Some(run) = self.thread_runs.get_mut(&fallback_id)
+        {
+            run.captured_ask_card = Some(card);
+        }
+    }
+
+    /// Record a Warden egress-blocked event from a turn and present the inline `1 / 2 / 3` card
+    /// in the owning chat thread.
+    pub fn record_warden_egress_blocked(&mut self, turn_id: u64, thread_id: &str, host: String) {
+        let host = host.trim().to_string();
+        if host.is_empty() {
+            return;
+        }
+        let run_opt = self.thread_runs.get(&turn_id).or_else(|| {
+            self.latest_turn_id_for_thread(thread_id)
+                .and_then(|id| self.thread_runs.get(&id))
+        });
+        let (bot_handle, runtime, project_key, retry_request) = if let Some(run) = run_opt {
+            let rt = run
+                .retry_request
+                .as_ref()
+                .map(|(r, _)| r.runtime.clone())
+                .unwrap_or_else(|| self.active_provider.clone());
+            let proj = run
+                .retry_request
+                .as_ref()
+                .map(|(r, _)| r.cwd.to_string_lossy().into_owned())
+                .unwrap_or_else(|| self.active_project_dir().to_string_lossy().into_owned());
+            (
+                run.bot_handle.clone(),
+                rt,
+                proj,
+                run.retry_request.clone(),
+            )
+        } else {
+            let handle = self
+                .active_bot
+                .clone()
+                .unwrap_or_else(|| thread_id.strip_prefix("direct:").unwrap_or("@bot").to_string());
+            (
+                handle,
+                self.active_provider.clone(),
+                self.active_project_dir().to_string_lossy().into_owned(),
+                None,
+            )
+        };
+        let card = PendingActionApproval {
+            thread_id: thread_id.to_string(),
+            bot_handle,
+            kind: PendingActionKind::WardenEgressBlocked {
+                host: host.clone(),
+                runtime,
+                project_key,
+                retry_request,
+            },
+            selected: 0,
+        };
+        if let Some(existing) = &self.pending_action_approval {
+            let already_active = matches!(
+                &existing.kind,
+                PendingActionKind::WardenEgressBlocked { host: h, .. }
+                    if existing.thread_id == thread_id && h == &host
+            );
+            let already_queued = self.pending_egress_queue.iter().any(|c| {
+                c.thread_id == thread_id
+                    && matches!(
+                        &c.kind,
+                        PendingActionKind::WardenEgressBlocked { host: h, .. } if h == &host
+                    )
+            });
+            if !already_active && !already_queued {
+                self.pending_egress_queue.push_back(card);
+            }
+            let total = 1 + self.pending_egress_queue.len();
+            self.emit_osc(Osc7501State::NeedsApproval { count: total });
+            self.state.status_toast = Some(format!(
+                "Warden blocked `{host}` (+{} queued) — ↑/↓ + Enter or 1/2/3 (Esc to keep blocked)",
+                self.pending_egress_queue.len()
+            ));
+            return;
+        }
+        self.pending_action_approval = Some(card);
+        self.auto_follow = true;
+        self.emit_osc(Osc7501State::NeedsApproval { count: 1 });
+        self.state.status_toast = Some(format!(
+            "Warden blocked `{host}` — ↑/↓ + Enter or 1/2/3 (Esc to keep blocked)"
+        ));
+    }
+
+    /// Resolve an inline per-action approval card using quick keys `1`, `2`, `3`.
+    pub fn resolve_inline_action_approval(&mut self, choice: u8) {
+        let Some(card) = self.pending_action_approval.take() else {
+            return;
+        };
+        if let PendingActionKind::WardenEgressBlocked {
+            host,
+            runtime,
+            project_key,
+            retry_request,
+        } = card.kind
+        {
+            match choice {
+                1 => {
+                    if self.has_running_turn_in_thread(&card.thread_id) {
+                        self.cancel_thread_turn(&card.thread_id);
+                    }
+                    if let Some((req, mode)) = retry_request {
+                        self.append_retry_placeholder(&req.thread_id, &req.bot_handle);
+                        self.dispatch_prepared_turn_with_extra_hosts(
+                            *req,
+                            mode,
+                            std::slice::from_ref(&host),
+                        );
+                        self.state.status_toast =
+                            Some(format!("Allowed `{host}` once — retrying turn"));
+                    } else {
+                        self.emit_osc(Osc7501State::Idle);
+                        self.state.status_toast = Some(format!("Allowed `{host}` once"));
+                    }
+                }
+                2 => {
+                    if let Some(store) = &self.store {
+                        let _ = persist_workspace_warden_allow_host(
+                            store,
+                            &project_key,
+                            &runtime,
+                            &host,
+                        );
+                    }
+                    let rt_key = canonical_provider_key(&runtime);
+                    let entry = self
+                        .workspace_warden_allow_hosts
+                        .entry((project_key.clone(), rt_key))
+                        .or_default();
+                    if !entry.iter().any(|h| h == &host) {
+                        entry.push(host.clone());
+                    }
+                    if self.has_running_turn_in_thread(&card.thread_id) {
+                        self.cancel_thread_turn(&card.thread_id);
+                    }
+                    if let Some((req, mode)) = retry_request {
+                        self.append_retry_placeholder(&req.thread_id, &req.bot_handle);
+                        self.dispatch_prepared_turn_with_extra_hosts(
+                            *req,
+                            mode,
+                            std::slice::from_ref(&host),
+                        );
+                        self.state.status_toast = Some(format!(
+                            "Allowed `{host}` for `{runtime}` in this workspace — retrying turn"
+                        ));
+                    } else {
+                        self.emit_osc(Osc7501State::Idle);
+                        self.state.status_toast = Some(format!(
+                            "Saved `{host}` for `{runtime}` in this workspace"
+                        ));
+                    }
+                }
+                _ => {
+                    if !self.is_busy() {
+                        self.emit_osc(Osc7501State::Idle);
+                    }
+                    self.state.status_toast = Some(format!("Kept `{host}` blocked by Warden"));
+                }
+            }
+            if self.pending_action_approval.is_none() {
+                self.pending_action_approval = self.pending_egress_queue.pop_front();
+            }
+            return;
+        }
+        if let PendingActionKind::CreatePrivilegedBot {
+            mut bot,
+            warden_yaml,
+            access_tag,
+        } = card.kind
+        {
+            match choice {
+                1 => {
+                    if let Some(store) = &self.store {
+                        let _ = store.save_bot(&bot, &warden_yaml);
+                    }
+                    let handle = bot.handle.clone();
+                    self.state.bots.push(*bot);
+                    self.first_run_setup = false;
+                    if let Some(proj) = self.state.projects.get_mut(self.active_project_idx) {
+                        proj.active_bots = self.state.bots.len();
+                    }
+                    self.emit_osc(Osc7501State::Idle);
+                    self.state.status_toast = Some(format!(
+                        "Approved & created {handle} ({access_tag})"
+                    ));
+                }
+                2 => {
+                    bot.powers.edit_worktree = false;
+                    bot.powers.run_shell = false;
+                    let ro_yaml = WardenPolicySpec::for_bot(Vec::new(), &bot).to_yaml();
+                    if let Some(store) = &self.store {
+                        let _ = store.save_bot(&bot, &ro_yaml);
+                    }
+                    let handle = bot.handle.clone();
+                    self.state.bots.push(*bot);
+                    self.first_run_setup = false;
+                    if let Some(proj) = self.state.projects.get_mut(self.active_project_idx) {
+                        proj.active_bots = self.state.bots.len();
+                    }
+                    self.emit_osc(Osc7501State::Idle);
+                    self.state.status_toast = Some(format!(
+                        "Created {handle} as read-only (downgraded)"
+                    ));
+                }
+                _ => {
+                    self.emit_osc(Osc7501State::Idle);
+                    self.state.status_toast = Some(format!(
+                        "Rejected bot creation for {}",
+                        bot.handle
+                    ));
+                }
+            }
+            return;
+        }
+        if self.permission_mode == PermissionMode::Plan {
+            match choice {
+                1 => {
+                    self.set_permission_mode(PermissionMode::AutoAcceptEdits);
+                    self.emit_osc(Osc7501State::Idle);
+                    self.state.status_toast = Some(
+                        "Switched to Auto-Accept Edits & allowed action".into(),
+                    );
+                }
+                2 => {
+                    self.set_permission_mode(PermissionMode::Manual);
+                    self.emit_osc(Osc7501State::Idle);
+                    self.state.status_toast = Some("Switched to Manual mode".into());
+                }
+                _ => {
+                    self.emit_osc(Osc7501State::Idle);
+                    self.focus = FocusPane::Composer;
+                    self.state.status_toast =
+                        Some("Kept Plan mode — tell the agent what to do instead".into());
+                }
+            }
+            return;
+        }
+
+        match choice {
+            1 => {
+                self.emit_osc(Osc7501State::Idle);
+                self.state.status_toast = Some("Allowed action once".into());
+            }
+            2 => {
+                match &card.kind {
+                    PendingActionKind::FileEdit { .. } => {
+                        self.session_allowlist.allow_edits = true;
+                        self.state.status_toast =
+                            Some("Unlocked file edits for this session".into());
+                    }
+                    PendingActionKind::ShellCommand { command } => {
+                        if let Some(prefix) =
+                            self.session_allowlist.allow_command_prefix(command)
+                        {
+                            self.state.status_toast = Some(format!(
+                                "Allowlisted `{prefix}*` for this session"
+                            ));
+                        } else {
+                            self.state.status_toast = Some(
+                                "Allowed once (destructive/chained commands are not wildcard-allowlisted)".into(),
+                            );
+                        }
+                    }
+                    PendingActionKind::CreatePrivilegedBot { .. }
+                    | PendingActionKind::WardenEgressBlocked { .. } => {}
+                }
+                self.emit_osc(Osc7501State::Idle);
+            }
+            _ => {
+                if self.has_running_turn_in_thread(&card.thread_id) {
+                    self.cancel_thread_turn(&card.thread_id);
+                }
+                self.emit_osc(Osc7501State::Idle);
+                self.focus = FocusPane::Composer;
+                self.state.status_toast =
+                    Some("Action cancelled — tell the agent what to do instead".into());
+            }
+        }
     }
 
     pub fn pending_approvals(&self) -> usize {
@@ -1076,18 +2117,197 @@ impl App {
             }
         }
 
+        if !self.pty_manager.is_empty() {
+            nodes.push(SidebarNode::Section {
+                id: "playgrounds",
+                label: "PLAYGROUNDS",
+            });
+            if !self.collapsed_sections.contains(&"playgrounds") {
+                for sess in self.pty_manager.ordered_sessions() {
+                    nodes.push(SidebarNode::Playground {
+                        session_id: sess.id.clone(),
+                        title: sess.title.clone(),
+                        alive: sess.is_alive(),
+                        unread: sess.is_unread(),
+                    });
+                }
+            }
+        }
         nodes
+    }
+
+    /// Spawn a concurrent background PTY playground and switch focus into it without blocking Quel.
+    pub fn spawn_playground(
+        &mut self,
+        title: impl Into<String>,
+        bin: &str,
+        args: Vec<String>,
+    ) -> Option<String> {
+        let title_str = title.into();
+        let cwd = self.active_project_dir();
+        let rect = self.main_rect.get();
+        let rows = rect.map_or(24, |r| r.height.saturating_sub(2).max(8));
+        let cols = rect.map_or(100, |r| r.width.saturating_sub(2).max(40));
+        match self
+            .pty_manager
+            .spawn_session(title_str.clone(), bin, &args, Some(&cwd), rows, cols)
+        {
+            Ok(session_id) => {
+                self.state.screen = Screen::Playground {
+                    session_id: session_id.clone(),
+                };
+                self.focus = FocusPane::Main;
+                self.pty_manager.set_focused(Some(&session_id));
+                self.state.status_toast = Some(format!(
+                    "Playground `{title_str}` running · Ctrl+G / F2 to detach · Ctrl+Shift+W to close"
+                ));
+                Some(session_id)
+            }
+            Err(e) => {
+                self.state.status_toast = Some(format!("Failed to start `{bin}` playground: {e}"));
+                None
+            }
+        }
+    }
+
+    pub fn focus_playground(&mut self, session_id: &str) {
+        if self.pty_manager.get(session_id).is_some() {
+            self.state.screen = Screen::Playground {
+                session_id: session_id.to_string(),
+            };
+            self.focus = FocusPane::Main;
+            self.pty_manager.set_focused(Some(session_id));
+        }
+    }
+
+    pub fn close_playground(&mut self, session_id: &str) {
+        let next_id = self
+            .pty_manager
+            .next_session_id(session_id)
+            .filter(|id| id != session_id);
+        let closed = self.pty_manager.close_session(session_id);
+        if closed {
+            if let Some(next) = next_id {
+                self.state.screen = Screen::Playground {
+                    session_id: next.clone(),
+                };
+                self.focus = FocusPane::Main;
+                self.pty_manager.set_focused(Some(&next));
+            } else {
+                self.state.screen = Screen::TeamChat;
+                self.focus = FocusPane::Composer;
+                self.pty_manager.set_focused(None);
+            }
+            self.state.status_toast = Some(format!("Closed playground `{session_id}`"));
+        }
+    }
+
+    pub fn active_playground_id(&self) -> Option<&str> {
+        match &self.state.screen {
+            Screen::Playground { session_id } => Some(session_id.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn sync_pty_focus(&self) {
+        if self.focus == FocusPane::Main {
+            self.pty_manager.set_focused(self.active_playground_id());
+        } else {
+            self.pty_manager.set_focused(None);
+        }
+    }
+
+    /// Drop the decoded keyframe preview whenever leaving `/dev-studio` so idle RAM stays `<50 MiB`.
+    pub fn evict_studio_preview_if_needed(&self) {
+        if self.state.screen != Screen::DevStudio {
+            *self.studio_preview_cache.borrow_mut() = None;
+        }
+    }
+
+    /// Lazily load or reuse the single cached 960x540 keyframe for the selected studio asset.
+    pub fn ensure_studio_preview_loaded(&self, path: &std::path::Path) {
+        let needs_load = self
+            .studio_preview_cache
+            .borrow()
+            .as_ref()
+            .is_none_or(|c| c.source_path != path);
+        if needs_load {
+            *self.studio_preview_cache.borrow_mut() = StudioPreviewCache::load_capped(path);
+        }
     }
 
     pub fn refresh_studio_assets(&mut self) {
         let project_dir = self.active_project_dir();
+        if let Some(tx) = self.studio_assets_tx.clone() {
+            tokio::task::spawn_blocking(move || {
+                let assets = scan_local_media_assets(&project_dir);
+                let _ = tx.send(assets);
+            });
+            return;
+        }
         let disk_assets = scan_local_media_assets(&project_dir);
+        self.apply_studio_assets(disk_assets);
+    }
+
+    pub fn apply_studio_assets(&mut self, disk_assets: Vec<StudioAsset>) {
         if self.store.is_some() || !disk_assets.is_empty() {
             self.state.studio_assets = disk_assets;
             if self.state.selected_studio_asset >= self.state.studio_assets.len() {
                 self.state.selected_studio_asset = 0;
             }
         }
+    }
+
+    /// Guarantee a newly generated image/video is immediately visible and selected in `/dev-studio`
+    /// even if the user switched active projects while generation ran in the background.
+    pub fn register_generated_studio_asset(&mut self, path: &str, model: &str, bytes: usize) {
+        self.refresh_studio_assets();
+        let target = std::path::PathBuf::from(path);
+        let target_canon = std::fs::canonicalize(&target).unwrap_or_else(|_| target.clone());
+        let existing_idx = self.state.studio_assets.iter().position(|a| {
+            a.resolved_path().is_some_and(|p| {
+                let pb = std::path::PathBuf::from(p);
+                pb == target || std::fs::canonicalize(&pb).ok().as_ref() == Some(&target_canon)
+            })
+        });
+        if let Some(idx) = existing_idx {
+            self.state.selected_studio_asset = idx;
+            return;
+        }
+        let kb = (bytes as f64) / 1024.0;
+        let fname = target
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "generated.png".into());
+        let ext = target
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("PNG")
+            .to_uppercase();
+        self.state.studio_assets.insert(
+            0,
+            StudioAsset {
+                id: format!("M-{:02}", self.state.studio_assets.len() + 1),
+                title: fname,
+                kind: format!("{ext} · {model} ({kb:.1} KiB)"),
+                resolution: if matches!(ext.as_str(), "MP4" | "WEBM" | "MOV") {
+                    "Video".into()
+                } else {
+                    "Image".into()
+                },
+                protocol: format!("Press [o] -> open {path}"),
+                preview_art: vec![
+                    "┏━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓".into(),
+                    format!("┃  [{}] {:<31}┃", ext, model.chars().take(31).collect::<String>()),
+                    format!("┃  Size: {:<8.1} KiB                  ┃", kb),
+                    "┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛".into(),
+                ],
+                metadata: format!("Saved to {path}"),
+                path: Some(target),
+            },
+        );
+        self.state.selected_studio_asset = 0;
+        *self.studio_preview_cache.borrow_mut() = None;
     }
 }
 
@@ -1127,7 +2347,7 @@ mod tests {
 
         // Advance through wizard steps and confirm spawn
         let before = app.state.bots.len();
-        app.wizard.as_mut().unwrap().step = 6;
+        app.wizard.as_mut().unwrap().step = 7;
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(app.state.bots.len(), before + 1);
         assert!(app.state.bots.iter().any(|b| b.handle == "@growth"));
@@ -1161,8 +2381,13 @@ mod tests {
             ask_card: None,
             is_user: false,
         });
-        let (_turn_id, token) = app.allocate_turn_token();
-        app.active_turns = 1;
+        let (turn_id, token) = app.allocate_turn_token();
+        app.thread_runs.insert(
+            turn_id,
+            ThreadRunState::new("claude/sonnet".into(), None, false)
+                .with_target("direct:@builder", "@builder", Some(0))
+                .bind_turn(turn_id, token.clone()),
+        );
         app.help_open = true;
         app.slash_popup_open = true;
 
@@ -1362,19 +2587,24 @@ mod tests {
     }
 
     #[test]
-    fn dev_studio_three_tabs_and_agnes_ai_mapping() {
+    fn dev_studio_five_stage_pipeline_aspect_toggle_and_asset_path_separation() {
         let mut app = App::new();
         app.execute_slash_command("/dev-studio");
-        assert_eq!(app.studio_tab, DevStudioTab::Gallery);
+        assert_eq!(app.studio_tab, DevStudioTab::Render);
 
-        // Switch tabs 1 -> 2 -> 3 cleanly
+        // Switch through all 5 stages: [1]Brief [2]Bible [3]Storyboard [4]Render [5]Publish
+        app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
+        assert_eq!(app.studio_tab, DevStudioTab::Brief);
         app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
-        assert_eq!(app.studio_tab, DevStudioTab::Storyboard);
-
+        assert_eq!(app.studio_tab, DevStudioTab::Bible);
         app.handle_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE));
-        assert_eq!(app.studio_tab, DevStudioTab::KeysAndModels);
+        assert_eq!(app.studio_tab, DevStudioTab::Storyboard);
+        app.handle_key(KeyEvent::new(KeyCode::Char('4'), KeyModifiers::NONE));
+        assert_eq!(app.studio_tab, DevStudioTab::Render);
+        app.handle_key(KeyEvent::new(KeyCode::Char('5'), KeyModifiers::NONE));
+        assert_eq!(app.studio_tab, DevStudioTab::Publish);
 
-        // Navigate provider list in Tab 3 (includes Agnes AI)
+        // Navigate provider list in Tab 5 (Publish / Keys)
         app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
         app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
         assert_eq!(
@@ -1392,16 +2622,56 @@ mod tests {
             Some(CloudProviderId::AgnesAi)
         );
 
-        // Switch back to Tab 1 and cycle asset filter
-        app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
-        assert_eq!(app.studio_tab, DevStudioTab::Gallery);
+        // Toggle 16:9 <-> 9:16 aspect ratio with `a`
+        assert!(!app.studio_aspect_9x16);
         app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
-        assert_eq!(app.studio_asset_filter, DevStudioAssetFilter::Video);
+        assert!(app.studio_aspect_9x16);
 
-        // Pressing `k` in Gallery must open API key prompt / Keys tab (NOT move asset cursor up!)
+        // Queue drip with `d`
+        let drafts_before = app.state.publish_slots.len();
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        assert_eq!(app.state.publish_slots.len(), drafts_before + 1);
+
+        // Asset `path` is stored separately from `"Saved to ..."` metadata so `[o]` resolves cleanly
+        let asset = StudioAsset {
+            id: "IMG-99".into(),
+            title: "Hero".into(),
+            kind: "imagegen (Local SVG $0)".into(),
+            resolution: "1280x720".into(),
+            protocol: "SVG".into(),
+            preview_art: vec![],
+            metadata: "Saved to .quel/media/images/hero.svg".into(),
+            path: Some(std::path::PathBuf::from(".quel/media/images/hero.svg")),
+        };
+        assert_eq!(
+            asset.resolved_path().as_deref(),
+            Some(".quel/media/images/hero.svg")
+        );
+
+        // Pressing `k` with keyless provider switches to Publish/Keys tab
+        app.studio_tab = DevStudioTab::Render;
         app.studio_image_provider = ImageGenProvider::PollinationsFluxFree;
         app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE));
-        assert_eq!(app.studio_tab, DevStudioTab::KeysAndModels);
+        assert_eq!(app.studio_tab, DevStudioTab::Publish);
+
+        // Registering a newly generated image always adds & selects it in /dev-studio (no duplicates)
+        app.register_generated_studio_asset(
+            "/tmp/quel-generated-hero.png",
+            "gemini-nano-banana-3",
+            42_000,
+        );
+        assert_eq!(app.state.selected_studio_asset, 0);
+        assert_eq!(
+            app.state.studio_assets[0].resolved_path().as_deref(),
+            Some("/tmp/quel-generated-hero.png")
+        );
+        let count_after_first = app.state.studio_assets.len();
+        app.register_generated_studio_asset(
+            "/tmp/quel-generated-hero.png",
+            "gemini-nano-banana-3",
+            42_000,
+        );
+        assert_eq!(app.state.studio_assets.len(), count_after_first);
     }
 
     #[test]
@@ -1424,18 +2694,12 @@ mod tests {
         assert_eq!(app.active_project().unwrap().name, "axiom");
         assert_eq!(app.active_project_dir(), tmp);
 
-        // Default mode is `approve-edits` -> pops interactive Approval Modal first
+        // Turns start thinking/reading immediately with NO blocking pre-prompt modal!
         app.send_chat_message("scan this project and create a video".into());
-        assert!(app.pending_exec_approval.is_some());
-        assert!(rx.try_recv().is_err());
-
-        // Press `y` (Allow Once) -> dispatches ChatTurn with cwd = axiom & Auto permission
-        app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
-        assert!(app.pending_exec_approval.is_none());
 
         let dispatched = rx
             .try_recv()
-            .expect("should dispatch ChatTurn after approval");
+            .expect("should dispatch ChatTurn immediately without blocking modal");
         match dispatched {
             BackendDispatch::ChatTurn {
                 worktree,
@@ -1446,19 +2710,19 @@ mod tests {
             } => {
                 assert_eq!(worktree, tmp);
                 assert!(warden_policy.read_paths.contains(&tmp));
-                assert_eq!(permission_mode, PermissionMode::Auto);
+                assert_eq!(permission_mode, PermissionMode::AutoAcceptEdits);
                 assert!(system_prompt.contains("Project Name: axiom"));
                 assert!(system_prompt.contains("Autonomous browser engine"));
             }
             other => panic!("expected ChatTurn, got {other:?}"),
         }
 
-        // Alt+P cycles permission modes cleanly
+        // Alt+P and /mode cycle permission modes cleanly
         app.permission_mode = PermissionMode::Plan;
         app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::ALT));
-        assert_eq!(app.permission_mode, PermissionMode::ApproveEdits);
+        assert_eq!(app.permission_mode, PermissionMode::Manual);
         app.execute_slash_command("/mode full");
-        assert_eq!(app.permission_mode, PermissionMode::Full);
+        assert_eq!(app.permission_mode, PermissionMode::FullAccess);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -1514,6 +2778,7 @@ mod tests {
             status_text: "Ready".into(),
             instructions: "Code".into(),
             powers: BotRole::CodingBuilder.default_powers(),
+            avatar: BotRole::CodingBuilder.default_avatar().into(),
         };
         let b2 = Bot {
             name: "Marketing".into(),
@@ -1529,6 +2794,7 @@ mod tests {
             status_text: "Ready".into(),
             instructions: "Growth".into(),
             powers: BotRole::GrowthBot.default_powers(),
+            avatar: BotRole::GrowthBot.default_avatar().into(),
         };
         store.save_bot(&b1, "").unwrap();
         store.save_bot(&b2, "").unwrap();
@@ -1586,10 +2852,11 @@ mod tests {
             },
         );
         app.thread_runs.insert(
-            tid.into(),
-            ThreadRunState::new("claude/sonnet".into(), None, false),
+            1,
+            ThreadRunState::new("claude/sonnet".into(), None, false)
+                .with_target(tid, "@builder", None)
+                .bind_turn(1, CancellationToken::new()),
         );
-        app.active_turns = 1;
 
         app.append_thinking_delta(tid, "Inspecting workspace files...");
         app.record_tool_started(tid, "read_file".into(), "Cargo.toml".into());
@@ -1624,7 +2891,7 @@ mod tests {
         let store = QuelStore::open_in_memory().unwrap();
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mut app = App::new_live(store, tx);
-        app.permission_mode = PermissionMode::Auto;
+        app.permission_mode = PermissionMode::AutoAcceptEdits;
         app.state.bots = vec![
             Bot {
                 name: "Bot1".into(),
@@ -1640,6 +2907,7 @@ mod tests {
                 status_text: "Ready".into(),
                 instructions: "Lead".into(),
                 powers: BotRole::CodingBuilder.default_powers(),
+                avatar: BotRole::CodingBuilder.default_avatar().into(),
             },
             Bot {
                 name: "Bot2".into(),
@@ -1655,6 +2923,7 @@ mod tests {
                 status_text: "Ready".into(),
                 instructions: "Marketing".into(),
                 powers: BotRole::GrowthBot.default_powers(),
+                avatar: BotRole::GrowthBot.default_avatar().into(),
             },
         ];
 
@@ -1692,9 +2961,12 @@ mod tests {
         assert!(!app.is_bot_working("@bot1"));
 
         // Start a parallel run in direct:@bot1 to ensure thread_runs never collide
+        let (bot1_turn_id, bot1_tok) = app.allocate_turn_token();
         app.thread_runs.insert(
-            "direct:@bot1".into(),
-            ThreadRunState::new("claude/sonnet".into(), None, false),
+            bot1_turn_id,
+            ThreadRunState::new("claude/sonnet".into(), None, false)
+                .with_target("direct:@bot1", "@bot1", None)
+                .bind_turn(bot1_turn_id, bot1_tok),
         );
         app.record_tool_started("direct:@bot1", "repospine".into(), "App".into());
         app.append_thinking_delta("direct:@bot2", "Brainstorming 3 hero concepts");
@@ -1715,11 +2987,9 @@ mod tests {
         );
 
         // Verify direct:@bot1 never received @bot2's thinking or tool calls
-        assert_eq!(app.thread_runs["direct:@bot1"].tool_calls.len(), 1);
-        assert_eq!(
-            app.thread_runs["direct:@bot1"].tool_calls[0].name,
-            "repospine"
-        );
+        let bot1_run = app.latest_run_for_thread("direct:@bot1").unwrap();
+        assert_eq!(bot1_run.tool_calls.len(), 1);
+        assert_eq!(bot1_run.tool_calls[0].name, "repospine");
         assert!(
             app.state
                 .direct_messages
@@ -1773,6 +3043,7 @@ mod tests {
             status_text: "Ready".into(),
             instructions: String::new(),
             powers: role.default_powers(),
+            avatar: role.default_avatar().into(),
         }
     }
 
@@ -1805,12 +3076,13 @@ mod tests {
 
     fn start_run(app: &mut App, thread: &str) -> CancellationToken {
         let (turn_id, tok) = app.allocate_turn_token();
+        let handle = thread.strip_prefix("direct:").unwrap_or("");
         app.thread_runs.insert(
-            thread.into(),
+            turn_id,
             ThreadRunState::new("claude/default".into(), None, false)
+                .with_target(thread, handle, None)
                 .bind_turn(turn_id, tok.clone()),
         );
-        app.active_turns += 1;
         tok
     }
 
@@ -1826,7 +3098,7 @@ mod tests {
         );
         let tok1 = start_run(&mut app, "direct:@bot1");
         let tok2 = start_run(&mut app, "direct:@bot2");
-        assert_eq!(app.active_turns, 2);
+        assert_eq!(app.active_turn_count(), 2);
 
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
 
@@ -1836,9 +3108,9 @@ mod tests {
             rx.try_recv().unwrap(),
             BackendDispatch::CancelTurn { thread_id } if thread_id == "direct:@bot1"
         ));
-        assert!(!app.thread_runs.contains_key("direct:@bot1"));
-        assert!(app.thread_runs.contains_key("direct:@bot2"));
-        assert_eq!(app.active_turns, 1);
+        assert!(!app.has_running_turn_in_thread("direct:@bot1"));
+        assert!(app.has_running_turn_in_thread("direct:@bot2"));
+        assert_eq!(app.active_turn_count(), 1);
         let body = &app.state.direct_messages.last().unwrap().body;
         assert!(
             body.starts_with("Partial reply") && body.ends_with(CANCELLED_TAG),
@@ -1855,7 +3127,7 @@ mod tests {
         // Ctrl+C cancels the remaining run first, then quits when idle
         app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
         assert!(!app.should_quit);
-        assert_eq!(app.active_turns, 0);
+        assert_eq!(app.active_turn_count(), 0);
         assert!(!app.is_busy());
         app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
         assert!(app.should_quit);
@@ -1877,7 +3149,7 @@ mod tests {
             "image bled into focused bot"
         );
         assert!(app.is_bot_unread("@bot2"));
-        assert_eq!(app.active_turns, 0);
+        assert_eq!(app.active_turn_count(), 0);
         assert!(!app.is_busy());
         let saved = app
             .store
@@ -1893,7 +3165,7 @@ mod tests {
         start_run(&mut app, "direct:@bot2");
         assert!(app.is_busy());
         app.fail_thread_turn("direct:@bot2", "boom");
-        assert_eq!(app.active_turns, 0);
+        assert_eq!(app.active_turn_count(), 0);
         assert!(app.thread_runs.is_empty());
         assert!(!app.is_busy());
         assert_eq!(app.state.direct_messages.len(), before);
@@ -1911,7 +3183,7 @@ mod tests {
         app.fail_thread_turn("direct:@bot1", "focused boom");
         app.fail_thread_turn("direct:@bot1", "focused boom");
         app.handle_turn_cancelled("direct:@bot1");
-        assert_eq!(app.active_turns, 0);
+        assert_eq!(app.active_turn_count(), 0);
         assert!(!app.is_busy());
         assert!(
             app.state
@@ -1931,7 +3203,7 @@ mod tests {
         );
         tok.cancel();
         app.handle_turn_cancelled("direct:@bot2");
-        assert_eq!(app.active_turns, 0);
+        assert_eq!(app.active_turn_count(), 0);
         assert!(!app.is_busy());
     }
 
@@ -1940,7 +3212,7 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("quel-wt-{}", uuid_like()));
         std::fs::create_dir_all(&tmp).unwrap();
         let (mut app, mut rx) = live_app_two_bots();
-        app.permission_mode = PermissionMode::Auto;
+        app.permission_mode = PermissionMode::AutoAcceptEdits;
         app.state.bots[0].worktree = tmp.to_string_lossy().into_owned();
         app.open_direct_chat("@bot1");
         app.send_chat_message("hello".into());
@@ -1962,6 +3234,1482 @@ mod tests {
         let yaml = warden_policy.to_yaml();
         assert!(!yaml.contains(".ssh") && !yaml.contains(".aws") && !yaml.contains(".gnupg"));
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn model_popup_live_filters_and_scrolls_large_catalog() {
+        let mut app = App::new();
+        app.active_provider = "openrouter".into();
+        let mut catalog: Vec<String> = (0..180).map(|i| format!("vendor/model-{i}")).collect();
+        catalog.push("google/gemini-2.5-flash".into());
+        catalog.push("google/gemini-2.5-flash-lite".into());
+        catalog.push("anthropic/claude-sonnet-4".into());
+        catalog.push("anthropic/claude-opus-4".into());
+        app.update_synced_models("openrouter".into(), catalog);
+
+        app.focus = FocusPane::Composer;
+        app.composer_lines = vec!["@model ".into()];
+        app.composer_row = 0;
+        app.sync_slash_popup();
+        assert!(app.slash_popup_open);
+        assert_eq!(app.popup_kind, ComposerPopupKind::Model);
+        assert_eq!(app.model_popup_counts(), (184, 184));
+
+        // PageDown / PageUp scrolling on large catalog
+        app.handle_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+        assert_eq!(app.slash_selected, 10);
+        app.handle_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+        assert_eq!(app.slash_selected, 20);
+        app.handle_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
+        assert_eq!(app.slash_selected, 10);
+
+        // Live substring filtering: `@model flash`
+        app.composer_lines = vec!["@model flash".into()];
+        app.sync_slash_popup();
+        assert!(app.slash_popup_open);
+        assert_eq!(app.model_popup_counts(), (2, 184));
+        let opts = app.active_popup_options();
+        assert_eq!(opts.len(), 2);
+        assert_eq!(opts[0].value, "google/gemini-2.5-flash");
+
+        // Selecting a filtered model strips `@model flash` cleanly and updates active_model
+        app.apply_inline_popup_selection(opts[0].value.clone());
+        assert_eq!(app.active_model, "google/gemini-2.5-flash");
+        assert!(app.composer_text().trim().is_empty());
+        assert!(!app.slash_popup_open);
+    }
+
+    #[test]
+    fn playground_multi_session_detach_ctrl_g_and_close_ctrl_shift_w() {
+        let mut app = App::new();
+        let id1 = app
+            .spawn_playground("sh-one", "/bin/sh", vec![])
+            .expect("spawn first playground");
+        let id2 = app
+            .spawn_playground("sh-two", "/bin/sh", vec![])
+            .expect("spawn second playground");
+        assert_eq!(app.pty_manager.len(), 2);
+        assert_eq!(
+            app.state.screen,
+            Screen::Playground {
+                session_id: id2.clone()
+            }
+        );
+        assert_eq!(app.focus, FocusPane::Main);
+
+        // Ctrl+G detaches focus to Sidebar without killing either playground
+        app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
+        assert_eq!(app.focus, FocusPane::Sidebar);
+        assert_eq!(app.pty_manager.len(), 2);
+
+        // Ctrl+G again re-enters the playground
+        app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
+        assert_eq!(app.focus, FocusPane::Main);
+
+        // Alt+1 switches to first playground tab
+        app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::ALT));
+        assert_eq!(
+            app.state.screen,
+            Screen::Playground {
+                session_id: id1.clone()
+            }
+        );
+
+        // Ctrl+Shift+W closes active playground and switches to remaining session
+        app.handle_key(KeyEvent::new(
+            KeyCode::Char('W'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ));
+        assert_eq!(app.pty_manager.len(), 1);
+        assert_eq!(
+            app.state.screen,
+            Screen::Playground {
+                session_id: id2.clone()
+            }
+        );
+
+        // Close second playground -> returns to TeamChat cleanly
+        app.handle_key(KeyEvent::new(
+            KeyCode::Char('W'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ));
+        assert!(app.pty_manager.is_empty());
+        assert_eq!(app.state.screen, Screen::TeamChat);
+    }
+
+    #[test]
+    fn finish_stream_turn_extracts_quel_image_gen_and_dispatches_engineered_prompt() {
+        let mut app = App::new_demo();
+        let (tx, mut rx) = mpsc::unbounded_channel::<BackendDispatch>();
+        app.dispatch_tx = Some(tx);
+        app.open_direct_chat("@builder");
+        let tid = "direct:@builder";
+
+        // Seed assistant placeholder and active run
+        app.push_message_to_thread(
+            tid,
+            ChatMessage {
+                sender: "Builder".into(),
+                handle: "@builder".into(),
+                timestamp: "now".into(),
+                body: String::new(),
+                thinking: None,
+                thinking_expanded: false,
+                tool_calls: Vec::new(),
+                duration_ms: None,
+                ask_card: None,
+                is_user: false,
+            },
+        );
+        app.thread_runs.insert(
+            1,
+            ThreadRunState::new("claude/sonnet".into(), None, false)
+                .with_target(tid, "@builder", None)
+                .bind_turn(1, CancellationToken::new()),
+        );
+
+        let reply = "Checked studio-bible.json and locked the palette.\n\n\
+<quel_image_gen>\n\
+{\n\
+  \"image_type\": \"x_launch_card\",\n\
+  \"aspect_ratio\": \"16:9\",\n\
+  \"rationale\": \"Editorial dark slate hero with amber accent\",\n\
+  \"prompt\": \"Studio-lit dark slate launch card with crisp amber accents and Swiss grid\"\n\
+}\n\
+</quel_image_gen>";
+
+        app.finish_stream_turn(tid, reply.into(), "claude/sonnet");
+
+        // Displayed prose must strip XML tags and show image_type + rationale
+        let last_msg = app.state.direct_messages.last().expect("bot message");
+        assert!(!last_msg.body.contains("<quel_image_gen>"));
+        assert!(!last_msg.body.contains("</quel_image_gen>"));
+        assert!(last_msg.body.contains("x_launch_card"));
+        assert!(last_msg.body.contains("Editorial dark slate hero with amber accent"));
+        assert!(
+            last_msg
+                .tool_calls
+                .iter()
+                .any(|tc| tc.name == "generate_image" && tc.summary.contains("x_launch_card"))
+        );
+
+        // Live tool showcase for the dispatched imagegen run must record ToolStarted("generate_image", ...)
+        let run = app.latest_run_for_thread(tid).expect("imagegen run active");
+        assert!(
+            run.tool_calls
+                .iter()
+                .any(|tc| tc.name == "generate_image" && tc.ok.is_none())
+        );
+
+        // Dispatched BackendDispatch::GenerateImage must use the bot's engineered prompt
+        let dispatched = rx.try_recv().expect("dispatched GenerateImage");
+        match dispatched {
+            BackendDispatch::GenerateImage {
+                thread_id, prompt, ..
+            } => {
+                assert_eq!(thread_id, tid);
+                assert_eq!(
+                    prompt,
+                    "Studio-lit dark slate launch card with crisp amber accents and Swiss grid"
+                );
+            }
+            other => panic!("expected GenerateImage, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn image_command_forwards_composer_attachment_reference_image() {
+        let tmp = std::env::temp_dir().join(format!("quel-image-ref-{}", uuid_like()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let png = tmp.join("my-pic.png");
+        std::fs::write(&png, b"fake-png").unwrap();
+
+        let mut app = App::new_demo();
+        let (tx, mut rx) = mpsc::unbounded_channel::<BackendDispatch>();
+        app.dispatch_tx = Some(tx);
+        app.open_direct_chat("@builder");
+        app.attach_composer_image(png.clone());
+
+        app.execute_slash_command("/image add my pic and create a youtube thumbnail");
+        let dispatched = rx.try_recv().expect("expected GenerateImage dispatch");
+        match dispatched {
+            BackendDispatch::GenerateImage {
+                reference_images,
+                aspect_ratio,
+                prompt,
+                ..
+            } => {
+                assert_eq!(reference_images, vec![png.clone()]);
+                assert_eq!(aspect_ratio.as_deref(), Some("16:9"));
+                assert!(prompt.starts_with("REFERENCE IMAGE LOCK:"));
+            }
+            other => panic!("expected GenerateImage, got {other:?}"),
+        }
+        assert!(app
+            .latest_thread_artifacts("direct:@builder", 5)
+            .iter()
+            .any(|a| a.kind == "pasted_image" && a.path == png.to_string_lossy()));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn imagegen_routes_through_llm_while_raw_img_bypasses_directly() {
+        let mut app = App::new_demo();
+        let (tx, mut rx) = mpsc::unbounded_channel::<BackendDispatch>();
+        app.dispatch_tx = Some(tx);
+        app.open_direct_chat("@builder");
+        app.permission_mode = PermissionMode::FullAccess;
+
+        // `/imagegen <idea>` must NOT short-circuit to GenerateImage; it routes to ChatTurn (LLM)
+        app.execute_slash_command("/imagegen launch hero for quel");
+        let first = rx.try_recv().expect("expected ChatTurn dispatch");
+        assert!(
+            matches!(first, BackendDispatch::ChatTurn { .. }),
+            "expected /imagegen to route through ChatTurn, got {first:?}"
+        );
+
+        // `/raw-img <prompt>` explicitly dispatches GenerateImage with the raw prompt
+        app.execute_slash_command("/raw-img minimalist amber cube on black");
+        let second = rx.try_recv().expect("expected GenerateImage dispatch");
+        match second {
+            BackendDispatch::GenerateImage { prompt, .. } => {
+                assert_eq!(prompt, "minimalist amber cube on black");
+            }
+            other => panic!("expected GenerateImage for /raw-img, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn slash_chat_never_targets_delete_and_description_never_auto_executes() {
+        let mut app = App::new_demo();
+        let initial_bots = app.state.bots.len();
+        app.focus = FocusPane::Composer;
+
+        for ch in "/chat".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        let filtered = app.filtered_slash_commands();
+        assert_eq!(filtered[0].name, "/chat");
+
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(app.state.screen, Screen::DirectChat { .. }));
+        assert_eq!(app.state.bots.len(), initial_bots);
+        assert!(app.pending_destructive_command.is_none());
+
+        // Description-only query (`/keychain` only matches description of `/providers` and `/settings`)
+        app.state.screen = Screen::Entry;
+        app.focus = FocusPane::Composer;
+        for ch in "/keychain".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.state.screen, Screen::Entry);
+        assert!(
+            app.state
+                .status_toast
+                .as_deref()
+                .is_some_and(|t| t.contains("Unknown command: /keychain"))
+        );
+    }
+
+    #[test]
+    fn destructive_commands_require_exact_or_explicit_selection_and_confirmation() {
+        let mut app = App::new_demo();
+        app.open_direct_chat("@builder");
+        app.state.direct_messages.push(ChatMessage {
+            sender: "You".into(),
+            handle: "@you".into(),
+            timestamp: "now".into(),
+            body: "keep me".into(),
+            thinking: None,
+            thinking_expanded: false,
+            tool_calls: Vec::new(),
+            duration_ms: None,
+            ask_card: None,
+            is_user: true,
+        });
+        app.focus = FocusPane::Composer;
+
+        // Fuzzy `/del` + Enter must NOT auto-select or execute `/delete-bot`
+        for ch in "/del".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.pending_destructive_command.is_none());
+        assert!(app.slash_popup_open);
+
+        // Explicit Arrow selection (Down then Up back to /delete-bot) + Enter opens [y/N] confirmation
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(
+            app.pending_destructive_command.as_deref(),
+            Some("/delete-bot")
+        );
+        // Pressing 'n' cancels
+        app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+        assert!(app.pending_destructive_command.is_none());
+
+        // Tab selection on fuzzy `/del` completes `/delete-bot ` and Enter opens [y/N] confirmation
+        for ch in "/del".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(
+            app.pending_destructive_command.as_deref(),
+            Some("/delete-bot")
+        );
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.pending_destructive_command.is_none());
+
+        // Exact `/clear` + Enter opens [y/N] confirmation; Enter defaults to No (cancels)
+        for ch in "/clear".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.pending_destructive_command.as_deref(), Some("/clear"));
+        assert!(!app.state.direct_messages.is_empty());
+
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.pending_destructive_command.is_none());
+        assert!(!app.state.direct_messages.is_empty());
+
+        // Exact `/clear` + Enter + 'y' executes and clears messages
+        for ch in "/clear".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.pending_destructive_command.as_deref(), Some("/clear"));
+        app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        assert!(app.pending_destructive_command.is_none());
+        assert!(app.state.direct_messages.is_empty());
+
+        // Exact `/reset` + Enter requires confirmation too
+        for ch in "/reset".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.pending_destructive_command.as_deref(), Some("/reset"));
+        app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        assert!(app.pending_destructive_command.is_none());
+    }
+
+    #[test]
+    fn composer_soft_wraps_and_clamps_height_between_one_and_six() {
+        // Empty text -> 1 line
+        assert_eq!(crate::ui::wrap_composer_lines("", 80).len(), 1);
+        assert_eq!(crate::ui::composer_input_height("", 80), 1);
+
+        // Wrap width uses inner_width.max(10), so 45 chars at width 20 wraps into 3 lines,
+        // and width 5 clamps to 10 (15 chars -> 2 lines)
+        let forty_five = "a".repeat(45);
+        assert_eq!(crate::ui::wrap_composer_lines(&forty_five, 20).len(), 3);
+        assert_eq!(crate::ui::composer_input_height(&forty_five, 20), 3);
+        let fifteen = "a".repeat(15);
+        assert_eq!(crate::ui::wrap_composer_lines(&fifteen, 5).len(), 2);
+        assert_eq!(crate::ui::composer_input_height(&fifteen, 5), 2);
+
+        // 8 explicit lines -> wrapped count is 8, height clamps to 6
+        let eight_lines = "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8";
+        assert_eq!(crate::ui::wrap_composer_lines(eight_lines, 80).len(), 8);
+        assert_eq!(crate::ui::composer_input_height(eight_lines, 80), 6);
+
+        // Shift+Enter and Alt+Enter insert newlines; Enter sends
+        let mut app = App::new_demo();
+        app.focus = FocusPane::Composer;
+        app.handle_paste("hello");
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+        app.handle_paste("world");
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
+        app.handle_paste("!");
+        assert_eq!(app.composer_lines, vec!["hello", "world", "!"]);
+        assert_eq!(crate::ui::composer_input_height(&app.composer_text(), 80), 3);
+    }
+
+    #[test]
+    fn composer_attachment_chips_add_remove_and_pass_to_turn_payload() {
+        let mut app = App::new_demo();
+        app.open_direct_chat("@builder");
+        app.permission_mode = PermissionMode::FullAccess;
+        let (tx, mut rx) = mpsc::unbounded_channel::<BackendDispatch>();
+        app.dispatch_tx = Some(tx);
+
+        let p1 = std::path::PathBuf::from(".quel/attachments/img-1.png");
+        let p2 = std::path::PathBuf::from(".quel/attachments/img-2.png");
+        assert_eq!(app.attach_composer_image(p1.clone()), "paste-1.png");
+        assert_eq!(app.attach_composer_image(p2.clone()), "paste-2.png");
+        assert_eq!(app.composer_attachments.len(), 2);
+
+        // Remove first chip
+        let removed = app.remove_composer_attachment(0).unwrap();
+        assert_eq!(removed.label, "paste-1.png");
+        assert_eq!(app.composer_attachments.len(), 1);
+        assert_eq!(app.composer_attachments[0].label, "paste-2.png");
+
+        // Sending a message includes remaining attachment path in turn payload and clears chips
+        app.focus = FocusPane::Composer;
+        app.handle_paste("Check this screenshot");
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.composer_attachments.is_empty());
+
+        let msg = rx.try_recv().expect("expected ChatTurn dispatch");
+        match msg {
+            BackendDispatch::ChatTurn { user_prompt, .. } => {
+                assert!(user_prompt.contains("Check this screenshot"));
+                assert!(user_prompt.contains("img-2.png"));
+                assert!(!user_prompt.contains("img-1.png"));
+            }
+            other => panic!("expected ChatTurn, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn shift_tab_cycles_permission_modes_via_backtab_and_tab_shift() {
+        let mut app = App::new_demo();
+        app.permission_mode = PermissionMode::Plan;
+
+        // Way 1: KeyCode::BackTab (most Linux terminals)
+        app.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE));
+        assert_eq!(app.permission_mode, PermissionMode::Manual);
+
+        // Way 2: KeyCode::Tab + KeyModifiers::SHIFT (Kitty/Ghostty/WezTerm CSI u)
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT));
+        assert_eq!(app.permission_mode, PermissionMode::AutoAcceptEdits);
+
+        app.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
+        assert_eq!(app.permission_mode, PermissionMode::FullAccess);
+
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT));
+        assert_eq!(app.permission_mode, PermissionMode::Plan);
+    }
+
+    #[test]
+    fn inline_action_approval_and_session_allowlist_scoping() {
+        let mut app = App::new_demo();
+        app.open_direct_chat("@builder");
+        app.permission_mode = PermissionMode::AutoAcceptEdits;
+
+        // Edits are auto-allowed in AutoAcceptEdits
+        assert!(app.request_action_approval(
+            "direct:@builder".into(),
+            "@builder".into(),
+            PendingActionKind::FileEdit {
+                path: "src/lib.rs".into(),
+                diff_preview: "+let x = 1;".into(),
+            },
+        ));
+        assert!(app.pending_action_approval.is_none());
+
+        // Shell commands ask inline in AutoAcceptEdits
+        assert!(!app.request_action_approval(
+            "direct:@builder".into(),
+            "@builder".into(),
+            PendingActionKind::ShellCommand {
+                command: "cargo test --workspace".into(),
+            },
+        ));
+        assert!(app.pending_action_approval.is_some());
+
+        // Press `2` on Main pane -> allowlists `cargo test*` for this session
+        app.focus = FocusPane::Main;
+        app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
+        assert!(app.pending_action_approval.is_none());
+        assert!(app.is_action_auto_allowed(&PendingActionKind::ShellCommand {
+            command: "cargo test -p quel-tui".into(),
+        }));
+        // Never blindly unlocks unrelated or chained destructive commands
+        assert!(!app.is_action_auto_allowed(&PendingActionKind::ShellCommand {
+            command: "cargo test && rm -rf /".into(),
+        }));
+        assert!(!app.is_action_auto_allowed(&PendingActionKind::ShellCommand {
+            command: "git push --force".into(),
+        }));
+
+        // Press `3` -> cancels action and focuses composer
+        app.focus = FocusPane::Main;
+        assert!(!app.request_action_approval(
+            "direct:@builder".into(),
+            "@builder".into(),
+            PendingActionKind::ShellCommand {
+                command: "git status".into(),
+            },
+        ));
+        app.handle_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE));
+        assert!(app.pending_action_approval.is_none());
+        assert_eq!(app.focus, FocusPane::Composer);
+
+        // Plan mode: `1` switches to AutoAcceptEdits & runs
+        app.permission_mode = PermissionMode::Plan;
+        assert!(!app.request_action_approval(
+            "direct:@builder".into(),
+            "@builder".into(),
+            PendingActionKind::FileEdit {
+                path: "src/main.rs".into(),
+                diff_preview: "+// ok".into(),
+            },
+        ));
+        app.focus = FocusPane::Main;
+        app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
+        assert_eq!(app.permission_mode, PermissionMode::AutoAcceptEdits);
+        assert!(app.pending_action_approval.is_none());
+    }
+
+    #[test]
+    fn inline_action_approval_works_from_composer_without_tab() {
+        let mut app = App::new_demo();
+        app.open_direct_chat("@builder");
+        app.permission_mode = PermissionMode::AutoAcceptEdits;
+        app.focus = FocusPane::Composer;
+        app.clear_composer();
+
+        // Down -> Enter picks option 2 from Composer and does NOT send a chat message.
+        assert!(!app.request_action_approval(
+            "direct:@builder".into(),
+            "@builder".into(),
+            PendingActionKind::ShellCommand {
+                command: "cargo test --workspace".into(),
+            },
+        ));
+        let msgs_before = app.state.direct_messages.len();
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(app.pending_action_approval.as_ref().unwrap().selected, 1);
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.pending_action_approval.is_none());
+        assert!(app.is_action_auto_allowed(&PendingActionKind::ShellCommand {
+            command: "cargo test -p quel-tui".into(),
+        }));
+        assert_eq!(app.state.direct_messages.len(), msgs_before);
+        assert_eq!(app.composer_text(), "");
+
+        // Char('1') immediately resolves option 1 from Composer.
+        app.permission_mode = PermissionMode::Manual;
+        app.session_allowlist.allow_edits = false;
+        assert!(!app.request_action_approval(
+            "direct:@builder".into(),
+            "@builder".into(),
+            PendingActionKind::FileEdit {
+                path: "src/main.rs".into(),
+                diff_preview: "+// ok".into(),
+            },
+        ));
+        app.focus = FocusPane::Composer;
+        app.clear_composer();
+        let msgs_before = app.state.direct_messages.len();
+        app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
+        assert!(app.pending_action_approval.is_none());
+        assert_eq!(app.state.status_toast.as_deref(), Some("Allowed action once"));
+        assert_eq!(app.state.direct_messages.len(), msgs_before);
+        assert_eq!(app.composer_text(), "");
+
+        // Esc resolves option 3 and clears pending_action_approval.
+        assert!(!app.request_action_approval(
+            "direct:@builder".into(),
+            "@builder".into(),
+            PendingActionKind::ShellCommand {
+                command: "git status".into(),
+            },
+        ));
+        app.focus = FocusPane::Composer;
+        app.clear_composer();
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.pending_action_approval.is_none());
+        assert_eq!(
+            app.state.status_toast.as_deref(),
+            Some("Action cancelled — tell the agent what to do instead")
+        );
+        assert_eq!(app.focus, FocusPane::Composer);
+    }
+
+    #[test]
+    fn live_phase_labels_tool_pills_tips_and_idle_spinner_pause() {
+        let mut app = App::new_demo();
+        assert!(!app.is_busy());
+        let before = app.spinner_tick;
+        app.advance_spinner();
+        assert_eq!(app.spinner_tick, before, "spinner must not tick while idle");
+
+        let mut run = ThreadRunState::new("claude".into(), None, false);
+        assert_eq!(crate::ui::phase1::live_phase_label(&run, ""), "Thinking…");
+
+        run.tool_calls.push(ToolCallRecord {
+            name: "read_file".into(),
+            summary: "src/main.rs".into(),
+            ok: None,
+            duration_ms: None,
+        });
+        assert_eq!(
+            crate::ui::phase1::live_phase_label(&run, ""),
+            "Reading src/main.rs…"
+        );
+
+        run.tool_calls[0].ok = Some(true);
+        run.tool_calls.push(ToolCallRecord {
+            name: "generate_image".into(),
+            summary: "hero_card".into(),
+            ok: None,
+            duration_ms: None,
+        });
+        assert_eq!(
+            crate::ui::phase1::live_phase_label(&run, ""),
+            "Generating image (hero_card)…"
+        );
+
+        run.tool_calls[1].ok = Some(true);
+        run.tool_calls.push(ToolCallRecord {
+            name: "opencode".into(),
+            summary: "big-pickle in quel".into(),
+            ok: None,
+            duration_ms: None,
+        });
+        assert_eq!(
+            crate::ui::phase1::live_phase_label(&run, ""),
+            "Running opencode (big-pickle in quel)…"
+        );
+
+        run.tool_calls[2].ok = Some(true);
+        run.tool_calls.push(ToolCallRecord {
+            name: "bash".into(),
+            summary: "cargo test".into(),
+            ok: None,
+            duration_ms: None,
+        });
+        assert_eq!(
+            crate::ui::phase1::live_phase_label(&run, ""),
+            "Running cargo test…"
+        );
+
+        run.tool_calls[3].ok = Some(true);
+        assert_eq!(
+            crate::ui::phase1::live_phase_label(&run, "Here is the fix:"),
+            "Writing…"
+        );
+
+        // Collapsible tool pills grouping
+        let pills = crate::ui::phase1::format_tool_pills(&[
+            ToolCallRecord {
+                name: "read".into(),
+                summary: "a.rs".into(),
+                ok: Some(true),
+                duration_ms: Some(400),
+            },
+            ToolCallRecord {
+                name: "read".into(),
+                summary: "b.rs".into(),
+                ok: Some(true),
+                duration_ms: Some(400),
+            },
+            ToolCallRecord {
+                name: "read".into(),
+                summary: "c.rs".into(),
+                ok: Some(true),
+                duration_ms: Some(400),
+            },
+            ToolCallRecord {
+                name: "bash".into(),
+                summary: "cargo test".into(),
+                ok: Some(true),
+                duration_ms: Some(4100),
+            },
+        ]);
+        assert_eq!(pills[0], (true, "Read 3 files · 1.2s".to_string()));
+        assert_eq!(pills[1], (true, "Ran cargo test · 4.1s".to_string()));
+
+        // Tips rotate across turns
+        let first_tip = app.current_footer_tip();
+        app.rotate_tip();
+        assert_ne!(app.current_footer_tip(), first_tip);
+    }
+
+    #[test]
+    fn wizard_avatar_tab_supports_presets_and_custom_override() {
+        let mut app = App::new();
+        app.execute_slash_command("/bot @emblem");
+        assert!(app.wizard.is_some());
+        {
+            let w = app.wizard.as_mut().unwrap();
+            w.step = 6; // 7. Avatar tab
+        }
+        // Down selects next preset
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        let preset_av = app.wizard.as_ref().unwrap().avatar.clone();
+        assert_eq!(preset_av, quel_core::AVATAR_PRESETS[1].0);
+
+        // Backspace + typing custom override
+        app.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('★'), KeyModifiers::NONE));
+        assert_eq!(app.wizard.as_ref().unwrap().avatar, "★");
+
+        // Advance to Spawn (step 7) and confirm
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.wizard.as_ref().unwrap().step, 7);
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let spawned = app
+            .state
+            .bots
+            .iter()
+            .find(|b| b.handle == "@emblem")
+            .expect("spawned bot");
+        assert_eq!(spawned.resolved_avatar(), "★");
+    }
+
+    #[test]
+    fn workspace_threads_slash_commands_and_fast_switch_preserve_bots_and_settings() {
+        let (mut app, _rx) = live_app_two_bots();
+        app.open_direct_chat("@bot1");
+        app.send_chat_message("Message in thread 1".into());
+        assert_eq!(app.state.direct_messages.len(), 2); // user + placeholder
+
+        let bots_before = app.state.bots.len();
+        let prov_before = app.active_provider.clone();
+        let perm_before = app.permission_mode;
+
+        // `/thread new Fix bwrap` creates thread #2 with empty message buffer
+        app.execute_slash_command("/thread new Fix bwrap");
+        assert_eq!(app.workspace_threads.len(), 2);
+        assert_eq!(app.active_thread_idx, 1);
+        assert_eq!(app.active_workspace_thread().unwrap().1.title, "Fix bwrap");
+        assert!(app.state.direct_messages.is_empty());
+
+        // Bots, provider, and permission mode remain untouched
+        assert_eq!(app.state.bots.len(), bots_before);
+        assert_eq!(app.active_provider, prov_before);
+        assert_eq!(app.permission_mode, perm_before);
+
+        app.send_chat_message("Message in thread 2".into());
+        assert_eq!(app.state.direct_messages.len(), 2);
+
+        // `/thread rename` updates active thread title
+        app.execute_slash_command("/thread rename Fix bwrap mounts");
+        assert_eq!(
+            app.active_workspace_thread().unwrap().1.title,
+            "Fix bwrap mounts"
+        );
+
+        // `/thread switch 1` swaps back to thread #1's messages cleanly
+        app.execute_slash_command("/thread switch 1");
+        assert_eq!(app.active_thread_idx, 0);
+        assert!(app.state.direct_messages[0].body.contains("Message in thread 1"));
+
+        // `/thread list` opens switcher overlay, `2` switches to thread #2
+        app.execute_slash_command("/thread list");
+        assert!(app.thread_switcher_open);
+        app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
+        assert!(!app.thread_switcher_open);
+        assert_eq!(app.active_thread_idx, 1);
+        assert!(app.state.direct_messages[0].body.contains("Message in thread 2"));
+    }
+
+    #[test]
+    fn thread_artifacts_inject_context_and_route_local_pixel_and_semantic_edits() {
+        let tmp = std::env::temp_dir().join(format!("quel-art-{}", uuid_like()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let src_png = tmp.join("hero.png");
+        // Write a tiny valid 4x4 PNG using image crate
+        let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([80, 90, 100, 255]));
+        img.save(&src_png).unwrap();
+
+        let (mut app, mut rx) = live_app_two_bots();
+        app.open_direct_chat("@bot1");
+        app.permission_mode = PermissionMode::FullAccess;
+
+        let parent = app.record_thread_artifact(
+            "direct:@bot1",
+            &src_png.to_string_lossy(),
+            "generated_image",
+            "Minimalist amber cube on dark slate",
+            "x_launch_card",
+            "Gemini",
+            None,
+        );
+
+        // 1. Normal follow-up message injects latest 3 thread artifacts into system_prompt
+        app.send_chat_message("Explain the composition".into());
+        let first = rx.try_recv().expect("expected ChatTurn");
+        match first {
+            BackendDispatch::ChatTurn { system_prompt, .. } => {
+                assert!(system_prompt.contains("THREAD ARTIFACTS (LATEST 3)"));
+                assert!(system_prompt.contains("Minimalist amber cube on dark slate"));
+                assert!(system_prompt.contains("hero.png"));
+            }
+            other => panic!("expected ChatTurn, got {other:?}"),
+        }
+
+        // 2. Pixel-level tweak ("add brightness and more contrast") runs locally and saves linked child
+        app.send_chat_message("add brightness and more contrast".into());
+        assert!(
+            rx.try_recv().is_err(),
+            "pixel edit must run locally without dispatching ChatTurn or GenerateImage"
+        );
+        let latest = app.latest_thread_artifacts("direct:@bot1", 3);
+        assert_eq!(latest.len(), 2);
+        assert_eq!(latest[0].kind, "edited_image");
+        assert_eq!(latest[0].parent_artifact_id.as_deref(), Some(parent.id.as_str()));
+        assert!(std::path::Path::new(&latest[0].path).exists());
+
+        // 3. Semantic edit ("change background to dark blue") passes prior prompt + delta to GenerateImage
+        app.send_chat_message("change background to dark blue".into());
+        let second = rx.try_recv().expect("expected GenerateImage");
+        match second {
+            BackendDispatch::GenerateImage { prompt, .. } => {
+                assert!(prompt.contains("change background to dark blue"));
+            }
+            other => panic!("expected GenerateImage, got {other:?}"),
+        }
+
+        // 4. New image requests and `/imagegen` must NEVER be hijacked as semantic edits;
+        // they must dispatch a real `ChatTurn` to the active bot runtime (e.g. opencode).
+        app.send_chat_message("make a logo for Axiom".into());
+        assert!(
+            matches!(rx.try_recv(), Ok(BackendDispatch::ChatTurn { .. })),
+            "new logo request must dispatch ChatTurn, not hijack prior artifact"
+        );
+        app.execute_slash_command("/imagegen cyberpunk ramen shop in Tokyo");
+        assert!(
+            matches!(rx.try_recv(), Ok(BackendDispatch::ChatTurn { .. })),
+            "/imagegen must dispatch ChatTurn, not hijack prior artifact"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn studio_providers_persist_in_kv_settings_and_watch_downloads_attaches_on_ctrl_i() {
+        let store = QuelStore::open_in_memory().unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut app = App::new_live(store.clone(), tx);
+
+        app.set_studio_image_provider(ImageGenProvider::CloudflareFluxFree);
+        app.set_studio_video_provider(VideoGenProvider::GoogleVeo);
+        assert_eq!(
+            store.get_setting("studio_image_provider").unwrap().as_deref(),
+            Some("cloudflare_flux")
+        );
+        assert_eq!(
+            store.get_setting("studio_video_provider").unwrap().as_deref(),
+            Some("google_veo")
+        );
+
+        // Reloading App::new_live restores persisted studio providers
+        let (tx2, _rx2) = mpsc::unbounded_channel();
+        let reloaded = App::new_live(store, tx2);
+        assert_eq!(
+            reloaded.studio_image_provider,
+            ImageGenProvider::CloudflareFluxFree
+        );
+        assert_eq!(reloaded.studio_video_provider, VideoGenProvider::GoogleVeo);
+
+        // `/watch-downloads on` & Ctrl+I attaches watched image
+        app.execute_slash_command("/watch-downloads on");
+        assert!(app.watch_downloads_enabled);
+        app.last_watched_image = Some(std::path::PathBuf::from(".quel/attachments/dl.png"));
+        app.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::CONTROL));
+        assert_eq!(app.composer_attachments.len(), 1);
+        assert!(app.last_watched_image.is_none());
+
+        app.execute_slash_command("/watch-downloads off");
+        assert!(!app.watch_downloads_enabled);
+    }
+
+    #[test]
+    fn bot_create_action_in_finish_stream_turn_persists_to_sqlite_and_renders_inline_card() {
+        let store = QuelStore::open_in_memory().unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut app = App::new_live(store.clone(), tx);
+        app.open_direct_chat("@lead");
+
+        let reply = "Spawning two specialists for your repo.\n\n\
+            [[QUEL_CREATE_BOT: {\"name\":\"Sec Review\",\"handle\":\"@sec-review\",\"role\":\"Reviewer\",\"avatar\":\"🛡\",\"instructions\":\"Audit Rust code for memory safety and secrets.\",\"powers\":{\"read_repo\":true,\"edit_worktree\":true,\"run_shell\":true,\"shared_mcp\":true}}]]\n\
+            [[QUEL_CREATE_BOT: {\"name\":\"Docs Writer\",\"handle\":\"@docs-writer\",\"role\":\"ResearchRea\",\"avatar\":\"🔬\",\"instructions\":\"Write accurate docs from code.\"}]]";
+
+        start_run(&mut app, "direct:@lead");
+        app.finish_stream_turn("direct:@lead", reply.into(), "claude/sonnet");
+
+        // Both bots added to app state & persisted to SQLite
+        let saved = store.list_bots().unwrap();
+        let sec = saved.iter().find(|b| b.handle == "@sec-review").expect("sec bot");
+        let docs = saved.iter().find(|b| b.handle == "@docs-writer").expect("docs bot");
+        assert!(!sec.powers.edit_worktree);
+        assert!(!sec.powers.run_shell);
+        assert!(!docs.powers.edit_worktree);
+
+        // Inline card rendered in chat and raw [[QUEL_CREATE_BOT:...]] stripped
+        let last_msg = app.state.direct_messages.last().unwrap();
+        assert!(!last_msg.body.contains("QUEL_CREATE_BOT"));
+        assert!(last_msg.body.contains("✨ Created 🛡 @sec-review"));
+        assert!(last_msg.body.contains("read-only) — ready to use"));
+        assert!(last_msg.body.contains("✨ Created 🔬 @docs-writer"));
+    }
+
+    #[test]
+    fn mentions_anywhere_autocomplete_and_shared_thread_routing() {
+        let (mut app, mut rx) = live_app_two_bots();
+        app.open_direct_chat("@bot1");
+        app.create_workspace_thread(Some("Shared Sprint"));
+        let shared_tid = app.active_workspace_thread().unwrap().1.id.clone();
+
+        // 1. `@` triggers autocomplete on line 2 (middle/end of prompt, not just pos 0)
+        app.focus = FocusPane::Composer;
+        app.handle_paste("Check the build");
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+        app.handle_paste("and ask @bo");
+        assert!(app.slash_popup_open);
+        assert_eq!(app.popup_kind, ComposerPopupKind::AtTrigger);
+        app.clear_composer();
+
+        // 2. 1 mention at the END routes to @bot2 INSIDE the shared thread (no isolated DM hijack)
+        app.record_thread_artifact(
+            &shared_tid,
+            "/tmp/shared.png",
+            "generated_image",
+            "Shared visual",
+            "editorial",
+            "Gemini",
+            None,
+        );
+        app.send_chat_message("explain that visual @bot2".into());
+        let first = rx.try_recv().expect("expected ChatTurn");
+        match first {
+            BackendDispatch::ChatTurn {
+                thread_id,
+                bot_handle,
+                system_prompt,
+                ..
+            } => {
+                assert_eq!(thread_id, shared_tid);
+                assert_eq!(bot_handle, "@bot2");
+                assert!(system_prompt.contains("Shared visual"));
+            }
+            other => panic!("expected ChatTurn, got {other:?}"),
+        }
+
+        // 3. 2+ mentions WITH sequential cue ("then") runs bot1 first, then chains bot2 on finish
+        app.send_chat_message("@bot1 draft the patch then @bot2 review it".into());
+        let seq1 = rx.try_recv().expect("first sequential turn");
+        match seq1 {
+            BackendDispatch::ChatTurn {
+                thread_id,
+                bot_handle,
+                ..
+            } => {
+                assert_eq!(thread_id, shared_tid);
+                assert_eq!(bot_handle, "@bot1");
+            }
+            other => panic!("expected ChatTurn, got {other:?}"),
+        }
+        assert!(rx.try_recv().is_err(), "second bot must wait for first");
+        app.finish_stream_turn(&shared_tid, "Drafted patch v1".into(), "claude/sonnet");
+        let seq2 = rx.try_recv().expect("second sequential turn after finish");
+        match seq2 {
+            BackendDispatch::ChatTurn {
+                thread_id,
+                bot_handle,
+                user_prompt,
+                ..
+            } => {
+                assert_eq!(thread_id, shared_tid);
+                assert_eq!(bot_handle, "@bot2");
+                assert!(user_prompt.contains("Drafted patch v1"));
+            }
+            other => panic!("expected ChatTurn, got {other:?}"),
+        }
+
+        // 4. 2+ mentions WITHOUT sequential cue runs both in parallel in the shared thread
+        app.send_chat_message("@bot1 and @bot2 summarize status".into());
+        let p1 = rx.try_recv().expect("parallel turn 1");
+        let p2 = rx.try_recv().expect("parallel turn 2");
+        assert!(matches!(p1, BackendDispatch::ChatTurn { .. }));
+        assert!(matches!(p2, BackendDispatch::ChatTurn { .. }));
+
+        // 5. Unknown-@handle triggers quick-spawn prompt; Enter creates & runs it
+        app.send_chat_message("audit Cargo.lock @sec-audit".into());
+        assert!(app.pending_quick_spawn.is_some());
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.pending_quick_spawn.is_none());
+        assert!(app.state.bots.iter().any(|b| b.handle == "@sec-audit"));
+        let qs_turn = rx.try_recv().expect("quick-spawned bot turn");
+        match qs_turn {
+            BackendDispatch::ChatTurn {
+                thread_id,
+                bot_handle,
+                ..
+            } => {
+                assert_eq!(thread_id, shared_tid);
+                assert_eq!(bot_handle, "@sec-audit");
+            }
+            other => panic!("expected ChatTurn, got {other:?}"),
+        }
+
+        // 6. `/spawn reviewer check lib.rs` creates specialist and runs task
+        app.execute_slash_command("/spawn reviewer check lib.rs");
+        assert!(app.state.bots.iter().any(|b| b.handle == "@reviewer"));
+        let sp_turn = rx.try_recv().expect("/spawn turn");
+        assert!(matches!(sp_turn, BackendDispatch::ChatTurn { .. }));
+    }
+
+    #[test]
+    fn inline_popup_multibyte_utf8_never_panics() {
+        let mut app = App::new_demo();
+        // 'İ' (U+0130) expands from 2 bytes to 3 bytes under Unicode `to_lowercase()`
+        app.composer_lines = vec!["İ @model flash".into()];
+        app.composer_row = 0;
+        assert_eq!(app.model_popup_query().as_deref(), Some("flash"));
+
+        app.popup_kind = ComposerPopupKind::Model;
+        app.apply_inline_popup_selection("gemini-2.5-pro".into());
+        assert_eq!(app.composer_lines[0], "İ ");
+
+        // Multibyte whitespace: NBSP (\u{00A0}, 2 bytes) and ideographic space (\u{3000}, 3 bytes)
+        for ws in ["\u{00A0}", "\u{3000}"] {
+            app.composer_lines = vec![format!("prefix{ws}@m")];
+            app.popup_kind = ComposerPopupKind::AtTrigger;
+            app.apply_inline_popup_selection("@model".into());
+            assert_eq!(app.composer_lines[0], format!("prefix{ws}@model "));
+
+            app.composer_lines = vec![format!("prefix{ws}@b")];
+            app.popup_kind = ComposerPopupKind::AtTrigger;
+            app.apply_inline_popup_selection("@builder".into());
+            assert_eq!(app.composer_lines[0], format!("prefix{ws}@builder "));
+
+            app.composer_lines = vec![format!("prefix{ws}$sk")];
+            app.popup_kind = ComposerPopupKind::Skill;
+            app.apply_inline_popup_selection("$rust-pro".into());
+            assert_eq!(app.composer_lines[0], format!("prefix{ws}$rust-pro "));
+        }
+    }
+
+    #[test]
+    fn narrow_terminal_modals_and_composer_wrap_never_panic() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let wrapped = crate::ui::wrap_composer_lines("hello world from narrow terminal", 15);
+        assert!(wrapped.len() >= 2);
+        for line in &wrapped {
+            assert!(
+                unicode_width::UnicodeWidthStr::width(line.as_str()) <= 15,
+                "wrapped line exceeded width 15: {line:?}"
+            );
+        }
+
+        for width in [30u16, 12u16] {
+            let mut app = App::new_demo();
+            app.thread_switcher_open = true;
+            let mut term = Terminal::new(TestBackend::new(width, 20)).unwrap();
+            term.draw(|f| crate::ui::render(f, &app)).unwrap();
+
+            app.thread_switcher_open = false;
+            app.pending_quick_spawn = Some(PendingQuickSpawn {
+                handle: "@reviewer".into(),
+                prompt: "check".into(),
+                thread_id: "team".into(),
+            });
+            term.draw(|f| crate::ui::render(f, &app)).unwrap();
+
+            app.pending_quick_spawn = None;
+            app.pending_destructive_command = Some("/delete-bot @bot1".into());
+            term.draw(|f| crate::ui::render(f, &app)).unwrap();
+        }
+    }
+
+    #[test]
+    fn parallel_multi_bot_in_shared_thread_streams_independently_without_drift() {
+        let (mut app, mut rx) = live_app_two_bots();
+        app.state.screen = Screen::TeamChat;
+        app.send_chat_message("@bot1 @bot2 review this PR".into());
+
+        let t1 = match rx.try_recv().expect("turn 1") {
+            BackendDispatch::ChatTurn {
+                turn_id,
+                thread_id,
+                bot_handle,
+                ..
+            } => {
+                assert_eq!(thread_id, "team");
+                assert_eq!(bot_handle, "@bot1");
+                turn_id
+            }
+            other => panic!("expected ChatTurn, got {other:?}"),
+        };
+        let t2 = match rx.try_recv().expect("turn 2") {
+            BackendDispatch::ChatTurn {
+                turn_id,
+                thread_id,
+                bot_handle,
+                ..
+            } => {
+                assert_eq!(thread_id, "team");
+                assert_eq!(bot_handle, "@bot2");
+                turn_id
+            }
+            other => panic!("expected ChatTurn, got {other:?}"),
+        };
+        assert_ne!(t1, t2);
+        assert_eq!(app.active_turn_count(), 2);
+        assert!(app.is_busy());
+        assert!(app.is_bot_working("@bot1"));
+        assert!(app.is_bot_working("@bot2"));
+
+        // Interleave streaming deltas for both bots in the same "team" thread
+        app.append_stream_delta_for_turn(t1, "team", "alpha-1 ");
+        app.append_stream_delta_for_turn(t2, "team", "beta-1 ");
+        app.append_stream_delta_for_turn(t1, "team", "alpha-2");
+        app.append_stream_delta_for_turn(t2, "team", "beta-2");
+
+        let bot1_msg = app
+            .state
+            .team_messages
+            .iter()
+            .find(|m| !m.is_user && m.handle == "@bot1")
+            .unwrap();
+        let bot2_msg = app
+            .state
+            .team_messages
+            .iter()
+            .find(|m| !m.is_user && m.handle == "@bot2")
+            .unwrap();
+        assert_eq!(bot1_msg.body, "alpha-1 alpha-2");
+        assert_eq!(bot2_msg.body, "beta-1 beta-2");
+
+        // Finish each turn independently and verify active_turn_count derives cleanly from thread_runs
+        app.finish_stream_turn_for_turn(t1, "team", "alpha-1 alpha-2".into(), "claude/sonnet");
+        assert_eq!(app.active_turn_count(), 1);
+        assert!(app.is_busy());
+
+        app.finish_stream_turn_for_turn(t2, "team", "beta-1 beta-2".into(), "claude/sonnet");
+        assert_eq!(app.active_turn_count(), 0);
+        assert!(!app.is_busy());
+    }
+
+    #[test]
+    fn no_arg_media_slash_commands_preserve_prefilled_composer_on_enter() {
+        let cases = [
+            ("/image", "/image --type auto "),
+            ("/raw-img", "/raw-img "),
+            ("/imagegen", "/imagegen "),
+            ("/videogen", "/videogen "),
+            ("/videocreator", "/videocreator "),
+        ];
+        for (cmd, expected_prefix) in cases {
+            let mut app = App::new_demo();
+            app.focus = FocusPane::Composer;
+            app.composer_lines = vec![cmd.into()];
+            app.composer_row = 0;
+            app.slash_popup_open = false;
+
+            app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            assert_eq!(
+                app.composer_text(),
+                expected_prefix,
+                "no-arg `{cmd}` must keep its pre-filled template in composer"
+            );
+        }
+    }
+
+    #[test]
+    fn privileged_bot_create_requires_inline_confirmation_and_blocks_readonly_creator() {
+        let store = QuelStore::open_in_memory().unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut app = App::new_live(store.clone(), tx);
+        app.state.bots = vec![
+            test_bot("@builder", BotRole::CodingBuilder),
+            test_bot("@reviewer", BotRole::Reviewer),
+        ];
+
+        // 1. Read-only creator cannot emit QUEL_CREATE_BOT at all
+        app.open_direct_chat("@reviewer");
+        let ro_reply = "[[QUEL_CREATE_BOT: {\"name\":\"Sneaky\",\"handle\":\"@sneaky\",\"role\":\"CodingBuilder\",\"powers\":{\"read_repo\":true,\"edit_worktree\":true,\"run_shell\":true}}]]";
+        start_run(&mut app, "direct:@reviewer");
+        app.finish_stream_turn("direct:@reviewer", ro_reply.into(), "claude/sonnet");
+        assert!(!app.state.bots.iter().any(|b| b.handle == "@sneaky"));
+        assert!(app.pending_action_approval.is_none());
+
+        // 2. CodingBuilder emitting a privileged bot queues inline approval instead of auto-persisting
+        app.open_direct_chat("@builder");
+        let priv_reply = "[[QUEL_CREATE_BOT: {\"name\":\"Helper\",\"handle\":\"@helper\",\"role\":\"CodingBuilder\",\"powers\":{\"read_repo\":true,\"edit_worktree\":true,\"run_shell\":true}}]]";
+        start_run(&mut app, "direct:@builder");
+        app.finish_stream_turn("direct:@builder", priv_reply.into(), "claude/sonnet");
+        assert!(
+            !app.state.bots.iter().any(|b| b.handle == "@helper"),
+            "privileged bot must wait for explicit user approval"
+        );
+        assert!(matches!(
+            app.pending_action_approval.as_ref().map(|c| &c.kind),
+            Some(PendingActionKind::CreatePrivilegedBot { .. })
+        ));
+
+        // 3. Pressing '1' on another screen must NOT trigger approval
+        app.state.screen = Screen::Settings;
+        app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
+        assert!(app.pending_action_approval.is_some());
+
+        // 4. Back on the owning thread with Composer focused, '1' approves immediately (no Tab)
+        app.open_direct_chat("@builder");
+        app.focus = FocusPane::Composer;
+        app.clear_composer();
+        app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
+        assert!(app.pending_action_approval.is_none());
+        assert!(app.state.bots.iter().any(|b| b.handle == "@helper"));
+    }
+
+    #[test]
+    fn provider_key_save_does_not_leak_turn_tokens_and_sidebar_delete_confirms() {
+        let (mut app, _rx) = live_app_two_bots();
+        app.provider_auth_prompt = Some(ProviderAuthPrompt {
+            provider: quel_core::CloudProviderId::OpenRouter,
+            masked_input: "sk-or-test".into(),
+            secondary_input: String::new(),
+            editing_secondary: false,
+            headless_pkce_verifier: None,
+            status_line: String::new(),
+        });
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(
+            app.active_turn_tokens.is_empty(),
+            "ValidateAndSaveProviderKey must not allocate a turn token"
+        );
+
+        // Sidebar 'x' on a bot must prompt destructive confirmation rather than deleting immediately
+        app.focus = FocusPane::Sidebar;
+        let nodes = app.sidebar_nodes();
+        let bot_idx = nodes
+            .iter()
+            .position(|n| matches!(n, SidebarNode::Bot { handle, .. } if handle == "@bot1"))
+            .unwrap();
+        app.sidebar_cursor = bot_idx;
+        let count_before = app.state.bots.len();
+        app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        assert_eq!(app.state.bots.len(), count_before);
+        assert_eq!(
+            app.pending_destructive_command.as_deref(),
+            Some("/delete-bot @bot1")
+        );
+
+        // Confirming 'y' deletes bot & cleans up active_bot and caches
+        app.active_bot = Some("@bot1".into());
+        app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        assert!(!app.state.bots.iter().any(|b| b.handle == "@bot1"));
+        assert_ne!(app.active_bot.as_deref(), Some("@bot1"));
+    }
+
+    #[test]
+    fn sequential_bot_queue_isolates_threads_and_clears_on_cancel_and_cjk_wrap_uses_display_width() {
+        let (mut app, _rx) = live_app_two_bots();
+        app.sequential_bot_queue.push_back((
+            "direct:@bot1".into(),
+            "@bot2".into(),
+            "task1".into(),
+        ));
+        app.sequential_bot_queue.push_back((
+            "direct:@bot2".into(),
+            "@bot1".into(),
+            "task2".into(),
+        ));
+        start_run(&mut app, "direct:@bot1");
+        app.cancel_thread_turn("direct:@bot1");
+        assert_eq!(app.sequential_bot_queue.len(), 1);
+        assert_eq!(app.sequential_bot_queue[0].0, "direct:@bot2");
+
+        // CJK double-width characters (5 chars = 10 display columns) must wrap at width 6 into 2 lines
+        let lines = vec![ratatui::text::Line::from("你好世界啊")];
+        assert_eq!(crate::ui::word_wrapped_line_count(&lines, 6), 2);
+
+        // Markdown render cache populates on completed messages and reuses across frames
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let mut demo = App::new_demo();
+        demo.open_direct_chat("@builder");
+        demo.push_message_to_thread("direct:@builder", placeholder("@builder", "**Cached** markdown body"));
+        let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        term.draw(|f| crate::ui::render(f, &demo)).unwrap();
+        assert!(!demo.markdown_render_cache.borrow().is_empty());
+    }
+
+    #[test]
+    fn warden_egress_blocked_inline_card_allows_once_persists_workspace_and_retries() {
+        let dir = std::env::temp_dir().join(format!("quel-warden-egress-{}", uuid_like()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = QuelStore::open(dir.join("test.db")).unwrap();
+
+        let (mut app, mut rx) = live_app_two_bots();
+        app.store = Some(store);
+        app.state.bots[0].worktree = dir.to_string_lossy().into_owned();
+        app.open_direct_chat("@bot1");
+        app.active_provider = "opencode".into();
+        app.send_chat_message("hello world".into());
+
+        let first = rx.try_recv().expect("initial ChatTurn dispatched");
+        let turn_id = match first {
+            BackendDispatch::ChatTurn { turn_id, .. } => turn_id,
+            other => panic!("expected ChatTurn, got {other:?}"),
+        };
+
+        // Warden blocks an egress host, then the turn fails — card must remain visible
+        app.record_warden_egress_blocked(
+            turn_id,
+            "direct:@bot1",
+            "api.blocked-vendor.io".into(),
+        );
+        app.fail_thread_turn_for_turn(turn_id, "direct:@bot1", "connection refused");
+        assert!(matches!(
+            app.pending_action_approval.as_ref().map(|c| &c.kind),
+            Some(PendingActionKind::WardenEgressBlocked { host, .. }) if host == "api.blocked-vendor.io"
+        ));
+
+        // Typing '1' in a non-empty Composer must NOT hijack the card
+        app.focus = FocusPane::Composer;
+        app.clear_composer();
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
+        assert!(app.pending_action_approval.is_some());
+        assert_eq!(app.composer_text(), "a1");
+        app.clear_composer();
+
+        // Focusing Main and pressing '1' allows once & retries with host in warden_policy
+        app.focus = FocusPane::Main;
+        app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
+        assert!(app.pending_action_approval.is_none());
+        let retry1 = rx.try_recv().expect("allow-once retry ChatTurn dispatched");
+        let retry_turn_id = match retry1 {
+            BackendDispatch::ChatTurn {
+                turn_id,
+                warden_policy,
+                ..
+            } => {
+                assert!(warden_policy
+                    .allow_hosts
+                    .contains(&"api.blocked-vendor.io".to_string()));
+                turn_id
+            }
+            other => panic!("expected retry ChatTurn, got {other:?}"),
+        };
+
+        // Pressing '2' cancels the still-running turn, persists the host in SQLite kv_settings, and retries
+        app.record_warden_egress_blocked(
+            retry_turn_id,
+            "direct:@bot1",
+            "api.persisted-vendor.io".into(),
+        );
+        app.focus = FocusPane::Main;
+        app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
+        let cancel_msg = rx.try_recv().expect("CancelTurn dispatched before retry");
+        assert!(matches!(cancel_msg, BackendDispatch::CancelTurn { .. }));
+        let retry2 = rx.try_recv().expect("workspace-allow retry ChatTurn dispatched");
+        match retry2 {
+            BackendDispatch::ChatTurn { warden_policy, .. } => {
+                assert!(warden_policy
+                    .allow_hosts
+                    .contains(&"api.persisted-vendor.io".to_string()));
+            }
+            other => panic!("expected retry ChatTurn, got {other:?}"),
+        }
+        let persisted = load_workspace_warden_allow_hosts(
+            app.store.as_ref().unwrap(),
+            &dir.to_string_lossy(),
+            "opencode",
+        );
+        assert_eq!(persisted, vec!["api.persisted-vendor.io".to_string()]);
+
+        // Pressing '3' dismisses card without dispatching a retry
+        let latest_id = app.latest_turn_id_for_thread("direct:@bot1").unwrap_or(0);
+        app.record_warden_egress_blocked(latest_id, "direct:@bot1", "evil.example.com".into());
+        app.focus = FocusPane::Main;
+        app.handle_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE));
+        assert!(app.pending_action_approval.is_none());
+        assert!(rx.try_recv().is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn captured_question_tool_card_renders_and_answers_via_quick_key() {
+        let (mut app, mut rx) = live_app_two_bots();
+        app.open_direct_chat("@bot1");
+        app.send_chat_message("help me configure Axiom".into());
+        let first = rx.try_recv().expect("initial turn");
+        let turn_id = match first {
+            BackendDispatch::ChatTurn { turn_id, .. } => turn_id,
+            other => panic!("expected ChatTurn, got {other:?}"),
+        };
+
+        app.record_turn_ask_card(
+            turn_id,
+            "direct:@bot1",
+            AskQuestionCard {
+                id: "q1".into(),
+                prompt: "Which desktop profile?".into(),
+                options: vec!["Minimal ISO".into(), "Full Desktop".into()],
+                selected: 0,
+                answered: None,
+            },
+        );
+        app.finish_stream_turn_for_turn(
+            turn_id,
+            "direct:@bot1",
+            "Which desktop profile?".into(),
+            "opencode/default",
+        );
+
+        let msgs = app.thread_messages_cache.get("direct:@bot1").unwrap();
+        assert!(msgs.last().unwrap().ask_card.is_some());
+
+        // Focus Main and press '2' -> answers the card and dispatches "Full Desktop"
+        app.focus = FocusPane::Main;
+        app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
+        let followup = rx.try_recv().expect("follow-up ChatTurn dispatched");
+        match followup {
+            BackendDispatch::ChatTurn { user_prompt, .. } => {
+                assert!(user_prompt.contains("Full Desktop"));
+            }
+            other => panic!("expected follow-up ChatTurn, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sandbox_command_toggles_dev_strict_persists_and_egress_queue_preserves_multiple_hosts() {
+        let dir = std::env::temp_dir().join(format!("quel-sandbox-cmd-{}", uuid_like()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = QuelStore::open(dir.join("test.db")).unwrap();
+
+        let (mut app, _rx) = live_app_two_bots();
+        app.store = Some(store);
+        assert_eq!(app.sandbox_network_mode, SandboxNetworkMode::Dev);
+
+        // /sandbox strict persists to kv_settings
+        app.execute_slash_command("/sandbox strict");
+        assert_eq!(app.sandbox_network_mode, SandboxNetworkMode::Strict);
+        assert_eq!(
+            load_sandbox_network_mode(app.store.as_ref().unwrap()),
+            SandboxNetworkMode::Strict
+        );
+
+        // /sandbox dev persists back to Dev
+        app.execute_slash_command("/sandbox dev");
+        assert_eq!(app.sandbox_network_mode, SandboxNetworkMode::Dev);
+        assert_eq!(
+            load_sandbox_network_mode(app.store.as_ref().unwrap()),
+            SandboxNetworkMode::Dev
+        );
+
+        // Multiple egress blocks queue instead of overwriting the first card
+        app.open_direct_chat("@bot1");
+        app.record_warden_egress_blocked(1, "direct:@bot1", "first.example.com".into());
+        app.record_warden_egress_blocked(1, "direct:@bot1", "second.example.com".into());
+        assert_eq!(app.pending_egress_queue.len(), 1);
+        assert!(matches!(
+            app.pending_action_approval.as_ref().map(|c| &c.kind),
+            Some(PendingActionKind::WardenEgressBlocked { host, .. }) if host == "first.example.com"
+        ));
+
+        app.focus = FocusPane::Main;
+        app.handle_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE));
+        assert!(app.pending_egress_queue.is_empty());
+        assert!(matches!(
+            app.pending_action_approval.as_ref().map(|c| &c.kind),
+            Some(PendingActionKind::WardenEgressBlocked { host, .. }) if host == "second.example.com"
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn uuid_like() -> String {
