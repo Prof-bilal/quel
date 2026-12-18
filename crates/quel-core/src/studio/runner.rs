@@ -112,6 +112,22 @@ fn parse_vtt_timestamp(raw: &str) -> Option<f32> {
     }
 }
 
+/// Escape a file path for FFmpeg's `ass='<path>'` filtergraph syntax.
+pub fn escape_ffmpeg_filter_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let mut out = String::with_capacity(raw.len() + 8);
+    for ch in raw.chars() {
+        match ch {
+            '\\' | ':' | '\'' | '[' | ']' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 /// Build external `ffmpeg` CLI arguments for dual-aspect (16:9 or 9:16) MP4 export.
 /// Enforces `-threads 2`, `-movflags +faststart`, `-g 60`, `yuv420p`, optional `h264_vaapi`.
 pub fn build_dual_export_ffmpeg_args(
@@ -138,7 +154,7 @@ pub fn build_dual_export_ffmpeg_args(
 
     let mut vf = format!("scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}");
     if let Some(ass) = captions_ass {
-        let escaped = ass.to_string_lossy().replace('\'', "\\'");
+        let escaped = escape_ffmpeg_filter_path(ass);
         vf.push_str(&format!(",ass='{escaped}'"));
     }
     if use_vaapi {
@@ -267,7 +283,47 @@ impl HostStudioRunner {
         bail!("Neither `kokoro-tts` nor `edge-tts` is installed on PATH")
     }
 
-    /// Execute a deterministic `vhs` `.tape` file inside the validated studio directory.
+    /// Build the least-privilege Warden policy for running `vhs` on a `.tape` file:
+    /// read-only worktree, scoped studio write dir, and zero network egress (`allow_hosts: []`).
+    pub fn build_vhs_warden_policy(
+        vhs_bin: &Path,
+        worktree: &Path,
+        studio_dir: &Path,
+        tape_path: &Path,
+    ) -> crate::security::WardenPolicySpec {
+        let real_vhs =
+            std::fs::canonicalize(vhs_bin).unwrap_or_else(|_| vhs_bin.to_path_buf());
+        let mut read_paths = vec![
+            worktree.to_path_buf(),
+            PathBuf::from("/bin"),
+            PathBuf::from("/sbin"),
+            PathBuf::from("/usr"),
+            PathBuf::from("/etc/fonts"),
+        ];
+        if let Some(parent) = real_vhs.parent() {
+            read_paths.push(parent.to_path_buf());
+        }
+        let mut spec = crate::security::WardenPolicySpec {
+            command: vec![
+                real_vhs.to_string_lossy().into_owned(),
+                tape_path.to_string_lossy().into_owned(),
+            ],
+            read_paths,
+            write_paths: vec![studio_dir.to_path_buf()],
+            mask_secrets: true,
+            mask_paths: Vec::new(),
+            allow_hosts: Vec::new(),
+            allow_env: vec!["PATH".into(), "HOME".into(), "TERM".into()],
+            run_shell: false,
+            memory_mb: 1024,
+            timeout_s: 180,
+        };
+        spec.sanitize_mount_paths();
+        spec
+    }
+
+    /// Execute a deterministic `vhs` `.tape` file strictly inside Warden (read-only worktree,
+    /// scoped studio write dir, no network egress).
     pub async fn run_vhs_tape(
         worktree: &Path,
         project: &StudioProject,
@@ -280,17 +336,15 @@ impl HostStudioRunner {
             bail!("`vhs` CLI not found in PATH");
         };
         let cwd = project.project_dir(worktree);
-        let out = Command::new(vhs)
-            .arg(&tape_path)
-            .current_dir(&cwd)
-            .output()
+        tokio::fs::create_dir_all(&cwd).await?;
+        let spec = Self::build_vhs_warden_policy(&vhs, worktree, &cwd, &tape_path);
+        let run_id = format!("studio-vhs-{}", uuid::Uuid::new_v4());
+        let res = crate::security::WardenRunner::default_runner()
+            .run_sandboxed(&run_id, &spec)
             .await
-            .context("failed spawning vhs")?;
-        if !out.status.success() {
-            bail!(
-                "vhs tape failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
+            .map_err(|e| anyhow::anyhow!("vhs sandbox execution failed: {e}"))?;
+        if res.exit_code != 0 {
+            bail!("vhs tape failed (exit {}): {}", res.exit_code, res.stderr.trim());
         }
         Ok(tape_path.with_extension("mp4"))
     }
@@ -436,5 +490,25 @@ mod tests {
 
         proj.approved_budget_usd = 2.0;
         assert!(HostStudioRunner::assert_budget_approved(&proj).is_ok());
+    }
+
+    #[test]
+    fn ffmpeg_filter_path_escapes_special_chars_and_vhs_policy_is_sandboxed() {
+        let escaped = escape_ffmpeg_filter_path(Path::new("/tmp/a:b'c[1]\\d.ass"));
+        assert_eq!(escaped, "/tmp/a\\:b\\'c\\[1\\]\\\\d.ass");
+
+        let wt = std::env::temp_dir().join(format!("quel-vhs-wt-{}", uuid::Uuid::new_v4()));
+        let studio_dir = wt.join("studio/demo");
+        std::fs::create_dir_all(&studio_dir).unwrap();
+        let policy = HostStudioRunner::build_vhs_warden_policy(
+            Path::new("/usr/bin/env"),
+            &wt,
+            &studio_dir,
+            &studio_dir.join("demo.tape"),
+        );
+        assert!(policy.allow_hosts.is_empty(), "vhs must have zero network egress");
+        assert!(!policy.run_shell);
+        assert_eq!(policy.write_paths.len(), 1);
+        let _ = std::fs::remove_dir_all(&wt);
     }
 }

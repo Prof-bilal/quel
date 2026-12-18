@@ -4,6 +4,11 @@ pub mod local;
 pub mod offload;
 pub mod ssh_box;
 
+/// POSIX-safe single-quote escaping for shell arguments (`'foo'\''bar'`).
+pub fn posix_single_quote(arg: &str) -> String {
+    format!("'{}'", arg.replace('\'', "'\\''"))
+}
+
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;

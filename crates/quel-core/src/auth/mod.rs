@@ -210,14 +210,11 @@ pub async fn validate_and_save_provider_key(
     }
 
     let spec = provider_auth_spec(id);
-    let http = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(15))
-        .build()?;
+    let http = crate::http::shared_http_client();
 
     match id {
         CloudProviderId::GoogleAiStudio => {
-            ping_gemini_with_activation_retry(&http, &trimmed, &cancel).await?;
+            ping_gemini_with_activation_retry(http, &trimmed, &cancel).await?;
         }
         CloudProviderId::AgnesAi => {
             let resp = http
@@ -225,7 +222,7 @@ pub async fn validate_and_save_provider_key(
                 .bearer_auth(trimmed.as_str())
                 .send()
                 .await?;
-            if resp.status().as_u16() == 401 || resp.status().as_u16() == 403 {
+            if !resp.status().is_success() {
                 anyhow::bail!("Agnes AI rejected API key (HTTP {})", resp.status());
             }
         }
@@ -280,7 +277,7 @@ pub async fn validate_and_save_provider_key(
                 .header("Authorization", format!("Key {}", trimmed.as_str()))
                 .send()
                 .await?;
-            if resp.status().as_u16() == 401 || resp.status().as_u16() == 403 {
+            if !resp.status().is_success() {
                 anyhow::bail!("fal.ai rejected API key (HTTP {})", resp.status());
             }
         }
@@ -313,7 +310,7 @@ pub async fn validate_and_save_provider_key(
                 .bearer_auth(trimmed.as_str())
                 .send()
                 .await?;
-            if resp.status().as_u16() == 401 || resp.status().as_u16() == 403 {
+            if !resp.status().is_success() {
                 anyhow::bail!("Higgsfield rejected API key (HTTP {})", resp.status());
             }
         }
@@ -333,13 +330,13 @@ async fn ping_gemini_with_activation_retry(
     api_key: &str,
     cancel: &CancellationToken,
 ) -> Result<()> {
-    let url = format!("https://generativelanguage.googleapis.com/v1beta/models?key={api_key}");
+    let url = "https://generativelanguage.googleapis.com/v1beta/models";
     let mut attempt = 0usize;
     loop {
         let resp = tokio::select! {
             biased;
             _ = cancel.cancelled() => anyhow::bail!("Google AI Studio validation cancelled"),
-            r = http.get(&url).send() => r?,
+            r = http.get(url).header("x-goog-api-key", api_key).send() => r?,
         };
         if resp.status().is_success() {
             return Ok(());

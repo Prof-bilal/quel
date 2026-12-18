@@ -125,20 +125,20 @@ impl MediaBackend for GeminiStudioBackend {
             .clone()
             .unwrap_or_else(|| GEMINI_NANO_BANANA_3_ID.to_string());
         let url = format!(
-            "{}/v1beta/models/{model}:generateContent?key={key}",
+            "{}/v1beta/models/{model}:generateContent",
             self.api_base.trim_end_matches('/')
         );
-        let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(60))
-            .build()
-            .map_err(|e| MediaBackendError::ProviderFailure(e.to_string()))?;
-        let resp = client
-            .post(&url)
-            .json(&Self::build_request_body(req))
-            .send()
-            .await
-            .map_err(|e| MediaBackendError::ProviderFailure(e.to_string()))?;
+        let client = crate::http::shared_http_client();
+        let body = Self::build_request_body(req);
+        let resp = crate::http::send_with_transient_retry(|| {
+            client
+                .post(&url)
+                .timeout(Duration::from_secs(60))
+                .header("x-goog-api-key", key)
+                .json(&body)
+        })
+        .await
+        .map_err(|e| MediaBackendError::ProviderFailure(e.to_string()))?;
         let status = resp.status().as_u16();
         if status == 402 || status == 429 {
             return Err(MediaBackendError::QuotaExhausted {
@@ -163,7 +163,11 @@ impl MediaBackend for GeminiStudioBackend {
             .json()
             .await
             .map_err(|e| MediaBackendError::ProviderFailure(e.to_string()))?;
-        let (bytes, _mime, caption) = extract_image_from_gemini_response(&payload)
+        let crate::studio::gemini_image::ExtractedGeminiImage {
+            mime_type: _mime,
+            bytes,
+            caption,
+        } = extract_image_from_gemini_response(&payload)
             .map_err(|e| MediaBackendError::ProviderFailure(e.to_string()))?;
         if let Some(parent) = req.output_path.parent() {
             let _ = tokio::fs::create_dir_all(parent).await;
@@ -187,5 +191,59 @@ impl MediaBackend for GeminiStudioBackend {
                 )
             }),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn gemini_backend_writes_decoded_image_bytes_not_mime_string() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 4096];
+            let _ = sock.read(&mut req_buf).await;
+            // Base64 for b"\x89PNG\r\n\x1a\nOK" -> "iVBORw0KGgpPSw=="
+            let body = serde_json::json!({
+                "candidates": [{
+                    "content": {
+                        "parts": [
+                            { "text": "Hero caption" },
+                            { "inlineData": { "mimeType": "image/png", "data": "iVBORw0KGgpPSw==" } }
+                        ]
+                    }
+                }]
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let out_path = std::env::temp_dir().join(format!(
+            "quel-gemini-reg-{}.png",
+            uuid::Uuid::new_v4()
+        ));
+        let backend = GeminiStudioBackend {
+            api_key: Some("test-key".into()),
+            api_base: format!("http://{addr}"),
+        };
+        let req = MediaRequest::image("editorial hero", out_path.clone());
+        let output = backend.generate(&req).await.unwrap();
+        server.await.unwrap();
+
+        let written = std::fs::read(&output.path).unwrap();
+        assert_eq!(written, b"\x89PNG\r\n\x1a\nOK");
+        assert_ne!(written, b"image/png");
+        assert_eq!(output.notes, "Hero caption");
+        let _ = std::fs::remove_file(&out_path);
     }
 }

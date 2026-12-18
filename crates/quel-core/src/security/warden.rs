@@ -1,8 +1,10 @@
 use crate::models::{Bot, BotRole};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::sync::{LazyLock, RwLock};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::process::Command;
 
 #[derive(Debug, thiserror::Error)]
@@ -17,12 +19,20 @@ pub enum WardenError {
     ExecFailed(String),
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Per-run Warden sandbox policy (allowlist-only; `~/.ssh`, `~/.gnupg`, `~/.aws` never mounted).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WardenPolicySpec {
     pub command: Vec<String>,
     pub read_paths: Vec<PathBuf>,
     pub write_paths: Vec<PathBuf>,
+    #[serde(default = "default_true")]
+    pub mask_secrets: bool,
+    #[serde(default)]
+    pub mask_paths: Vec<PathBuf>,
     pub allow_hosts: Vec<String>,
     pub allow_env: Vec<String>,
     #[serde(default)]
@@ -45,10 +55,12 @@ impl WardenPolicySpec {
                 worktree.clone(),
             ],
             write_paths: vec![worktree],
+            mask_secrets: true,
+            mask_paths: Vec::new(),
             allow_hosts: Vec::new(), // default: total egress block
             allow_env: vec!["PATH".into(), "HOME".into(), "TERM".into()],
             run_shell: true,
-            memory_mb: 1024,
+            memory_mb: 2048,
             timeout_s: 300,
         }
     }
@@ -114,21 +126,35 @@ impl WardenPolicySpec {
             }
         };
 
+        let has_video_powers = bot.powers.videocreator || bot.powers.videogen;
+        let allow_hosts = if has_video_powers {
+            vec![
+                "speech.platform.bing.com".into(),
+                "api.msedgeservices.com".into(),
+            ]
+        } else {
+            Vec::new()
+        };
+        let memory_mb = if has_video_powers { 3072 } else { 2048 };
+
         Self {
             command,
             read_paths,
             write_paths,
-            allow_hosts: Vec::new(),
+            mask_secrets: true,
+            mask_paths: Vec::new(),
+            allow_hosts,
             allow_env: vec!["PATH".into(), "HOME".into(), "TERM".into()],
             run_shell,
-            memory_mb: 1024,
+            memory_mb,
             timeout_s: 300,
         }
     }
 
-    /// Default for `require_warden`: bots that can write the worktree or run a shell must be sandboxed.
+    /// Default for `require_warden`: fail-closed for ALL CLI turns (including read-only roles);
+    /// unsandboxed host execution is allowed ONLY when `--allow-unsandboxed` is explicitly set.
     pub fn requires_warden(&self) -> bool {
-        self.run_shell || !self.write_paths.is_empty()
+        true
     }
 
     /// Check whether writing to `target` is permitted under this policy's `write_paths`.
@@ -189,6 +215,12 @@ impl WardenPolicySpec {
         } else {
             out.push_str("  write:\n");
             for p in &self.write_paths {
+                out.push_str(&format!("    - {}\n", q(&p.to_string_lossy())));
+            }
+        }
+        if self.mask_secrets && !self.mask_paths.is_empty() {
+            out.push_str("  deny:\n");
+            for p in &self.mask_paths {
                 out.push_str(&format!("    - {}\n", q(&p.to_string_lossy())));
             }
         }
@@ -327,6 +359,18 @@ pub struct WardenRunner {
     policy_dir: PathBuf,
 }
 
+const PREFLIGHT_TTL: Duration = Duration::from_secs(120);
+
+static PREFLIGHT_CACHE: LazyLock<RwLock<HashMap<PathBuf, Instant>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+
+static SECRET_SCAN_CACHE: LazyLock<RwLock<HashMap<PathBuf, SystemTime>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+
+type SecretMaskCacheMap = HashMap<PathBuf, (SystemTime, Vec<PathBuf>)>;
+static SECRET_MASK_CACHE: LazyLock<RwLock<SecretMaskCacheMap>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+
 impl WardenRunner {
     pub fn new(warden_bin: impl Into<PathBuf>, policy_dir: impl Into<PathBuf>) -> Self {
         Self {
@@ -345,8 +389,23 @@ impl WardenRunner {
         Self::new(warden_bin, policy_dir)
     }
 
+    /// Invalidate cached `warden doctor` status (e.g. if `warden run` fails to spawn).
+    pub fn invalidate_preflight_cache(&self) {
+        if let Ok(mut cache) = PREFLIGHT_CACHE.write() {
+            cache.remove(&self.warden_bin);
+        }
+    }
+
     /// Fail-closed preflight: requires `warden doctor` exit 0 AND `Status: READY` on stdout or stderr.
+    /// Cached per `warden_bin` for 120 s and invalidated on `warden run` launch failure.
     pub async fn preflight(&self) -> Result<(), WardenError> {
+        if let Ok(cache) = PREFLIGHT_CACHE.read()
+            && let Some(&ts) = cache.get(&self.warden_bin)
+            && ts.elapsed() < PREFLIGHT_TTL
+        {
+            return Ok(());
+        }
+
         let out = Command::new(&self.warden_bin)
             .arg("doctor")
             .output()
@@ -369,16 +428,79 @@ impl WardenRunner {
                 stderr.trim()
             )));
         }
+        if let Ok(mut cache) = PREFLIGHT_CACHE.write() {
+            cache.insert(self.warden_bin.clone(), Instant::now());
+        }
         Ok(())
     }
 
     /// Belt-and-suspenders worktree secret scan before launching Warden:
-    /// rejects any `.env*`, `*.pem`, `*.key`, `id_rsa*`, `id_ed25519*` inside an allowed worktree.
+    /// rejects any `.env*`, `*.pem`, `*.key`, `id_rsa*`, `id_ed25519*`, or symlinks pointing to
+    /// sensitive files or outside the canonicalized worktree root.
+    /// Clean results are cached by `(canonical_worktree, dir_mtime)`.
     pub fn scan_worktree_for_secrets(worktree: &Path) -> Result<(), WardenError> {
         if !worktree.exists() {
             return Ok(());
         }
-        scan_dir_recursive(worktree, 0)
+        let root = std::fs::canonicalize(worktree).unwrap_or_else(|_| worktree.to_path_buf());
+        let mtime = std::fs::metadata(&root).and_then(|m| m.modified()).ok();
+        if let Some(mt) = mtime
+            && let Ok(cache) = SECRET_SCAN_CACHE.read()
+            && cache.get(&root) == Some(&mt)
+        {
+            return Ok(());
+        }
+        scan_dir_recursive(&root, 0)?;
+        if let Some(mt) = mtime
+            && let Ok(mut cache) = SECRET_SCAN_CACHE.write()
+        {
+            cache.insert(root, mt);
+        }
+        Ok(())
+    }
+
+    /// Async wrapper for [`Self::scan_worktree_for_secrets`] running off the Tokio reactor via
+    /// `tokio::task::spawn_blocking`.
+    pub async fn scan_worktree_for_secrets_async(worktree: PathBuf) -> Result<(), WardenError> {
+        tokio::task::spawn_blocking(move || Self::scan_worktree_for_secrets(&worktree))
+            .await
+            .map_err(|e| WardenError::ExecFailed(format!("secret scan task failed: {e}")))?
+    }
+
+    /// Collect sensitive file paths inside `worktree` (`.env*`, `*.pem`, `*.key`, `id_rsa*`,
+    /// `id_ed25519*`, and symlinks targeting sensitive files) so Warden can mask them to `/dev/null`
+    /// instead of aborting the turn. Harmless external symlinks (like `etc/resolv.conf ->
+    /// /run/systemd/resolve/stub-resolv.conf`) are ignored. Cached by `(canonical_worktree, dir_mtime)`.
+    pub fn collect_worktree_secret_masks(worktree: &Path) -> Vec<PathBuf> {
+        if !worktree.exists() {
+            return Vec::new();
+        }
+        let root = std::fs::canonicalize(worktree).unwrap_or_else(|_| worktree.to_path_buf());
+        let mtime = std::fs::metadata(&root).and_then(|m| m.modified()).ok();
+        if let Some(mt) = mtime
+            && let Ok(cache) = SECRET_MASK_CACHE.read()
+            && let Some((cached_mt, cached_paths)) = cache.get(&root)
+            && *cached_mt == mt
+        {
+            return cached_paths.clone();
+        }
+        let mut masks = Vec::new();
+        collect_secret_masks_recursive(&root, 0, &mut masks);
+        masks.sort();
+        masks.dedup();
+        if let Some(mt) = mtime
+            && let Ok(mut cache) = SECRET_MASK_CACHE.write()
+        {
+            cache.insert(root, (mt, masks.clone()));
+        }
+        masks
+    }
+
+    /// Async wrapper for [`Self::collect_worktree_secret_masks`] running off the Tokio reactor.
+    pub async fn collect_worktree_secret_masks_async(worktree: PathBuf) -> Vec<PathBuf> {
+        tokio::task::spawn_blocking(move || Self::collect_worktree_secret_masks(&worktree))
+            .await
+            .unwrap_or_default()
     }
 
     /// Write per-run `bot-policy.yaml` with `0600` permissions.
@@ -414,11 +536,20 @@ impl WardenRunner {
         run_id: &str,
         spec: &WardenPolicySpec,
     ) -> Result<(Command, PathBuf), WardenError> {
-        if spec.command.is_empty() {
-            return Err(WardenError::PolicyError("empty command".into()));
-        }
         let mut sanitized = spec.clone();
         sanitized.sanitize_mount_paths();
+        self.build_run_command_presanitized(run_id, &mut sanitized)
+    }
+
+    /// Internal variant when `spec` has already been sanitized by the caller (avoids double canonicalization).
+    pub(crate) fn build_run_command_presanitized(
+        &self,
+        run_id: &str,
+        sanitized: &mut WardenPolicySpec,
+    ) -> Result<(Command, PathBuf), WardenError> {
+        if sanitized.command.is_empty() {
+            return Err(WardenError::PolicyError("empty command".into()));
+        }
         // Warden v0.1.16 uses strict `--ro-bind` (no `--ro-bind-try`); drop non-existent read paths.
         sanitized.read_paths.retain(|p| p.exists());
         // Ensure scoped bot write directories (e.g. `<worktree>/studio/<slug>`) exist before
@@ -428,7 +559,7 @@ impl WardenRunner {
                 let _ = std::fs::create_dir_all(wp);
             }
         }
-        let policy_path = self.write_policy_file(run_id, &sanitized)?;
+        let policy_path = self.write_policy_file(run_id, sanitized)?;
         let mut cmd = Command::new(&self.warden_bin);
         cmd.arg("run")
             .arg("--policy")
@@ -453,8 +584,22 @@ impl WardenRunner {
                 let _ = std::fs::create_dir_all(wp);
             }
         }
+        sanitized.mask_secrets = true;
         for wt in &sanitized.write_paths {
-            Self::scan_worktree_for_secrets(wt)?;
+            for mask in Self::collect_worktree_secret_masks_async(wt.clone()).await {
+                if !sanitized.mask_paths.contains(&mask) {
+                    sanitized.mask_paths.push(mask);
+                }
+            }
+        }
+        for rp in &sanitized.read_paths {
+            if !is_system_read_path(rp) {
+                for mask in Self::collect_worktree_secret_masks_async(rp.clone()).await {
+                    if !sanitized.mask_paths.contains(&mask) {
+                        sanitized.mask_paths.push(mask);
+                    }
+                }
+            }
         }
         if sanitized.command.is_empty() {
             return Err(WardenError::PolicyError("empty command".into()));
@@ -467,6 +612,19 @@ impl WardenRunner {
                 let _ = std::fs::remove_file(&self.0);
             }
         }
+        struct ProcessGroupGuard(Option<u32>);
+        impl ProcessGroupGuard {
+            fn disarm(&mut self) {
+                self.0 = None;
+            }
+        }
+        impl Drop for ProcessGroupGuard {
+            fn drop(&mut self) {
+                if let Some(pid) = self.0 {
+                    quel_mux::kill_process_group(pid);
+                }
+            }
+        }
         let _cleanup = DropCleanup(policy_path.clone());
         let t0 = Instant::now();
         let mut cmd = Command::new(&self.warden_bin);
@@ -475,24 +633,204 @@ impl WardenRunner {
             .arg(&policy_path)
             .arg("--")
             .args(&sanitized.command)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
+        #[cfg(unix)]
+        cmd.process_group(0);
         if let Some(cwd) = sanitized.write_paths.first()
             && cwd.is_dir()
         {
             cmd.current_dir(cwd);
         }
-        let out = cmd
-            .output()
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                self.invalidate_preflight_cache();
+                return Err(WardenError::ExecFailed(e.to_string()));
+            }
+        };
+        let mut group_guard = ProcessGroupGuard(child.id());
+
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+        let out_task = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            if let Some(mut out) = stdout_pipe {
+                use tokio::io::AsyncReadExt;
+                let _ = out.read_to_end(&mut buf).await;
+            }
+            buf
+        });
+        let err_task = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            if let Some(mut err) = stderr_pipe {
+                use tokio::io::AsyncReadExt;
+                let _ = err.read_to_end(&mut buf).await;
+            }
+            buf
+        });
+
+        let status = child
+            .wait()
             .await
             .map_err(|e| WardenError::ExecFailed(e.to_string()))?;
+        group_guard.disarm();
+        let (out_bytes, err_bytes) = tokio::join!(out_task, err_task);
 
         Ok(WardenExecResult {
-            exit_code: out.status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            exit_code: status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&out_bytes.unwrap_or_default()).into_owned(),
+            stderr: String::from_utf8_lossy(&err_bytes.unwrap_or_default()).into_owned(),
             duration: t0.elapsed(),
         })
     }
+}
+
+fn is_system_read_path(path: &Path) -> bool {
+    matches!(
+        path.to_str(),
+        Some("/bin" | "/sbin" | "/usr" | "/lib" | "/lib64" | "/etc")
+    ) || path.starts_with("/usr/")
+        || path.starts_with("/etc/")
+        || path.starts_with("/lib/")
+        || path.starts_with("/lib64/")
+}
+
+fn is_sensitive_symlink_target(target: &Path) -> bool {
+    if target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(is_sensitive_filename)
+    {
+        return true;
+    }
+    if contains_forbidden_mount_component(target) {
+        return true;
+    }
+    if target == Path::new("/etc/shadow") || target == Path::new("/etc/gshadow") {
+        return true;
+    }
+    target.components().any(|comp| {
+        let s = comp.as_os_str().to_string_lossy().to_ascii_lowercase();
+        matches!(s.as_str(), "keyrings" | ".kube" | ".netrc")
+    })
+}
+
+fn collect_secret_masks_recursive(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth > 6 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if matches!(
+            name.as_str(),
+            ".git"
+                | "target"
+                | "node_modules"
+                | "build"
+                | "dist"
+                | "out"
+                | "airootfs"
+                | ".next"
+                | ".nuxt"
+                | ".svelte-kit"
+                | ".turbo"
+                | ".venv"
+                | "venv"
+                | "__pycache__"
+                | ".cache"
+                | ".cargo"
+                | ".quel"
+                | "vendor"
+                | "coverage"
+                | "_build"
+                | "deps"
+                | "Pods"
+        ) {
+            continue;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            let is_sensitive = is_sensitive_filename(&name)
+                || std::fs::read_link(&path)
+                    .ok()
+                    .is_some_and(|raw| is_sensitive_symlink_target(&raw))
+                || std::fs::canonicalize(&path)
+                    .ok()
+                    .is_some_and(|res| is_sensitive_symlink_target(&res));
+            if is_sensitive {
+                out.push(path);
+            }
+            // Ignore harmless external symlinks (e.g. /run/systemd/resolve/stub-resolv.conf,
+            // /usr/..., /nix/store/...) and never recurse into symlinked directories.
+            continue;
+        }
+        if ft.is_dir() {
+            collect_secret_masks_recursive(&path, depth + 1, out);
+        } else if is_sensitive_filename(&name) {
+            out.push(path);
+        }
+    }
+}
+
+/// SQLite `kv_settings` key for workspace-scoped Warden egress host overrides:
+/// `warden_allow_hosts:<project>:<runtime>`.
+pub fn warden_allow_hosts_kv_key(project: &str, runtime: &str) -> String {
+    let proj = project.trim();
+    let rt = crate::runtime::model_sync::canonical_provider_key(runtime);
+    format!("warden_allow_hosts:{proj}:{rt}")
+}
+
+/// Load persisted workspace-scoped Warden allowlist hosts for `(project, runtime)`.
+pub fn load_workspace_warden_allow_hosts(
+    store: &crate::store::QuelStore,
+    project: &str,
+    runtime: &str,
+) -> Vec<String> {
+    let key = warden_allow_hosts_kv_key(project, runtime);
+    let Ok(Some(raw)) = store.get_setting(&key) else {
+        return Vec::new();
+    };
+    let parsed: Vec<String> = serde_json::from_str(&raw).unwrap_or_else(|_| {
+        raw.split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    });
+    let mut out = Vec::with_capacity(parsed.len());
+    for h in parsed {
+        let trimmed = h.trim();
+        if !trimmed.is_empty() && !out.iter().any(|x| x == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+/// Persist an additional allowed egress `host` for `(project, runtime)` in `kv_settings`.
+pub fn persist_workspace_warden_allow_host(
+    store: &crate::store::QuelStore,
+    project: &str,
+    runtime: &str,
+    host: &str,
+) -> Result<Vec<String>> {
+    let mut hosts = load_workspace_warden_allow_hosts(store, project, runtime);
+    let trimmed = host.trim();
+    if !trimmed.is_empty() && !hosts.iter().any(|h| h == trimmed) {
+        hosts.push(trimmed.to_string());
+    }
+    let key = warden_allow_hosts_kv_key(project, runtime);
+    let serialized = serde_json::to_string(&hosts)?;
+    store.set_setting(&key, &serialized)?;
+    Ok(hosts)
 }
 
 fn scan_dir_recursive(dir: &Path, depth: usize) -> Result<(), WardenError> {
@@ -536,6 +874,31 @@ fn scan_dir_recursive(dir: &Path, depth: usize) -> Result<(), WardenError> {
             continue;
         };
         if ft.is_symlink() {
+            if is_sensitive_filename(&name) {
+                return Err(WardenError::SensitiveFileInWorktree(
+                    path.to_string_lossy().into_owned(),
+                ));
+            }
+            if let Ok(raw_target) = std::fs::read_link(&path)
+                && is_sensitive_symlink_target(&raw_target)
+            {
+                return Err(WardenError::SensitiveFileInWorktree(format!(
+                    "{} -> {}",
+                    path.display(),
+                    raw_target.display()
+                )));
+            }
+            if let Ok(resolved) = std::fs::canonicalize(&path)
+                && is_sensitive_symlink_target(&resolved)
+            {
+                return Err(WardenError::SensitiveFileInWorktree(format!(
+                    "{} -> {}",
+                    path.display(),
+                    resolved.display()
+                )));
+            }
+            // Ignore harmless external symlinks (e.g. /run/systemd/resolve/stub-resolv.conf,
+            // /usr/..., /nix/store/...) and never recurse into symlinked directories.
             continue;
         }
         if ft.is_dir() {
@@ -549,7 +912,7 @@ fn scan_dir_recursive(dir: &Path, depth: usize) -> Result<(), WardenError> {
     Ok(())
 }
 
-fn strip_ansi_escapes(s: &str) -> String {
+pub(crate) fn strip_ansi_escapes(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
@@ -729,5 +1092,50 @@ mod tests {
         let boundary = build_role_boundary_prompt(&mkt);
         assert!(boundary.contains("/tmp/my-app/studio/marketing"));
         assert!(boundary.contains("Shell Execution (run_shell): DISABLED"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_worktree_allows_benign_external_symlinks_and_blocks_sensitive_targets() {
+        let base = std::env::temp_dir().join(format!("quel-sym-scan-{}", uuid::Uuid::new_v4()));
+        let wt = base.join("worktree");
+        let outside_ok = base.join("outside.txt");
+        let outside_env = base.join(".env");
+        let outside_ssh = base.join(".ssh");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::create_dir_all(&outside_ssh).unwrap();
+        std::fs::write(&outside_ok, "harmless").unwrap();
+        std::fs::write(&outside_env, "SECRET=1").unwrap();
+        std::fs::write(outside_ssh.join("id_ed25519"), "PRIVATE KEY").unwrap();
+
+        // 1. Harmless external symlinks (stub-resolv.conf + outside regular file) must be ALLOWED
+        std::os::unix::fs::symlink(
+            "/run/systemd/resolve/stub-resolv.conf",
+            wt.join("resolv.conf"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&outside_ok, wt.join("external_doc")).unwrap();
+        assert!(WardenRunner::scan_worktree_for_secrets(&wt).is_ok());
+
+        // 2. Symlink pointing to `.env` must be BLOCKED
+        let wt_env = base.join("wt_env");
+        std::fs::create_dir_all(&wt_env).unwrap();
+        std::os::unix::fs::symlink(&outside_env, wt_env.join("config_link")).unwrap();
+        assert!(matches!(
+            WardenRunner::scan_worktree_for_secrets(&wt_env),
+            Err(WardenError::SensitiveFileInWorktree(_))
+        ));
+
+        // 3. Symlink pointing to `.ssh/id_ed25519` must be BLOCKED
+        let wt_ssh = base.join("wt_ssh");
+        std::fs::create_dir_all(&wt_ssh).unwrap();
+        std::os::unix::fs::symlink(outside_ssh.join("id_ed25519"), wt_ssh.join("key_link"))
+            .unwrap();
+        assert!(matches!(
+            WardenRunner::scan_worktree_for_secrets(&wt_ssh),
+            Err(WardenError::SensitiveFileInWorktree(_))
+        ));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

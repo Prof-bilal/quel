@@ -148,7 +148,7 @@ impl App {
     /// (e.g., `@model flash` -> `Some("flash")`, `@model` -> `Some("")`).
     pub fn model_popup_query(&self) -> Option<String> {
         let line = self.composer_lines.get(self.composer_row)?;
-        let lower = line.to_lowercase();
+        let lower = line.to_ascii_lowercase();
         let idx = lower.rfind("@model")?;
         // Ensure `@model` starts at line start or after whitespace
         if idx > 0 && !line[..idx].chars().last().is_some_and(char::is_whitespace) {
@@ -206,8 +206,7 @@ impl App {
                 }
                 "@model" => {
                     if let Some(line) = self.composer_lines.get_mut(self.composer_row) {
-                        if let Some(pos) = line.rfind(|c: char| c.is_whitespace()) {
-                            line.truncate(pos + 1);
+                        if truncate_after_last_whitespace(line) {
                             line.push_str("@model ");
                         } else {
                             *line = "@model ".to_string();
@@ -230,8 +229,7 @@ impl App {
                         || matches!(self.state.screen, Screen::TeamChat);
                     let is_single_line = self.composer_lines.len() <= 1;
                     if let Some(line) = self.composer_lines.get_mut(self.composer_row) {
-                        if let Some(pos) = line.rfind(|c: char| c.is_whitespace()) {
-                            line.truncate(pos + 1);
+                        if truncate_after_last_whitespace(line) {
                             line.push_str(&format!("{value} "));
                             self.state.status_toast =
                                 Some(format!("Mentioned {value} in prompt"));
@@ -259,17 +257,13 @@ impl App {
 
         if let Some(line) = self.composer_lines.get_mut(self.composer_row) {
             if kind == ComposerPopupKind::Model {
-                let lower = line.to_lowercase();
+                let lower = line.to_ascii_lowercase();
                 if let Some(idx) = lower.rfind("@model") {
                     line.truncate(idx);
-                } else if let Some(pos) = line.rfind(|c: char| c.is_whitespace()) {
-                    line.truncate(pos + 1);
-                } else {
+                } else if !truncate_after_last_whitespace(line) {
                     line.clear();
                 }
-            } else if let Some(pos) = line.rfind(|c: char| c.is_whitespace()) {
-                line.truncate(pos + 1);
-            } else {
+            } else if !truncate_after_last_whitespace(line) {
                 line.clear();
             }
             if kind == ComposerPopupKind::Skill {
@@ -399,18 +393,22 @@ impl App {
         }
     }
 
-    pub fn execute_slash_command(&mut self, raw: &str) {
+    /// Execute a slash command. Returns `true` when the command pre-filled the composer
+    /// with a template that the caller must preserve instead of clearing.
+    pub fn execute_slash_command(&mut self, raw: &str) -> bool {
         let trimmed = raw.trim();
         let cmd = trimmed.split_whitespace().next().unwrap_or("").to_lowercase();
         if quel_core::find_command_exact(&cmd).is_some_and(|c| c.destructive) {
             self.pending_destructive_command = Some(trimmed.to_string());
             self.state.status_toast = Some(format!("Confirm destructive command `{cmd}`? [y/N]"));
-            return;
+            return false;
         }
-        self.execute_confirmed_slash_command(trimmed);
+        self.execute_confirmed_slash_command(trimmed)
     }
 
-    pub fn execute_confirmed_slash_command(&mut self, raw: &str) {
+    /// Execute a confirmed slash command. Returns `true` when the composer was intentionally
+    /// pre-filled with a command template and should not be cleared by the caller.
+    pub fn execute_confirmed_slash_command(&mut self, raw: &str) -> bool {
         let trimmed = raw.trim();
         let mut parts = trimmed.split_whitespace();
         let cmd = parts.next().unwrap_or("").to_lowercase();
@@ -419,6 +417,7 @@ impl App {
         self.main_scroll = 0;
         self.auto_follow = true;
         self.list_cursor = 0;
+        let mut keep_composer = false;
 
         match cmd.as_str() {
             "/create-bot" | "/new" | "/bot" => {
@@ -466,7 +465,7 @@ impl App {
             }
             "/reset" => {
                 if let Some(tid) = self.focused_thread_id()
-                    && self.thread_runs.contains_key(&tid)
+                    && self.has_running_turn_in_thread(&tid)
                 {
                     self.cancel_thread_turn(&tid);
                 }
@@ -606,7 +605,7 @@ impl App {
                 match arg.map(|s| s.to_lowercase()).as_deref() {
                     Some("higgsfield") => {
                         self.start_cloud_provider_auth(CloudProviderId::Higgsfield);
-                        return;
+                        return false;
                     }
                     Some("vps") | Some("box") => self.connect.tab = ConnectTab::VpsQuelBox,
                     Some("mcp") | Some("market") => self.connect.tab = ConnectTab::McpMarketplace,
@@ -673,6 +672,7 @@ impl App {
                     self.composer_lines = vec!["/image --type auto ".into()];
                     self.composer_row = 0;
                     self.slash_popup_open = false;
+                    keep_composer = true;
                     self.state.status_toast = Some(
                         "Usage: /image [--type auto|technical|informative|diagram|editorial|ui-mockup|photo] <prompt>".into(),
                     );
@@ -730,17 +730,18 @@ impl App {
                             provider: self.studio_image_provider,
                             out_dir,
                         });
-                        self.active_turns += 1;
                         self.thread_runs.insert(
-                            tid.clone(),
+                            turn_id,
                             ThreadRunState::new(
                                 self.studio_image_provider.label().into(),
                                 None,
                                 false,
                             )
+                            .with_target(tid.clone(), "@studio", None)
                             .bind_turn(turn_id, cancel_for_run),
                         );
-                        self.record_tool_started(
+                        self.record_tool_started_for_turn(
+                            turn_id,
                             &tid,
                             "generate_image".into(),
                             format!(
@@ -775,6 +776,7 @@ impl App {
                     self.composer_lines = vec!["/raw-img ".into()];
                     self.composer_row = 0;
                     self.slash_popup_open = false;
+                    keep_composer = true;
                     self.state.status_toast = Some(
                         "Type a raw image prompt after `/raw-img ` and press Enter to bypass Creative Director.".into(),
                     );
@@ -791,7 +793,9 @@ impl App {
                         }
                     }
                     let tid = match &self.state.screen {
-                        Screen::DirectChat { bot_handle } => format!("direct:{bot_handle}"),
+                        Screen::DirectChat { bot_handle } => {
+                            self.active_thread_key_for_bot(bot_handle)
+                        }
                         _ => "team".into(),
                     };
                     let user_msg = ChatMessage {
@@ -820,17 +824,18 @@ impl App {
                             provider: self.studio_image_provider,
                             out_dir,
                         });
-                        self.active_turns += 1;
                         self.thread_runs.insert(
-                            tid.clone(),
+                            turn_id,
                             ThreadRunState::new(
                                 self.studio_image_provider.label().into(),
                                 None,
                                 false,
                             )
+                            .with_target(tid.clone(), "@studio", None)
                             .bind_turn(turn_id, cancel_for_run),
                         );
-                        self.record_tool_started(
+                        self.record_tool_started_for_turn(
+                            turn_id,
                             &tid,
                             "generate_image".into(),
                             format!("raw-img · {}", self.studio_image_provider.label()),
@@ -864,6 +869,7 @@ impl App {
                     self.composer_lines = vec![format!("{} ", kind.command())];
                     self.composer_row = 0;
                     self.slash_popup_open = false;
+                    keep_composer = true;
                     self.state.status_toast = Some(format!(
                         "Describe what you want after `{}` and press Enter — your bot will research, plan art direction & generate!",
                         kind.command()
@@ -931,14 +937,15 @@ impl App {
                 self.state.status_toast = Some(format!("Unknown command: {cmd} (try /help)"));
             }
         }
+        keep_composer
     }
 
     fn clear_active_chat_messages(&mut self) {
         match &self.state.screen {
             Screen::DirectChat { bot_handle } => {
+                let tid = self.active_thread_key_for_bot(bot_handle);
                 self.state.direct_messages.clear();
-                self.thread_messages_cache
-                    .remove(&format!("direct:{bot_handle}"));
+                self.thread_messages_cache.remove(&tid);
             }
             Screen::TeamChat => {
                 self.state.team_messages.clear();
@@ -948,5 +955,17 @@ impl App {
                 self.state.direct_messages.clear();
             }
         }
+    }
+}
+
+/// Truncate `line` right after its last Unicode whitespace character (safe for multibyte
+/// whitespace such as `\u{00A0}` or `\u{3000}`). Returns `true` if whitespace was found.
+pub(crate) fn truncate_after_last_whitespace(line: &mut String) -> bool {
+    if let Some(pos) = line.rfind(char::is_whitespace) {
+        let end = pos + line[pos..].chars().next().map_or(1, char::len_utf8);
+        line.truncate(end);
+        true
+    } else {
+        false
     }
 }

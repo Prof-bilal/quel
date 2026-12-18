@@ -12,29 +12,9 @@ pub use paid_api::{
     OpenRouterStudioDriver, PaidApiProvider, ReplicateDriver,
 };
 
-/// Commercial-safety blocklist: strictly forbids non-commercial (NC) weights, geo-restricted
-/// video weights, InsightFace-NC face adapters, and ToS-violating browser DOM scrapers.
-pub const EXCLUDED_MODEL_PATTERNS: &[&str] = &[
-    "flux.1-dev",
-    "flux-1-dev",
-    "flux.2-dev",
-    "flux-2-dev",
-    "flux.2-klein-9b",
-    "flux-2-klein-9b",
-    "pulid",
-    "instantid",
-    "ip-adapter-faceid",
-    "insightface",
-    "f5-tts",
-    "xtts-v2",
-    "xtts_v2",
-    "sonic",
-    "hunyuanvideo-1.5",
-    "hunyuanvideo",
-    "gemini.google.com",
-    "chatgpt.com",
-    "dom-scraper",
-];
+/// Canonical commercial-safety blocklist (unified with `studio::backend::COMMERCIAL_BLOCKED_MODEL_PATTERNS`).
+pub const EXCLUDED_MODEL_PATTERNS: &[&str] =
+    crate::studio::backend::COMMERCIAL_BLOCKED_MODEL_PATTERNS;
 
 /// Fail-closed commercial license & ToS guard invoked before any `/dev-studio` generation.
 pub fn assert_commercial_safe_model(model_or_endpoint: &str) -> Result<()> {

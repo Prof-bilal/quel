@@ -51,6 +51,12 @@ pub enum TurnEvent {
     Spawned {
         pid: u32,
     },
+    /// Warden blocked an outbound connection to `host` during this turn.
+    WardenEgressBlocked {
+        host: String,
+    },
+    /// Captured interactive question from a headless CLI `question` / `AskUserQuestion` tool call.
+    AskQuestion(crate::models::AskQuestionCard),
 }
 
 /// Scheduled background job persisted in SQLite and driven by `systemd --user` timers.

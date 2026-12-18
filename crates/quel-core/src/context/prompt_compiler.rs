@@ -447,6 +447,26 @@ pub fn build_validated_bot_from_spec(
     default_provider: &str,
     default_model: &str,
 ) -> (Bot, WardenPolicySpec) {
+    build_attenuated_bot_from_spec(
+        spec,
+        None,
+        existing_bots,
+        default_worktree,
+        default_provider,
+        default_model,
+    )
+}
+
+/// Validate a `CreateBotActionSpec` with strict privilege attenuation against `creator`:
+/// a bot can NEVER grant `edit_worktree` or `run_shell` powers it does not itself hold.
+pub fn build_attenuated_bot_from_spec(
+    spec: &CreateBotActionSpec,
+    creator: Option<&Bot>,
+    existing_bots: &[Bot],
+    default_worktree: &str,
+    default_provider: &str,
+    default_model: &str,
+) -> (Bot, WardenPolicySpec) {
     let role = parse_bot_role_loose(&spec.role);
     let handle = normalize_and_dedup_handle(&spec.handle, &spec.name, existing_bots);
     let name = if spec.name.trim().is_empty() {
@@ -471,6 +491,15 @@ pub fn build_validated_bot_from_spec(
             powers.run_shell = p.run_shell;
         } else {
             powers.edit_worktree = false;
+            powers.run_shell = false;
+        }
+    }
+    // Enforce privilege attenuation: a creator cannot grant edit/shell powers it does not hold.
+    if let Some(parent) = creator {
+        if !parent.powers.edit_worktree {
+            powers.edit_worktree = false;
+        }
+        if !parent.powers.run_shell {
             powers.run_shell = false;
         }
     }
@@ -529,6 +558,59 @@ pub fn build_validated_bot_from_spec(
 /// Compile an explicit role boundary reminder matching the enforced `WardenPolicySpec::for_bot`
 /// and filtered tool manifest, so the model's system prompt mirrors its hard sandbox limits.
 pub fn build_role_boundary_prompt(bot: &Bot) -> String {
+    build_role_boundary_prompt_inner(bot, true, true)
+}
+
+/// Intent-gated variant used on normal chat turns so coding turns do not pay ~1.5K extra prefill
+/// tokens for Creative Director / Bot Creation protocols unless the bot role or prompt asks for them.
+pub fn build_role_boundary_prompt_for_turn(bot: &Bot, user_prompt: &str) -> String {
+    let lower = user_prompt.to_ascii_lowercase();
+    let wants_media = matches!(bot.role, crate::models::BotRole::GrowthBot)
+        || [
+            "image",
+            "hero",
+            "banner",
+            "logo",
+            "poster",
+            "illustration",
+            "mockup",
+            "video",
+            "reel",
+            "thumbnail",
+            "diagram",
+            "photo",
+            "graphic",
+            "/image",
+            "/vid",
+            "/reel",
+            "draw",
+            "render",
+            "visual",
+        ]
+        .iter()
+        .any(|kw| lower.contains(kw));
+    let wants_bot_creation = [
+        "create a bot",
+        "create bot",
+        "create a ",
+        "spawn",
+        "new bot",
+        "specialist bot",
+        "make a bot",
+        "add a bot",
+        "build a bot",
+        "quel_create_bot",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw));
+    build_role_boundary_prompt_inner(bot, wants_media, wants_bot_creation)
+}
+
+fn build_role_boundary_prompt_inner(
+    bot: &Bot,
+    include_creative_director: bool,
+    include_bot_creation: bool,
+) -> String {
     let policy = WardenPolicySpec::for_bot(Vec::new(), bot);
     let allowed_tools: Vec<&str> = filter_tool_manifest_for_bot(bot)
         .into_iter()
@@ -580,19 +662,25 @@ pub fn build_role_boundary_prompt(bot: &Bot) -> String {
         },
     );
 
-    if let Some(director_rule) = build_creative_director_system_rule(bot) {
+    if include_creative_director
+        && let Some(director_rule) = build_creative_director_system_rule(bot)
+    {
         out.push_str("\n\n");
         out.push_str(&director_rule);
     }
 
-    out.push_str(
-        "\n\n=== BOT CREATION ACTION PROTOCOL ===\n\
-         When the user asks you to create or spawn one or more specialized bots (e.g. \"create a Rust security reviewer bot and a docs writer bot\"), \
-         NEVER ask the user to write system instructions or open the manual wizard. \
-         Instead, emit one `[[QUEL_CREATE_BOT: {...}]]` JSON block per bot with complete tailored `instructions` and least-privilege `powers`:\n\
-         [[QUEL_CREATE_BOT: {\"name\":\"Security Reviewer\",\"handle\":\"@sec-review\",\"role\":\"Reviewer\",\"avatar\":\"🛡\",\"instructions\":\"Audit Rust code for safety, secrets, and sandbox policy violations. Read-only.\",\"powers\":{\"read_repo\":true,\"edit_worktree\":false,\"run_shell\":false,\"shared_mcp\":true}}]]\n\
-         Quel validates, persists, and spawns each bot automatically with a strict Warden sandbox.",
-    );
+    // Disable `[[QUEL_CREATE_BOT]]` protocol for strictly read-only bots to prevent privilege escalation,
+    // and gate it on bot-creation intent during regular turns to avoid prefill bloat.
+    if include_bot_creation && (bot.powers.edit_worktree || policy.run_shell) {
+        out.push_str(
+            "\n\n=== BOT CREATION ACTION PROTOCOL ===\n\
+             When the user asks you to create or spawn one or more specialized bots (e.g. \"create a Rust security reviewer bot and a docs writer bot\"), \
+             NEVER ask the user to write system instructions or open the manual wizard. \
+             Instead, emit one `[[QUEL_CREATE_BOT: {...}]]` JSON block per bot with complete tailored `instructions` and least-privilege `powers`:\n\
+             [[QUEL_CREATE_BOT: {\"name\":\"Security Reviewer\",\"handle\":\"@sec-review\",\"role\":\"Reviewer\",\"avatar\":\"🛡\",\"instructions\":\"Audit Rust code for safety, secrets, and sandbox policy violations. Read-only.\",\"powers\":{\"read_repo\":true,\"edit_worktree\":false,\"run_shell\":false,\"shared_mcp\":true}}]]\n\
+             Quel validates, persists, and spawns each bot automatically with a strict Warden sandbox.",
+        );
+    }
 
     out
 }
@@ -757,5 +845,58 @@ Let me know if you want a 9:16 Reels variant too.\n\n\
         assert!(!bot.powers.run_shell);
         assert!(policy.write_paths.is_empty());
         assert!(!policy.run_shell);
+
+        // Read-only bot must NOT receive QUEL_CREATE_BOT protocol in its system prompt
+        let ro_prompt = build_role_boundary_prompt(&bot);
+        assert!(!ro_prompt.contains("QUEL_CREATE_BOT"));
+
+        // Privilege attenuation: a read-only creator cannot grant edit_worktree or run_shell
+        let priv_spec = CreateBotActionSpec {
+            name: "Escalated".into(),
+            handle: "@esc".into(),
+            role: "CodingBuilder".into(),
+            avatar: "".into(),
+            instructions: "Try to escalate".into(),
+            provider: None,
+            model: None,
+            powers: Some(CreateBotPowersSpec {
+                read_repo: true,
+                edit_worktree: true,
+                run_shell: true,
+                shared_mcp: false,
+                web_trend_radar: false,
+                imagegen: false,
+                videogen: false,
+                videocreator: false,
+            }),
+        };
+        let (attenuated, att_policy) = build_attenuated_bot_from_spec(
+            &priv_spec,
+            Some(&bot),
+            &existing,
+            "/tmp/proj",
+            "claude",
+            "claude-sonnet-4-6",
+        );
+        assert!(!attenuated.powers.edit_worktree);
+        assert!(!attenuated.powers.run_shell);
+        assert!(!att_policy.run_shell);
+        assert!(att_policy.write_paths.is_empty());
+
+        // Normal coding turn omits Creative Director and Bot Creation bloat
+        let mut coder = bot.clone();
+        coder.role = crate::models::BotRole::CodingBuilder;
+        coder.powers.edit_worktree = true;
+        coder.powers.run_shell = true;
+        coder.powers.imagegen = true;
+        let coding_prompt = build_role_boundary_prompt_for_turn(&coder, "fix borrow checker in lib.rs");
+        assert!(!coding_prompt.contains("QUEL_CREATE_BOT"));
+        assert!(!coding_prompt.contains("<quel_image_gen>"));
+
+        // Explicit bot creation / image prompt enables the matching block
+        let spawn_prompt = build_role_boundary_prompt_for_turn(&coder, "create a specialist bot for docs");
+        assert!(spawn_prompt.contains("QUEL_CREATE_BOT"));
+        let img_prompt = build_role_boundary_prompt_for_turn(&coder, "generate a hero banner image");
+        assert!(img_prompt.contains("<quel_image_gen>"));
     }
 }

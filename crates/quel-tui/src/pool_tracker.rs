@@ -77,7 +77,33 @@ impl PoolTracker {
         self.snapshot_tiers(bots) != before
     }
 
+    /// Snapshot `(bot_handle, pid)` for every in-flight worker so `/proc` RSS sampling can run
+    /// off the TUI thread via `tokio::task::spawn_blocking`.
+    pub fn in_flight_pids(&self) -> Vec<(String, u32)> {
+        self.pids
+            .iter()
+            .filter(|(h, _)| self.pool.is_in_flight(h))
+            .map(|(h, p)| (h.clone(), *p))
+            .collect()
+    }
+
+    /// Apply pre-sampled `(bot_handle, mib)` RSS readings back into the pool. Returns `true` if changed.
+    pub fn apply_rss_samples(&mut self, samples: &[(String, f32)]) -> bool {
+        let mut changed = false;
+        for (handle, mib) in samples {
+            if !self.pool.is_in_flight(handle) {
+                continue;
+            }
+            if (mib - self.pool.rss_of(handle)).abs() > 0.05 {
+                changed = true;
+            }
+            self.pool.set_rss(handle, *mib);
+        }
+        changed
+    }
+
     /// Sample real RSS/PSS for every in-flight bot with a known pid. Returns `true` if any changed.
+    #[cfg(test)]
     pub fn sample_rss(&mut self) -> bool {
         let mut changed = false;
         let live: Vec<(String, u32)> = self.pids.iter().map(|(h, p)| (h.clone(), *p)).collect();

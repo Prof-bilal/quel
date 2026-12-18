@@ -2468,6 +2468,7 @@ dependencies = [
  "base64 0.22.1",
  "crossterm",
  "image",
+ "libc",
  "portable-pty",
  "quel-core",
  "quel-mux",

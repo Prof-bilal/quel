@@ -11,21 +11,29 @@ const REMOTE_SYNC_TIMEOUT: Duration = Duration::from_secs(6);
 
 /// Normalize provider aliases so cache keys and lookups never mismatch.
 pub fn canonical_provider_key(provider: &str) -> String {
-    match provider.trim().to_lowercase().as_str() {
-        "devin acp" | "devin" => "devin".into(),
-        "kiro-cli" | "kiro" => "kiro".into(),
-        "antigravity" | "agy" => "agy".into(),
-        "ollama/native" | "ollama" => "ollama".into(),
-        "gh-copilot" | "copilot" => "copilot".into(),
-        "dsh" | "deepseek" => "deepseek".into(),
-        "google-ai-studio" | "google" | "gemini" => "gemini".into(),
+    let lower = provider.trim().to_lowercase();
+    if let Some(desc) = crate::runtime::runtime_descriptor(&lower) {
+        return desc.id.into();
+    }
+    match lower.as_str() {
+        "google-ai-studio" | "google" => "gemini".into(),
         "cloudflare-workers-ai" | "cloudflare" => "cloudflare".into(),
         "openrouter" => "openrouter".into(),
         "openai" => "openai".into(),
         "anthropic" => "anthropic".into(),
         "groq" => "groq".into(),
         "higgsfield" => "higgsfield".into(),
-        other => other.to_string(),
+        other => {
+            let cleaned: String = other
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+                .collect();
+            if cleaned.is_empty() || cleaned == "." || cleaned == ".." || cleaned.contains("..") {
+                "unknown".into()
+            } else {
+                cleaned
+            }
+        }
     }
 }
 
@@ -258,13 +266,7 @@ pub async fn fetch_remote_models_from_endpoint(
     account_id: Option<&str>,
 ) -> Vec<String> {
     let base = base_url.trim_end_matches('/');
-    let Ok(client) = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(3))
-        .timeout(REMOTE_SYNC_TIMEOUT)
-        .build()
-    else {
-        return Vec::new();
-    };
+    let client = crate::http::shared_http_client();
 
     let req = match provider_key {
         "openrouter" => {
@@ -291,11 +293,11 @@ pub async fn fetch_remote_models_from_endpoint(
             r
         }
         "gemini" => {
-            let url = match token {
-                Some(t) => format!("{base}/v1beta/models?key={t}&pageSize=100"),
-                None => format!("{base}/v1beta/models?pageSize=100"),
-            };
-            client.get(url)
+            let mut r = client.get(format!("{base}/v1beta/models?pageSize=100"));
+            if let Some(t) = token {
+                r = r.header("x-goog-api-key", t);
+            }
+            r
         }
         "groq" => {
             let mut r = client.get(format!("{base}/openai/v1/models"));
@@ -841,16 +843,23 @@ fn parse_cli_model_lines(stdout: &str) -> Vec<String> {
     out
 }
 
-fn local_cache_path(key: &str) -> PathBuf {
-    dirs::data_local_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("quel")
-        .join("provider-models")
-        .join(format!("{key}.json"))
+fn local_cache_path(key: &str) -> Option<PathBuf> {
+    if !crate::runtime::is_safe_path_token(key) {
+        return None;
+    }
+    Some(
+        dirs::data_local_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("quel")
+            .join("provider-models")
+            .join(format!("{key}.json")),
+    )
 }
 
 fn save_local_provider_cache(key: &str, models: &[String]) {
-    let path = local_cache_path(key);
+    let Some(path) = local_cache_path(key) else {
+        return;
+    };
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -860,7 +869,7 @@ fn save_local_provider_cache(key: &str, models: &[String]) {
 }
 
 fn load_local_provider_cache(key: &str) -> Option<Vec<String>> {
-    let raw = std::fs::read_to_string(local_cache_path(key)).ok()?;
+    let raw = std::fs::read_to_string(local_cache_path(key)?).ok()?;
     serde_json::from_str::<Vec<String>>(&raw).ok()
 }
 
@@ -1032,5 +1041,12 @@ mod tests {
             merged,
             vec!["gpt-5-codex", "gpt-5.4", "gpt-5", "o4-mini", "default"]
         );
+    }
+
+    #[test]
+    fn provider_cache_key_rejects_path_traversal() {
+        assert_eq!(canonical_provider_key("../../etc/passwd"), "unknown");
+        assert!(local_cache_path("../escape").is_none());
+        assert!(local_cache_path("openai").is_some());
     }
 }

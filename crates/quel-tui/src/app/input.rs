@@ -47,7 +47,7 @@ impl App {
                     return;
                 }
                 if let Some(tx) = self.dispatch_tx.clone() {
-                    let (_tid, cancel) = self.allocate_turn_token();
+                    let cancel = CancellationToken::new();
                     let _ = tx.send(BackendDispatch::ValidateAndSaveProviderKey {
                         provider: prompt.provider,
                         secret,
@@ -569,6 +569,37 @@ impl App {
             return;
         }
 
+        let modal_open = self.help_open
+            || self.pending_destructive_command.is_some()
+            || self.pending_quick_spawn.is_some()
+            || self.thread_switcher_open
+            || self.folder_picker.is_some()
+            || self.mcp_connect_modal.is_some()
+            || self.provider_auth_prompt.is_some()
+            || self.skill_wizard.is_some()
+            || self.schedule_wizard.is_some()
+            || self.wizard.is_some();
+
+        // When Playground PTY has Main focus (and no modal is open), forward Ctrl+C, Ctrl+I, and Alt+V
+        // directly to the active PTY session instead of letting global TUI bindings intercept them.
+        if !modal_open
+            && self.focus == FocusPane::Main
+            && let Screen::Playground { session_id } = &self.state.screen
+        {
+            let is_pty_passthrough = (key.modifiers.contains(KeyModifiers::CONTROL)
+                && matches!(
+                    key.code,
+                    KeyCode::Char('c') | KeyCode::Char('i') | KeyCode::Char('I')
+                ))
+                || (key.modifiers.contains(KeyModifiers::ALT)
+                    && matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V')));
+            if is_pty_passthrough {
+                let sid = session_id.clone();
+                let _ = self.pty_manager.write_key(&sid, key);
+                return;
+            }
+        }
+
         // Global quit
         // Ctrl+C: first press hard-cancels running agents (zero zombies); when idle it quits.
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
@@ -599,23 +630,19 @@ impl App {
             || key.modifiers.contains(KeyModifiers::ALT))
             && matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V'));
         if is_paste_key {
-            let modal_open = self.help_open
-                || self.pending_destructive_command.is_some()
-                || self.pending_quick_spawn.is_some()
-                || self.thread_switcher_open
-                || self.folder_picker.is_some()
-                || self.mcp_connect_modal.is_some()
-                || self.provider_auth_prompt.is_some()
-                || self.skill_wizard.is_some()
-                || self.schedule_wizard.is_some()
-                || self.wizard.is_some();
-            if !modal_open && self.focus == FocusPane::Composer {
-                let attach_dir = self.active_project_dir().join(".quel/attachments");
-                if let Some(path) = clipboard::save_clipboard_image_to(&attach_dir) {
-                    let label = self.attach_composer_image(path);
-                    self.state.status_toast = Some(format!("Attached image {label}"));
-                    return;
-                }
+            let try_image = !modal_open && self.focus == FocusPane::Composer;
+            let attach_dir = self.active_project_dir().join(".quel/attachments");
+            if let Some(tx) = &self.dispatch_tx {
+                let _ = tx.send(BackendDispatch::ReadClipboard {
+                    attach_dir,
+                    try_image,
+                });
+                return;
+            }
+            if try_image && let Some(path) = clipboard::save_clipboard_image_to(&attach_dir) {
+                let label = self.attach_composer_image(path);
+                self.state.status_toast = Some(format!("Attached image {label}"));
+                return;
             }
             if let Some(text) = clipboard::read_clipboard_text() {
                 self.handle_paste(&text);
@@ -777,7 +804,7 @@ impl App {
                 return;
             }
             if let Some(tid) = self.focused_thread_id()
-                && self.thread_runs.contains_key(&tid)
+                && self.has_running_turn_in_thread(&tid)
             {
                 self.cancel_thread_turn(&tid);
                 return;
@@ -857,10 +884,12 @@ impl App {
             return;
         }
 
-        // Inline per-action approval card quick keys (1, 2, 3) when card is active
-        if self.pending_action_approval.is_some()
+        // Inline per-action approval card quick keys (1, 2, 3) ONLY when Main pane is focused
+        // on the exact thread that owns the approval card (never hijack other screens or composer).
+        if let Some(card) = &self.pending_action_approval
             && !self.slash_popup_open
-            && (self.focus != FocusPane::Composer || self.composer_text().is_empty())
+            && self.focus == FocusPane::Main
+            && self.focused_thread_id().as_deref() == Some(card.thread_id.as_str())
         {
             match key.code {
                 KeyCode::Char('1') => {
@@ -954,7 +983,10 @@ impl App {
             KeyCode::Char('x') | KeyCode::Delete => {
                 match nodes.get(self.sidebar_cursor).cloned() {
                     Some(SidebarNode::Bot { handle, .. }) => {
-                        self.delete_bot_by_handle(&handle);
+                        self.pending_destructive_command = Some(format!("/delete-bot {handle}"));
+                        self.state.status_toast = Some(format!(
+                            "Confirm destructive command `/delete-bot {handle}`? [y/N]"
+                        ));
                     }
                     Some(SidebarNode::Playground { session_id, .. }) => {
                         self.close_playground(&session_id);
@@ -1201,41 +1233,20 @@ impl App {
                         self.state.selected_approval - 1
                     };
                 }
-                _ => {}
-            },
-            Screen::DirectChat { .. } => match key.code {
-                KeyCode::Char('t') => {
-                    for msg in &mut self.state.direct_messages {
-                        if msg.thinking.is_some() || !msg.tool_calls.is_empty() {
-                            msg.thinking_expanded = !msg.thinking_expanded;
-                        }
-                    }
-                }
-                KeyCode::Char('g') => {
-                    if let Some(target) = self.last_delegation_target.clone() {
-                        self.open_direct_chat(&target);
-                        self.state.status_toast =
-                            Some(format!("Jumped to delegated thread {target}"));
-                    }
-                }
-                KeyCode::Char('y') => {
-                    self.copy_focused_item();
-                }
-                KeyCode::Char('c') => {
-                    self.copy_latest_code_block();
-                }
-                KeyCode::Char('Y') => {
-                    self.copy_full_thread_markdown();
-                }
-                KeyCode::Char('1') | KeyCode::Char('2') | KeyCode::Char('3') => {
+                KeyCode::Char('1')
+                | KeyCode::Char('2')
+                | KeyCode::Char('3')
+                | KeyCode::Char('4') => {
                     let idx = match key.code {
                         KeyCode::Char('1') => 0,
                         KeyCode::Char('2') => 1,
-                        _ => 2,
+                        KeyCode::Char('3') => 2,
+                        _ => 3,
                     };
                     let mut chosen_task: Option<String> = None;
-                    for msg in self.state.direct_messages.iter_mut().rev() {
+                    for msg in self.state.team_messages.iter_mut().rev() {
                         if let Some(card) = &mut msg.ask_card
+                            && card.answered.is_none()
                             && idx < card.options.len()
                         {
                             card.selected = idx;
@@ -1246,12 +1257,91 @@ impl App {
                     }
                     if let Some(task_text) = chosen_task {
                         self.state.status_toast =
-                            Some(format!("Running kickoff [{}]: {task_text}", idx + 1));
+                            Some(format!("Answered [{}]: {task_text}", idx + 1));
                         self.send_chat_message(task_text);
                     }
                 }
                 _ => {}
             },
+            Screen::DirectChat { ref bot_handle } => {
+                let active_tid = self.active_thread_key_for_bot(bot_handle);
+                match key.code {
+                    KeyCode::Char('t') => {
+                        if let Some(msgs) = self.thread_messages_cache.get_mut(&active_tid) {
+                            for msg in msgs.iter_mut() {
+                                if msg.thinking.is_some() || !msg.tool_calls.is_empty() {
+                                    msg.thinking_expanded = !msg.thinking_expanded;
+                                }
+                            }
+                        }
+                        for msg in &mut self.state.direct_messages {
+                            if msg.thinking.is_some() || !msg.tool_calls.is_empty() {
+                                msg.thinking_expanded = !msg.thinking_expanded;
+                            }
+                        }
+                    }
+                    KeyCode::Char('g') => {
+                        if let Some(target) = self.last_delegation_target.clone() {
+                            self.open_direct_chat(&target);
+                            self.state.status_toast =
+                                Some(format!("Jumped to delegated thread {target}"));
+                        }
+                    }
+                    KeyCode::Char('y') => {
+                        self.copy_focused_item();
+                    }
+                    KeyCode::Char('c') => {
+                        self.copy_latest_code_block();
+                    }
+                    KeyCode::Char('Y') => {
+                        self.copy_full_thread_markdown();
+                    }
+                    KeyCode::Char('1')
+                    | KeyCode::Char('2')
+                    | KeyCode::Char('3')
+                    | KeyCode::Char('4') => {
+                        let idx = match key.code {
+                            KeyCode::Char('1') => 0,
+                            KeyCode::Char('2') => 1,
+                            KeyCode::Char('3') => 2,
+                            _ => 3,
+                        };
+                        let mut chosen_task: Option<String> = None;
+                        if let Some(msgs) = self.thread_messages_cache.get_mut(&active_tid) {
+                            for msg in msgs.iter_mut().rev() {
+                                if let Some(card) = &mut msg.ask_card
+                                    && card.answered.is_none()
+                                    && idx < card.options.len()
+                                {
+                                    card.selected = idx;
+                                    card.answered = Some(idx);
+                                    chosen_task = Some(card.options[idx].clone());
+                                    break;
+                                }
+                            }
+                        }
+                        if chosen_task.is_none() {
+                            for msg in self.state.direct_messages.iter_mut().rev() {
+                                if let Some(card) = &mut msg.ask_card
+                                    && card.answered.is_none()
+                                    && idx < card.options.len()
+                                {
+                                    card.selected = idx;
+                                    card.answered = Some(idx);
+                                    chosen_task = Some(card.options[idx].clone());
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(task_text) = chosen_task {
+                            self.state.status_toast =
+                                Some(format!("Answered [{}]: {task_text}", idx + 1));
+                            self.send_chat_message(task_text);
+                        }
+                    }
+                    _ => {}
+                }
+            }
             Screen::Pty { .. } => match key.code {
                 KeyCode::Char('y') => {
                     self.copy_focused_item();
@@ -1626,7 +1716,7 @@ impl App {
                         if let Some(tx) = self.dispatch_tx.clone() {
                             let tid = self
                                 .resolved_active_bot()
-                                .map(|b| format!("direct:{b}"))
+                                .map(|b| self.active_thread_key_for_bot(&b))
                                 .unwrap_or_else(|| "team".into());
                             let (turn_id, cancel) = self.allocate_turn_token();
                             let out_dir = self.active_project_dir().join(".quel/media/images");
@@ -1639,14 +1729,14 @@ impl App {
                                 provider: self.studio_image_provider,
                                 out_dir,
                             });
-                            self.active_turns += 1;
                             self.thread_runs.insert(
-                                tid,
+                                turn_id,
                                 ThreadRunState::new(
                                     self.studio_image_provider.label().into(),
                                     None,
                                     false,
                                 )
+                                .with_target(tid, "@studio", None)
                                 .bind_turn(turn_id, cancel_for_run),
                             );
                             self.state.status_toast = Some(format!(
@@ -1827,14 +1917,19 @@ impl App {
                     self.slash_explicitly_selected = true;
                     return;
                 }
-                KeyCode::Tab | KeyCode::Enter => {
+                KeyCode::Enter
+                | KeyCode::Tab
+                    if !(key.code == KeyCode::Tab
+                        && key.modifiers.contains(KeyModifiers::SHIFT)) =>
+                {
                     if self.popup_kind == ComposerPopupKind::Slash {
                         let raw = self.composer_text();
                         if key.code == KeyCode::Enter && (raw.contains(' ') || options.is_empty()) {
                             self.slash_popup_open = false;
                             self.slash_explicitly_selected = false;
-                            self.execute_slash_command(&raw);
-                            self.clear_composer();
+                            if !self.execute_slash_command(&raw) {
+                                self.clear_composer();
+                            }
                         } else if let Some(opt) = options.get(self.slash_selected) {
                             if key.code == KeyCode::Tab
                                 || matches!(
@@ -1868,8 +1963,9 @@ impl App {
                                     // Never let a description-text match become the primary Enter target
                                     self.slash_popup_open = false;
                                     self.slash_explicitly_selected = false;
-                                    self.execute_slash_command(&raw);
-                                    self.clear_composer();
+                                    if !self.execute_slash_command(&raw) {
+                                        self.clear_composer();
+                                    }
                                 } else if is_destructive
                                     && !is_exact
                                     && !self.slash_explicitly_selected
@@ -1882,8 +1978,10 @@ impl App {
                                 } else {
                                     self.slash_popup_open = false;
                                     self.slash_explicitly_selected = false;
-                                    self.execute_slash_command(&opt.value);
-                                    self.clear_composer();
+                                    let chosen = opt.value.clone();
+                                    if !self.execute_slash_command(&chosen) {
+                                        self.clear_composer();
+                                    }
                                 }
                             }
                         }
@@ -1931,11 +2029,13 @@ impl App {
                 let text = self.composer_text().trim().to_string();
                 if !text.is_empty() || !self.composer_attachments.is_empty() {
                     if text.starts_with('/') || text == "?" {
-                        self.execute_slash_command(&text);
+                        if !self.execute_slash_command(&text) {
+                            self.clear_composer();
+                        }
                     } else {
                         self.send_chat_message(text);
+                        self.clear_composer();
                     }
-                    self.clear_composer();
                 }
             }
             KeyCode::Backspace => {

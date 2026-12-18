@@ -42,17 +42,28 @@ impl QuelStore {
                 let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
             }
         }
-        let conn = Connection::open(&db_path)?;
+        let mut conn = Connection::open(&db_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o600));
+        }
         conn.execute_batch(
-            "PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 3000;",
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA foreign_keys = ON;
+             PRAGMA busy_timeout = 3000;
+             PRAGMA journal_size_limit = 67108864;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -4000;",
         )?;
         conn.execute_batch(INIT_SQL)?;
-        Self::apply_incremental_migrations(&conn)?;
         let now = Utc::now().timestamp();
         conn.execute(
             "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (1, ?1)",
             params![now],
         )?;
+        Self::apply_incremental_migrations(&mut conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             db_path,
@@ -60,18 +71,38 @@ impl QuelStore {
     }
 
     pub fn open_in_memory() -> Result<Self> {
-        let conn = Connection::open_in_memory()?;
-        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        let mut conn = Connection::open_in_memory()?;
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -4000;",
+        )?;
         conn.execute_batch(INIT_SQL)?;
-        Self::apply_incremental_migrations(&conn)?;
+        let now = Utc::now().timestamp();
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (1, ?1)",
+            params![now],
+        )?;
+        Self::apply_incremental_migrations(&mut conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             db_path: PathBuf::from(":memory:"),
         })
     }
 
-    /// Idempotent schema upgrades for existing `quel.db` files.
-    fn apply_incremental_migrations(conn: &Connection) -> Result<()> {
+    /// Tracked incremental schema upgrades via `schema_migrations.version` (runs each version once).
+    fn apply_incremental_migrations(conn: &mut Connection) -> Result<()> {
+        let current_version: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+            [],
+            |r| r.get(0),
+        )?;
+        if current_version >= 2 {
+            return Ok(());
+        }
+
+        let tx = conn.transaction()?;
         let alter_stmts = [
             "ALTER TABLE bots ADD COLUMN provider TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE bots ADD COLUMN model TEXT NOT NULL DEFAULT ''",
@@ -85,21 +116,21 @@ impl QuelStore {
             "ALTER TABLE messages ADD COLUMN duration_ms INTEGER",
         ];
         for sql in alter_stmts {
-            if let Err(err) = conn.execute(sql, []) {
+            if let Err(err) = tx.execute(sql, []) {
                 let msg = err.to_string().to_lowercase();
                 if !msg.contains("duplicate column name") {
                     return Err(err.into());
                 }
             }
         }
-        conn.execute_batch(
+        tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS kv_settings (
                 key   TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS thread_artifacts (
                 id                  TEXT PRIMARY KEY,
-                thread_id           TEXT NOT NULL,
+                thread_id           TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
                 path                TEXT NOT NULL,
                 kind                TEXT NOT NULL,
                 prompt              TEXT NOT NULL DEFAULT '',
@@ -109,8 +140,16 @@ impl QuelStore {
                 created_at          INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_thread_artifacts_thread
-                ON thread_artifacts(thread_id, created_at DESC);",
+                ON thread_artifacts(thread_id, created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_threads_project_path
+                ON threads(project_path);",
         )?;
+        let now = Utc::now().timestamp();
+        tx.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (2, ?1)",
+            params![now],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -141,6 +180,14 @@ impl QuelStore {
 
     pub fn save_bot(&self, bot: &Bot, warden_yaml: &str) -> Result<String> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        Self::save_bot_on_conn(&conn, bot, warden_yaml)
+    }
+
+    pub(crate) fn save_bot_on_conn(
+        conn: &Connection,
+        bot: &Bot,
+        warden_yaml: &str,
+    ) -> Result<String> {
         let now = Utc::now().timestamp();
         let id = Uuid::now_v7().to_string();
         let role_str = serde_json::to_string(&bot.role)?;
@@ -262,21 +309,24 @@ impl QuelStore {
                 avatar,
             })
         })?;
-        Ok(rows.filter_map(|r| r.ok()).collect())
+        let bots = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(bots)
     }
 
     pub fn delete_bot(&self, handle: &str) -> Result<bool> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let normalized = if handle.starts_with('@') {
             handle.to_string()
         } else {
             format!("@{handle}")
         };
-        let rows = conn.execute("DELETE FROM bots WHERE handle = ?1", params![&normalized])?;
+        let tx = conn.transaction()?;
+        let rows = tx.execute("DELETE FROM bots WHERE handle = ?1", params![&normalized])?;
         let direct_thread = format!("direct:{normalized}");
         let dm_thread = format!("dm:{normalized}");
-        let _ = conn.execute("DELETE FROM threads WHERE id = ?1", params![direct_thread]);
-        let _ = conn.execute("DELETE FROM threads WHERE id = ?1", params![dm_thread]);
+        tx.execute("DELETE FROM threads WHERE id = ?1", params![direct_thread])?;
+        tx.execute("DELETE FROM threads WHERE id = ?1", params![dm_thread])?;
+        tx.commit()?;
         Ok(rows > 0)
     }
 
@@ -287,9 +337,10 @@ impl QuelStore {
         msg: &ChatMessage,
         submission_key: Option<&str>,
     ) -> Result<()> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
         let now = Utc::now().timestamp();
-        conn.execute(
+        tx.execute(
             "INSERT INTO threads (id, kind, updated_at) VALUES (?1, ?2, ?3)
              ON CONFLICT(id) DO UPDATE SET updated_at = excluded.updated_at",
             params![thread_id, kind, now],
@@ -298,7 +349,7 @@ impl QuelStore {
         let tool_calls_json =
             serde_json::to_string(&msg.tool_calls).unwrap_or_else(|_| "[]".into());
         let duration_ms_i64 = msg.duration_ms.map(|d| d as i64);
-        conn.execute(
+        tx.execute(
             "INSERT OR IGNORE INTO messages (id, thread_id, sender_name, sender_handle, is_user, body, thinking_text, tool_calls_json, duration_ms, submission_key, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
@@ -315,6 +366,7 @@ impl QuelStore {
                 now
             ],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -350,7 +402,7 @@ impl QuelStore {
                 is_user: row.get::<_, i64>(2)? != 0,
             })
         })?;
-        let mut msgs: Vec<ChatMessage> = rows.filter_map(|r| r.ok()).collect();
+        let mut msgs: Vec<ChatMessage> = rows.collect::<rusqlite::Result<Vec<_>>>()?;
         msgs.reverse();
         Ok(msgs)
     }
@@ -400,7 +452,8 @@ impl QuelStore {
                 updated_at: row.get(5)?,
             })
         })?;
-        Ok(rows.filter_map(|r| r.ok()).collect())
+        let threads = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(threads)
     }
 
     pub fn rename_workspace_thread(&self, thread_id: &str, new_title: &str) -> Result<bool> {
@@ -418,16 +471,58 @@ impl QuelStore {
         project_path: &str,
         default_bot_handle: &str,
     ) -> Result<WorkspaceThread> {
-        let existing = self.list_workspace_threads(project_path)?;
-        if let Some(first) = existing.into_iter().next() {
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let existing = {
+            let mut stmt = tx.prepare(
+                "SELECT id, project_path, default_bot_handle, title, created_at, updated_at
+                 FROM threads WHERE project_path = ?1 ORDER BY created_at ASC, rowid ASC LIMIT 1",
+            )?;
+            let mut rows = stmt.query(params![project_path])?;
+            if let Some(row) = rows.next()? {
+                Some(WorkspaceThread {
+                    id: row.get(0)?,
+                    project_path: row.get(1)?,
+                    default_bot_handle: row.get(2)?,
+                    title: row.get(3)?,
+                    created_at: row.get(4)?,
+                    updated_at: row.get(5)?,
+                })
+            } else {
+                None
+            }
+        };
+        if let Some(first) = existing {
+            tx.commit()?;
             return Ok(first);
         }
-        self.create_workspace_thread(project_path, default_bot_handle, Some("default"))
+        let now = Utc::now().timestamp();
+        let id = format!("thread:{}", Uuid::now_v7());
+        tx.execute(
+            "INSERT INTO threads (id, kind, project_path, default_bot_handle, title, created_at, updated_at)
+             VALUES (?1, 'direct', ?2, ?3, 'default', ?4, ?4)",
+            params![id, project_path, default_bot_handle, now],
+        )?;
+        tx.commit()?;
+        Ok(WorkspaceThread {
+            id,
+            project_path: project_path.to_string(),
+            default_bot_handle: default_bot_handle.to_string(),
+            title: "default".into(),
+            created_at: now,
+            updated_at: now,
+        })
     }
 
     pub fn save_thread_artifact(&self, artifact: &ThreadArtifact) -> Result<()> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        conn.execute(
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        let now = Utc::now().timestamp();
+        tx.execute(
+            "INSERT OR IGNORE INTO threads (id, kind, updated_at) VALUES (?1, 'direct', ?2)",
+            params![artifact.thread_id, now],
+        )?;
+        tx.execute(
             "INSERT OR REPLACE INTO thread_artifacts
              (id, thread_id, path, kind, prompt, style_type, provider, parent_artifact_id, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -443,6 +538,7 @@ impl QuelStore {
                 artifact.created_at,
             ],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -472,7 +568,8 @@ impl QuelStore {
                 created_at: row.get(8)?,
             })
         })?;
-        Ok(rows.filter_map(|r| r.ok()).collect())
+        let artifacts = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(artifacts)
     }
 
     pub fn decide_approval(&self, approval_id: &str, status: ApprovalStatus) -> Result<()> {
@@ -545,7 +642,8 @@ impl QuelStore {
                 status,
             })
         })?;
-        Ok(rows.filter_map(|r| r.ok()).collect())
+        let approvals = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(approvals)
     }
 
     pub fn upsert_scheduled_job(&self, job: &ScheduledJob) -> Result<()> {
@@ -592,7 +690,8 @@ impl QuelStore {
                 enabled: row.get::<_, i64>(6)? != 0,
             })
         })?;
-        Ok(rows.filter_map(|r| r.ok()).collect())
+        let jobs = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(jobs)
     }
 
     pub fn upsert_mcp_server(
@@ -631,7 +730,8 @@ impl QuelStore {
         let mut stmt =
             conn.prepare("SELECT id FROM mcp_servers WHERE enabled = 1 ORDER BY id ASC")?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
-        Ok(rows.filter_map(|r| r.ok()).collect())
+        let ids = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(ids)
     }
 
     pub(crate) fn with_conn<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
@@ -804,5 +904,81 @@ mod tests {
         assert_eq!(latest[0].id, "art-2");
         assert_eq!(latest[0].parent_artifact_id.as_deref(), Some("art-1"));
         assert_eq!(latest[1].id, "art-1");
+    }
+
+    #[test]
+    fn sqlite_migrations_versioned_permissions_fk_cascade_and_index() {
+        let tmp_dir = std::env::temp_dir().join(format!("quel-db-p1-{}", Uuid::new_v4()));
+        let db_path = tmp_dir.join("quel.db");
+        let store = QuelStore::open(&db_path).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&db_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "quel.db must be chmod 0600");
+        }
+
+        let version: i64 = store
+            .with_conn(|c| Ok(c.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r.get(0))?))
+            .unwrap();
+        assert_eq!(version, 2);
+
+        // Index on threads(project_path) exists
+        let has_idx: bool = store
+            .with_conn(|c| {
+                let cnt: i64 = c.query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_threads_project_path'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                Ok(cnt == 1)
+            })
+            .unwrap();
+        assert!(has_idx);
+
+        // Saving an artifact + deleting its parent thread cascades cleanly
+        let th = store
+            .ensure_default_workspace_thread("/tmp/proj-cascade", "@bot")
+            .unwrap();
+        let th_again = store
+            .ensure_default_workspace_thread("/tmp/proj-cascade", "@bot")
+            .unwrap();
+        assert_eq!(th.id, th_again.id);
+
+        store
+            .save_thread_artifact(&ThreadArtifact {
+                id: "art-cascade".into(),
+                thread_id: th.id.clone(),
+                path: "/tmp/a.png".into(),
+                kind: "generated_image".into(),
+                prompt: "p".into(),
+                style_type: "auto".into(),
+                provider: "Gemini".into(),
+                parent_artifact_id: None,
+                created_at: 1,
+            })
+            .unwrap();
+        assert_eq!(store.list_latest_thread_artifacts(&th.id, 5).unwrap().len(), 1);
+
+        store
+            .with_conn(|c| {
+                c.execute("DELETE FROM threads WHERE id = ?1", params![th.id])?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(
+            store.list_latest_thread_artifacts(&th.id, 5).unwrap().is_empty(),
+            "deleting thread must cascade-delete thread_artifacts"
+        );
+
+        // Re-opening DB skips migrations cleanly
+        drop(store);
+        let reopened = QuelStore::open(&db_path).unwrap();
+        let v2: i64 = reopened
+            .with_conn(|c| Ok(c.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r.get(0))?))
+            .unwrap();
+        assert_eq!(v2, 2);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

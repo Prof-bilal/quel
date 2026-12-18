@@ -61,6 +61,18 @@ impl Default for PtyManager {
     }
 }
 
+impl Drop for PtyManager {
+    fn drop(&mut self) {
+        for (_, sess) in self.sessions.drain() {
+            if let Ok(mut killer) = sess.killer.lock() {
+                let _ = killer.kill();
+            }
+            sess.alive.store(false, Ordering::Relaxed);
+        }
+        self.order.clear();
+    }
+}
+
 impl PtyManager {
     pub fn new(redraw_tx: Option<mpsc::UnboundedSender<String>>) -> Self {
         Self {

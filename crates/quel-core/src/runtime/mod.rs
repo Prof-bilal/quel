@@ -6,40 +6,511 @@ use crate::models::{Bot, BotRole, PermissionMode, ProviderEntry, RuntimeStatus, 
 use crate::security::{WardenError, WardenPolicySpec, WardenRunner, canonicalize_mount_path};
 use crate::traits::TurnEvent;
 use anyhow::Result;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{LazyLock, RwLock};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamMode {
+    JsonLines,
+    PlainChunks,
+    None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptDelivery {
+    PositionalAfterDashDash,
+    FlagP,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionFlagStyle {
+    Claude,
+    Codex,
+    Gemini,
+    Agy,
+    Kiro,
+    None,
+}
+
+/// Single declarative source of truth for every local CLI / provider runtime so aliases,
+/// binaries, model flags, permission flags, stream mode, allowlisted hosts/env, and config dirs
+/// can never drift out of sync across `probe_local_runtimes`, `apply_runtime_profile`,
+/// `dispatch_cli_turn_with_runner`, `append_model_flag`, `append_permission_flags`, and `model_sync`.
+#[derive(Debug, Clone, Copy)]
+pub struct RuntimeDescriptor {
+    pub id: &'static str,
+    pub aliases: &'static [&'static str],
+    pub binaries: &'static [&'static str],
+    pub tier: &'static str,
+    pub default_model: &'static str,
+    pub fallback_models: &'static [&'static str],
+    pub model_flag: Option<&'static str>,
+    pub base_args: &'static [&'static str],
+    pub prompt_delivery: PromptDelivery,
+    pub stream_mode: StreamMode,
+    pub permission_style: PermissionFlagStyle,
+    pub allow_hosts: &'static [&'static str],
+    pub allow_env: &'static [&'static str],
+    pub home_dirs: &'static [&'static str],
+    pub dispatchable: bool,
+}
+
+pub const RUNTIME_DESCRIPTORS: &[RuntimeDescriptor] = &[
+    RuntimeDescriptor {
+        id: "claude",
+        aliases: &["claude"],
+        binaries: &["claude"],
+        tier: "Tier-2 PTY",
+        default_model: "claude-sonnet-4-6",
+        fallback_models: &[
+            "claude-sonnet-4-6",
+            "claude-opus-4-6",
+            "claude-haiku-4-5",
+            "claude-sonnet-4",
+            "claude-opus-4",
+            "default",
+        ],
+        model_flag: Some("--model"),
+        base_args: &[
+            "-p",
+            "--output-format",
+            "stream-json",
+            "--include-partial-messages",
+            "--verbose",
+        ],
+        prompt_delivery: PromptDelivery::PositionalAfterDashDash,
+        stream_mode: StreamMode::JsonLines,
+        permission_style: PermissionFlagStyle::Claude,
+        allow_hosts: &[
+            "api.anthropic.com",
+            "claude.ai",
+            "platform.claude.com",
+            "statsig.anthropic.com",
+            "console.anthropic.com",
+        ],
+        allow_env: &[
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_BASE_URL",
+            "ANTHROPIC_AUTH_TOKEN",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "CLAUDE_CONFIG_DIR",
+        ],
+        home_dirs: &[
+            ".claude",
+            ".claude.json",
+            ".config/claude",
+            ".cache/claude",
+            ".local/share/claude",
+            ".local/state/claude",
+        ],
+        dispatchable: true,
+    },
+    RuntimeDescriptor {
+        id: "codex",
+        aliases: &["codex"],
+        binaries: &["codex"],
+        tier: "Tier-2 PTY",
+        default_model: "gpt-5-codex",
+        fallback_models: &["gpt-5-codex", "gpt-5.4", "gpt-5", "o3", "o4-mini", "default"],
+        model_flag: Some("-m"),
+        base_args: &["exec", "--json"],
+        prompt_delivery: PromptDelivery::PositionalAfterDashDash,
+        stream_mode: StreamMode::JsonLines,
+        permission_style: PermissionFlagStyle::Codex,
+        allow_hosts: &["api.openai.com", "chatgpt.com", "auth.openai.com"],
+        allow_env: &[
+            "OPENAI_API_KEY",
+            "OPENAI_BASE_URL",
+            "OPENAI_ORG_ID",
+            "OPENAI_PROJECT_ID",
+            "CODEX_HOME",
+        ],
+        home_dirs: &[
+            ".codex",
+            ".config/codex",
+            ".cache/codex",
+            ".local/share/codex",
+            ".local/state/codex",
+        ],
+        dispatchable: true,
+    },
+    RuntimeDescriptor {
+        id: "gemini",
+        aliases: &["gemini"],
+        binaries: &["gemini"],
+        tier: "Tier-2 ACP",
+        default_model: "gemini-2.5-pro",
+        fallback_models: &[
+            "gemini-2.5-pro",
+            "gemini-2.5-flash",
+            "gemini-2.5-flash-lite",
+            "default",
+        ],
+        model_flag: Some("-m"),
+        base_args: &["--output-format", "stream-json"],
+        prompt_delivery: PromptDelivery::FlagP,
+        stream_mode: StreamMode::JsonLines,
+        permission_style: PermissionFlagStyle::Gemini,
+        allow_hosts: &[
+            "generativelanguage.googleapis.com",
+            "oauth2.googleapis.com",
+            "cloudcode-pa.googleapis.com",
+            "daily-cloudcode-pa.googleapis.com",
+            "www.googleapis.com",
+            "accounts.google.com",
+            "aiplatform.googleapis.com",
+            "play.googleapis.com",
+        ],
+        allow_env: &[
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "GOOGLE_CLOUD_PROJECT",
+            "GOOGLE_CLOUD_LOCATION",
+            "GOOGLE_GENAI_USE_VERTEXAI",
+            "GEMINI_MODEL",
+        ],
+        home_dirs: &[
+            ".gemini",
+            ".config/gemini",
+            ".cache/gemini",
+            ".local/share/gemini",
+            ".local/state/gemini",
+        ],
+        dispatchable: true,
+    },
+    RuntimeDescriptor {
+        id: "devin",
+        aliases: &["devin", "devin acp"],
+        binaries: &["devin"],
+        tier: "Tier-2 ACP",
+        default_model: "devin-default",
+        fallback_models: &["devin-default", "claude-sonnet-4-6", "gpt-5", "default"],
+        model_flag: Some("--model"),
+        base_args: &[],
+        prompt_delivery: PromptDelivery::FlagP,
+        stream_mode: StreamMode::PlainChunks,
+        permission_style: PermissionFlagStyle::None,
+        allow_hosts: &[
+            "api.devin.ai",
+            "app.devin.ai",
+            "static.devin.ai",
+            "server.codeium.com",
+            "api.codeium.com",
+            "unleash.codeium.com",
+        ],
+        allow_env: &["DEVIN_API_KEY", "CODEIUM_API_KEY"],
+        home_dirs: &[
+            ".devin",
+            ".config/devin",
+            ".local/share/devin",
+            ".cache/devin",
+            ".local/state/devin",
+        ],
+        dispatchable: true,
+    },
+    RuntimeDescriptor {
+        id: "kiro",
+        aliases: &["kiro", "kiro-cli"],
+        binaries: &["kiro-cli", "kiro"],
+        tier: "Tier-2 CLI",
+        default_model: "kiro-auto",
+        fallback_models: &[
+            "kiro-auto",
+            "claude-sonnet-4-6",
+            "claude-haiku-4-5",
+            "default",
+        ],
+        model_flag: Some("--model"),
+        base_args: &["chat", "--no-interactive"],
+        prompt_delivery: PromptDelivery::PositionalAfterDashDash,
+        stream_mode: StreamMode::PlainChunks,
+        permission_style: PermissionFlagStyle::Kiro,
+        allow_hosts: &[
+            "q.us-east-1.amazonaws.com",
+            "oidc.us-east-1.amazonaws.com",
+            "sso.us-east-1.amazonaws.com",
+            "codewhisperer.us-east-1.amazonaws.com",
+            "cognito-idp.us-east-1.amazonaws.com",
+        ],
+        allow_env: &[],
+        home_dirs: &[
+            ".kiro",
+            ".config/kiro",
+            ".config/kiro-cli",
+            ".local/share/kiro-cli",
+            ".cache/kiro-cli",
+            ".local/state/kiro-cli",
+            ".local/share/amazon-q",
+        ],
+        dispatchable: true,
+    },
+    RuntimeDescriptor {
+        id: "agy",
+        aliases: &["agy", "antigravity"],
+        binaries: &["agy", "antigravity"],
+        tier: "Tier-2 CLI",
+        default_model: "gemini-4-neon",
+        fallback_models: &[
+            "gemini-4-neon",
+            "gemini-2.5-pro",
+            "claude-sonnet-4-6",
+            "default",
+        ],
+        model_flag: Some("--model"),
+        base_args: &[],
+        prompt_delivery: PromptDelivery::FlagP,
+        stream_mode: StreamMode::PlainChunks,
+        permission_style: PermissionFlagStyle::Agy,
+        allow_hosts: &[
+            "generativelanguage.googleapis.com",
+            "oauth2.googleapis.com",
+            "cloudcode-pa.googleapis.com",
+            "daily-cloudcode-pa.googleapis.com",
+            "daily-cloudcode-pa.sandbox.googleapis.com",
+            "accounts.google.com",
+            "www.googleapis.com",
+            "antigravity.google",
+            "play.googleapis.com",
+        ],
+        allow_env: &[
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "ANTIGRAVITY_API_KEY",
+            "GOOGLE_CLOUD_PROJECT",
+        ],
+        home_dirs: &[
+            ".gemini",
+            ".config/antigravity",
+            ".cache/antigravity",
+            ".local/share/antigravity",
+            ".local/state/antigravity",
+        ],
+        dispatchable: true,
+    },
+    RuntimeDescriptor {
+        id: "opencode",
+        aliases: &["opencode"],
+        binaries: &["opencode"],
+        tier: "Tier-2 CLI",
+        default_model: "opencode-default",
+        fallback_models: &[
+            "opencode-default",
+            "claude-sonnet-4-6",
+            "gpt-5-codex",
+            "default",
+        ],
+        model_flag: Some("-m"),
+        base_args: &["run", "--standalone", "--format", "json"],
+        prompt_delivery: PromptDelivery::PositionalAfterDashDash,
+        stream_mode: StreamMode::JsonLines,
+        permission_style: PermissionFlagStyle::None,
+        allow_hosts: &[
+            "opencode.ai",
+            "api.opencode.ai",
+            "models.opencode.ai",
+            "models.dev",
+        ],
+        allow_env: &["OPENCODE_API_KEY", "OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR"],
+        home_dirs: &[
+            ".config/opencode",
+            ".local/share/opencode",
+            ".cache/opencode",
+            ".local/state/opencode",
+        ],
+        dispatchable: true,
+    },
+    RuntimeDescriptor {
+        id: "copilot",
+        aliases: &["copilot", "gh-copilot"],
+        binaries: &["copilot", "gh-copilot"],
+        tier: "Tier-2 CLI",
+        default_model: "default",
+        fallback_models: &[],
+        model_flag: None,
+        base_args: &[],
+        prompt_delivery: PromptDelivery::PositionalAfterDashDash,
+        stream_mode: StreamMode::None,
+        permission_style: PermissionFlagStyle::None,
+        allow_hosts: &[],
+        allow_env: &[],
+        home_dirs: &[],
+        dispatchable: false,
+    },
+    RuntimeDescriptor {
+        id: "cursor-agent",
+        aliases: &["cursor-agent"],
+        binaries: &["cursor-agent"],
+        tier: "Tier-2 CLI",
+        default_model: "default",
+        fallback_models: &[],
+        model_flag: None,
+        base_args: &[],
+        prompt_delivery: PromptDelivery::PositionalAfterDashDash,
+        stream_mode: StreamMode::None,
+        permission_style: PermissionFlagStyle::None,
+        allow_hosts: &[],
+        allow_env: &[],
+        home_dirs: &[],
+        dispatchable: false,
+    },
+    RuntimeDescriptor {
+        id: "qwen",
+        aliases: &["qwen"],
+        binaries: &["qwen"],
+        tier: "Tier-2 CLI",
+        default_model: "default",
+        fallback_models: &[],
+        model_flag: Some("-m"),
+        base_args: &[],
+        prompt_delivery: PromptDelivery::FlagP,
+        stream_mode: StreamMode::PlainChunks,
+        permission_style: PermissionFlagStyle::None,
+        allow_hosts: &[
+            "dashscope.aliyuncs.com",
+            "dashscope-intl.aliyuncs.com",
+            "portal.qwen.ai",
+            "api.openai.com",
+        ],
+        allow_env: &["DASHSCOPE_API_KEY", "OPENAI_API_KEY"],
+        home_dirs: &[".qwen", ".config/qwen"],
+        dispatchable: true,
+    },
+    RuntimeDescriptor {
+        id: "grok",
+        aliases: &["grok"],
+        binaries: &["grok"],
+        tier: "Tier-2 CLI",
+        default_model: "default",
+        fallback_models: &[],
+        model_flag: Some("-m"),
+        base_args: &[],
+        prompt_delivery: PromptDelivery::FlagP,
+        stream_mode: StreamMode::PlainChunks,
+        permission_style: PermissionFlagStyle::None,
+        allow_hosts: &["api.x.ai"],
+        allow_env: &["XAI_API_KEY"],
+        home_dirs: &[".grok", ".config/grok"],
+        dispatchable: true,
+    },
+    RuntimeDescriptor {
+        id: "crush",
+        aliases: &["crush"],
+        binaries: &["crush"],
+        tier: "Tier-2 CLI",
+        default_model: "default",
+        fallback_models: &[],
+        model_flag: None,
+        base_args: &["run"],
+        prompt_delivery: PromptDelivery::PositionalAfterDashDash,
+        stream_mode: StreamMode::PlainChunks,
+        permission_style: PermissionFlagStyle::None,
+        allow_hosts: &[
+            "api.anthropic.com",
+            "api.openai.com",
+            "openrouter.ai",
+            "generativelanguage.googleapis.com",
+        ],
+        allow_env: &[
+            "ANTHROPIC_API_KEY",
+            "OPENAI_API_KEY",
+            "OPENROUTER_API_KEY",
+            "GEMINI_API_KEY",
+        ],
+        home_dirs: &[".config/crush", ".local/share/crush"],
+        dispatchable: true,
+    },
+    RuntimeDescriptor {
+        id: "kimi",
+        aliases: &["kimi"],
+        binaries: &["kimi"],
+        tier: "Tier-2 CLI",
+        default_model: "default",
+        fallback_models: &[],
+        model_flag: None,
+        base_args: &[],
+        prompt_delivery: PromptDelivery::PositionalAfterDashDash,
+        stream_mode: StreamMode::None,
+        permission_style: PermissionFlagStyle::None,
+        allow_hosts: &[],
+        allow_env: &[],
+        home_dirs: &[],
+        dispatchable: false,
+    },
+    RuntimeDescriptor {
+        id: "deepseek",
+        aliases: &["deepseek", "dsh"],
+        binaries: &["dsh", "deepseek"],
+        tier: "Tier-2 CLI",
+        default_model: "default",
+        fallback_models: &[],
+        model_flag: None,
+        base_args: &[],
+        prompt_delivery: PromptDelivery::PositionalAfterDashDash,
+        stream_mode: StreamMode::None,
+        permission_style: PermissionFlagStyle::None,
+        allow_hosts: &[],
+        allow_env: &[],
+        home_dirs: &[],
+        dispatchable: false,
+    },
+    RuntimeDescriptor {
+        id: "freebuff",
+        aliases: &["freebuff"],
+        binaries: &["freebuff"],
+        tier: "Tier-2 PTY",
+        default_model: "freebuff-tty",
+        fallback_models: &["freebuff-tty (interactive terminal)"],
+        model_flag: None,
+        base_args: &[],
+        prompt_delivery: PromptDelivery::PositionalAfterDashDash,
+        stream_mode: StreamMode::None,
+        permission_style: PermissionFlagStyle::None,
+        allow_hosts: &[],
+        allow_env: &[],
+        home_dirs: &[],
+        dispatchable: false,
+    },
+    RuntimeDescriptor {
+        id: "ollama",
+        aliases: &["ollama", "ollama/native"],
+        binaries: &["ollama"],
+        tier: "Tier-1 Local",
+        default_model: "qwen2.5-coder",
+        fallback_models: &["qwen2.5-coder:14b", "llama3.3", "deepseek-r1", "default"],
+        model_flag: None,
+        base_args: &[],
+        prompt_delivery: PromptDelivery::PositionalAfterDashDash,
+        stream_mode: StreamMode::None,
+        permission_style: PermissionFlagStyle::None,
+        allow_hosts: &[],
+        allow_env: &[],
+        home_dirs: &[],
+        dispatchable: false,
+    },
+];
+
+/// Look up a runtime descriptor by canonical ID or any registered alias (case-insensitive).
+pub fn runtime_descriptor(name_or_alias: &str) -> Option<&'static RuntimeDescriptor> {
+    let lower = name_or_alias.trim().to_ascii_lowercase();
+    RUNTIME_DESCRIPTORS
+        .iter()
+        .find(|d| d.id == lower || d.aliases.iter().any(|&a| a == lower))
+}
+
 /// Comprehensive scanner for installed local AI agents & CLIs on the user's PC.
 pub fn probe_local_runtimes() -> Vec<RuntimeStatus> {
-    let specs: &[(&str, &[&str], &str)] = &[
-        ("claude", &["claude"], "Tier-2 PTY"),
-        ("codex", &["codex"], "Tier-2 PTY"),
-        ("gemini", &["gemini"], "Tier-2 ACP"),
-        ("devin", &["devin"], "Tier-2 ACP"),
-        ("kiro", &["kiro-cli", "kiro"], "Tier-2 CLI"),
-        ("agy", &["agy", "antigravity"], "Tier-2 CLI"),
-        ("opencode", &["opencode"], "Tier-2 CLI"),
-        ("copilot", &["copilot", "gh-copilot"], "Tier-2 CLI"),
-        ("cursor-agent", &["cursor-agent"], "Tier-2 CLI"),
-        ("qwen", &["qwen"], "Tier-2 CLI"),
-        ("grok", &["grok"], "Tier-2 CLI"),
-        ("crush", &["crush"], "Tier-2 CLI"),
-        ("kimi", &["kimi"], "Tier-2 CLI"),
-        ("deepseek", &["dsh", "deepseek"], "Tier-2 CLI"),
-        ("freebuff", &["freebuff"], "Tier-2 PTY"),
-        ("ollama", &["ollama"], "Tier-1 Local"),
-    ];
-
-    specs
+    RUNTIME_DESCRIPTORS
         .iter()
-        .map(|(display_name, bins, tier)| {
+        .map(|desc| {
             let t0 = Instant::now();
-            let found = bins.iter().find_map(|b| find_in_path(b));
+            let found = desc.binaries.iter().find_map(|b| find_in_path(b));
             let latency_ms = t0.elapsed().as_millis().max(1) as u32;
             let detected = found.is_some();
             let version = found
@@ -50,11 +521,11 @@ pub fn probe_local_runtimes() -> Vec<RuntimeStatus> {
                 })
                 .unwrap_or_else(|| "not found".into());
             RuntimeStatus {
-                name: (*display_name).into(),
+                name: desc.id.into(),
                 version,
                 detected,
                 latency_ms,
-                tier: (*tier).into(),
+                tier: desc.tier.into(),
             }
         })
         .collect()
@@ -80,67 +551,18 @@ pub fn build_live_providers(runtimes: &[RuntimeStatus]) -> Vec<ProviderEntry> {
 }
 
 pub fn default_model_for_provider(provider: &str) -> &'static str {
-    match provider.to_lowercase().as_str() {
-        "claude" => "claude-sonnet-4-6",
-        "codex" => "gpt-5-codex",
-        "gemini" => "gemini-2.5-pro",
-        "devin" | "devin acp" => "devin-default",
-        "kiro" | "kiro-cli" => "kiro-auto",
-        "agy" | "antigravity" => "gemini-4-neon",
-        "opencode" => "opencode-default",
-        "freebuff" => "freebuff-tty",
-        "ollama" | "ollama/native" => "qwen2.5-coder",
-        _ => "default",
-    }
+    runtime_descriptor(provider)
+        .map(|d| d.default_model)
+        .unwrap_or("default")
 }
 
 pub fn models_for_provider(provider: &str) -> Vec<&'static str> {
+    if let Some(desc) = runtime_descriptor(provider)
+        && !desc.fallback_models.is_empty()
+    {
+        return desc.fallback_models.to_vec();
+    }
     match provider.to_lowercase().as_str() {
-        "claude" => vec![
-            "claude-sonnet-4-6",
-            "claude-opus-4-6",
-            "claude-haiku-4-5",
-            "claude-sonnet-4",
-            "claude-opus-4",
-            "default",
-        ],
-        "codex" => vec![
-            "gpt-5-codex",
-            "gpt-5.4",
-            "gpt-5",
-            "o3",
-            "o4-mini",
-            "default",
-        ],
-        "gemini" => vec![
-            "gemini-2.5-pro",
-            "gemini-2.5-flash",
-            "gemini-2.5-flash-lite",
-            "default",
-        ],
-        "devin" | "devin acp" => vec!["devin-default", "claude-sonnet-4-6", "gpt-5", "default"],
-        "kiro" | "kiro-cli" => vec![
-            "kiro-auto",
-            "claude-sonnet-4-6",
-            "claude-haiku-4-5",
-            "default",
-        ],
-        "agy" | "antigravity" => vec![
-            "gemini-4-neon",
-            "gemini-2.5-pro",
-            "claude-sonnet-4-6",
-            "default",
-        ],
-        "opencode" => vec![
-            "opencode-default",
-            "claude-sonnet-4-6",
-            "gpt-5-codex",
-            "default",
-        ],
-        "freebuff" => vec!["freebuff-tty (interactive terminal)"],
-        "ollama" | "ollama/native" => {
-            vec!["qwen2.5-coder:14b", "llama3.3", "deepseek-r1", "default"]
-        }
         "openrouter" => vec![
             "anthropic/claude-sonnet-4",
             "openai/gpt-5",
@@ -250,8 +672,22 @@ pub fn scan_local_skills() -> Vec<SkillItem> {
     out
 }
 
+/// Validate that a skill/cache identifier contains only `[a-zA-Z0-9._-]` and cannot traverse directories.
+pub(crate) fn is_safe_path_token(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains("..")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
 /// Read the raw `SKILL.md` contents for a `$skill-name` mention to inject on demand.
 pub fn load_local_skill_content(skill_name: &str) -> Option<String> {
+    if !is_safe_path_token(skill_name) {
+        return None;
+    }
     let home = dirs::home_dir()?;
     let candidates = [
         home.join(".gemini/antigravity-cli/skills")
@@ -332,10 +768,8 @@ pub fn append_model_flag(rt_lower: &str, model: &str, args: &mut Vec<String>) {
     {
         return;
     }
-    let flag = match rt_lower {
-        "claude" | "agy" | "antigravity" | "devin" | "devin acp" | "kiro" | "kiro-cli" => "--model",
-        "gemini" | "codex" | "opencode" | "qwen" | "grok" => "-m",
-        _ => return,
+    let Some(flag) = runtime_descriptor(rt_lower).and_then(|d| d.model_flag) else {
+        return;
     };
     args.push(flag.into());
     args.push(model.to_string());
@@ -343,213 +777,16 @@ pub fn append_model_flag(rt_lower: &str, model: &str, args: &mut Vec<String>) {
 
 /// Network hosts, env vars and config dirs each CLI needs to reach its own login/API.
 fn apply_runtime_profile(rt_lower: &str, bin_path: &Path, spec: &mut WardenPolicySpec) {
-    let (hosts, env, home_dirs): (&[&str], &[&str], &[&str]) = match rt_lower {
-        "claude" => (
-            &[
-                "api.anthropic.com",
-                "claude.ai",
-                "platform.claude.com",
-                "statsig.anthropic.com",
-                "console.anthropic.com",
-            ],
-            &[
-                "ANTHROPIC_API_KEY",
-                "ANTHROPIC_BASE_URL",
-                "ANTHROPIC_AUTH_TOKEN",
-                "CLAUDE_CODE_OAUTH_TOKEN",
-                "CLAUDE_CONFIG_DIR",
-            ],
-            &[
-                ".claude",
-                ".claude.json",
-                ".config/claude",
-                ".cache/claude",
-                ".local/share/claude",
-                ".local/state/claude",
-            ],
-        ),
-        "codex" => (
-            &["api.openai.com", "chatgpt.com", "auth.openai.com"],
-            &[
-                "OPENAI_API_KEY",
-                "OPENAI_BASE_URL",
-                "OPENAI_ORG_ID",
-                "OPENAI_PROJECT_ID",
-                "CODEX_HOME",
-            ],
-            &[
-                ".codex",
-                ".config/codex",
-                ".cache/codex",
-                ".local/share/codex",
-                ".local/state/codex",
-            ],
-        ),
-        "gemini" => (
-            &[
-                "generativelanguage.googleapis.com",
-                "oauth2.googleapis.com",
-                "cloudcode-pa.googleapis.com",
-                "www.googleapis.com",
-                "accounts.google.com",
-                "aiplatform.googleapis.com",
-                "play.googleapis.com",
-            ],
-            &[
-                "GEMINI_API_KEY",
-                "GOOGLE_API_KEY",
-                "GOOGLE_CLOUD_PROJECT",
-                "GOOGLE_CLOUD_LOCATION",
-                "GOOGLE_GENAI_USE_VERTEXAI",
-                "GEMINI_MODEL",
-            ],
-            &[
-                ".gemini",
-                ".config/gemini",
-                ".cache/gemini",
-                ".local/share/gemini",
-                ".local/state/gemini",
-            ],
-        ),
-        "opencode" => (
-            &[
-                // `opencode run --standalone` talks to its own private loopback server on a
-                // random port; Warden's proxy answers 403 for hosts not allowed.
-                "127.0.0.1",
-                "opencode.ai",
-                "api.opencode.ai",
-                "models.opencode.ai",
-                "models.dev",
-                "api.anthropic.com",
-                "claude.ai",
-                "console.anthropic.com",
-                "api.openai.com",
-                "chatgpt.com",
-                "auth.openai.com",
-                "openrouter.ai",
-                "generativelanguage.googleapis.com",
-                "oauth2.googleapis.com",
-                "api.groq.com",
-                "api.deepseek.com",
-                "api.x.ai",
-                "api.mistral.ai",
-                "api.githubcopilot.com",
-                "api.github.com",
-            ],
-            &[
-                "ANTHROPIC_API_KEY",
-                "ANTHROPIC_BASE_URL",
-                "OPENAI_API_KEY",
-                "OPENAI_BASE_URL",
-                "OPENROUTER_API_KEY",
-                "GEMINI_API_KEY",
-                "GOOGLE_API_KEY",
-                "GROQ_API_KEY",
-                "DEEPSEEK_API_KEY",
-                "XAI_API_KEY",
-                "MISTRAL_API_KEY",
-                "OPENCODE_API_KEY",
-                "OPENCODE_CONFIG",
-                "OPENCODE_CONFIG_DIR",
-            ],
-            &[
-                ".config/opencode",
-                ".local/share/opencode",
-                ".cache/opencode",
-                ".local/state/opencode",
-            ],
-        ),
-        "agy" | "antigravity" => (
-            &[
-                "generativelanguage.googleapis.com",
-                "oauth2.googleapis.com",
-                "cloudcode-pa.googleapis.com",
-                "daily-cloudcode-pa.sandbox.googleapis.com",
-                "accounts.google.com",
-                "www.googleapis.com",
-                "antigravity.google",
-                "play.googleapis.com",
-            ],
-            &[
-                "GEMINI_API_KEY",
-                "GOOGLE_API_KEY",
-                "ANTIGRAVITY_API_KEY",
-                "GOOGLE_CLOUD_PROJECT",
-            ],
-            &[
-                ".gemini",
-                ".config/antigravity",
-                ".cache/antigravity",
-                ".local/share/antigravity",
-                ".local/state/antigravity",
-            ],
-        ),
-        "kiro" | "kiro-cli" => (
-            &[
-                "q.us-east-1.amazonaws.com",
-                "oidc.us-east-1.amazonaws.com",
-                "sso.us-east-1.amazonaws.com",
-                "codewhisperer.us-east-1.amazonaws.com",
-                "cognito-idp.us-east-1.amazonaws.com",
-            ],
-            &[],
-            &[
-                ".kiro",
-                ".config/kiro",
-                ".config/kiro-cli",
-                ".local/share/kiro-cli",
-                ".cache/kiro-cli",
-                ".local/state/kiro-cli",
-                ".local/share/amazon-q",
-            ],
-        ),
-        "devin" | "devin acp" => (
-            &[
-                "api.devin.ai",
-                "app.devin.ai",
-                "static.devin.ai",
-                "server.codeium.com",
-                "api.codeium.com",
-                "unleash.codeium.com",
-            ],
-            &["DEVIN_API_KEY", "CODEIUM_API_KEY"],
-            &[
-                ".devin",
-                ".config/devin",
-                ".local/share/devin",
-                ".cache/devin",
-                ".local/state/devin",
-            ],
-        ),
-        "qwen" => (
-            &[
-                "dashscope.aliyuncs.com",
-                "dashscope-intl.aliyuncs.com",
-                "portal.qwen.ai",
-                "api.openai.com",
-            ],
-            &["DASHSCOPE_API_KEY", "OPENAI_API_KEY"],
-            &[".qwen", ".config/qwen"],
-        ),
-        "grok" => (&["api.x.ai"], &["XAI_API_KEY"], &[".grok", ".config/grok"]),
-        "crush" => (
-            &[
-                "api.anthropic.com",
-                "api.openai.com",
-                "openrouter.ai",
-                "generativelanguage.googleapis.com",
-            ],
-            &[
-                "ANTHROPIC_API_KEY",
-                "OPENAI_API_KEY",
-                "OPENROUTER_API_KEY",
-                "GEMINI_API_KEY",
-            ],
-            &[".config/crush", ".local/share/crush"],
-        ),
-        _ => (&[], &[], &[]),
+    let desc = runtime_descriptor(rt_lower);
+    let (hosts, env, home_dirs): (&[&str], &[&str], &[&str]) = desc
+        .map(|d| (d.allow_hosts, d.allow_env, d.home_dirs))
+        .unwrap_or((&[], &[], &[]));
+    let (extra_hosts, extra_env): (&[&str], &[&str]) = if desc.is_some_and(|d| d.id == "opencode") {
+        opencode_provider_scope_from_command(&spec.command)
+    } else {
+        (&[], &[])
     };
-    for h in hosts {
+    for h in hosts.iter().chain(extra_hosts.iter()) {
         if !spec.allow_hosts.iter().any(|x| x == h) {
             spec.allow_hosts.push((*h).into());
         }
@@ -562,14 +799,16 @@ fn apply_runtime_profile(rt_lower: &str, bin_path: &Path, spec: &mut WardenPolic
         "XDG_DATA_HOME",
         "XDG_CACHE_HOME",
         "XDG_STATE_HOME",
-        "DBUS_SESSION_BUS_ADDRESS",
         "NO_COLOR",
+        "NO_PROXY",
+        "no_proxy",
         "SSL_CERT_FILE",
         "SSL_CERT_DIR",
         "NODE_EXTRA_CA_CERTS",
     ]
     .iter()
     .chain(env.iter())
+    .chain(extra_env.iter())
     {
         if !spec.allow_env.iter().any(|x| x == e) {
             spec.allow_env.push((*e).into());
@@ -578,85 +817,106 @@ fn apply_runtime_profile(rt_lower: &str, bin_path: &Path, spec: &mut WardenPolic
 
     let home = dirs::home_dir();
 
-    // Binary + its install prefix (mise / nvm / bun / pnpm / ~/.local) + runtime interpreters
-    // (node / bun / python3) must be readable; `$HOME` itself and secret dirs never are.
-    let mut readable: Vec<PathBuf> = vec![
-        PathBuf::from("/bin"),
-        PathBuf::from("/sbin"),
-        PathBuf::from("/etc/ssl"),
-        PathBuf::from("/etc/ca-certificates"),
-        PathBuf::from("/etc/resolv.conf"),
-        PathBuf::from("/etc/hosts"),
-        PathBuf::from("/etc/nsswitch.conf"),
-    ];
+    // Cache static runtime mount profiles per `(runtime, bin_path)` so per-turn launches don't
+    // repeatedly probe PATH + canonicalize dozens of toolchain/interpreter ancestors.
+    let cache_key = (rt_lower.to_string(), bin_path.to_path_buf());
+    let static_readable = if let Ok(cache) = RUNTIME_READ_MOUNTS_CACHE.read()
+        && let Some(cached) = cache.get(&cache_key)
+    {
+        cached.clone()
+    } else {
+        // Binary + its install prefix (mise / nvm / bun / pnpm / ~/.local) + runtime interpreters
+        // (node / bun / python3) must be readable; `$HOME` itself and secret dirs never are.
+        let mut readable: Vec<PathBuf> = vec![
+            PathBuf::from("/bin"),
+            PathBuf::from("/sbin"),
+            PathBuf::from("/etc/ssl/certs"),
+            PathBuf::from("/etc/ca-certificates"),
+            PathBuf::from("/etc/resolv.conf"),
+            PathBuf::from("/etc/hosts"),
+            PathBuf::from("/etc/nsswitch.conf"),
+        ];
 
-    let push_canonical_ancestors = |target: &Path, out: &mut Vec<PathBuf>| {
-        let resolved = std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
-        for anc in resolved.ancestors().skip(1).take(5) {
-            if anc.parent().is_none() || anc == Path::new("/home") || anc == Path::new("/Users") {
-                break;
+        let push_canonical_ancestors = |target: &Path, out: &mut Vec<PathBuf>| {
+            let resolved = std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+            for anc in resolved.ancestors().skip(1).take(5) {
+                if anc.parent().is_none() || anc == Path::new("/home") || anc == Path::new("/Users")
+                {
+                    break;
+                }
+                // Never over-mount `$HOME` or broad XDG roots (`~/.local`, `~/.local/share`, `~/.config`, `~/.cache`)
+                // which could expose unrelated user secrets such as `~/.local/share/keyrings`.
+                if let Some(ref h) = home
+                    && (anc == h.as_path()
+                        || anc == h.join(".local").as_path()
+                        || anc == h.join(".local/share").as_path()
+                        || anc == h.join(".config").as_path()
+                        || anc == h.join(".cache").as_path())
+                {
+                    break;
+                }
+                if anc.exists()
+                    && let Some(clean) = canonicalize_mount_path(anc)
+                {
+                    out.push(clean);
+                }
             }
-            // Never over-mount `$HOME` or broad XDG roots (`~/.local`, `~/.local/share`, `~/.config`, `~/.cache`)
-            // which could expose unrelated user secrets such as `~/.local/share/keyrings`.
-            if let Some(ref h) = home
-                && (anc == h.as_path()
-                    || anc == h.join(".local").as_path()
-                    || anc == h.join(".local/share").as_path()
-                    || anc == h.join(".config").as_path()
-                    || anc == h.join(".cache").as_path())
-            {
-                break;
-            }
-            if anc.exists()
-                && let Some(clean) = canonicalize_mount_path(anc)
-            {
-                out.push(clean);
+        };
+
+        // Only mount canonicalized existing ancestors of `real_bin` (never raw symlinked paths, `/` or `$HOME`).
+        push_canonical_ancestors(bin_path, &mut readable);
+
+        // Mount common user toolchain prefixes read-only (never `$HOME` itself, never secret dirs)
+        // so `#!/usr/bin/env node`, `bun`, `mise` shims, `nvm`, and `cargo` binaries work inside bwrap.
+        if let Some(ref h) = home {
+            for rel in [
+                ".local/share/mise",
+                ".config/mise",
+                ".cache/mise",
+                ".config/nvm",
+                ".nvm",
+                ".bun",
+                ".local/bin",
+                ".local/share/pnpm",
+                ".npm-global",
+                ".cargo/bin",
+                ".fnm",
+                ".volta",
+                ".asdf",
+            ] {
+                let p = h.join(rel);
+                if p.exists()
+                    && let Some(clean) = canonicalize_mount_path(&p)
+                {
+                    readable.push(clean);
+                }
             }
         }
-    };
 
-    // Only mount canonicalized existing ancestors of `real_bin` (never raw symlinked paths, `/` or `$HOME`).
-    push_canonical_ancestors(bin_path, &mut readable);
+        // Also include canonicalized install prefixes of core script interpreters found on PATH
+        for interp in ["node", "bun", "python3"] {
+            if let Some(interp_bin) = find_in_path(interp) {
+                push_canonical_ancestors(&interp_bin, &mut readable);
+            }
+        }
 
-    // Mount common user toolchain prefixes read-only (never `$HOME` itself, never secret dirs)
-    // so `#!/usr/bin/env node`, `bun`, `mise` shims, `nvm`, and `cargo` binaries work inside bwrap.
-    if let Some(ref h) = home {
-        for rel in [
-            ".local/share/mise",
-            ".config/mise",
-            ".cache/mise",
-            ".config/nvm",
-            ".nvm",
-            ".bun",
-            ".local/bin",
-            ".local/share/pnpm",
-            ".npm-global",
-            ".cargo/bin",
-            ".fnm",
-            ".volta",
-            ".asdf",
-        ] {
-            let p = h.join(rel);
+        let mut deduped = Vec::with_capacity(readable.len());
+        for p in readable {
             if p.exists()
                 && let Some(clean) = canonicalize_mount_path(&p)
+                && !deduped.contains(&clean)
             {
-                readable.push(clean);
+                deduped.push(clean);
             }
         }
-    }
-
-    // Also include canonicalized install prefixes of core script interpreters found on PATH
-    for interp in ["node", "bun", "python3"] {
-        if let Some(interp_bin) = find_in_path(interp) {
-            push_canonical_ancestors(&interp_bin, &mut readable);
+        if let Ok(mut cache) = RUNTIME_READ_MOUNTS_CACHE.write() {
+            cache.insert(cache_key, deduped.clone());
         }
-    }
+        deduped
+    };
 
-    for p in readable {
-        if p.exists()
-            && let Some(clean) = canonicalize_mount_path(&p)
-            && !spec.read_paths.contains(&clean)
-        {
+    for clean in static_readable {
+        if !spec.read_paths.contains(&clean) {
             spec.read_paths.push(clean);
         }
     }
@@ -686,45 +946,62 @@ fn apply_runtime_profile(rt_lower: &str, bin_path: &Path, spec: &mut WardenPolic
         }
     }
 
-    // Bind ONLY the single D-Bus session bus Unix socket (e.g. `/run/user/1000/bus`) so Linux
-    // Secret Service / OS keyring-backed OAuth tokens (`agy`, `claude`, `codex`, `devin`, `kiro`)
-    // stay logged in inside Warden without mounting `$XDG_RUNTIME_DIR` (Wayland/SSH agent sockets)
-    // or `~/.local/share/keyrings`.
-    if let Ok(addr) = std::env::var("DBUS_SESSION_BUS_ADDRESS")
-        && let Some(sock) = parse_dbus_session_socket(&addr)
-        && sock.exists()
-        && let Some(clean) = canonicalize_mount_path(&sock)
-    {
-        if !spec.read_paths.contains(&clean) {
-            spec.read_paths.push(clean.clone());
-        }
-        if !spec.write_paths.contains(&clean) {
-            spec.write_paths.push(clean);
-        }
-    }
+    // Note: Never bind-mount `/run/user/<uid>/bus` or pass `DBUS_SESSION_BUS_ADDRESS` into bwrap;
+    // exposing the host D-Bus session bus allows arbitrary host command execution via systemd user units.
 }
 
-/// Extract a safe Unix socket path from `DBUS_SESSION_BUS_ADDRESS` (e.g. `unix:path=/run/user/1000/bus`).
-/// Only allows paths under `/run/user/` or `/tmp/` with no parent traversal.
-fn parse_dbus_session_socket(addr: &str) -> Option<PathBuf> {
-    for entry in addr.split(';') {
-        let Some(rest) = entry.trim().strip_prefix("unix:") else {
-            continue;
-        };
-        for part in rest.split(',') {
-            let Some(raw) = part.trim().strip_prefix("path=") else {
-                continue;
-            };
-            if raw.is_empty() || raw.contains("..") {
-                continue;
-            }
-            let p = PathBuf::from(raw);
-            if p.starts_with("/run/user") || p.starts_with("/tmp") {
-                return Some(p);
-            }
+/// Scope `opencode` egress hosts & API keys strictly to the active provider/model prefix
+/// parsed from `-m <provider/model>` in `spec.command`.
+fn opencode_provider_scope_from_command(command: &[String]) -> (&'static [&'static str], &'static [&'static str]) {
+    let mut model: Option<&str> = None;
+    let mut iter = command.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "-m" || arg == "--model" {
+            model = iter.next().map(String::as_str);
+            break;
+        }
+        if let Some(rest) = arg.strip_prefix("--model=") {
+            model = Some(rest);
+            break;
         }
     }
-    None
+    let Some(m) = model.map(|s| s.trim().to_ascii_lowercase()) else {
+        return (&[], &[]);
+    };
+    let prefix = m.split('/').next().unwrap_or("");
+    match prefix {
+        "anthropic" => (
+            &["api.anthropic.com", "claude.ai", "console.anthropic.com"],
+            &["ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL"],
+        ),
+        "openai" => (
+            &["api.openai.com", "chatgpt.com", "auth.openai.com"],
+            &["OPENAI_API_KEY", "OPENAI_BASE_URL"],
+        ),
+        "openrouter" => (&["openrouter.ai"], &["OPENROUTER_API_KEY"]),
+        "google" | "gemini" => (
+            &["generativelanguage.googleapis.com", "oauth2.googleapis.com"],
+            &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+        ),
+        "groq" => (&["api.groq.com"], &["GROQ_API_KEY"]),
+        "deepseek" => (&["api.deepseek.com"], &["DEEPSEEK_API_KEY"]),
+        "xai" | "grok" => (&["api.x.ai"], &["XAI_API_KEY"]),
+        "mistral" => (&["api.mistral.ai"], &["MISTRAL_API_KEY"]),
+        "github-copilot" | "copilot" => (&["api.githubcopilot.com"], &[]),
+        _ if m.starts_with("claude") => (
+            &["api.anthropic.com", "claude.ai", "console.anthropic.com"],
+            &["ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL"],
+        ),
+        _ if m.starts_with("gpt") || m.starts_with("o1") || m.starts_with("o3") || m.starts_with("o4") => (
+            &["api.openai.com", "chatgpt.com", "auth.openai.com"],
+            &["OPENAI_API_KEY", "OPENAI_BASE_URL"],
+        ),
+        _ if m.starts_with("gemini") => (
+            &["generativelanguage.googleapis.com", "oauth2.googleapis.com"],
+            &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+        ),
+        _ => (&[], &[]),
+    }
 }
 
 /// Build the process to spawn. With a runner the CLI is launched through
@@ -742,17 +1019,28 @@ pub fn build_launch_command(
         std::fs::canonicalize(&sandbox.worktree).unwrap_or_else(|_| sandbox.worktree.clone());
     let (mut cmd, policy_path) = match runner {
         Some(runner) => {
-            for wt in &sandbox.policy.write_paths {
-                WardenRunner::scan_worktree_for_secrets(wt)?;
-            }
             let real_bin = std::fs::canonicalize(bin_path).unwrap_or_else(|_| bin_path.to_path_buf());
             let mut spec = sandbox.policy.clone();
+            spec.mask_secrets = true;
+            // Collect detected `.env` / key files for Warden `/dev/null` masking instead of aborting launch.
+            for mask in WardenRunner::collect_worktree_secret_masks(&effective_cwd) {
+                if !spec.mask_paths.contains(&mask) {
+                    spec.mask_paths.push(mask);
+                }
+            }
+            for wt in &sandbox.policy.write_paths {
+                for mask in WardenRunner::collect_worktree_secret_masks(wt) {
+                    if !spec.mask_paths.contains(&mask) {
+                        spec.mask_paths.push(mask);
+                    }
+                }
+            }
             spec.command = std::iter::once(real_bin.to_string_lossy().into_owned())
                 .chain(args.iter().cloned())
                 .collect();
             apply_runtime_profile(runtime_lower, &real_bin, &mut spec);
             spec.sanitize_mount_paths();
-            let (cmd, path) = runner.build_run_command(run_id, &spec)?;
+            let (cmd, path) = runner.build_run_command_presanitized(run_id, &mut spec)?;
             (cmd, Some(path))
         }
         None => {
@@ -762,6 +1050,8 @@ pub fn build_launch_command(
         }
     };
     cmd.current_dir(&effective_cwd);
+    cmd.env("NO_PROXY", "127.0.0.1,localhost,::1")
+        .env("no_proxy", "127.0.0.1,localhost,::1");
     Ok((cmd, policy_path))
 }
 
@@ -855,52 +1145,13 @@ pub async fn dispatch_cli_turn_with_runner(
     };
 
     let rt_lower = runtime.trim().to_lowercase();
-    let json_stream_mode = matches!(
-        rt_lower.as_str(),
-        "claude" | "opencode" | "codex" | "gemini"
-    );
-    // Build subcommand + flags BEFORE the positional prompt so flag parsers (Go's `flag` in `agy`,
-    // variadic `opencode run`, `codex exec`, `claude -p`, `kiro-cli chat`) never misparse flags or
-    // prompts starting with `-`.
-    let (bins, mut args, prompt_as_flag): (&[&str], Vec<String>, bool) = match rt_lower.as_str() {
-        "claude" => (
-            &["claude"],
-            vec![
-                "-p".into(),
-                "--output-format".into(),
-                "stream-json".into(),
-                "--verbose".into(),
-            ],
-            false,
-        ),
-        "gemini" => (
-            &["gemini"],
-            vec!["--output-format".into(), "stream-json".into()],
-            true,
-        ),
-        "codex" => (&["codex"], vec!["exec".into(), "--json".into()], false),
-        "devin" | "devin acp" => (&["devin"], vec![], true),
-        "kiro" | "kiro-cli" => (
-            &["kiro-cli"],
-            vec!["chat".into(), "--no-interactive".into()],
-            false,
-        ),
-        "agy" | "antigravity" => (&["agy", "antigravity"], vec![], true),
-        "opencode" => (
-            &["opencode"],
-            vec![
-                "run".into(),
-                "--standalone".into(),
-                "--format".into(),
-                "json".into(),
-            ],
-            false,
-        ),
-        "qwen" => (&["qwen"], vec![], true),
-        "grok" => (&["grok"], vec![], true),
-        "crush" => (&["crush"], vec!["run".into()], false),
-        other => anyhow::bail!("Unsupported CLI runtime `{other}`"),
+    let Some(desc) = runtime_descriptor(&rt_lower).filter(|d| d.dispatchable) else {
+        anyhow::bail!("Unsupported CLI runtime `{rt_lower}`");
     };
+    let json_stream_mode = desc.stream_mode == StreamMode::JsonLines;
+    let bins = desc.binaries;
+    let mut args: Vec<String> = desc.base_args.iter().map(|s| (*s).into()).collect();
+    let prompt_as_flag = desc.prompt_delivery == PromptDelivery::FlagP;
 
     append_model_flag(&rt_lower, model, &mut args);
 
@@ -935,6 +1186,13 @@ pub async fn dispatch_cli_turn_with_runner(
         .ok_or_else(|| anyhow::anyhow!("`{runtime}` is not installed on PATH"))?;
 
     let run_id = format!("turn-{}", uuid::Uuid::new_v4());
+    // Pre-warm the mtime-cached secret mask collector off the Tokio reactor before building the launch command.
+    if warden_ready {
+        let _ = WardenRunner::collect_worktree_secret_masks_async(canonical_cwd.clone()).await;
+        for wt in &sandbox.policy.write_paths {
+            let _ = WardenRunner::collect_worktree_secret_masks_async(wt.clone()).await;
+        }
+    }
     let (mut cmd, policy_path) = build_launch_command(
         &rt_lower,
         &bin_path,
@@ -956,6 +1214,9 @@ pub async fn dispatch_cli_turn_with_runner(
     let mut child = match spawned {
         Ok(c) => c,
         Err(e) => {
+            if warden_ready {
+                runner.invalidate_preflight_cache();
+            }
             if let Some(p) = &policy_path {
                 let _ = std::fs::remove_file(p);
             }
@@ -994,60 +1255,94 @@ pub async fn dispatch_cli_turn_with_runner(
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
 
-    // Drain stderr concurrently so verbose CLIs (>64 KiB stderr) never deadlock the pipe
+    // Drain stderr concurrently so verbose CLIs (>64 KiB stderr) never deadlock the pipe,
+    // and emit structured `WardenEgressBlocked` events when Warden blocks an outbound host.
+    let tx_stderr = tx.clone();
     let stderr_task = tokio::spawn(async move {
         let mut err_lines = BufReader::new(stderr).lines();
         let mut err_buf = String::new();
+        let mut seen_blocked_hosts = std::collections::HashSet::new();
         while let Ok(Some(line)) = err_lines.next_line().await {
+            if let Some(host) = parse_warden_egress_blocked_line(&line)
+                && seen_blocked_hosts.insert(host.clone())
+            {
+                let _ = tx_stderr.send(TurnEvent::WardenEgressBlocked { host }).await;
+            }
             err_buf.push_str(&line);
             err_buf.push('\n');
         }
         err_buf
     });
 
-    let mut out_lines = BufReader::new(stdout).lines();
     let mut full_text = String::new();
+    let mut last_json_error: Option<String> = None;
+    let mut captured_ask_prompt: Option<String> = None;
+    let mut streamed_partial_deltas = false;
     let mut was_cancelled = false;
 
-    loop {
-        let next = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => {
-                was_cancelled = true;
+    if json_stream_mode {
+        let mut out_lines = BufReader::new(stdout).lines();
+        loop {
+            let next = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    was_cancelled = true;
+                    break;
+                }
+                line_res = out_lines.next_line() => line_res,
+            };
+            let Ok(Some(line)) = next else {
+                break;
+            };
+            let emitted = process_cli_stdout_line_with_partial(
+                &line,
+                true,
+                &mut full_text,
+                &mut last_json_error,
+                &mut streamed_partial_deltas,
+            );
+            for ev in emitted {
+                if let TurnEvent::AskQuestion(ref card) = ev {
+                    captured_ask_prompt = Some(card.prompt.clone());
+                }
+                let _ = tx.send(ev).await;
+            }
+        }
+    } else {
+        // Chunked UTF-8 streaming for plain CLIs (`devin`, `kiro-cli`, `agy`, `qwen`, `grok`, `crush`)
+        // so tokens appear immediately without waiting for newline buffering.
+        let mut stdout = stdout;
+        let mut raw_buf = [0u8; 4096];
+        let mut pending: Vec<u8> = Vec::new();
+        loop {
+            let next = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    was_cancelled = true;
+                    break;
+                }
+                read_res = stdout.read(&mut raw_buf) => read_res,
+            };
+            let Ok(n) = next else {
+                break;
+            };
+            if n == 0 {
                 break;
             }
-            line_res = out_lines.next_line() => line_res,
-        };
-        let Ok(Some(line)) = next else {
-            break;
-        };
-        if json_stream_mode
-            && line.trim_start().starts_with('{')
-            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&line)
-        {
-            let is_result_event = val.get("type").and_then(|v| v.as_str()) == Some("result");
-            if let Some(ev_list) = parse_cli_stream_json_events(&val) {
-                for ev in ev_list {
-                    // Avoid duplicating Claude stream-json reply when `"result"` repeats streamed assistant text
-                    if is_result_event && matches!(ev, TurnEvent::Delta(_)) && !full_text.is_empty()
-                    {
-                        continue;
-                    }
-                    if let TurnEvent::Delta(ref d) = ev {
-                        full_text.push_str(d);
-                    }
-                    let _ = tx.send(ev).await;
-                }
-                continue;
+            pending.extend_from_slice(&raw_buf[..n]);
+            let chunk = drain_valid_utf8_prefix(&mut pending);
+            if !chunk.is_empty() {
+                full_text.push_str(&chunk);
+                let _ = tx.send(TurnEvent::Delta(chunk)).await;
             }
-            // In JSON stream mode, swallow unrecognized structured protocol events instead of
-            // dumping raw JSON blobs into the user-visible assistant reply.
-            continue;
         }
-        let mut chunk = line;
-        chunk.push('\n');
-        full_text.push_str(&chunk);
-        let _ = tx.send(TurnEvent::Delta(chunk)).await;
+        if !pending.is_empty() {
+            let tail = String::from_utf8_lossy(&pending).into_owned();
+            if !tail.is_empty() {
+                full_text.push_str(&tail);
+                let _ = tx.send(TurnEvent::Delta(tail)).await;
+            }
+        }
     }
 
     if was_cancelled {
@@ -1099,25 +1394,23 @@ pub async fn dispatch_cli_turn_with_runner(
         })
         .await;
     if !status.success() {
-        let detail = if !err_buf.trim().is_empty() {
-            err_buf.trim().to_string()
-        } else if !full_text.trim().is_empty() {
-            full_text.trim().to_string()
-        } else {
-            "no output on stdout/stderr (check CLI auth, model name, or flags)".to_string()
-        };
+        let detail = resolve_cli_error_detail(
+            last_json_error.as_deref(),
+            &err_buf,
+            Some(&full_text),
+        );
         anyhow::bail!("`{runtime}` exited with {:?}: {detail}", status.code());
     }
     if full_text.trim().is_empty() {
-        let detail = if err_buf.trim().is_empty() {
-            "no output on stdout/stderr (check CLI auth, model name, or flags)".to_string()
+        if let Some(ask_prompt) = captured_ask_prompt {
+            full_text = ask_prompt;
         } else {
-            err_buf.trim().to_string()
-        };
-        anyhow::bail!(
-            "`{runtime}` exited with {:?} without output: {detail}",
-            status.code()
-        );
+            let detail = resolve_cli_error_detail(last_json_error.as_deref(), &err_buf, None);
+            anyhow::bail!(
+                "`{runtime}` exited with {:?} without output: {detail}",
+                status.code()
+            );
+        }
     }
 
     let trimmed = full_text.trim_end().to_string();
@@ -1396,8 +1689,11 @@ pub fn append_permission_flags(
     cwd: Option<&Path>,
     args: &mut Vec<String>,
 ) {
-    match rt_lower {
-        "claude" => {
+    let style = runtime_descriptor(rt_lower)
+        .map(|d| d.permission_style)
+        .unwrap_or(PermissionFlagStyle::None);
+    match style {
+        PermissionFlagStyle::Claude => {
             if let Some(dir) = cwd
                 && dir.is_dir()
             {
@@ -1424,24 +1720,32 @@ pub fn append_permission_flags(
                 }
             }
         }
-        "codex" => match mode {
+        PermissionFlagStyle::Codex => match mode {
             PermissionMode::Plan => {
                 args.push("--sandbox".into());
                 args.push("read-only".into());
             }
-            PermissionMode::Manual | PermissionMode::AutoAcceptEdits => {
+            PermissionMode::Manual => {
+                args.push("--sandbox".into());
+                args.push("workspace-write".into());
+            }
+            PermissionMode::AutoAcceptEdits => {
                 args.push("--full-auto".into());
             }
             PermissionMode::FullAccess => {
                 args.push("--dangerously-bypass-approvals-and-sandbox".into());
             }
         },
-        "gemini" => match mode {
+        PermissionFlagStyle::Gemini => match mode {
             PermissionMode::Plan => {
                 args.push("--approval-mode".into());
                 args.push("plan".into());
             }
-            PermissionMode::Manual | PermissionMode::AutoAcceptEdits => {
+            PermissionMode::Manual => {
+                args.push("--approval-mode".into());
+                args.push("default".into());
+            }
+            PermissionMode::AutoAcceptEdits => {
                 args.push("--approval-mode".into());
                 args.push("auto_edit".into());
             }
@@ -1449,7 +1753,7 @@ pub fn append_permission_flags(
                 args.push("--yolo".into());
             }
         },
-        "agy" | "antigravity" => {
+        PermissionFlagStyle::Agy => {
             if let Some(dir) = cwd
                 && dir.is_dir()
             {
@@ -1474,12 +1778,12 @@ pub fn append_permission_flags(
                 }
             }
         }
-        "kiro" | "kiro-cli" => {
+        PermissionFlagStyle::Kiro => {
             if matches!(mode, PermissionMode::AutoAcceptEdits | PermissionMode::FullAccess) {
                 args.push("--trust-all-tools".into());
             }
         }
-        _ => {}
+        PermissionFlagStyle::None => {}
     }
 }
 
@@ -1501,9 +1805,34 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
+type PathBinCacheMap = HashMap<(String, String), Option<PathBuf>>;
+type RuntimeMountCacheMap = HashMap<(String, PathBuf), Vec<PathBuf>>;
+
+static PATH_BIN_CACHE: LazyLock<RwLock<PathBinCacheMap>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+
+static RUNTIME_READ_MOUNTS_CACHE: LazyLock<RwLock<RuntimeMountCacheMap>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+
 pub fn find_in_path(bin: &str) -> Option<PathBuf> {
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
+    let path_env = std::env::var("PATH").unwrap_or_default();
+    let cache_key = (path_env.clone(), bin.to_string());
+    if let Ok(cache) = PATH_BIN_CACHE.read()
+        && let Some(hit) = cache.get(&cache_key)
+    {
+        return hit.clone();
+    }
+
+    let found = find_in_path_uncached(bin, &path_env);
+    if let Ok(mut cache) = PATH_BIN_CACHE.write() {
+        cache.insert(cache_key, found.clone());
+    }
+    found
+}
+
+fn find_in_path_uncached(bin: &str, path_env: &str) -> Option<PathBuf> {
+    if !path_env.is_empty() {
+        for dir in std::env::split_paths(path_env) {
             let candidate = dir.join(bin);
             if is_executable_file(&candidate) {
                 return Some(candidate);
@@ -1526,6 +1855,184 @@ pub fn find_in_path(bin: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Drain the longest valid UTF-8 prefix from `buf`, leaving any incomplete trailing multibyte
+/// sequence intact for the next chunk read. Invalid byte sequences are replaced with `U+FFFD`.
+pub(crate) fn drain_valid_utf8_prefix(buf: &mut Vec<u8>) -> String {
+    let mut out = String::new();
+    loop {
+        if buf.is_empty() {
+            break;
+        }
+        match std::str::from_utf8(buf) {
+            Ok(valid) => {
+                out.push_str(valid);
+                buf.clear();
+                break;
+            }
+            Err(err) => {
+                let valid_len = err.valid_up_to();
+                if valid_len > 0 {
+                    if let Ok(prefix) = std::str::from_utf8(&buf[..valid_len]) {
+                        out.push_str(prefix);
+                    }
+                    buf.drain(..valid_len);
+                }
+                if let Some(invalid_len) = err.error_len() {
+                    out.push('\u{FFFD}');
+                    buf.drain(..invalid_len);
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Candidate executable names for a CLI runtime (derived directly from `RUNTIME_DESCRIPTORS`).
+#[cfg(test)]
+pub(crate) fn cli_binary_candidates(rt_lower: &str) -> Option<&'static [&'static str]> {
+    runtime_descriptor(rt_lower)
+        .filter(|d| d.dispatchable)
+        .map(|d| d.binaries)
+}
+
+/// Parse a Warden v2 structured stderr event line:
+/// `{"warden_event":"egress_blocked","host":"..."}` -> `Some(host)`.
+pub fn parse_warden_egress_blocked_line(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('{') || !trimmed.contains("egress_blocked") {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_str(trimmed).ok()?;
+    if val.get("warden_event").and_then(|v| v.as_str()) != Some("egress_blocked") {
+        return None;
+    }
+    let host = val.get("host").and_then(|v| v.as_str())?.trim();
+    if host.is_empty() {
+        return None;
+    }
+    Some(host.to_string())
+}
+
+/// Process a single line of CLI stdout, updating `full_text` and `last_json_error` and returning
+/// the `TurnEvent`s to emit. In `json_stream_mode`, malformed or truncated JSON lines starting with
+/// `{` are skipped instead of being appended verbatim to `full_text`.
+#[cfg(test)]
+pub(crate) fn process_cli_stdout_line(
+    line: &str,
+    json_stream_mode: bool,
+    full_text: &mut String,
+    last_json_error: &mut Option<String>,
+) -> Vec<TurnEvent> {
+    let mut streamed_partial = false;
+    process_cli_stdout_line_with_partial(
+        line,
+        json_stream_mode,
+        full_text,
+        last_json_error,
+        &mut streamed_partial,
+    )
+}
+
+pub(crate) fn process_cli_stdout_line_with_partial(
+    line: &str,
+    json_stream_mode: bool,
+    full_text: &mut String,
+    last_json_error: &mut Option<String>,
+    streamed_partial_deltas: &mut bool,
+) -> Vec<TurnEvent> {
+    if json_stream_mode && line.trim_start().starts_with('{') {
+        match serde_json::from_str::<serde_json::Value>(line) {
+            Ok(val) => {
+                let kind = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                let is_result_event = kind == "result";
+                let is_stream_event = kind == "stream_event";
+                let is_assistant_event = kind == "assistant";
+                let mut out = Vec::new();
+                if let Some(ev_list) = parse_cli_stream_json_events(&val) {
+                    for ev in ev_list {
+                        // Avoid duplicating Claude stream-json reply when `"result"` repeats streamed assistant text
+                        if is_result_event
+                            && matches!(ev, TurnEvent::Delta(_))
+                            && !full_text.is_empty()
+                        {
+                            continue;
+                        }
+                        // Skip duplicate replay on final `"assistant"` event when partial deltas were already streamed
+                        if is_assistant_event
+                            && *streamed_partial_deltas
+                            && matches!(ev, TurnEvent::Delta(_) | TurnEvent::Thinking(_))
+                        {
+                            continue;
+                        }
+                        match &ev {
+                            TurnEvent::Delta(d) => {
+                                // OpenCode emits separate `"text"` JSON parts per tool step without
+                                // trailing newlines; separate consecutive steps with `\n\n` so
+                                // sentences never glue together (`...in parallel.Good tooling...`).
+                                if kind == "text"
+                                    && !full_text.is_empty()
+                                    && !full_text.ends_with('\n')
+                                    && !d.starts_with('\n')
+                                {
+                                    full_text.push_str("\n\n");
+                                    out.push(TurnEvent::Delta("\n\n".into()));
+                                }
+                                full_text.push_str(d);
+                                if is_stream_event {
+                                    *streamed_partial_deltas = true;
+                                }
+                            }
+                            TurnEvent::Thinking(_) => {
+                                if is_stream_event {
+                                    *streamed_partial_deltas = true;
+                                }
+                            }
+                            TurnEvent::Error(msg) => *last_json_error = Some(msg.clone()),
+                            _ => {}
+                        }
+                        out.push(ev);
+                    }
+                }
+                if is_assistant_event {
+                    *streamed_partial_deltas = false;
+                }
+                // In JSON stream mode, swallow unrecognized structured protocol events instead of
+                // dumping raw JSON blobs into the user-visible assistant reply.
+                return out;
+            }
+            Err(_) => {
+                // Skip malformed/truncated JSON lines in json_stream_mode instead of appending raw
+                // JSON to `full_text`.
+                return Vec::new();
+            }
+        }
+    }
+    let mut chunk = line.to_string();
+    chunk.push('\n');
+    full_text.push_str(&chunk);
+    vec![TurnEvent::Delta(chunk)]
+}
+
+/// Resolve the most informative error detail on non-zero exit or empty CLI output, preferring
+/// structured JSON stream errors over stderr and raw stdout.
+pub(crate) fn resolve_cli_error_detail(
+    last_json_error: Option<&str>,
+    err_buf: &str,
+    full_text: Option<&str>,
+) -> String {
+    if let Some(json_err) = last_json_error.filter(|s| !s.trim().is_empty()) {
+        json_err.trim().to_string()
+    } else if !err_buf.trim().is_empty() {
+        err_buf.trim().to_string()
+    } else if let Some(text) = full_text.filter(|s| !s.trim().is_empty()) {
+        text.trim().to_string()
+    } else {
+        "no output on stdout/stderr (check CLI auth, model name, or flags)".to_string()
+    }
 }
 
 /// Parse structured NDJSON streaming lines from `opencode run --format json`,
@@ -1563,7 +2070,8 @@ pub fn parse_cli_stream_json_events(val: &serde_json::Value) -> Option<Vec<TurnE
                 .or_else(|| val.get("status"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("running");
-            let summary = val
+            let ask_card = extract_ask_card_from_tool_use(&name, val);
+            let mut summary = val
                 .pointer("/part/state/title")
                 .or_else(|| val.pointer("/part/state/input/command"))
                 .or_else(|| val.pointer("/part/state/input/filePath"))
@@ -1573,6 +2081,11 @@ pub fn parse_cli_stream_json_events(val: &serde_json::Value) -> Option<Vec<TurnE
                 .chars()
                 .take(72)
                 .collect::<String>();
+            if summary.is_empty()
+                && let Some(ref card) = ask_card
+            {
+                summary = card.prompt.chars().take(72).collect();
+            }
             if status == "completed" || status == "done" {
                 events.push(TurnEvent::ToolFinished {
                     name,
@@ -1587,6 +2100,9 @@ pub fn parse_cli_stream_json_events(val: &serde_json::Value) -> Option<Vec<TurnE
                 });
             } else {
                 events.push(TurnEvent::ToolStarted { name, summary });
+            }
+            if let Some(card) = ask_card {
+                events.push(TurnEvent::AskQuestion(card));
             }
             Some(events)
         }
@@ -1648,6 +2164,30 @@ pub fn parse_cli_stream_json_events(val: &serde_json::Value) -> Option<Vec<TurnE
             events.push(TurnEvent::Error(msg));
             Some(events)
         }
+        // Claude Code `--output-format stream-json --include-partial-messages` token-level deltas
+        "stream_event" => {
+            if let Some(delta) = val.pointer("/event/delta") {
+                let dtype = delta.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                match dtype {
+                    "text_delta" => {
+                        if let Some(t) = delta.get("text").and_then(|v| v.as_str())
+                            && !t.is_empty()
+                        {
+                            events.push(TurnEvent::Delta(t.to_string()));
+                        }
+                    }
+                    "thinking_delta" => {
+                        if let Some(t) = delta.get("thinking").and_then(|v| v.as_str())
+                            && !t.is_empty()
+                        {
+                            events.push(TurnEvent::Thinking(t.to_string()));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Some(events)
+        }
         // Claude Code `--output-format stream-json` (`assistant` message with content blocks)
         "assistant" => {
             if let Some(blocks) = val.pointer("/message/content").and_then(|c| c.as_array()) {
@@ -1665,7 +2205,8 @@ pub fn parse_cli_stream_json_events(val: &serde_json::Value) -> Option<Vec<TurnE
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("tool")
                                 .to_string();
-                            let summary = b
+                            let ask_card = extract_ask_card_from_tool_use(&name, b);
+                            let mut summary: String = b
                                 .pointer("/input/command")
                                 .or_else(|| b.pointer("/input/file_path"))
                                 .or_else(|| b.pointer("/input/path"))
@@ -1675,7 +2216,15 @@ pub fn parse_cli_stream_json_events(val: &serde_json::Value) -> Option<Vec<TurnE
                                 .chars()
                                 .take(72)
                                 .collect();
+                            if summary.is_empty()
+                                && let Some(ref card) = ask_card
+                            {
+                                summary = card.prompt.chars().take(72).collect();
+                            }
                             events.push(TurnEvent::ToolStarted { name, summary });
+                            if let Some(card) = ask_card {
+                                events.push(TurnEvent::AskQuestion(card));
+                            }
                         }
                         "text" => {
                             if let Some(t) = b.get("text").and_then(|v| v.as_str()) {
@@ -1693,7 +2242,9 @@ pub fn parse_cli_stream_json_events(val: &serde_json::Value) -> Option<Vec<TurnE
             if let Some(item) = val.get("item") {
                 let itype = item.get("type").and_then(|t| t.as_str()).unwrap_or("");
                 if itype == "reasoning" {
-                    if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
+                    if kind == "item.completed"
+                        && let Some(t) = item.get("text").and_then(|v| v.as_str())
+                    {
                         events.push(TurnEvent::Thinking(t.to_string()));
                     }
                 } else if itype == "command_execution" {
@@ -1718,6 +2269,7 @@ pub fn parse_cli_stream_json_events(val: &serde_json::Value) -> Option<Vec<TurnE
                         });
                     }
                 } else if itype == "agent_message"
+                    && kind == "item.completed"
                     && let Some(t) = item.get("text").and_then(|v| v.as_str())
                 {
                     events.push(TurnEvent::Delta(t.to_string()));
@@ -1738,6 +2290,80 @@ pub fn parse_cli_stream_json_events(val: &serde_json::Value) -> Option<Vec<TurnE
         }
         _ => None,
     }
+}
+
+/// Extract an interactive `AskQuestionCard` when a headless CLI (`opencode` `question`,
+/// `claude` `AskUserQuestion`, etc.) attempts an interactive question tool call.
+pub fn extract_ask_card_from_tool_use(
+    tool_name: &str,
+    val: &serde_json::Value,
+) -> Option<crate::models::AskQuestionCard> {
+    let lower = tool_name.trim().to_ascii_lowercase();
+    if !matches!(
+        lower.as_str(),
+        "question" | "ask_user" | "ask_question" | "askuserquestion" | "ask_user_question"
+    ) {
+        return None;
+    }
+    let input = val
+        .pointer("/part/state/input")
+        .or_else(|| val.get("input"))
+        .or_else(|| val.pointer("/part/input"))?;
+
+    // OpenCode / Claude format: `{ "questions": [{ "question": "...", "options": [{ "label": "...", "description": "..." }] }] }`
+    let q_obj = input
+        .get("questions")
+        .and_then(|q| q.as_array())
+        .and_then(|arr| arr.first())
+        .unwrap_or(input);
+
+    let prompt = q_obj
+        .get("question")
+        .or_else(|| q_obj.get("prompt"))
+        .or_else(|| q_obj.get("text"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+
+    let mut options = Vec::new();
+    if let Some(arr) = q_obj.get("options").and_then(|o| o.as_array()) {
+        for item in arr.iter().take(4) {
+            if let Some(s) = item.as_str() {
+                let clean = s.trim();
+                if !clean.is_empty() {
+                    options.push(clean.to_string());
+                }
+            } else if let Some(label) = item
+                .get("label")
+                .or_else(|| item.get("title"))
+                .or_else(|| item.get("value"))
+                .and_then(|v| v.as_str())
+            {
+                let label = label.trim();
+                let desc = item
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                if !label.is_empty() {
+                    if desc.is_empty() {
+                        options.push(label.to_string());
+                    } else {
+                        options.push(format!("{label} — {desc}"));
+                    }
+                }
+            }
+        }
+    }
+
+    Some(crate::models::AskQuestionCard {
+        id: format!("tool-ask-{}", uuid::Uuid::new_v4()),
+        prompt,
+        options,
+        selected: 0,
+        answered: None,
+    })
 }
 
 #[cfg(test)]
@@ -1951,15 +2577,20 @@ mod sandbox_tests {
     }
 
     #[test]
-    fn read_only_bot_policy_has_no_write_paths_and_no_warden_requirement_flag_off() {
+    fn read_only_bot_policy_has_no_write_paths_and_requires_warden_by_default() {
         let bot_policy = {
             let mut p = WardenPolicySpec::for_worktree(Vec::new(), PathBuf::from("/tmp/x"));
             p.write_paths.clear();
             p.run_shell = false;
             p
         };
-        assert!(!bot_policy.requires_warden());
-        assert!(!CliSandbox::new(PathBuf::from("/tmp/x"), bot_policy).require_warden);
+        assert!(bot_policy.requires_warden());
+        assert!(CliSandbox::new(PathBuf::from("/tmp/x"), bot_policy.clone()).require_warden);
+        assert!(
+            !CliSandbox::new(PathBuf::from("/tmp/x"), bot_policy)
+                .allow_unsandboxed(true)
+                .require_warden
+        );
         let coder = coder_policy(Path::new("/tmp/x"));
         assert!(CliSandbox::new(PathBuf::from("/tmp/x"), coder.clone()).require_warden);
         assert!(
@@ -2035,22 +2666,76 @@ mod sandbox_tests {
     }
 
     #[test]
-    fn parse_dbus_session_socket_accepts_only_safe_unix_paths() {
-        assert_eq!(
-            parse_dbus_session_socket("unix:path=/run/user/1000/bus"),
-            Some(PathBuf::from("/run/user/1000/bus"))
+    fn sandbox_never_mounts_dbus_socket_or_exposes_dbus_env() {
+        let wt = tmp_worktree();
+        for rt in ["claude", "codex", "gemini", "agy", "opencode", "kiro-cli", "devin"] {
+            let mut spec = coder_policy(&wt);
+            apply_runtime_profile(rt, Path::new("/usr/bin/env"), &mut spec);
+            assert!(
+                !spec.allow_env.iter().any(|e| e == "DBUS_SESSION_BUS_ADDRESS"),
+                "{rt} must never expose DBUS_SESSION_BUS_ADDRESS inside bwrap"
+            );
+            assert!(
+                !spec
+                    .read_paths
+                    .iter()
+                    .chain(spec.write_paths.iter())
+                    .any(|p| p.to_string_lossy().contains("/run/user/")),
+                "{rt} must never bind-mount host /run/user/<uid>/bus into bwrap"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&wt);
+    }
+
+    #[test]
+    fn opencode_scopes_egress_hosts_and_keys_to_active_provider_only() {
+        let wt = tmp_worktree();
+        let mut spec = coder_policy(&wt);
+        spec.command = vec![
+            "opencode".into(),
+            "run".into(),
+            "-m".into(),
+            "anthropic/claude-sonnet-4-6".into(),
+        ];
+        apply_runtime_profile("opencode", Path::new("/usr/bin/env"), &mut spec);
+        assert!(spec.allow_hosts.iter().any(|h| h == "api.anthropic.com"));
+        assert!(spec.allow_env.iter().any(|e| e == "ANTHROPIC_API_KEY"));
+        assert!(
+            !spec.allow_hosts.iter().any(|h| h == "api.github.com"),
+            "opencode must not grant api.github.com on an anthropic turn"
         );
-        assert_eq!(
-            parse_dbus_session_socket("unix:path=/run/user/1000/bus,guid=abcdef"),
-            Some(PathBuf::from("/run/user/1000/bus"))
+        assert!(
+            !spec.allow_hosts.iter().any(|h| h == "api.openai.com"),
+            "opencode must not grant unrelated provider hosts"
         );
-        assert_eq!(
-            parse_dbus_session_socket("unix:path=/tmp/dbus-12345"),
-            Some(PathBuf::from("/tmp/dbus-12345"))
+        assert!(
+            !spec.allow_env.iter().any(|e| e == "OPENAI_API_KEY"),
+            "opencode must not expose unrelated provider API keys"
         );
-        assert_eq!(parse_dbus_session_socket("tcp:host=127.0.0.1,port=1234"), None);
-        assert_eq!(parse_dbus_session_socket("unix:path=/etc/passwd"), None);
-        assert_eq!(parse_dbus_session_socket("unix:path=/run/user/1000/../../etc/shadow"), None);
+        let _ = std::fs::remove_dir_all(&wt);
+    }
+
+    #[test]
+    fn permission_flags_never_map_manual_to_auto_edit_or_full_auto() {
+        let mut codex_args = Vec::new();
+        append_permission_flags("codex", PermissionMode::Manual, None, &mut codex_args);
+        assert!(!codex_args.iter().any(|a| a == "--full-auto"));
+        assert!(!codex_args.iter().any(|a| a.contains("bypass")));
+
+        let mut gemini_args = Vec::new();
+        append_permission_flags("gemini", PermissionMode::Manual, None, &mut gemini_args);
+        assert!(!gemini_args.iter().any(|a| a == "auto_edit"));
+        assert!(gemini_args.windows(2).any(|w| w == ["--approval-mode", "default"]));
+    }
+
+    #[test]
+    fn skill_name_rejects_path_traversal() {
+        assert!(is_safe_path_token("rust-pro_1.0"));
+        assert!(!is_safe_path_token("../etc/passwd"));
+        assert!(!is_safe_path_token("a/b"));
+        assert!(!is_safe_path_token(".."));
+        assert!(!is_safe_path_token(""));
+        assert!(load_local_skill_content("../../etc/passwd").is_none());
     }
 
     #[test]
@@ -2062,9 +2747,18 @@ mod sandbox_tests {
                 &[
                     "accounts.google.com",
                     "oauth2.googleapis.com",
+                    "daily-cloudcode-pa.googleapis.com",
                     "www.googleapis.com",
                     "antigravity.google",
                     "play.googleapis.com",
+                ][..],
+            ),
+            (
+                "gemini",
+                &[
+                    "generativelanguage.googleapis.com",
+                    "cloudcode-pa.googleapis.com",
+                    "daily-cloudcode-pa.googleapis.com",
                 ][..],
             ),
             (
@@ -2076,7 +2770,7 @@ mod sandbox_tests {
                     "static.devin.ai",
                 ][..],
             ),
-            ("opencode", &["127.0.0.1", "opencode.ai", "models.opencode.ai"][..]),
+            ("opencode", &["opencode.ai", "models.opencode.ai"][..]),
             (
                 "kiro-cli",
                 &["q.us-east-1.amazonaws.com", "oidc.us-east-1.amazonaws.com"][..],
@@ -2091,8 +2785,8 @@ mod sandbox_tests {
                 );
             }
             assert!(
-                spec.allow_env.iter().any(|e| e == "DBUS_SESSION_BUS_ADDRESS"),
-                "{rt} missing DBUS_SESSION_BUS_ADDRESS for keyring auth"
+                !spec.allow_env.iter().any(|e| e == "DBUS_SESSION_BUS_ADDRESS"),
+                "{rt} must not expose DBUS_SESSION_BUS_ADDRESS"
             );
             let yaml = spec.to_yaml();
             for secret in [".ssh", ".gnupg", ".aws", ".env", "keyrings"] {
@@ -2100,5 +2794,327 @@ mod sandbox_tests {
             }
         }
         let _ = std::fs::remove_dir_all(&wt);
+    }
+
+    #[test]
+    fn opencode_removes_loopback_host_and_sets_no_proxy_env() {
+        let wt = tmp_worktree();
+        let mut spec = coder_policy(&wt);
+        apply_runtime_profile("opencode", Path::new("/usr/bin/env"), &mut spec);
+        assert!(
+            !spec.allow_hosts.iter().any(|h| h == "127.0.0.1"),
+            "opencode must not allow host loopback SSRF via Warden proxy"
+        );
+        assert!(spec.allow_env.iter().any(|e| e == "NO_PROXY"));
+        assert!(spec.allow_env.iter().any(|e| e == "no_proxy"));
+
+        let sandbox = CliSandbox::new(wt.clone(), spec);
+        let (cmd, _pol) = build_launch_command(
+            "opencode",
+            Path::new("/usr/bin/env"),
+            &[],
+            &sandbox,
+            None,
+            "test-no-proxy",
+        )
+        .unwrap();
+        let envs: Vec<(String, Option<String>)> = cmd
+            .as_std()
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|s| s.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert!(envs.contains(&(
+            "NO_PROXY".into(),
+            Some("127.0.0.1,localhost,::1".into())
+        )));
+        assert!(envs.contains(&(
+            "no_proxy".into(),
+            Some("127.0.0.1,localhost,::1".into())
+        )));
+        let _ = std::fs::remove_dir_all(&wt);
+    }
+
+    #[test]
+    fn kiro_dispatch_candidates_match_probe() {
+        assert_eq!(cli_binary_candidates("kiro"), Some(&["kiro-cli", "kiro"][..]));
+        assert_eq!(
+            cli_binary_candidates("kiro-cli"),
+            Some(&["kiro-cli", "kiro"][..])
+        );
+    }
+
+    #[test]
+    fn json_stream_surfaces_last_error_skips_malformed_and_dedups_codex() {
+        let mut full_text = String::new();
+        let mut last_err = None;
+
+        // 1. Malformed/truncated JSON line in json_stream_mode is skipped, never appended to full_text
+        let evs = process_cli_stdout_line(
+            r#"{"type":"text","part":{"text":"truncated"#,
+            true,
+            &mut full_text,
+            &mut last_err,
+        );
+        assert!(evs.is_empty());
+        assert!(full_text.is_empty());
+
+        // 2. Structured error event is tracked in last_json_error and surfaced on empty/non-zero exit
+        let evs = process_cli_stdout_line(
+            r#"{"type":"error","error":{"message":"Invalid API key"}}"#,
+            true,
+            &mut full_text,
+            &mut last_err,
+        );
+        assert!(matches!(evs.as_slice(), [TurnEvent::Error(m)] if m == "Invalid API key"));
+        assert_eq!(last_err.as_deref(), Some("Invalid API key"));
+        assert_eq!(
+            resolve_cli_error_detail(last_err.as_deref(), "", None),
+            "Invalid API key"
+        );
+
+        // 3. Codex item.started must NOT emit duplicate reasoning or agent_message; only item.completed does
+        let started_reason = r#"{"type":"item.started","item":{"type":"reasoning","text":"Thinking once"}}"#;
+        let completed_reason = r#"{"type":"item.completed","item":{"type":"reasoning","text":"Thinking once"}}"#;
+        let started_msg = r#"{"type":"item.started","item":{"type":"agent_message","text":"Hello once"}}"#;
+        let completed_msg = r#"{"type":"item.completed","item":{"type":"agent_message","text":"Hello once"}}"#;
+
+        assert!(process_cli_stdout_line(started_reason, true, &mut full_text, &mut last_err).is_empty());
+        let evs = process_cli_stdout_line(completed_reason, true, &mut full_text, &mut last_err);
+        assert!(matches!(evs.as_slice(), [TurnEvent::Thinking(t)] if t == "Thinking once"));
+
+        assert!(process_cli_stdout_line(started_msg, true, &mut full_text, &mut last_err).is_empty());
+        assert!(full_text.is_empty());
+        let evs = process_cli_stdout_line(completed_msg, true, &mut full_text, &mut last_err);
+        assert!(matches!(evs.as_slice(), [TurnEvent::Delta(t)] if t == "Hello once"));
+        assert_eq!(full_text, "Hello once");
+    }
+
+    #[test]
+    fn claude_stream_event_deltas_stream_live_and_skip_assistant_replay() {
+        let mut full_text = String::new();
+        let mut last_err = None;
+        let mut streamed_partial = false;
+
+        let th = r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"Step 1"}}}"#;
+        let d1 = r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Hel"}}}"#;
+        let d2 = r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"lo!"}}}"#;
+        let final_assistant = r#"{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"Step 1"},{"type":"text","text":"Hello!"},{"type":"tool_use","name":"Read","input":{"file_path":"src/lib.rs"}}]}}"#;
+
+        let e0 = process_cli_stdout_line_with_partial(th, true, &mut full_text, &mut last_err, &mut streamed_partial);
+        assert!(matches!(e0.as_slice(), [TurnEvent::Thinking(t)] if t == "Step 1"));
+        assert!(streamed_partial);
+
+        let e1 = process_cli_stdout_line_with_partial(d1, true, &mut full_text, &mut last_err, &mut streamed_partial);
+        assert!(matches!(e1.as_slice(), [TurnEvent::Delta(t)] if t == "Hel"));
+
+        let e2 = process_cli_stdout_line_with_partial(d2, true, &mut full_text, &mut last_err, &mut streamed_partial);
+        assert!(matches!(e2.as_slice(), [TurnEvent::Delta(t)] if t == "lo!"));
+        assert_eq!(full_text, "Hello!");
+
+        // Final assistant event must skip duplicated thinking/text but still emit tool_use
+        let e3 = process_cli_stdout_line_with_partial(final_assistant, true, &mut full_text, &mut last_err, &mut streamed_partial);
+        assert_eq!(e3.len(), 1);
+        assert!(matches!(&e3[0], TurnEvent::ToolStarted { name, .. } if name == "Read"));
+        assert_eq!(full_text, "Hello!");
+        assert!(!streamed_partial);
+    }
+
+    #[test]
+    fn drain_valid_utf8_prefix_preserves_split_multibyte_sequences() {
+        // '🚀' is 4 bytes: [0xF0, 0x9F, 0x9A, 0x80]
+        let mut buf = b"hi ".to_vec();
+        buf.extend_from_slice(&[0xF0, 0x9F]); // half of '🚀'
+        assert_eq!(drain_valid_utf8_prefix(&mut buf), "hi ");
+        assert_eq!(buf, vec![0xF0, 0x9F]);
+
+        buf.extend_from_slice(&[0x9A, 0x80, b'!']);
+        assert_eq!(drain_valid_utf8_prefix(&mut buf), "🚀!");
+        assert!(buf.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn warden_v2_masks_dotenv_and_allows_axiom_symlinks_without_aborting() {
+        let wt = tmp_worktree();
+        std::fs::create_dir_all(wt.join("etc")).unwrap();
+        std::os::unix::fs::symlink(
+            "/run/systemd/resolve/stub-resolv.conf",
+            wt.join("etc/resolv.conf"),
+        )
+        .unwrap();
+        std::fs::write(wt.join(".env"), "API_SECRET=super-secret").unwrap();
+
+        let policy_dir = tmp_worktree();
+        let runner = WardenRunner::new("/bin/true", &policy_dir);
+        let sandbox = CliSandbox::new(wt.clone(), coder_policy(&wt));
+        let (_cmd, policy_path) = build_launch_command(
+            "opencode",
+            Path::new("/usr/bin/env"),
+            &[],
+            &sandbox,
+            Some(&runner),
+            "test-v2-mask",
+        )
+        .expect("worktree with .env and Axiom-style resolv.conf symlink must NOT abort launch");
+        let yaml = std::fs::read_to_string(policy_path.as_ref().unwrap()).unwrap();
+        assert!(yaml.contains("deny:\n"));
+        assert!(yaml.contains(".env"), "detected .env must appear in deny list");
+        assert!(
+            !yaml.contains("protect_secrets:"),
+            "must not emit protect_secrets (causes Warden to walk /usr and fail on /usr/share/ollama)"
+        );
+        assert!(
+            !yaml.contains("stub-resolv.conf"),
+            "harmless external symlink must not be denied or rejected"
+        );
+        let _ = std::fs::remove_dir_all(&wt);
+        let _ = std::fs::remove_dir_all(&policy_dir);
+    }
+
+    #[test]
+    fn warden_v2_yaml_never_contains_dbus_or_loopback() {
+        let wt = tmp_worktree();
+        let policy_dir = tmp_worktree();
+        let runner = WardenRunner::new("/bin/true", &policy_dir);
+        for rt in [
+            "opencode",
+            "claude",
+            "codex",
+            "gemini",
+            "agy",
+            "antigravity",
+            "kiro",
+            "kiro-cli",
+            "devin",
+            "qwen",
+            "grok",
+            "crush",
+        ] {
+            let sandbox = CliSandbox::new(wt.clone(), coder_policy(&wt));
+            let (_cmd, policy_path) = build_launch_command(
+                rt,
+                Path::new("/usr/bin/env"),
+                &[],
+                &sandbox,
+                Some(&runner),
+                &format!("test-v2-{rt}"),
+            )
+            .unwrap();
+            let yaml = std::fs::read_to_string(policy_path.as_ref().unwrap()).unwrap();
+            assert!(
+                !yaml.contains("DBUS_SESSION_BUS_ADDRESS"),
+                "{rt} YAML must never expose DBUS_SESSION_BUS_ADDRESS"
+            );
+            assert!(
+                !yaml.contains("/run/user/"),
+                "{rt} YAML must never mount /run/user/*/bus"
+            );
+            assert!(
+                !yaml.contains("\"127.0.0.1\""),
+                "{rt} YAML must never allow loopback 127.0.0.1"
+            );
+            if matches!(rt, "agy" | "antigravity" | "gemini") {
+                assert!(
+                    yaml.contains("daily-cloudcode-pa.googleapis.com"),
+                    "{rt} YAML must include daily-cloudcode-pa.googleapis.com"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&wt);
+        let _ = std::fs::remove_dir_all(&policy_dir);
+    }
+
+    #[test]
+    fn warden_v2_egress_blocked_parsing_and_kv_persistence() {
+        assert_eq!(
+            parse_warden_egress_blocked_line(
+                r#"{"warden_event":"egress_blocked","host":"daily-cloudcode-pa.googleapis.com"}"#
+            ),
+            Some("daily-cloudcode-pa.googleapis.com".into())
+        );
+        assert_eq!(
+            parse_warden_egress_blocked_line(r#"{"warden_event":"other","host":"x.com"}"#),
+            None
+        );
+        assert_eq!(parse_warden_egress_blocked_line("plain stderr line"), None);
+
+        let dir = tmp_worktree();
+        let store = crate::store::QuelStore::open(dir.join("test.db")).unwrap();
+        let key = crate::security::warden_allow_hosts_kv_key("/proj/axiom", "kiro-cli");
+        assert_eq!(key, "warden_allow_hosts:/proj/axiom:kiro");
+
+        let saved = crate::security::persist_workspace_warden_allow_host(
+            &store,
+            "/proj/axiom",
+            "kiro-cli",
+            "api.custom.dev",
+        )
+        .unwrap();
+        assert_eq!(saved, vec!["api.custom.dev".to_string()]);
+        // Deduplicates on second save
+        let saved2 = crate::security::persist_workspace_warden_allow_host(
+            &store,
+            "/proj/axiom",
+            "kiro",
+            "api.custom.dev",
+        )
+        .unwrap();
+        assert_eq!(saved2, vec!["api.custom.dev".to_string()]);
+
+        let loaded = crate::security::load_workspace_warden_allow_hosts(
+            &store,
+            "/proj/axiom",
+            "kiro",
+        );
+        assert_eq!(loaded, vec!["api.custom.dev".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn opencode_question_tool_use_emits_ask_question_card_and_summary() {
+        let ev_json: serde_json::Value = serde_json::json!({
+            "type": "tool_use",
+            "part": {
+                "tool": "question",
+                "state": {
+                    "status": "error",
+                    "input": {
+                        "questions": [{
+                            "question": "Which target architecture should we build?",
+                            "options": [
+                                {"label": "x86_64", "description": "Standard PC"},
+                                {"label": "aarch64", "description": "ARM64"}
+                            ]
+                        }]
+                    }
+                }
+            }
+        });
+        let events = parse_cli_stream_json_events(&ev_json).expect("events emitted");
+        assert!(events.iter().any(|e| matches!(
+            e,
+            TurnEvent::ToolFinished { name, ok: false, summary }
+            if name == "question" && summary.contains("Which target architecture")
+        )));
+        let card = events
+            .iter()
+            .find_map(|e| match e {
+                TurnEvent::AskQuestion(c) => Some(c),
+                _ => None,
+            })
+            .expect("AskQuestion card captured");
+        assert_eq!(card.prompt, "Which target architecture should we build?");
+        assert_eq!(
+            card.options,
+            vec![
+                "x86_64 — Standard PC".to_string(),
+                "aarch64 — ARM64".to_string()
+            ]
+        );
     }
 }

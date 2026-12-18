@@ -3,6 +3,37 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use thiserror::Error;
 
+/// Single canonical commercial-safety blocklist shared by `StudioRouter` and all Studio drivers:
+/// forbids non-commercial (NC) weights, geo-restricted video weights, InsightFace-NC face adapters,
+/// and ToS-violating browser DOM scrapers.
+pub const COMMERCIAL_BLOCKED_MODEL_PATTERNS: &[&str] = &[
+    "flux.2-klein-9b",
+    "flux-2-klein-9b",
+    "flux.2 [klein] 9b",
+    "flux.2-dev",
+    "flux-2-dev",
+    "flux.1-dev",
+    "flux-1-dev",
+    "insightface",
+    "pulid",
+    "instantid",
+    "ip-adapter-faceid",
+    "f5-tts",
+    "coqui",
+    "xtts-v2",
+    "xtts_v2",
+    "wav2lip",
+    "sonic",
+    "hunyuanvideo-1.5",
+    "hunyuanvideo",
+    "gemini.google.com",
+    "chatgpt.com",
+    "dom-scraper",
+];
+
+/// Models requiring explicit `ConditionalCommercial` opt-in.
+pub const CONDITIONAL_COMMERCIAL_PATTERNS: &[&str] = &["ltx-2.5", "ltx2.5", "ltx_2.5"];
+
 /// Routing tier for `/dev-studio` media generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum StudioTier {

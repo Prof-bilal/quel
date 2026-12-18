@@ -134,6 +134,10 @@ pub fn render(frame: &mut Frame, app: &App) {
 /// Snapshot the rendered plain text strictly inside `main_rect` (never including sidebar or composer)
 /// for mouse click-and-drag copy, and visually highlight any active drag selection.
 fn capture_main_pane_and_highlight_selection(frame: &mut Frame, app: &App, main_rect: Rect) {
+    // Only snapshot buffer cells when a mouse drag selection is active (avoids per-frame full-pane cloning).
+    if app.mouse_selection.is_none() {
+        return;
+    }
     let buf = frame.buffer_mut();
     let mut lines = Vec::with_capacity(main_rect.height as usize);
     let sel_norm = app
@@ -442,11 +446,11 @@ fn render_main_stage(frame: &mut Frame, app: &App, area: Rect) {
     }
 }
 
-/// Soft-wrap composer text at `inner_width.max(40)` display columns, preserving explicit newlines.
+/// Soft-wrap composer text at `inner_width.max(10)` display columns, preserving explicit newlines.
 pub fn wrap_composer_lines(text: &str, inner_width: u16) -> Vec<String> {
     use unicode_width::UnicodeWidthChar as _;
 
-    let max_w = (inner_width as usize).max(40);
+    let max_w = (inner_width as usize).max(10);
     let mut out = Vec::new();
     for raw_line in text.split('\n') {
         if raw_line.is_empty() {
@@ -962,7 +966,7 @@ pub fn word_wrapped_line_count(lines: &[Line<'_>], width: u16) -> usize {
         let mut row_count = 1usize;
         let mut col = 0usize;
         for segment in text.split_inclusive(|c: char| c.is_whitespace()) {
-            let seg_w = segment.chars().count();
+            let seg_w = unicode_width::UnicodeWidthStr::width(segment);
             if col > 0 && col + seg_w > max_w {
                 row_count += 1;
                 col = 0;
@@ -1081,7 +1085,7 @@ fn render_playground_stage(
 
 fn render_thread_switcher_modal(frame: &mut Frame, app: &App, area: Rect) {
     let modal_h = (app.workspace_threads.len() as u16 + 5).clamp(7, 16);
-    let modal_w = area.width.saturating_sub(8).clamp(52, 76);
+    let modal_w = area.width.saturating_sub(8).clamp(52, 76).min(area.width);
     let x = area.x + area.width.saturating_sub(modal_w) / 2;
     let y = area.y + area.height.saturating_sub(modal_h) / 2;
     let modal = Rect::new(x, y, modal_w, modal_h.min(area.height));
@@ -1120,7 +1124,7 @@ fn render_thread_switcher_modal(frame: &mut Frame, app: &App, area: Rect) {
 
 fn render_quick_spawn_modal(frame: &mut Frame, handle: &str, area: Rect) {
     let modal_h = 7u16;
-    let modal_w = area.width.saturating_sub(8).clamp(48, 68);
+    let modal_w = area.width.saturating_sub(8).clamp(48, 68).min(area.width);
     let x = area.x + area.width.saturating_sub(modal_w) / 2;
     let y = area.y + area.height.saturating_sub(modal_h) / 2;
     let modal = Rect::new(x, y, modal_w, modal_h.min(area.height));
@@ -1147,7 +1151,7 @@ fn render_quick_spawn_modal(frame: &mut Frame, handle: &str, area: Rect) {
 
 fn render_destructive_confirm_modal(frame: &mut Frame, cmd: &str, area: Rect) {
     let modal_h = 8u16;
-    let modal_w = area.width.saturating_sub(8).clamp(48, 72);
+    let modal_w = area.width.saturating_sub(8).clamp(48, 72).min(area.width);
     let x = area.x + area.width.saturating_sub(modal_w) / 2;
     let y = area.y + area.height.saturating_sub(modal_h) / 2;
     let modal = Rect::new(x, y, modal_w, modal_h.min(area.height));

@@ -2,7 +2,10 @@ use crate::studio::backend::{
     LicenseClass, MediaBackend, MediaBackendError, MediaKind, MediaOutput, MediaRequest,
     StudioModelEntry, StudioTier,
 };
+use crate::studio::drivers::{ColabGpuDriver, ColabGpuModel, ColabJobSpec};
 use async_trait::async_trait;
+use std::path::Path;
+use tokio_util::sync::CancellationToken;
 
 pub const COLAB_STUDIO_CATALOG: &[StudioModelEntry] = &[
     StudioModelEntry {
@@ -93,6 +96,46 @@ impl ColabCliStudioBackend {
             MediaKind::Captions => "openai/whisper-large-v3-turbo",
         }
     }
+
+    pub(crate) fn resolve_colab_gpu_model(model: Option<&str>, kind: MediaKind) -> ColabGpuModel {
+        let target = model
+            .unwrap_or_else(|| Self::default_model_for_kind(kind))
+            .to_ascii_lowercase();
+        if target.contains("flux") {
+            ColabGpuModel::Flux2Klein4B
+        } else if target.contains("z-image") {
+            ColabGpuModel::ZImageTurbo
+        } else if target.contains("omnigen") {
+            ColabGpuModel::OmniGen2
+        } else if target.contains("qwen-image-edit") {
+            ColabGpuModel::QwenImageEdit2511
+        } else if target.contains("wan2.2") {
+            ColabGpuModel::Wan22Ti2v5B
+        } else if target.contains("wan2.1") || target.contains("wan") {
+            ColabGpuModel::Wan21T2v1_3B
+        } else if target.contains("ltx") {
+            ColabGpuModel::Ltx25
+        } else if target.contains("kokoro") {
+            ColabGpuModel::Kokoro82M
+        } else if target.contains("qwen3-tts") || target.contains("tts") {
+            ColabGpuModel::Qwen3Tts
+        } else if target.contains("latentsync") {
+            ColabGpuModel::LatentSync16
+        } else if target.contains("echomimic") {
+            ColabGpuModel::EchoMimicV2
+        } else if target.contains("musetalk") {
+            ColabGpuModel::MuseTalk15
+        } else {
+            match kind {
+                MediaKind::CharacterConsistentImage => ColabGpuModel::Flux2Klein4B,
+                MediaKind::Image => ColabGpuModel::ZImageTurbo,
+                MediaKind::Video => ColabGpuModel::Wan21T2v1_3B,
+                MediaKind::AvatarLipSync => ColabGpuModel::MuseTalk15,
+                MediaKind::VoiceoverTts => ColabGpuModel::Qwen3Tts,
+                MediaKind::Captions => ColabGpuModel::ZImageTurbo,
+            }
+        }
+    }
 }
 
 #[async_trait]
@@ -126,40 +169,48 @@ impl MediaBackend for ColabCliStudioBackend {
                 kind: req.kind,
             });
         }
-        let Some(bin) = crate::runtime::find_in_path("colab") else {
+        if crate::runtime::find_in_path("colab").is_none() {
             return Err(MediaBackendError::AuthMissing {
                 provider: self.name().into(),
                 hint: "Install `google-colab-cli` & run `colab login` in `/connect`".into(),
             });
-        };
+        }
+        let gpu_model = Self::resolve_colab_gpu_model(req.model.as_deref(), req.kind);
         let model = req
             .model
             .clone()
-            .unwrap_or_else(|| Self::default_model_for_kind(req.kind).to_string());
+            .unwrap_or_else(|| gpu_model.repo_id().to_string());
+        let spec = ColabJobSpec {
+            model: gpu_model,
+            prompt: req.prompt.clone(),
+            reference_paths: req.reference_images.clone(),
+            voice_ref_wav: req.audio_path.clone(),
+            output_path: req.output_path.clone(),
+        };
+        let work_dir = req
+            .output_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(".colab-jobs");
 
-        let out = tokio::process::Command::new(bin)
-            .args([
-                "run",
-                "--model",
-                &model,
-                "--prompt",
-                &req.prompt,
-                "--output",
-                &req.output_path.to_string_lossy(),
-            ])
-            .output()
+        let driver = ColabGpuDriver::default();
+        if let Err(err) = driver
+            .run_job(&spec, &work_dir, CancellationToken::new())
             .await
-            .map_err(|e| MediaBackendError::ProviderFailure(e.to_string()))?;
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            if stderr.contains("429") || stderr.contains("quota") || stderr.contains("GPU limit") {
+        {
+            let msg = err.to_string();
+            if msg.contains("429")
+                || msg.contains("quota")
+                || msg.contains("GPU limit")
+                || msg.contains("Semaphore")
+            {
                 return Err(MediaBackendError::QuotaExhausted {
                     provider: self.name().into(),
                     status: 429,
-                    detail: stderr.trim().to_string(),
+                    detail: msg,
                 });
             }
-            return Err(MediaBackendError::ProviderFailure(stderr.trim().to_string()));
+            return Err(MediaBackendError::ProviderFailure(msg));
         }
 
         Ok(MediaOutput {
@@ -171,5 +222,39 @@ impl MediaBackend for ColabCliStudioBackend {
             est_cost_usd: 0.0,
             notes: "Generated at $0 via BYO Colab CLI GPU".into(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn colab_studio_backend_maps_models_and_delegates_to_colab_gpu_driver_script() {
+        assert_eq!(
+            ColabCliStudioBackend::resolve_colab_gpu_model(None, MediaKind::Image),
+            ColabGpuModel::ZImageTurbo
+        );
+        assert_eq!(
+            ColabCliStudioBackend::resolve_colab_gpu_model(
+                Some("Wan-AI/Wan2.2-TI2V-5B"),
+                MediaKind::Video
+            ),
+            ColabGpuModel::Wan22Ti2v5B
+        );
+        let spec = ColabJobSpec {
+            model: ColabCliStudioBackend::resolve_colab_gpu_model(
+                Some("black-forest-labs/FLUX.2-klein-4B"),
+                MediaKind::CharacterConsistentImage,
+            ),
+            prompt: "studio portrait".into(),
+            reference_paths: vec![],
+            voice_ref_wav: None,
+            output_path: PathBuf::from("out.png"),
+        };
+        let script = ColabGpuDriver::generate_runner_script(&spec).unwrap();
+        assert!(script.contains("black-forest-labs/FLUX.2-klein-4B"));
+        assert!(script.contains("studio portrait"));
     }
 }

@@ -80,6 +80,59 @@ fn format_pill_duration(ms: u64) -> String {
 
 /// Compute the live phase label for an active turn (`Thinking…`, `Calling tool: <name> (<arg>)…`,
 /// `Generating image (<type>)…`, or `Writing…`).
+fn hash_body(body: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    body.hash(&mut h);
+    h.finish()
+}
+
+/// Render or retrieve cached static Markdown lines for an immutable completed `ChatMessage`,
+/// returning its cached wrapped display height.
+fn push_cached_markdown_body<'a>(
+    lines: &mut Vec<Line<'a>>,
+    app: &App,
+    thread_id: &str,
+    msg_idx: usize,
+    msg: &quel_core::ChatMessage,
+    inner_width: u16,
+) -> usize {
+    let body_hash = hash_body(&msg.body);
+    let key = (thread_id.to_string(), msg_idx);
+    if let Some(hit) = app.markdown_render_cache.borrow().get(&key)
+        && hit.body_len == msg.body.len()
+        && hit.body_hash == body_hash
+        && hit.thinking_expanded == msg.thinking_expanded
+        && hit.tools_len == msg.tool_calls.len()
+        && hit.duration_ms == msg.duration_ms
+        && hit.width == inner_width
+    {
+        lines.extend(hit.lines.iter().cloned());
+        return hit.wrapped_height;
+    }
+    let rendered = render_markdown(&msg.body, "  ");
+    let wrapped_height = crate::ui::word_wrapped_line_count(&rendered, inner_width);
+    lines.extend(rendered.iter().cloned());
+    let mut cache = app.markdown_render_cache.borrow_mut();
+    if cache.len() > 256 {
+        cache.clear();
+    }
+    cache.insert(
+        key,
+        crate::app::CachedMessageRender {
+            body_len: msg.body.len(),
+            body_hash,
+            thinking_expanded: msg.thinking_expanded,
+            tools_len: msg.tool_calls.len(),
+            duration_ms: msg.duration_ms,
+            width: inner_width,
+            lines: rendered,
+            wrapped_height,
+        },
+    );
+    wrapped_height
+}
+
 pub fn live_phase_label(run: &crate::app::ThreadRunState, msg_body: &str) -> String {
     if let Some(tc) = run.tool_calls.iter().rev().find(|tc| tc.ok.is_none()) {
         let arg = short_phase_arg(&tc.summary);
@@ -352,10 +405,11 @@ pub fn render_team_chat(frame: &mut Frame, app: &App, area: Rect, focused: bool)
             theme::muted_style(),
         )));
     }
+    let team_inner_w = area.width.saturating_sub(4).max(1);
     let total_team = app.state.team_messages.len();
-    let team_run = app.thread_runs.get("team");
     for (idx, msg) in app.state.team_messages.iter().enumerate() {
-        let is_streaming = team_run.is_some() && !msg.is_user && idx + 1 == total_team;
+        let team_run = app.run_for_thread_message("team", idx, total_team);
+        let is_streaming = team_run.is_some() && !msg.is_user;
         if msg.is_user {
             for (li, raw_line) in msg.body.lines().enumerate() {
                 if li == 0 {
@@ -437,7 +491,35 @@ pub fn render_team_chat(frame: &mut Frame, app: &App, area: Rect, focused: bool)
                 )));
             }
         } else {
-            lines.extend(render_markdown(&msg.body, "  "));
+            push_cached_markdown_body(&mut lines, app, "team", idx, msg, team_inner_w);
+        }
+        if let Some(card) = &msg.ask_card {
+            lines.push(Line::from(""));
+            lines.push(Line::from(vec![
+                Span::styled("  │ ", theme::amber_bold()),
+                Span::styled(
+                    &card.prompt,
+                    Style::default()
+                        .fg(theme::PRIMARY)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]));
+            for (opt_idx, opt) in card.options.iter().enumerate() {
+                let answered = card.answered == Some(opt_idx);
+                let marker = if answered { "●" } else { "○" };
+                let st = if answered {
+                    theme::emerald_style().add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(theme::PRIMARY)
+                };
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format!("  │ [{}] {marker} ", opt_idx + 1),
+                        theme::amber_bold(),
+                    ),
+                    Span::styled(opt.clone(), st),
+                ]));
+            }
         }
         lines.push(Line::from(""));
     }
@@ -597,17 +679,19 @@ pub fn render_direct_chat(
         ]));
         lines.push(Line::from(""));
     }
-    if app.state.direct_messages.is_empty() {
+    let dm_thread_id = app.active_thread_key_for_bot(bot_handle);
+    let dm_msgs = app.direct_messages_for_thread(&dm_thread_id);
+    if dm_msgs.is_empty() {
         lines.push(Line::from(Span::styled(
             format!("Start a conversation with {bot_handle} below."),
             theme::muted_style(),
         )));
     }
-    let total_dm = app.state.direct_messages.len();
-    let dm_thread_id = format!("direct:{bot_handle}");
-    let dm_run = app.thread_runs.get(&dm_thread_id);
-    for (idx, msg) in app.state.direct_messages.iter().enumerate() {
-        let is_streaming = dm_run.is_some() && !msg.is_user && idx + 1 == total_dm;
+    let dm_inner_w = area.width.saturating_sub(4).max(1);
+    let total_dm = dm_msgs.len();
+    for (idx, msg) in dm_msgs.iter().enumerate() {
+        let dm_run = app.run_for_thread_message(&dm_thread_id, idx, total_dm);
+        let is_streaming = dm_run.is_some() && !msg.is_user;
         if msg.is_user {
             for (li, raw_line) in msg.body.lines().enumerate() {
                 if li == 0 {
@@ -690,7 +774,7 @@ pub fn render_direct_chat(
                 )));
             }
         } else {
-            lines.extend(render_markdown(&msg.body, "  "));
+            push_cached_markdown_body(&mut lines, app, &dm_thread_id, idx, msg, dm_inner_w);
         }
 
         if let Some(card) = &msg.ask_card {
@@ -725,7 +809,7 @@ pub fn render_direct_chat(
     }
 
     if let Some(card) = &app.pending_action_approval
-        && card.thread_id == format!("direct:{bot_handle}")
+        && card.thread_id == dm_thread_id
     {
         push_inline_action_approval_card(&mut lines, app, card);
     }
@@ -818,10 +902,63 @@ fn push_inline_action_approval_card<'a>(
                 ),
             ]));
         }
+        PendingActionKind::CreatePrivilegedBot {
+            bot, access_tag, ..
+        } => {
+            lines.push(Line::from(vec![
+                Span::styled("  │ Create privileged bot: ", theme::muted_style()),
+                Span::styled(
+                    format!("{} {} ({} · {access_tag})", bot.resolved_avatar(), bot.handle, bot.role.label()),
+                    Style::default()
+                        .fg(theme::PRIMARY)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]));
+        }
+        PendingActionKind::WardenEgressBlocked { host, .. } => {
+            lines.push(Line::from(vec![
+                Span::styled("  │ 🛡 Warden blocked host: ", theme::coral_style().add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    host.clone(),
+                    Style::default()
+                        .fg(theme::PRIMARY)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]));
+        }
     }
 
     lines.push(Line::from(Span::styled("  │", theme::amber_bold())));
-    if app.permission_mode == PermissionMode::Plan {
+    if let PendingActionKind::WardenEgressBlocked { host, runtime, .. } = &card.kind {
+        lines.push(Line::from(vec![
+            Span::styled("  │ [1] ", theme::emerald_style().add_modifier(Modifier::BOLD)),
+            Span::styled("Allow once & retry turn", Style::default().fg(theme::PRIMARY)),
+        ]));
+        lines.push(Line::from(vec![
+            Span::styled("  │ [2] ", theme::amber_bold()),
+            Span::styled(
+                format!("Allow `{host}` for `{runtime}` in this workspace & retry"),
+                Style::default().fg(theme::PRIMARY),
+            ),
+        ]));
+        lines.push(Line::from(vec![
+            Span::styled("  │ [3] ", theme::coral_style()),
+            Span::styled("Keep blocked", Style::default().fg(theme::PRIMARY)),
+        ]));
+    } else if matches!(card.kind, PendingActionKind::CreatePrivilegedBot { .. }) {
+        lines.push(Line::from(vec![
+            Span::styled("  │ [1] ", theme::emerald_style().add_modifier(Modifier::BOLD)),
+            Span::styled("Approve & create bot with requested powers", Style::default().fg(theme::PRIMARY)),
+        ]));
+        lines.push(Line::from(vec![
+            Span::styled("  │ [2] ", theme::amber_bold()),
+            Span::styled("Create as read-only instead (safe downgrade)", Style::default().fg(theme::PRIMARY)),
+        ]));
+        lines.push(Line::from(vec![
+            Span::styled("  │ [3] ", theme::coral_style()),
+            Span::styled("Reject bot creation", Style::default().fg(theme::PRIMARY)),
+        ]));
+    } else if app.permission_mode == PermissionMode::Plan {
         lines.push(Line::from(vec![
             Span::styled("  │ [1] ", theme::emerald_style().add_modifier(Modifier::BOLD)),
             Span::styled("Switch to Auto-Accept Edits & run", Style::default().fg(theme::PRIMARY)),
@@ -850,6 +987,10 @@ fn push_inline_action_approval_card<'a>(
                     "Yes, allow once (destructive/chained command not wildcard-allowlisted)"
                         .to_string()
                 }
+            }
+            PendingActionKind::CreatePrivilegedBot { .. }
+            | PendingActionKind::WardenEgressBlocked { .. } => {
+                "Create as read-only instead".to_string()
             }
         };
         lines.push(Line::from(vec![

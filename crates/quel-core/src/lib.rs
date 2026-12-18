@@ -3,6 +3,7 @@ pub mod commands;
 pub mod context;
 pub mod exec;
 pub mod growth;
+pub mod http;
 pub mod lab;
 pub mod lessons;
 pub mod mcp_mux;
@@ -34,6 +35,7 @@ pub use context::{
     AisSkillsLoader, CacheProvider, CompiledPrompt, CreateBotActionSpec, CreateBotPowersSpec,
     ExtractedCreateBots, ExtractedImageGen, QuelImageGenRequest, RepoSpineReader, SkillLoadOutcome,
     ToolObservation, build_creative_director_system_rule, build_role_boundary_prompt,
+    build_attenuated_bot_from_spec, build_role_boundary_prompt_for_turn,
     build_validated_bot_from_spec, compile_cache_safe_prompt, compress_tool_output,
     extract_quel_create_bot_actions, extract_quel_image_gen_blocks, redact_secrets,
 };
@@ -50,6 +52,7 @@ pub use exec::{
     QuelBoxSpec, SshQuelBox, WardenLocal, generate_oracle_cloud_init, generate_ssh_bootstrap_cmd,
     route_placement,
 };
+pub use http::{send_with_transient_retry, shared_http_client};
 pub use lab::{
     CandidateResult, ModelCheckVerdict, RouteTier, TaskComplexity, evaluate_ab_match,
     route_model_tier,
@@ -68,22 +71,28 @@ pub use orchestrator::{
     DelegationError, DelegationHandoff, MAX_DELEGATION_DEPTH, ProjectScanSummary,
     build_charter_status_context, build_delegation_handoff, build_kickoff_prompt,
     build_proactive_first_message, extract_completion_summary, extract_mentioned_bots,
-    parse_ask_card_from_reply, scan_project_readonly,
+    parse_ask_card_from_reply, scan_project_readonly, scan_project_readonly_light,
 };
 pub use runtime::model_sync::canonical_provider_key;
 pub use runtime::slm_boost::{boost_prompt_for_model, is_small_model, should_escalate_to_frontier};
 pub use runtime::{
-    CliSandbox, STANDARD_TOOL_MANIFEST, ToolCategory, ToolGuardDecision, ToolSpec,
+    CliSandbox, PermissionFlagStyle, PromptDelivery, RUNTIME_DESCRIPTORS, RuntimeDescriptor,
+    STANDARD_TOOL_MANIFEST, StreamMode, ToolCategory, ToolGuardDecision, ToolSpec,
     UNSANDBOXED_BANNER, append_model_flag, append_permission_flags, build_launch_command,
     build_live_providers, default_model_for_provider, dispatch_cli_turn,
     dispatch_cli_turn_with_mode, dispatch_cli_turn_with_runner, filter_tool_manifest_for_bot,
     filter_tool_names_for_bot, find_in_path, guard_tool_call_for_bot, load_local_skill_content,
-    models_for_provider, probe_local_runtimes, scan_local_skills, sync_models_for_provider,
+    models_for_provider, parse_warden_egress_blocked_line, probe_local_runtimes,
+    runtime_descriptor, scan_local_skills, sync_models_for_provider,
     sync_models_for_provider_with_secrets, tier1_http::Tier1OllamaClient,
 };
 pub use scheduler::SystemdUserScheduler;
 pub use secrets::KeychainSecretStore;
-pub use security::{WardenError, WardenExecResult, WardenPolicySpec, WardenRunner};
+pub use security::{
+    WardenError, WardenExecResult, WardenPolicySpec, WardenRunner,
+    load_workspace_warden_allow_hosts, persist_workspace_warden_allow_host,
+    warden_allow_hosts_kv_key,
+};
 pub use skills::{
     CreatedSkill, SkillDraft, create_skill_on_disk, render_skill_markdown, slugify_skill_name,
 };

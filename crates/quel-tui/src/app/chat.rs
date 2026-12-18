@@ -75,7 +75,7 @@ impl App {
         }
         self.state.bots.push(bot.clone());
         self.first_run_setup = false;
-        if let Some(proj) = self.state.projects.first_mut() {
+        if let Some(proj) = self.state.projects.get_mut(self.active_project_idx) {
             proj.active_bots = self.state.bots.len();
         }
         bot
@@ -124,41 +124,56 @@ impl App {
         }
     }
 
-    /// Mutate the last non-user (streaming/placeholder) message of `thread_id` everywhere it lives:
-    /// team list, per-thread cache and (when focused) the visible `direct_messages`.
-    pub(super) fn with_thread_tail(
+    /// Mutate the specific streaming/placeholder message of a turn (matched by `placeholder_idx`
+    /// and/or `bot_handle`, never blindly clobbering `.last_mut()` when parallel bots share a thread).
+    pub(super) fn with_turn_message(
         &mut self,
         thread_id: &str,
+        bot_handle: &str,
+        placeholder_idx: Option<usize>,
         mut f: impl FnMut(&mut ChatMessage),
     ) -> Option<ChatMessage> {
         let is_vis = self.thread_matches_active_direct(thread_id);
         let mut out = None;
         if thread_id == "team" {
-            if let Some(last) = self.state.team_messages.last_mut()
-                && !last.is_user
+            if let Some(target) =
+                find_turn_placeholder_mut(&mut self.state.team_messages, bot_handle, placeholder_idx)
             {
-                f(last);
-                out = Some(last.clone());
+                f(target);
+                out = Some(target.clone());
             }
         } else {
             if let Some(cache) = self.thread_messages_cache.get_mut(thread_id)
-                && let Some(last) = cache.last_mut()
-                && !last.is_user
+                && let Some(target) =
+                    find_turn_placeholder_mut(cache, bot_handle, placeholder_idx)
             {
-                f(last);
-                out = Some(last.clone());
+                f(target);
+                out = Some(target.clone());
             }
             if is_vis
-                && let Some(last) = self.state.direct_messages.last_mut()
-                && !last.is_user
+                && let Some(target) = find_turn_placeholder_mut(
+                    &mut self.state.direct_messages,
+                    bot_handle,
+                    placeholder_idx,
+                )
             {
-                f(last);
+                f(target);
                 if out.is_none() {
-                    out = Some(last.clone());
+                    out = Some(target.clone());
                 }
             }
         }
         out
+    }
+
+    /// Mutate the last non-user (streaming/placeholder) message of `thread_id` everywhere it lives:
+    /// team list, per-thread cache and (when focused) the visible `direct_messages`.
+    pub(super) fn with_thread_tail(
+        &mut self,
+        thread_id: &str,
+        f: impl FnMut(&mut ChatMessage),
+    ) -> Option<ChatMessage> {
+        self.with_turn_message(thread_id, "", None, f)
     }
 
     pub(super) fn persist_thread_message(&self, thread_id: &str, msg: &ChatMessage) {
@@ -172,25 +187,45 @@ impl App {
         }
     }
 
-    /// Cancel ONE thread's running turn: aborts the backend job, keeps the partial reply with
-    /// `⏹ Cancelled by user`, persists it, clears `thread_runs` and decrements `active_turns`.
+    /// Cancel ALL running turns in `thread_id`: aborts their backend jobs, keeps partial replies
+    /// with `⏹ Cancelled by user`, persists them, and removes them from `thread_runs`.
     pub fn cancel_thread_turn(&mut self, thread_id: &str) -> bool {
-        let Some(run) = self.thread_runs.remove(thread_id) else {
+        let matching_ids: Vec<u64> = self
+            .thread_runs
+            .iter()
+            .filter_map(|(id, run)| (run.thread_id == thread_id).then_some(*id))
+            .collect();
+        if matching_ids.is_empty() {
             return false;
-        };
-        if let Some(tok) = &run.cancel {
-            tok.cancel();
         }
-        if run.turn_id != 0 {
-            self.complete_turn_id(run.turn_id);
+        for turn_id in matching_ids {
+            if let Some(run) = self.thread_runs.remove(&turn_id) {
+                if let Some(tok) = &run.cancel {
+                    tok.cancel();
+                }
+                if run.turn_id != 0 {
+                    self.complete_turn_id(run.turn_id);
+                }
+                self.finalize_cancelled_tail(thread_id, &run);
+            }
         }
-        self.active_turns = self.active_turns.saturating_sub(1);
+        self.sequential_bot_queue
+            .retain(|(tid, _, _)| tid != thread_id);
+        if self
+            .pending_action_approval
+            .as_ref()
+            .is_some_and(|c| {
+                c.thread_id == thread_id
+                    && !matches!(c.kind, PendingActionKind::WardenEgressBlocked { .. })
+            })
+        {
+            self.pending_action_approval = None;
+        }
         if let Some(tx) = &self.dispatch_tx {
             let _ = tx.send(BackendDispatch::CancelTurn {
                 thread_id: thread_id.to_string(),
             });
         }
-        self.finalize_cancelled_tail(thread_id, &run);
         if !self.is_busy() {
             self.emit_osc(Osc7501State::Idle);
         }
@@ -215,16 +250,17 @@ impl App {
             }
         }
         let thinking = run.thinking_buffer.trim().to_string();
-        let persisted = self.with_thread_tail(thread_id, |last| {
-            if !thinking.is_empty() {
-                last.thinking = Some(thinking.clone());
-            }
-            if !tools.is_empty() {
-                last.tool_calls = tools.clone();
-            }
-            last.duration_ms = Some(elapsed_ms);
-            tag_cancelled(last);
-        });
+        let persisted =
+            self.with_turn_message(thread_id, &run.bot_handle, run.placeholder_idx, |last| {
+                if !thinking.is_empty() {
+                    last.thinking = Some(thinking.clone());
+                }
+                if !tools.is_empty() {
+                    last.tool_calls = tools.clone();
+                }
+                last.duration_ms = Some(elapsed_ms);
+                tag_cancelled(last);
+            });
         if let Some(msg) = persisted {
             self.persist_thread_message(thread_id, &msg);
         }
@@ -233,29 +269,52 @@ impl App {
     /// Backend confirmed an abort (`CoreEvent::TurnCancelled`). Idempotent: a no-op when the UI
     /// already cleared the run (Esc path); only cleans up runs whose token was cancelled.
     pub fn handle_turn_cancelled(&mut self, thread_id: &str) {
-        let stale = self
-            .thread_runs
-            .get(thread_id)
-            .is_some_and(|r| r.cancel.as_ref().is_some_and(|c| c.is_cancelled()));
+        let stale = self.thread_runs.values().any(|r| {
+            r.thread_id == thread_id && r.cancel.as_ref().is_some_and(|c| c.is_cancelled())
+        });
         if stale {
             self.cancel_thread_turn(thread_id);
         }
     }
 
     /// A turn failed in the backend (`TurnEvent::Error`, spawn failure, fail-closed Warden, ...).
-    /// Always clears the spinner state for `thread_id` and appends a clean error block to that thread only.
+    /// Always clears the spinner state for `turn_id` and appends a clean error block to that turn's message.
+    #[cfg(test)]
     pub fn fail_thread_turn(&mut self, thread_id: &str, error: &str) {
-        if let Some(run) = self.thread_runs.remove(thread_id) {
+        let turn_id = self.latest_turn_id_for_thread(thread_id).unwrap_or(0);
+        self.fail_thread_turn_for_turn(turn_id, thread_id, error);
+    }
+
+    pub fn fail_thread_turn_for_turn(&mut self, turn_id: u64, thread_id: &str, error: &str) {
+        let removed_run = self.thread_runs.remove(&turn_id).or_else(|| {
+            let fallback_id = self.latest_turn_id_for_thread(thread_id)?;
+            self.thread_runs.remove(&fallback_id)
+        });
+        let (bot_handle, placeholder_idx) = if let Some(run) = removed_run {
             if let Some(tok) = &run.cancel {
                 tok.cancel();
             }
             if run.turn_id != 0 {
                 self.complete_turn_id(run.turn_id);
             }
-            self.active_turns = self.active_turns.saturating_sub(1);
+            (run.bot_handle, run.placeholder_idx)
+        } else {
+            (String::new(), None)
+        };
+        self.sequential_bot_queue
+            .retain(|(tid, _, _)| tid != thread_id);
+        if self
+            .pending_action_approval
+            .as_ref()
+            .is_some_and(|c| {
+                c.thread_id == thread_id
+                    && !matches!(c.kind, PendingActionKind::WardenEgressBlocked { .. })
+            })
+        {
+            self.pending_action_approval = None;
         }
         let block = format!("⚠ Turn failed: {}", error.trim());
-        let persisted = self.with_thread_tail(thread_id, |last| {
+        let persisted = self.with_turn_message(thread_id, &bot_handle, placeholder_idx, |last| {
             if last.body.trim().is_empty()
                 || (last.body.starts_with("(running ") && last.body.ends_with("...)"))
             {
@@ -269,10 +328,14 @@ impl App {
         match persisted {
             Some(msg) => self.persist_thread_message(thread_id, &msg),
             None => {
-                let handle = thread_id
-                    .strip_prefix("direct:")
-                    .unwrap_or("@bot")
-                    .to_string();
+                let handle = if !bot_handle.is_empty() {
+                    bot_handle
+                } else {
+                    thread_id
+                        .strip_prefix("direct:")
+                        .unwrap_or("@bot")
+                        .to_string()
+                };
                 self.push_message_to_thread(
                     thread_id,
                     ChatMessage {
@@ -304,11 +367,20 @@ impl App {
 
     /// Image result for `thread_id`. Only touches the visible `direct_messages` when that thread is
     /// focused; always persists under `thread_id` and flags the bot unread when it is not focused.
+    #[cfg(test)]
     pub fn complete_image_turn(&mut self, thread_id: &str, msg: ChatMessage) {
+        let turn_id = self.latest_turn_id_for_thread(thread_id).unwrap_or(0);
+        self.complete_image_turn_for_turn(turn_id, thread_id, msg);
+    }
+
+    pub fn complete_image_turn_for_turn(&mut self, turn_id: u64, thread_id: &str, msg: ChatMessage) {
         let focused = self.thread_matches_active_direct(thread_id);
         self.push_message_to_thread(thread_id, msg);
-        self.thread_runs.remove(thread_id);
-        self.active_turns = self.active_turns.saturating_sub(1);
+        if self.thread_runs.remove(&turn_id).is_none()
+            && let Some(fallback_id) = self.latest_turn_id_for_thread(thread_id)
+        {
+            self.thread_runs.remove(&fallback_id);
+        }
         if thread_id != "team" && !focused {
             self.unread_threads.insert(thread_id.to_string());
         }
@@ -429,13 +501,13 @@ impl App {
             provider: self.studio_image_provider,
             out_dir,
         });
-        self.active_turns += 1;
         self.thread_runs.insert(
-            thread_id.to_string(),
+            turn_id,
             ThreadRunState::new(self.studio_image_provider.label().into(), None, false)
+                .with_target(thread_id, "@studio", None)
                 .bind_turn(turn_id, cancel_for_run),
         );
-        self.record_tool_started(thread_id, "generate_image".into(), summary);
+        self.record_tool_started_for_turn(turn_id, thread_id, "generate_image".into(), summary);
         let label = if req.image_type.is_empty() {
             "image"
         } else {
@@ -454,7 +526,13 @@ impl App {
         if !self.is_busy() && self.active_turn_tokens.is_empty() {
             return false;
         }
-        let tids: Vec<String> = self.thread_runs.keys().cloned().collect();
+        let mut seen = std::collections::HashSet::new();
+        let tids: Vec<String> = self
+            .thread_runs
+            .values()
+            .filter(|r| seen.insert(r.thread_id.clone()))
+            .map(|r| r.thread_id.clone())
+            .collect();
         for tid in &tids {
             self.cancel_thread_turn(tid);
         }
@@ -462,7 +540,6 @@ impl App {
             tok.cancel();
         }
         self.active_turn_ids.clear();
-        self.active_turns = 0;
         self.pending_image_gen_queue.clear();
 
         if tids.is_empty() {
@@ -632,16 +709,19 @@ impl App {
                     }
                 }
                 Some(FollowUpImageRoute::SemanticEdit {
-                    base_path,
+                    base_path: _,
                     prior_prompt,
                     edit_delta,
                 }) if self.dispatch_tx.is_some() => {
-                    let combined_prompt = if prior_prompt.trim().is_empty() {
-                        format!("Edit image `{base_path}`: {edit_delta}")
+                    let base_prompt = prior_prompt
+                        .split(". Apply edit")
+                        .next()
+                        .unwrap_or(&prior_prompt)
+                        .trim();
+                    let combined_prompt = if base_prompt.is_empty() {
+                        edit_delta.clone()
                     } else {
-                        format!(
-                            "{prior_prompt}. Apply edit based on `{base_path}`: {edit_delta}"
-                        )
+                        format!("{base_prompt}. Apply edit: {edit_delta}")
                     };
                     let _ = self.dispatch_engineered_image_gen(
                         &caller_thread_id,
@@ -797,22 +877,25 @@ impl App {
                         &self.state.kanban_tasks,
                         &self.state.approvals,
                     );
-                    // Layer 3: Inject explicit enforced role & Warden boundary reminder
+                    // Layer 3: Inject explicit enforced role & Warden boundary reminder (intent-gated)
                     sp.push_str("\n\n");
-                    sp.push_str(&build_role_boundary_prompt(b));
+                    sp.push_str(&quel_core::build_role_boundary_prompt_for_turn(
+                        b,
+                        &effective_user_prompt,
+                    ));
                     sp
                 })
                 .unwrap_or_else(|| "You are a helpful, concise Quel engineering assistant.".into());
 
-            // Include recent conversation memory for the target thread
-            let history_slice: Vec<ChatMessage> = if target_thread_id == "team" {
-                self.state.team_messages.clone()
+            // Include recent conversation memory for the target thread (borrowed slice, zero clone)
+            let history_slice: &[ChatMessage] = if target_thread_id == "team" {
+                &self.state.team_messages
             } else if let Some(cached) = self.thread_messages_cache.get(&target_thread_id) {
-                cached.clone()
+                cached.as_slice()
             } else if self.thread_matches_active_direct(&target_thread_id) {
-                self.state.direct_messages.clone()
+                &self.state.direct_messages
             } else {
-                Vec::new()
+                &[]
             };
             let prev_len = history_slice.len().saturating_sub(1);
             let start_idx = prev_len.saturating_sub(8);
@@ -951,7 +1034,7 @@ impl App {
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "workspace".into())
             };
-            let scan = scan_project_readonly(&project_dir.to_string_lossy());
+            let scan = self.cached_project_scan(&project_dir);
             let files_preview = if scan.top_entries.is_empty() {
                 "(empty)".to_string()
             } else {
@@ -968,7 +1051,10 @@ impl App {
                  Top-Level Files: {files_preview}\n\
                  README Excerpt: {readme_snip}\n\
                  CRITICAL: You are operating inside `{active_proj_name}` at `{}`. \
-                 Inspect, reference, and generate all code/media/videos strictly for THIS project, NOT for `quel` or any other repo.\n",
+                 Inspect, reference, and generate all code/media/videos strictly for THIS project, NOT for `quel` or any other repo.\n\
+                 INTERACTIVE QUESTIONS: You are running inside Quel's headless chat UI (no interactive TTY). \
+                 Do NOT call interactive CLI `question` / `AskUserQuestion` tools — they fail without a TTY. \
+                 Instead, ask clarifying questions directly in your text reply and optionally end with 2–4 numbered options (`1. ...`, `2. ...`) so Quel renders an interactive quick-select card.\n",
                 project_dir.display(),
                 project_dir.display(),
             ));
@@ -1091,7 +1177,7 @@ impl App {
                     &self.state.approvals,
                 );
                 sp.push_str("\n\n");
-                sp.push_str(&build_role_boundary_prompt(bot));
+                sp.push_str(&quel_core::build_role_boundary_prompt_for_turn(bot, prompt));
                 sp
             } else {
                 "You are a Quel AI agent.".into()
@@ -1268,11 +1354,15 @@ impl App {
     }
 
     /// Worktree + least-privilege Warden policy for a bot's turn. `Plan` mode is strictly read-only.
+    /// Merges any workspace-scoped host overrides persisted in SQLite `kv_settings`
+    /// (`warden_allow_hosts:<project>:<runtime>`) and one-shot `extra_allow_hosts`.
     pub(super) fn sandbox_inputs_for(
         &self,
         bot_handle: &str,
         cwd: &std::path::Path,
+        runtime: &str,
         mode: PermissionMode,
+        extra_allow_hosts: &[String],
     ) -> (std::path::PathBuf, WardenPolicySpec) {
         let mut policy = match self.state.bots.iter().find(|b| b.handle == bot_handle) {
             Some(bot) => {
@@ -1292,7 +1382,55 @@ impl App {
             policy.write_paths.clear();
             policy.run_shell = false;
         }
+        let proj_key = cwd.to_string_lossy().into_owned();
+        if let Some(store) = &self.store {
+            for h in load_workspace_warden_allow_hosts(store, &proj_key, runtime) {
+                if !policy.allow_hosts.iter().any(|x| x == &h) {
+                    policy.allow_hosts.push(h);
+                }
+            }
+        }
+        let rt_key = canonical_provider_key(runtime);
+        if let Some(mem_hosts) = self.workspace_warden_allow_hosts.get(&(proj_key, rt_key)) {
+            for h in mem_hosts {
+                if !policy.allow_hosts.iter().any(|x| x == h) {
+                    policy.allow_hosts.push(h.clone());
+                }
+            }
+        }
+        for h in extra_allow_hosts {
+            let trimmed = h.trim();
+            if !trimmed.is_empty() && !policy.allow_hosts.iter().any(|x| x == trimmed) {
+                policy.allow_hosts.push(trimmed.to_string());
+            }
+        }
         (cwd.to_path_buf(), policy)
+    }
+
+    pub(super) fn append_retry_placeholder(&mut self, thread_id: &str, bot_handle: &str) {
+        let placeholder = ChatMessage {
+            sender: bot_handle.trim_start_matches('@').to_string(),
+            handle: bot_handle.to_string(),
+            timestamp: "now".into(),
+            body: String::new(),
+            thinking: None,
+            thinking_expanded: false,
+            tool_calls: Vec::new(),
+            duration_ms: None,
+            ask_card: None,
+            is_user: false,
+        };
+        if thread_id == "team" {
+            self.state.team_messages.push(placeholder);
+        } else {
+            self.thread_messages_cache
+                .entry(thread_id.to_string())
+                .or_default()
+                .push(placeholder.clone());
+            if self.thread_matches_active_direct(thread_id) {
+                self.state.direct_messages.push(placeholder);
+            }
+        }
     }
 
     pub(super) fn dispatch_prepared_turn(
@@ -1300,10 +1438,25 @@ impl App {
         req: PendingExecutionApproval,
         effective_mode: PermissionMode,
     ) {
+        self.dispatch_prepared_turn_with_extra_hosts(req, effective_mode, &[]);
+    }
+
+    pub(super) fn dispatch_prepared_turn_with_extra_hosts(
+        &mut self,
+        req: PendingExecutionApproval,
+        effective_mode: PermissionMode,
+        extra_allow_hosts: &[String],
+    ) {
         let (turn_id, cancel) = self.allocate_turn_token();
-        let (worktree, warden_policy) =
-            self.sandbox_inputs_for(&req.bot_handle, &req.cwd, effective_mode);
+        let (worktree, warden_policy) = self.sandbox_inputs_for(
+            &req.bot_handle,
+            &req.cwd,
+            &req.runtime,
+            effective_mode,
+            extra_allow_hosts,
+        );
         let allow_unsandboxed = self.allow_unsandboxed;
+        let retry_req = req.clone();
         let sent = self.dispatch_tx.as_ref().is_some_and(|tx| {
             tx.send(BackendDispatch::ChatTurn {
                 turn_id,
@@ -1323,7 +1476,6 @@ impl App {
             .is_ok()
         });
         if sent {
-            self.active_turns += 1;
             self.auto_follow = true;
             let runtime_label = format!(
                 "{} · {}/{} [{}]",
@@ -1332,10 +1484,24 @@ impl App {
                 req.model,
                 effective_mode.label()
             );
+            let placeholder_idx = if req.thread_id == "team" {
+                self.state.team_messages.len().checked_sub(1)
+            } else {
+                self.thread_messages_cache
+                    .get(&req.thread_id)
+                    .and_then(|v| v.len().checked_sub(1))
+                    .or_else(|| {
+                        self.thread_matches_active_direct(&req.thread_id)
+                            .then(|| self.state.direct_messages.len().checked_sub(1))
+                            .flatten()
+                    })
+            };
             self.thread_runs.insert(
-                req.thread_id.clone(),
+                turn_id,
                 ThreadRunState::new(runtime_label, req.delegation_origin, req.is_kickoff)
-                    .bind_turn(turn_id, cancel),
+                    .with_target(req.thread_id.clone(), req.bot_handle.clone(), placeholder_idx)
+                    .bind_turn(turn_id, cancel)
+                    .with_retry(retry_req, effective_mode),
             );
             self.state.status_toast = Some(format!(
                 "Running {} ({} · {}) [{}] in {}...",
@@ -1366,50 +1532,45 @@ impl App {
         }
     }
 
+    #[cfg(test)]
     pub fn append_thinking_delta(&mut self, thread_id: &str, text: &str) {
-        if let Some(run) = self.thread_runs.get_mut(thread_id) {
+        let turn_id = self.latest_turn_id_for_thread(thread_id).unwrap_or(0);
+        self.append_thinking_delta_for_turn(turn_id, thread_id, text);
+    }
+
+    pub fn append_thinking_delta_for_turn(&mut self, turn_id: u64, thread_id: &str, text: &str) {
+        let (bot_handle, placeholder_idx) = if let Some(run) = self.thread_runs.get_mut(&turn_id) {
             if !run.thinking_buffer.is_empty() && !run.thinking_buffer.ends_with('\n') {
                 run.thinking_buffer.push('\n');
             }
             run.thinking_buffer.push_str(text);
-        }
-
-        let is_visible = self.thread_matches_active_direct(thread_id);
-        if thread_id == "team" {
-            if let Some(last) = self.state.team_messages.last_mut()
-                && !last.is_user
-            {
-                let entry = last.thinking.get_or_insert_with(String::new);
-                if !entry.is_empty() && !entry.ends_with('\n') {
-                    entry.push('\n');
-                }
-                entry.push_str(text);
-            }
+            (run.bot_handle.clone(), run.placeholder_idx)
         } else {
-            if let Some(cache) = self.thread_messages_cache.get_mut(thread_id)
-                && let Some(last) = cache.last_mut()
-                && !last.is_user
-            {
-                let entry = last.thinking.get_or_insert_with(String::new);
-                if !entry.is_empty() && !entry.ends_with('\n') {
-                    entry.push('\n');
-                }
-                entry.push_str(text);
+            (String::new(), None)
+        };
+
+        self.with_turn_message(thread_id, &bot_handle, placeholder_idx, |target| {
+            let entry = target.thinking.get_or_insert_with(String::new);
+            if !entry.is_empty() && !entry.ends_with('\n') {
+                entry.push('\n');
             }
-            if is_visible
-                && let Some(last) = self.state.direct_messages.last_mut()
-                && !last.is_user
-            {
-                let entry = last.thinking.get_or_insert_with(String::new);
-                if !entry.is_empty() && !entry.ends_with('\n') {
-                    entry.push('\n');
-                }
-                entry.push_str(text);
-            }
-        }
+            entry.push_str(text);
+        });
     }
 
+    #[cfg(test)]
     pub fn record_tool_started(&mut self, thread_id: &str, name: String, summary: String) {
+        let turn_id = self.latest_turn_id_for_thread(thread_id).unwrap_or(0);
+        self.record_tool_started_for_turn(turn_id, thread_id, name, summary);
+    }
+
+    pub fn record_tool_started_for_turn(
+        &mut self,
+        turn_id: u64,
+        thread_id: &str,
+        name: String,
+        summary: String,
+    ) {
         let lower_name = name.to_lowercase();
         let maybe_action = if matches!(
             lower_name.as_str(),
@@ -1430,19 +1591,25 @@ impl App {
             None
         };
         if let Some(action) = maybe_action {
-            let bot_handle = thread_id
-                .strip_prefix("direct:")
-                .or_else(|| thread_id.strip_prefix("dm:"))
-                .map(str::to_string)
+            let bot_handle = self
+                .thread_runs
+                .get(&turn_id)
+                .map(|r| r.bot_handle.clone())
+                .filter(|h| !h.is_empty())
+                .or_else(|| {
+                    thread_id
+                        .strip_prefix("direct:")
+                        .or_else(|| thread_id.strip_prefix("dm:"))
+                        .map(str::to_string)
+                })
                 .or_else(|| self.resolved_active_bot())
                 .unwrap_or_else(|| "@bot".into());
             let _ = self.request_action_approval(thread_id.to_string(), bot_handle, action);
         }
 
-        let run = self
-            .thread_runs
-            .entry(thread_id.to_string())
-            .or_insert_with(|| ThreadRunState::new("agent".into(), None, false));
+        let run = self.thread_runs.entry(turn_id).or_insert_with(|| {
+            ThreadRunState::new("agent".into(), None, false).with_target(thread_id, "", None)
+        });
         run.tool_calls.push(ToolCallRecord {
             name,
             summary,
@@ -1456,6 +1623,7 @@ impl App {
         }
     }
 
+    #[cfg(test)]
     pub fn record_tool_finished(
         &mut self,
         thread_id: &str,
@@ -1463,10 +1631,21 @@ impl App {
         ok: bool,
         summary: String,
     ) {
-        let run = self
-            .thread_runs
-            .entry(thread_id.to_string())
-            .or_insert_with(|| ThreadRunState::new("agent".into(), None, false));
+        let turn_id = self.latest_turn_id_for_thread(thread_id).unwrap_or(0);
+        self.record_tool_finished_for_turn(turn_id, thread_id, name, ok, summary);
+    }
+
+    pub fn record_tool_finished_for_turn(
+        &mut self,
+        turn_id: u64,
+        thread_id: &str,
+        name: String,
+        ok: bool,
+        summary: String,
+    ) {
+        let run = self.thread_runs.entry(turn_id).or_insert_with(|| {
+            ThreadRunState::new("agent".into(), None, false).with_target(thread_id, "", None)
+        });
         if let Some(pos) = run
             .tool_calls
             .iter()
@@ -1497,44 +1676,49 @@ impl App {
         }
     }
 
+    #[cfg(test)]
     pub fn append_stream_delta(&mut self, thread_id: &str, delta: &str) {
-        if let Some(run) = self.thread_runs.get_mut(thread_id) {
-            run.stream_buffer.push_str(delta);
-        }
-        let is_visible = self.thread_matches_active_direct(thread_id);
-        if thread_id == "team" {
-            if let Some(last) = self.state.team_messages.last_mut()
-                && !last.is_user
-            {
-                if last.body.starts_with("(running ") && last.body.ends_with("...)") {
-                    last.body.clear();
-                }
-                last.body.push_str(delta);
-            }
-        } else {
-            if let Some(cache) = self.thread_messages_cache.get_mut(thread_id)
-                && let Some(last) = cache.last_mut()
-                && !last.is_user
-            {
-                if last.body.starts_with("(running ") && last.body.ends_with("...)") {
-                    last.body.clear();
-                }
-                last.body.push_str(delta);
-            }
-            if is_visible
-                && let Some(last) = self.state.direct_messages.last_mut()
-                && !last.is_user
-            {
-                if last.body.starts_with("(running ") && last.body.ends_with("...)") {
-                    last.body.clear();
-                }
-                last.body.push_str(delta);
-            }
-        }
+        let turn_id = self.latest_turn_id_for_thread(thread_id).unwrap_or(0);
+        self.append_stream_delta_for_turn(turn_id, thread_id, delta);
     }
 
+    pub fn append_stream_delta_for_turn(&mut self, turn_id: u64, thread_id: &str, delta: &str) {
+        let (bot_handle, placeholder_idx) = if let Some(run) = self.thread_runs.get_mut(&turn_id) {
+            run.stream_buffer.push_str(delta);
+            (run.bot_handle.clone(), run.placeholder_idx)
+        } else {
+            (String::new(), None)
+        };
+        self.with_turn_message(thread_id, &bot_handle, placeholder_idx, |target| {
+            if target.body.starts_with("(running ") && target.body.ends_with("...)") {
+                target.body.clear();
+            }
+            target.body.push_str(delta);
+        });
+    }
+
+    #[cfg(test)]
     pub fn finish_stream_turn(&mut self, thread_id: &str, full_text: String, model: &str) {
-        let finished_run = self.thread_runs.remove(thread_id);
+        let turn_id = self.latest_turn_id_for_thread(thread_id).unwrap_or(0);
+        self.finish_stream_turn_for_turn(turn_id, thread_id, full_text, model);
+    }
+
+    pub fn finish_stream_turn_for_turn(
+        &mut self,
+        turn_id: u64,
+        thread_id: &str,
+        full_text: String,
+        model: &str,
+    ) {
+        let finished_run = self.thread_runs.remove(&turn_id).or_else(|| {
+            let fallback_id = self.latest_turn_id_for_thread(thread_id)?;
+            self.thread_runs.remove(&fallback_id)
+        });
+        let run_bot_handle = finished_run
+            .as_ref()
+            .map(|r| r.bot_handle.clone())
+            .unwrap_or_default();
+        let run_placeholder_idx = finished_run.as_ref().and_then(|r| r.placeholder_idx);
         let elapsed_ms = finished_run
             .as_ref()
             .map(|r| r.started_at.elapsed().as_millis() as u64);
@@ -1555,6 +1739,9 @@ impl App {
             .as_ref()
             .and_then(|r| r.delegation_origin.clone());
         let is_kickoff = finished_run.as_ref().is_some_and(|r| r.is_kickoff);
+        let captured_ask_card = finished_run
+            .as_ref()
+            .and_then(|r| r.captured_ask_card.clone());
 
         let is_visible_thread = self.thread_matches_active_direct(thread_id);
         let handle_fallback = thread_id
@@ -1562,6 +1749,18 @@ impl App {
             .or_else(|| thread_id.strip_prefix("dm:"))
             .unwrap_or("@bot")
             .to_string();
+
+        // Clear any stale tool-approval card belonging to this finished turn before checking new bot actions.
+        if self
+            .pending_action_approval
+            .as_ref()
+            .is_some_and(|c| {
+                c.thread_id == thread_id
+                    && !matches!(c.kind, PendingActionKind::WardenEgressBlocked { .. })
+            })
+        {
+            self.pending_action_approval = None;
+        }
 
         // Extract and strip any `<quel_image_gen>...</quel_image_gen>` and `[[QUEL_CREATE_BOT: ...]]` blocks.
         let extracted_images = extract_quel_image_gen_blocks(&full_text);
@@ -1576,22 +1775,36 @@ impl App {
         }
 
         let mut created_bot_cards: Vec<String> = Vec::new();
-        if !extracted_bots.specs.is_empty() {
+        let creator_handle = if !run_bot_handle.is_empty() {
+            run_bot_handle.as_str()
+        } else {
+            handle_fallback.as_str()
+        };
+        let creator_bot = self
+            .state
+            .bots
+            .iter()
+            .find(|b| b.handle == creator_handle)
+            .cloned();
+        let creator_is_readonly = creator_bot
+            .as_ref()
+            .is_some_and(|b| !b.powers.edit_worktree && !b.powers.run_shell);
+
+        if !extracted_bots.specs.is_empty() && !creator_is_readonly {
             let worktree = self.active_project_dir().to_string_lossy().into_owned();
             let def_prov = self.active_provider.clone();
             let def_mod = self.active_model.clone();
             for spec in &extracted_bots.specs {
-                let (bot, policy) = build_validated_bot_from_spec(
+                let (bot, policy) = quel_core::build_attenuated_bot_from_spec(
                     spec,
+                    creator_bot.as_ref(),
                     &self.state.bots,
                     &worktree,
                     &def_prov,
                     &def_mod,
                 );
                 let warden_yaml = policy.to_yaml();
-                if let Some(store) = &self.store {
-                    let _ = store.save_bot(&bot, &warden_yaml);
-                }
+                let is_privileged = bot.powers.edit_worktree || policy.run_shell;
                 let access_tag = if !bot.powers.edit_worktree && !policy.run_shell {
                     "read-only"
                 } else if bot.powers.edit_worktree && !policy.run_shell {
@@ -1599,24 +1812,53 @@ impl App {
                 } else {
                     "edits + shell"
                 };
-                let card_line = format!(
-                    "✨ Created {} {} ({} · {}) — ready to use",
-                    bot.resolved_avatar(),
-                    bot.handle,
-                    bot.role.label(),
-                    access_tag
-                );
-                run_tools.push(ToolCallRecord {
-                    name: "create_bot".into(),
-                    summary: format!("{} ({})", bot.handle, access_tag),
-                    ok: Some(true),
-                    duration_ms: None,
-                });
-                created_bot_cards.push(card_line);
-                self.state.bots.push(bot);
-                self.first_run_setup = false;
+
+                if is_privileged {
+                    // Require explicit inline user confirmation before persisting any bot with write/shell powers.
+                    let handle = bot.handle.clone();
+                    let role_lbl = bot.role.label().to_string();
+                    let avatar = bot.resolved_avatar().to_string();
+                    self.request_action_approval(
+                        thread_id.to_string(),
+                        creator_handle.to_string(),
+                        PendingActionKind::CreatePrivilegedBot {
+                            bot: Box::new(bot),
+                            warden_yaml,
+                            access_tag: access_tag.to_string(),
+                        },
+                    );
+                    created_bot_cards.push(format!(
+                        "⚠ Pending approval to create {avatar} {handle} ({role_lbl} · {access_tag}) — press [1] Approve, [2] Read-only, [3] Reject"
+                    ));
+                    run_tools.push(ToolCallRecord {
+                        name: "create_bot".into(),
+                        summary: format!("{handle} ({access_tag}, awaiting approval)"),
+                        ok: None,
+                        duration_ms: None,
+                    });
+                } else {
+                    if let Some(store) = &self.store {
+                        let _ = store.save_bot(&bot, &warden_yaml);
+                    }
+                    let card_line = format!(
+                        "✨ Created {} {} ({} · {}) — ready to use",
+                        bot.resolved_avatar(),
+                        bot.handle,
+                        bot.role.label(),
+                        access_tag
+                    );
+                    run_tools.push(ToolCallRecord {
+                        name: "create_bot".into(),
+                        summary: format!("{} ({})", bot.handle, access_tag),
+                        ok: Some(true),
+                        duration_ms: None,
+                    });
+                    created_bot_cards.push(card_line);
+                    self.state.bots.push(bot);
+                    self.first_run_setup = false;
+                }
             }
-            if let Some(proj) = self.state.projects.first_mut() {
+            if let Some(proj) = self.state.projects.get_mut(self.active_project_idx) {
                 proj.active_bots = self.state.bots.len();
             }
         }
@@ -1675,11 +1917,13 @@ impl App {
             final_body.push_str(&direction_lines.join("\n"));
         }
 
-        let kickoff_ask_card = if is_kickoff {
-            parse_ask_card_from_reply(&handle_fallback, &final_body)
-        } else {
-            None
-        };
+        let ask_card = captured_ask_card.or_else(|| {
+            if is_kickoff || final_body.contains('?') {
+                parse_ask_card_from_reply(&handle_fallback, &final_body)
+            } else {
+                None
+            }
+        });
 
         let finalize_msg = |msg: &mut ChatMessage| {
             msg.body = final_body.clone();
@@ -1691,46 +1935,27 @@ impl App {
             msg.thinking_expanded = false;
             msg.tool_calls = run_tools.clone();
             msg.duration_ms = elapsed_ms;
-            if kickoff_ask_card.is_some() {
-                msg.ask_card = kickoff_ask_card.clone();
+            if ask_card.is_some() {
+                msg.ask_card = ask_card.clone();
             }
         };
 
-        fn pick_target(msgs: &mut [ChatMessage]) -> Option<&mut ChatMessage> {
-            // Prefer the earliest unfinished empty non-user placeholder (for parallel multi-bot runs)
-            if let Some(pos) = msgs
-                .iter()
-                .position(|m| !m.is_user && m.body.trim().is_empty())
-            {
-                return msgs.get_mut(pos);
-            }
-            msgs.last_mut().filter(|m| !m.is_user)
-        }
-        let mut persisted_msg: Option<ChatMessage> = None;
-        if thread_id == "team" {
-            if let Some(target) = pick_target(&mut self.state.team_messages) {
-                finalize_msg(target);
-                persisted_msg = Some(target.clone());
-            }
-        } else {
-            if let Some(cache) = self.thread_messages_cache.get_mut(thread_id)
-                && let Some(target) = pick_target(cache)
-            {
-                finalize_msg(target);
-                persisted_msg = Some(target.clone());
-            }
-            if is_visible_thread
-                && let Some(target) = pick_target(&mut self.state.direct_messages)
-            {
-                finalize_msg(target);
-                if persisted_msg.is_none() {
-                    persisted_msg = Some(target.clone());
-                }
-            }
+        let mut persisted_msg = self.with_turn_message(
+            thread_id,
+            &run_bot_handle,
+            run_placeholder_idx,
+            finalize_msg,
+        );
+        if thread_id != "team" {
             if persisted_msg.is_none() {
+                let effective_handle = if !run_bot_handle.is_empty() {
+                    run_bot_handle.clone()
+                } else {
+                    handle_fallback.clone()
+                };
                 let mut msg = ChatMessage {
-                    sender: handle_fallback.trim_start_matches('@').to_string(),
-                    handle: handle_fallback.clone(),
+                    sender: effective_handle.trim_start_matches('@').to_string(),
+                    handle: effective_handle,
                     timestamp: "now".into(),
                     body: String::new(),
                     thinking: None,
@@ -1777,14 +2002,13 @@ impl App {
             );
         }
 
-        self.active_turns = self.active_turns.saturating_sub(1);
         self.refresh_studio_assets();
 
-        if self
+        if let Some(pos) = self
             .sequential_bot_queue
-            .front()
-            .is_some_and(|(tid, _, _)| tid == thread_id)
-            && let Some((tid, next_bot, orig_task)) = self.sequential_bot_queue.pop_front()
+            .iter()
+            .position(|(tid, _, _)| tid == thread_id)
+            && let Some((tid, next_bot, orig_task)) = self.sequential_bot_queue.remove(pos)
         {
             let chained_prompt = format!(
                 "{orig_task}\n\n[Previous bot output]\n{final_body}"
@@ -1807,6 +2031,33 @@ impl App {
         }
 
         self.state.status_toast = Some(format!("Completed turn ({model})"));
-        self.emit_osc(Osc7501State::Idle);
+        if !self.is_busy() {
+            self.emit_osc(Osc7501State::Idle);
+        }
     }
+}
+
+/// Locate the specific placeholder `ChatMessage` belonging to a turn, preferring its exact
+/// `placeholder_idx`, then the latest non-user message with matching `bot_handle`, and finally
+/// falling back to the last non-user message.
+fn find_turn_placeholder_mut<'a>(
+    msgs: &'a mut [ChatMessage],
+    bot_handle: &str,
+    placeholder_idx: Option<usize>,
+) -> Option<&'a mut ChatMessage> {
+    if let Some(idx) = placeholder_idx
+        && let Some(m) = msgs.get(idx)
+        && !m.is_user
+        && (bot_handle.is_empty() || m.handle == bot_handle)
+    {
+        return msgs.get_mut(idx);
+    }
+    if !bot_handle.is_empty()
+        && let Some(pos) = msgs
+            .iter()
+            .rposition(|m| !m.is_user && m.handle == bot_handle)
+    {
+        return msgs.get_mut(pos);
+    }
+    msgs.last_mut().filter(|m| !m.is_user)
 }

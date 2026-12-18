@@ -36,7 +36,7 @@ impl App {
             let _ = store.save_bot(&bot, &yaml);
         }
         self.state.bots.push(bot.clone());
-        if let Some(proj) = self.state.projects.first_mut() {
+        if let Some(proj) = self.state.projects.get_mut(self.active_project_idx) {
             proj.active_bots = self.state.bots.len();
         }
         self.first_run_setup = false;

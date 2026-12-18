@@ -1,5 +1,7 @@
+pub use crate::studio::backend::CONDITIONAL_COMMERCIAL_PATTERNS;
 use crate::studio::backend::{
-    LicenseClass, MediaBackend, MediaBackendError, MediaOutput, MediaRequest, StudioTier,
+    COMMERCIAL_BLOCKED_MODEL_PATTERNS, LicenseClass, MediaBackend, MediaBackendError, MediaOutput,
+    MediaRequest, StudioTier,
 };
 use crate::studio::providers::{
     CloudflareStudioBackend, ColabCliStudioBackend, GeminiStudioBackend, HiggsfieldBackend,
@@ -8,29 +10,8 @@ use crate::studio::providers::{
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-/// Hard non-commercial weight trap patterns blocked by default in `FreeTier` & `AutoFallback`.
-pub const NON_COMMERCIAL_WEIGHT_TRAPS: &[&str] = &[
-    "flux.2-klein-9b",
-    "flux-2-klein-9b",
-    "flux.2 [klein] 9b",
-    "flux.2-dev",
-    "flux-2-dev",
-    "flux.1-dev",
-    "flux-1-dev",
-    "insightface",
-    "pulid",
-    "instantid",
-    "ip-adapter-faceid",
-    "f5-tts",
-    "coqui",
-    "xtts-v2",
-    "xtts_v2",
-    "wav2lip",
-    "hunyuanvideo",
-];
-
-/// Models requiring explicit `ConditionalCommercial` opt-in.
-pub const CONDITIONAL_COMMERCIAL_PATTERNS: &[&str] = &["ltx-2.5", "ltx2.5", "ltx_2.5"];
+/// Canonical non-commercial weight trap patterns (re-exported from `studio::backend`).
+pub const NON_COMMERCIAL_WEIGHT_TRAPS: &[&str] = COMMERCIAL_BLOCKED_MODEL_PATTERNS;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StudioRouterConfig {

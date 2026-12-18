@@ -13,8 +13,18 @@ pub struct ProjectScanSummary {
     pub repospine_summary: Option<String>,
 }
 
-/// Perform a bounded, read-only scan of the bot's bound project directory.
+/// Perform a bounded, read-only scan of the bot's bound project directory (without opening
+/// `.codeatlas/context.db` / RepoSpine, for fast cached per-turn prompt scoping).
+pub fn scan_project_readonly_light(worktree: &str) -> ProjectScanSummary {
+    scan_project_readonly_inner(worktree, false)
+}
+
+/// Perform a bounded, read-only scan of the bot's bound project directory (including RepoSpine).
 pub fn scan_project_readonly(worktree: &str) -> ProjectScanSummary {
+    scan_project_readonly_inner(worktree, true)
+}
+
+fn scan_project_readonly_inner(worktree: &str, include_repospine: bool) -> ProjectScanSummary {
     let path = Path::new(worktree);
     let project_name = path
         .file_name()
@@ -73,19 +83,23 @@ pub fn scan_project_readonly(worktree: &str) -> ProjectScanSummary {
     detected_stack.sort();
     detected_stack.dedup();
 
-    let repospine_summary = RepoSpineReader::new(path)
-        .query_skeleton("", 10)
-        .ok()
-        .filter(|rep| !rep.symbols.is_empty())
-        .map(|rep| {
-            let items: Vec<String> = rep
-                .symbols
-                .iter()
-                .take(10)
-                .map(|s| format!("{} ({}:L{})", s.name, s.file_path, s.start_line))
-                .collect();
-            format!("[{}] {}", rep.index_status, items.join("; "))
-        });
+    let repospine_summary = if include_repospine {
+        RepoSpineReader::new(path)
+            .query_skeleton("", 10)
+            .ok()
+            .filter(|rep| !rep.symbols.is_empty())
+            .map(|rep| {
+                let items: Vec<String> = rep
+                    .symbols
+                    .iter()
+                    .take(10)
+                    .map(|s| format!("{} ({}:L{})", s.name, s.file_path, s.start_line))
+                    .collect();
+                format!("[{}] {}", rep.index_status, items.join("; "))
+            })
+    } else {
+        None
+    };
 
     ProjectScanSummary {
         project_name,
@@ -195,7 +209,7 @@ pub fn build_kickoff_prompt(
     )
 }
 
-/// Extract a trailing numbered list (2-3 options) from a kickoff reply into an interactive `AskQuestionCard`.
+/// Extract a trailing numbered list (2-4 options) from a bot reply into an interactive `AskQuestionCard`.
 pub fn parse_ask_card_from_reply(bot_handle: &str, text: &str) -> Option<AskQuestionCard> {
     let mut options = Vec::new();
     for line in text.lines().rev() {
@@ -210,9 +224,11 @@ pub fn parse_ask_card_from_reply(bot_handle: &str, text: &str) -> Option<AskQues
             .strip_prefix("1. ")
             .or_else(|| trimmed.strip_prefix("2. "))
             .or_else(|| trimmed.strip_prefix("3. "))
+            .or_else(|| trimmed.strip_prefix("4. "))
             .or_else(|| trimmed.strip_prefix("1) "))
             .or_else(|| trimmed.strip_prefix("2) "))
-            .or_else(|| trimmed.strip_prefix("3) "));
+            .or_else(|| trimmed.strip_prefix("3) "))
+            .or_else(|| trimmed.strip_prefix("4) "));
         if let Some(opt) = extracted {
             let clean = opt.trim().trim_matches('*').to_string();
             if !clean.is_empty() {
@@ -224,10 +240,14 @@ pub fn parse_ask_card_from_reply(bot_handle: &str, text: &str) -> Option<AskQues
     }
     options.reverse();
     if options.len() >= 2 {
-        options.truncate(3);
+        options.truncate(4);
+        let keys_hint = (1..=options.len())
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join(" / ");
         return Some(AskQuestionCard {
-            id: format!("kickoff-{}", bot_handle.trim_start_matches('@')),
-            prompt: format!("Choose a next step for {bot_handle} (press 1 / 2 / 3):"),
+            id: format!("ask-{}", bot_handle.trim_start_matches('@')),
+            prompt: format!("Choose a response for {bot_handle} (focus chat & press {keys_hint}):"),
             options,
             selected: 0,
             answered: None,

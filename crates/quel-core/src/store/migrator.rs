@@ -45,58 +45,59 @@ pub fn import_ui_v1_json(store: &QuelStore, path: &Path) -> Result<ImportReport>
     }
 
     let doc: Value = serde_json::from_slice(&raw_bytes)?;
-    let mut imported = 0usize;
-
-    if let Some(agents) = doc.get("agents").and_then(|v| v.as_array()) {
-        for agent in agents {
-            let name = agent
-                .get("name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("ImportedBot")
-                .to_string();
-            let raw_handle = name.to_lowercase().replace(' ', "-");
-            let handle = format!("@{raw_handle}");
-            let instructions = agent
-                .get("prompt")
-                .and_then(|v| v.as_str())
-                .unwrap_or("Imported legacy bot (external actions disabled by default).")
-                .to_string();
-
-            // Security invariant: never inherit legacy plugin booleans as active permissions
-            let bot = Bot {
-                name,
-                handle,
-                role: BotRole::Custom,
-                pool: PoolState::Cold,
-                runtime: "ollama/native".into(),
-                provider: "ollama/native".into(),
-                model: "qwen2.5-coder".into(),
-                effort: "high".into(),
-                worktree: ".".into(),
-                rss_mib: 0.0,
-                status_text: "Imported from ui-v1.json".into(),
-                instructions,
-                powers: BotPowers {
-                    edit_worktree: false,
-                    run_shell: false,
-                    shared_mcp: false,
-                    ..BotPowers::default()
-                },
-                avatar: BotRole::Custom.default_avatar().into(),
-            };
-            store.save_bot(&bot, "# Imported legacy bot — deny by default")?;
-            imported += 1;
-        }
-    }
-
     let now = Utc::now().timestamp();
-    store.with_conn(|conn| {
-        conn.execute(
+
+    let imported = store.with_conn(|conn| {
+        let tx = conn.transaction()?;
+        let mut count = 0usize;
+        if let Some(agents) = doc.get("agents").and_then(|v| v.as_array()) {
+            for agent in agents {
+                let name = agent
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("ImportedBot")
+                    .to_string();
+                let raw_handle = name.to_lowercase().replace(' ', "-");
+                let handle = format!("@{raw_handle}");
+                let instructions = agent
+                    .get("prompt")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Imported legacy bot (external actions disabled by default).")
+                    .to_string();
+
+                // Security invariant: never inherit legacy plugin booleans as active permissions
+                let bot = Bot {
+                    name,
+                    handle,
+                    role: BotRole::Custom,
+                    pool: PoolState::Cold,
+                    runtime: "ollama/native".into(),
+                    provider: "ollama/native".into(),
+                    model: "qwen2.5-coder".into(),
+                    effort: "high".into(),
+                    worktree: ".".into(),
+                    rss_mib: 0.0,
+                    status_text: "Imported from ui-v1.json".into(),
+                    instructions,
+                    powers: BotPowers {
+                        edit_worktree: false,
+                        run_shell: false,
+                        shared_mcp: false,
+                        ..BotPowers::default()
+                    },
+                    avatar: BotRole::Custom.default_avatar().into(),
+                };
+                QuelStore::save_bot_on_conn(&tx, &bot, "# Imported legacy bot — deny by default")?;
+                count += 1;
+            }
+        }
+        tx.execute(
             "INSERT INTO import_fingerprints (source_path, sha256, imported_at) VALUES (?1, ?2, ?3)
              ON CONFLICT(source_path) DO UPDATE SET sha256 = excluded.sha256, imported_at = excluded.imported_at",
             params![src_key, hash, now],
         )?;
-        Ok(())
+        tx.commit()?;
+        Ok(count)
     })?;
 
     Ok(ImportReport {

@@ -85,6 +85,16 @@ enum CoreEvent {
         thread_id: String,
         pid: u32,
     },
+    WardenEgressBlocked {
+        turn_id: u64,
+        thread_id: String,
+        host: String,
+    },
+    AskQuestion {
+        turn_id: u64,
+        thread_id: String,
+        card: quel_core::AskQuestionCard,
+    },
     SandboxStatus {
         ready: bool,
     },
@@ -103,31 +113,43 @@ enum CoreEvent {
         provider: quel_core::CloudProviderId,
     },
     CloudKeyStatuses(Vec<quel_core::CloudProviderId>),
+    ClipboardImage(std::path::PathBuf),
+    ClipboardText(String),
+    StudioAssetsRefreshed(Vec<quel_core::StudioAsset>),
+    PoolRssSampled(Vec<(String, f32)>),
+    WatchedDownloadImage(std::path::PathBuf),
     StatusToast(String),
 }
 
-/// Running backend jobs keyed by `thread_id`, so `Esc` / `Ctrl+C` can abort them (dropping the
-/// `kill_on_drop` child + its process group) instead of fire-and-forget `tokio::spawn`.
+/// Running backend jobs keyed by `turn_id` (storing `(thread_id, AbortHandle)`), so parallel
+/// `@a @b` turns in the same thread never abort each other while `Esc` / `Ctrl+C` can still
+/// abort every running turn for a thread (dropping `kill_on_drop` children + process groups).
 #[derive(Default)]
-struct ActiveJobs(HashMap<String, tokio::task::AbortHandle>);
+struct ActiveJobs(HashMap<u64, (String, tokio::task::AbortHandle)>);
 
 impl ActiveJobs {
-    /// Track a job; any stale prior job for the same thread is aborted first.
-    fn track(&mut self, thread_id: String, handle: tokio::task::AbortHandle) {
-        self.0.retain(|_, h| !h.is_finished());
-        if let Some(old) = self.0.insert(thread_id, handle) {
+    /// Track a job by unique `turn_id`; parallel turns in the same `thread_id` coexist cleanly.
+    fn track(&mut self, turn_id: u64, thread_id: String, handle: tokio::task::AbortHandle) {
+        self.0.retain(|_, (_, h)| !h.is_finished());
+        if let Some((_, old)) = self.0.insert(turn_id, (thread_id, handle)) {
             old.abort();
         }
     }
 
     fn cancel(&mut self, thread_id: &str) -> bool {
-        match self.0.remove(thread_id) {
-            Some(h) => {
+        let matching: Vec<u64> = self
+            .0
+            .iter()
+            .filter_map(|(id, (tid, _))| (tid == thread_id).then_some(*id))
+            .collect();
+        let mut aborted = false;
+        for id in matching {
+            if let Some((_, h)) = self.0.remove(&id) {
                 h.abort();
-                true
+                aborted = true;
             }
-            None => false,
         }
+        aborted
     }
 }
 
@@ -248,6 +270,14 @@ async fn main() -> Result<()> {
 
     // Kick off initial async live model sync + OS Keychain cloud key status probe!
     if !demo_mode {
+        let (assets_tx, mut assets_rx) = mpsc::unbounded_channel();
+        app.studio_assets_tx = Some(assets_tx);
+        let assets_core_tx = core_tx.clone();
+        tokio::spawn(async move {
+            while let Some(assets) = assets_rx.recv().await {
+                let _ = assets_core_tx.send(CoreEvent::StudioAssetsRefreshed(assets));
+            }
+        });
         app.sync_all_detected_providers();
         if let Some(tx) = &app.dispatch_tx {
             let _ = tx.send(BackendDispatch::ProbeCloudKeyStatuses);
@@ -260,10 +290,43 @@ async fn main() -> Result<()> {
         let ollama = Tier1OllamaClient::localhost();
         let secret_store = std::sync::Arc::new(quel_core::KeychainSecretStore::new());
         let mut active_jobs = ActiveJobs::default();
+        let mut downloads_watch_cancel: Option<tokio_util::sync::CancellationToken> = None;
         while let Some(cmd) = dispatch_rx.recv().await {
             match cmd {
                 BackendDispatch::CancelTurn { thread_id } => {
                     handle_cancel_turn(&mut active_jobs, thread_id, &worker_core_tx);
+                }
+                BackendDispatch::ReadClipboard {
+                    attach_dir,
+                    try_image,
+                } => {
+                    let tx_out = worker_core_tx.clone();
+                    tokio::task::spawn_blocking(move || {
+                        if try_image
+                            && let Some(path) = clipboard::save_clipboard_image_to(&attach_dir)
+                        {
+                            let _ = tx_out.send(CoreEvent::ClipboardImage(path));
+                            return;
+                        }
+                        if let Some(text) = clipboard::read_clipboard_text() {
+                            let _ = tx_out.send(CoreEvent::ClipboardText(text));
+                        }
+                    });
+                }
+                BackendDispatch::SetWatchDownloads {
+                    enabled,
+                    dirs,
+                    attach_dir,
+                } => {
+                    if let Some(prev) = downloads_watch_cancel.take() {
+                        prev.cancel();
+                    }
+                    if enabled {
+                        let cancel = tokio_util::sync::CancellationToken::new();
+                        downloads_watch_cancel = Some(cancel.clone());
+                        let tx_out = worker_core_tx.clone();
+                        spawn_downloads_fs_watcher(dirs, attach_dir, cancel, tx_out);
+                    }
                 }
                 BackendDispatch::SyncModels { provider } => {
                     let ks = secret_store.clone();
@@ -503,10 +566,6 @@ async fn main() -> Result<()> {
                     let job_thread_id = thread_id.clone();
                     let job = tokio::spawn(async move {
                         use quel_core::SecretStore;
-                        let (_, prompt) = quel_core::direct_image_prompt(
-                            &prompt,
-                            quel_core::ImageStyleArchetype::Auto,
-                        );
                         let gen_fut = async {
                             match provider {
                                 quel_core::ImageGenProvider::PollinationsFluxFree => {
@@ -671,7 +730,7 @@ async fn main() -> Result<()> {
                             }
                         }
                     });
-                    active_jobs.track(job_thread_id, job.abort_handle());
+                    active_jobs.track(turn_id, job_thread_id, job.abort_handle());
                 }
                 BackendDispatch::ChatTurn {
                     turn_id,
@@ -756,37 +815,78 @@ async fn main() -> Result<()> {
                                             summary,
                                         });
                                     }
+                                    TurnEvent::WardenEgressBlocked { host } => {
+                                        let _ = tx_stream.send(CoreEvent::WardenEgressBlocked {
+                                            turn_id,
+                                            thread_id: tid_stream.clone(),
+                                            host,
+                                        });
+                                    }
+                                    TurnEvent::AskQuestion(card) => {
+                                        let _ = tx_stream.send(CoreEvent::AskQuestion {
+                                            turn_id,
+                                            thread_id: tid_stream.clone(),
+                                            card,
+                                        });
+                                    }
                                 }
                             }
                         });
 
                         let is_ollama = runtime.contains("ollama");
                         let failure: Option<String> = if is_ollama {
-                            match client.list_models().await {
-                                Ok(models) if !models.is_empty() => {
-                                    let chosen = if models.iter().any(|m| m == &model) {
-                                        model.clone()
-                                    } else {
-                                        models[0].clone()
-                                    };
-                                    match client
-                                        .stream_chat_cancellable(
-                                            &chosen,
-                                            &system_prompt,
-                                            &user_prompt,
-                                            turn_tx,
-                                            cancel.clone(),
-                                        )
-                                        .await
-                                    {
-                                        Ok(_) => None,
-                                        Err(err) => Some(format!("Ollama error: {err}")),
+                            // Stream directly with the configured model (zero per-turn `list_models` round-trip);
+                            // only query `/api/tags` on HTTP 404 to fall back to the first installed model.
+                            let chosen = if model.trim().is_empty()
+                                || model.eq_ignore_ascii_case("default")
+                            {
+                                "qwen2.5-coder".to_string()
+                            } else {
+                                model.clone()
+                            };
+                            match client
+                                .stream_chat_cancellable(
+                                    &chosen,
+                                    &system_prompt,
+                                    &user_prompt,
+                                    turn_tx.clone(),
+                                    cancel.clone(),
+                                )
+                                .await
+                            {
+                                Ok(_) => None,
+                                Err(err) if err.to_string().contains("404") => {
+                                    match client.list_models().await {
+                                        Ok(models) if !models.is_empty() => {
+                                            let fallback_model = models[0].clone();
+                                            match client
+                                                .stream_chat_cancellable(
+                                                    &fallback_model,
+                                                    &system_prompt,
+                                                    &user_prompt,
+                                                    turn_tx,
+                                                    cancel.clone(),
+                                                )
+                                                .await
+                                            {
+                                                Ok(_) => None,
+                                                Err(retry_err) => {
+                                                    Some(format!("Ollama error: {retry_err}"))
+                                                }
+                                            }
+                                        }
+                                        _ => {
+                                            drop(turn_tx);
+                                            Some(format!(
+                                                "[{bot_handle}] Ollama model `{chosen}` not found at 127.0.0.1:11434. Type @provider to switch to claude/gemini/codex/kiro/opencode."
+                                            ))
+                                        }
                                     }
                                 }
-                                _ => {
+                                Err(err) => {
                                     drop(turn_tx);
                                     Some(format!(
-                                        "[{bot_handle}] Ollama is not running at 127.0.0.1:11434. Type @provider to switch to claude/gemini/codex/kiro/opencode."
+                                        "[{bot_handle}] Ollama error ({chosen}): {err}"
                                     ))
                                 }
                             }
@@ -825,7 +925,7 @@ async fn main() -> Result<()> {
                             });
                         }
                     });
-                    active_jobs.track(job_thread_id, job.abort_handle());
+                    active_jobs.track(turn_id, job_thread_id, job.abort_handle());
                 }
             }
         }
@@ -843,6 +943,10 @@ async fn main() -> Result<()> {
 
     // Initial render
     terminal.draw(|f| ui::render(f, &app))?;
+
+    // 30 FPS streaming redraw throttle state (key/mouse/tool/finish events still redraw immediately)
+    let mut stream_dirty = false;
+    let mut next_stream_draw: Option<tokio::time::Instant> = None;
 
     // Strictly event-driven tokio::select! loop:
     // Sleeps at 0.0% CPU when idle; arms a 120ms spinner tick ONLY while a bot turn is actively running,
@@ -944,26 +1048,32 @@ async fn main() -> Result<()> {
                         Err(_) => break,
                     }
                 }
+                let only_stream_deltas = batch.iter().all(|ev| {
+                    matches!(
+                        ev,
+                        CoreEvent::TurnDelta { .. } | CoreEvent::ThinkingDelta { .. }
+                    )
+                });
                 for core_ev in batch {
                     match core_ev {
                         CoreEvent::TurnDelta { turn_id, thread_id, delta } => {
                             if app.is_turn_active(turn_id) {
-                                app.append_stream_delta(&thread_id, &delta);
+                                app.append_stream_delta_for_turn(turn_id, &thread_id, &delta);
                             }
                         }
                         CoreEvent::ThinkingDelta { turn_id, thread_id, text } => {
                             if app.is_turn_active(turn_id) {
-                                app.append_thinking_delta(&thread_id, &text);
+                                app.append_thinking_delta_for_turn(turn_id, &thread_id, &text);
                             }
                         }
                         CoreEvent::ToolStarted { turn_id, thread_id, name, summary } => {
                             if app.is_turn_active(turn_id) {
-                                app.record_tool_started(&thread_id, name, summary);
+                                app.record_tool_started_for_turn(turn_id, &thread_id, name, summary);
                             }
                         }
                         CoreEvent::ToolFinished { turn_id, thread_id, name, ok, summary } => {
                             if app.is_turn_active(turn_id) {
-                                app.record_tool_finished(&thread_id, name, ok, summary);
+                                app.record_tool_finished_for_turn(turn_id, &thread_id, name, ok, summary);
                             }
                         }
                         CoreEvent::ImageGenerated { turn_id, thread_id, path, model, bytes, caption } => {
@@ -975,7 +1085,7 @@ async fn main() -> Result<()> {
                             let cap = caption.map(|c| format!("\n\n{c}")).unwrap_or_default();
                             let elapsed = app
                                 .thread_runs
-                                .get(&thread_id)
+                                .get(&turn_id)
                                 .map(|r| r.started_at.elapsed().as_millis() as u64);
                             let msg = quel_core::ChatMessage {
                                 sender: "Image Studio".into(),
@@ -997,7 +1107,7 @@ async fn main() -> Result<()> {
                                 is_user: false,
                             };
                             // Only the focused thread's visible list is touched; always persisted per thread.
-                            app.complete_image_turn(&thread_id, msg);
+                            app.complete_image_turn_for_turn(turn_id, &thread_id, msg);
                             app.record_generated_thread_artifact(&thread_id, &path, &model);
                             app.register_generated_studio_asset(&path, &model, bytes);
                             app.state.status_toast = Some(format!("✓ {model} saved {path} — open /dev-studio & press [o]"));
@@ -1009,7 +1119,7 @@ async fn main() -> Result<()> {
                             app.complete_turn_id(turn_id);
                             let elapsed = app
                                 .thread_runs
-                                .get(&thread_id)
+                                .get(&turn_id)
                                 .map(|r| r.started_at.elapsed().as_millis() as u64);
                             let msg = quel_core::ChatMessage {
                                 sender: "Image Studio".into(),
@@ -1030,7 +1140,7 @@ async fn main() -> Result<()> {
                                 ask_card: None,
                                 is_user: false,
                             };
-                            app.complete_image_turn(&thread_id, msg);
+                            app.complete_image_turn_for_turn(turn_id, &thread_id, msg);
                             app.state.status_toast = Some(message);
                         }
                         CoreEvent::TurnFinished { turn_id, thread_id, full_text, model } => {
@@ -1038,7 +1148,7 @@ async fn main() -> Result<()> {
                                 continue;
                             }
                             app.complete_turn_id(turn_id);
-                            app.finish_stream_turn(&thread_id, full_text, &model);
+                            app.finish_stream_turn_for_turn(turn_id, &thread_id, full_text, &model);
                         }
                         CoreEvent::TurnCancelled { thread_id } => {
                             app.handle_turn_cancelled(&thread_id);
@@ -1046,7 +1156,7 @@ async fn main() -> Result<()> {
                         CoreEvent::TurnFailed { turn_id, thread_id, error } => {
                             if app.is_turn_active(turn_id) {
                                 app.complete_turn_id(turn_id);
-                                app.fail_thread_turn(&thread_id, &error);
+                                app.fail_thread_turn_for_turn(turn_id, &thread_id, &error);
                             }
                         }
                         CoreEvent::TurnSpawned { turn_id, thread_id, pid } => {
@@ -1108,8 +1218,38 @@ async fn main() -> Result<()> {
                                 }
                             }
                         }
+                        CoreEvent::ClipboardImage(path) => {
+                            let label = app.attach_composer_image(path);
+                            app.state.status_toast = Some(format!("Attached image {label}"));
+                        }
+                        CoreEvent::ClipboardText(text) => {
+                            app.handle_paste(&text);
+                        }
+                        CoreEvent::StudioAssetsRefreshed(assets) => {
+                            app.apply_studio_assets(assets);
+                        }
+                        CoreEvent::PoolRssSampled(samples) => {
+                            app.apply_pool_rss_samples(&samples);
+                        }
+                        CoreEvent::WatchedDownloadImage(path) => {
+                            app.notify_watched_download_image(path);
+                        }
                         CoreEvent::StatusToast(msg) => {
                             app.state.status_toast = Some(msg);
+                        }
+                        CoreEvent::WardenEgressBlocked {
+                            turn_id,
+                            thread_id,
+                            host,
+                        } => {
+                            app.record_warden_egress_blocked(turn_id, &thread_id, host);
+                        }
+                        CoreEvent::AskQuestion {
+                            turn_id,
+                            thread_id,
+                            card,
+                        } => {
+                            app.record_turn_ask_card(turn_id, &thread_id, card);
                         }
                     }
                 }
@@ -1119,15 +1259,49 @@ async fn main() -> Result<()> {
                 if let Some(osc) = app.pending_osc_7501.take() {
                     let _ = osc.emit(&mut io::stdout());
                 }
+                if only_stream_deltas {
+                    stream_dirty = true;
+                    if next_stream_draw.is_none() {
+                        next_stream_draw = Some(
+                            tokio::time::Instant::now() + std::time::Duration::from_millis(33),
+                        );
+                    }
+                } else {
+                    stream_dirty = false;
+                    next_stream_draw = None;
+                    terminal.draw(|f| ui::render(f, &app))?;
+                }
+            }
+            _ = tokio::time::sleep_until(
+                next_stream_draw.unwrap_or_else(tokio::time::Instant::now),
+            ), if stream_dirty && next_stream_draw.is_some() => {
+                stream_dirty = false;
+                next_stream_draw = None;
                 terminal.draw(|f| ui::render(f, &app))?;
             }
             _ = tokio::time::sleep(std::time::Duration::from_millis(120)), if busy => {
                 app.advance_spinner();
-                // ~1 Hz real RSS/PSS sampling, ONLY while a turn is running (no idle cost)
+                // ~1 Hz off-thread `/proc` RSS/PSS sampling, ONLY while a turn is running (no idle cost)
                 if app.spinner_tick % 8 == 0 {
-                    app.sample_pool_rss();
+                    let pids = app.in_flight_pool_pids();
+                    if !pids.is_empty() {
+                        let tx_rss = core_tx.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let samples: Vec<(String, f32)> = pids
+                                .into_iter()
+                                .filter_map(|(h, pid)| {
+                                    quel_mux::process_tree_mem_mib(pid).map(|mib| (h, mib))
+                                })
+                                .collect();
+                            if !samples.is_empty() {
+                                let _ = tx_rss.send(CoreEvent::PoolRssSampled(samples));
+                            }
+                        });
+                    }
                 }
                 app.expire_toast_if_needed();
+                stream_dirty = false;
+                next_stream_draw = None;
                 terminal.draw(|f| ui::render(f, &app))?;
             }
             _ = tokio::time::sleep(pool_wait.unwrap_or_default()), if pool_wait.is_some() => {
@@ -1140,14 +1314,12 @@ async fn main() -> Result<()> {
                     terminal.draw(|f| ui::render(f, &app))?;
                 }
             }
-            _ = tokio::time::sleep(std::time::Duration::from_secs(2)), if app.watch_downloads_enabled => {
-                if app.poll_watched_downloads().is_some() {
-                    terminal.draw(|f| ui::render(f, &app))?;
-                }
-            }
             else => break,
         }
     }
+
+    // Cancel all active turns and reap child process groups before leaving the alternate screen.
+    app.cancel_active_turns();
 
     disable_raw_mode()?;
     execute!(
@@ -1277,6 +1449,94 @@ fn provider_key_for_secret_alias(alias: &str) -> Option<&'static str> {
     }
 }
 
+/// Event-driven background filesystem watcher for `/watch-downloads`: uses Linux `inotify`
+/// (`IN_CLOSE_WRITE | IN_MOVED_TO`) on a blocking worker thread so the TUI loop stays at strictly
+/// 0.0% idle CPU with zero polling timers.
+fn spawn_downloads_fs_watcher(
+    dirs: Vec<std::path::PathBuf>,
+    attach_dir: std::path::PathBuf,
+    cancel: tokio_util::sync::CancellationToken,
+    tx_out: mpsc::UnboundedSender<CoreEvent>,
+) {
+    tokio::task::spawn_blocking(move || {
+        let mut seen = std::collections::HashSet::new();
+        for dir in &dirs {
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for e in entries.flatten() {
+                    let p = e.path();
+                    if p.is_file() {
+                        seen.insert(p);
+                    }
+                }
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt;
+
+            let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
+            if fd < 0 {
+                return;
+            }
+            struct FdGuard(libc::c_int);
+            impl Drop for FdGuard {
+                fn drop(&mut self) {
+                    unsafe {
+                        libc::close(self.0);
+                    }
+                }
+            }
+            let _guard = FdGuard(fd);
+
+            for dir in &dirs {
+                if let Ok(c_path) = CString::new(dir.as_os_str().as_bytes()) {
+                    let _ = unsafe {
+                        libc::inotify_add_watch(
+                            fd,
+                            c_path.as_ptr(),
+                            libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO,
+                        )
+                    };
+                }
+            }
+
+            let mut buf = [0u8; 4096];
+            while !cancel.is_cancelled() {
+                let mut pfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let ready = unsafe { libc::poll(&mut pfd, 1, 500) };
+                if ready <= 0 || cancel.is_cancelled() {
+                    continue;
+                }
+                // Drain queued inotify events
+                loop {
+                    let n = unsafe {
+                        libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len())
+                    };
+                    if n <= 0 {
+                        break;
+                    }
+                }
+                let imported =
+                    quel_core::scan_watch_folders_for_new_images(&dirs, &attach_dir, &mut seen);
+                if let Some(last) = imported.into_iter().last() {
+                    let _ = tx_out.send(CoreEvent::WatchedDownloadImage(last));
+                }
+            }
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (attach_dir, cancel, tx_out, seen);
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1297,14 +1557,21 @@ mod tests {
         });
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mut jobs = ActiveJobs::default();
-        jobs.track("direct:@a".into(), job.abort_handle());
+        jobs.track(1, "direct:@a".into(), job.abort_handle());
 
-        // A stale handle for the same thread is aborted when re-tracked
-        let stale = tokio::spawn(std::future::pending::<()>());
-        jobs.track("direct:@b".into(), stale.abort_handle());
-        let newer = tokio::spawn(std::future::pending::<()>());
-        jobs.track("direct:@b".into(), newer.abort_handle());
-        assert!(stale.await.unwrap_err().is_cancelled());
+        // Parallel turns in the same thread must NOT abort each other
+        let parallel_a = tokio::spawn(std::future::pending::<()>());
+        jobs.track(2, "team".into(), parallel_a.abort_handle());
+        let parallel_b = tokio::spawn(std::future::pending::<()>());
+        jobs.track(3, "team".into(), parallel_b.abort_handle());
+        tokio::task::yield_now().await;
+        assert!(!parallel_a.is_finished(), "turn 2 must not be aborted by turn 3 in same thread");
+        assert!(!parallel_b.is_finished(), "turn 3 must stay alive");
+
+        // Cancelling the thread aborts all turns belonging to that thread
+        assert!(jobs.cancel("team"));
+        assert!(parallel_a.await.unwrap_err().is_cancelled());
+        assert!(parallel_b.await.unwrap_err().is_cancelled());
 
         handle_cancel_turn(&mut jobs, "direct:@a".into(), &tx);
         assert!(job.await.unwrap_err().is_cancelled());
@@ -1317,7 +1584,6 @@ mod tests {
             Some(CoreEvent::TurnCancelled { thread_id }) if thread_id == "direct:@a"
         ));
         assert!(!jobs.cancel("direct:@a"), "already removed");
-        newer.abort();
     }
 
     #[test]

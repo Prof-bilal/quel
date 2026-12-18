@@ -141,11 +141,18 @@ runcmd:
 }
 
 /// Generate a 1-command SSH bootstrap string for an already-created VPS (`quel box init`).
+/// Every user-supplied argument is POSIX single-quoted to prevent command injection.
 pub fn generate_ssh_bootstrap_cmd(user_ip: &str, key_path: Option<&str>, hostname: &str) -> String {
-    let key_flag = key_path.map(|k| format!("-i {k} ")).unwrap_or_default();
-    format!(
-        "ssh {key_flag}{user_ip} 'curl -fsSL https://tailscale.com/install.sh | sudo sh && sudo tailscale up --hostname={hostname} --ssh && sudo apt-get update && sudo apt-get install -y bubblewrap git sqlite3 && sudo loginctl enable-linger $USER'"
-    )
+    let key_flag = key_path
+        .map(|k| format!("-i {} ", crate::exec::posix_single_quote(k)))
+        .unwrap_or_default();
+    let q_user_ip = crate::exec::posix_single_quote(user_ip);
+    let q_hostname = crate::exec::posix_single_quote(hostname);
+    let inner = format!(
+        "curl -fsSL https://tailscale.com/install.sh | sudo sh && sudo tailscale up --hostname={q_hostname} --ssh && sudo apt-get update && sudo apt-get install -y bubblewrap git sqlite3 && sudo loginctl enable-linger $USER"
+    );
+    let q_inner = crate::exec::posix_single_quote(&inner);
+    format!("ssh {key_flag}{q_user_ip} {q_inner}")
 }
 
 #[cfg(test)]
@@ -174,5 +181,17 @@ mod tests {
         assert_eq!(peers.len(), 1);
         assert_eq!(peers[0].hostname, "quel-box");
         assert!(peers[0].online);
+    }
+
+    #[test]
+    fn ssh_bootstrap_cmd_posix_quotes_all_user_arguments() {
+        let cmd = generate_ssh_bootstrap_cmd(
+            "root@1.2.3.4;id",
+            Some("/tmp/my 'key'.pem"),
+            "box$(whoami)",
+        );
+        assert!(cmd.contains("-i '/tmp/my '\\''key'\\''.pem'"));
+        assert!(cmd.contains("'root@1.2.3.4;id'"));
+        assert!(cmd.contains("--hostname='\\''box$(whoami)'\\''"));
     }
 }

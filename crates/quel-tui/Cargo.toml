@@ -27,3 +27,6 @@ tokio-util = { workspace = true }
 tui-term = "0.3"
 unicode-width = { workspace = true }
 vt100 = "0.16"
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }

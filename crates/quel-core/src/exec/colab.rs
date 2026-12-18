@@ -57,17 +57,46 @@ pub async fn bootstrap_install_colab_cli(
         .spawn()
         .map_err(|e| BackendError::ExecFailed(format!("failed to launch `{bin}`: {e}")))?;
 
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let out_task = tokio::spawn(async move {
+        let mut buf = String::new();
+        if let Some(mut out) = stdout_pipe {
+            use tokio::io::AsyncReadExt;
+            let _ = out.read_to_string(&mut buf).await;
+        }
+        buf
+    });
+    let err_task = tokio::spawn(async move {
+        let mut buf = String::new();
+        if let Some(mut err) = stderr_pipe {
+            use tokio::io::AsyncReadExt;
+            let _ = err.read_to_string(&mut buf).await;
+        }
+        buf
+    });
+
     let status = tokio::select! {
         biased;
         _ = cancel.cancelled() => {
             quel_mux::terminate_process_group(&mut child, Duration::from_millis(500)).await;
+            out_task.abort();
+            err_task.abort();
             return Err(BackendError::ExecFailed("colab install cancelled".into()));
         }
         st = child.wait() => st.map_err(|e| BackendError::ExecFailed(e.to_string()))?,
     };
+    let (_stdout_str, stderr_str) = tokio::join!(out_task, err_task);
+    let stderr_str = stderr_str.unwrap_or_default();
     if !status.success() {
+        let detail = stderr_str.trim();
+        let suffix = if detail.is_empty() {
+            String::new()
+        } else {
+            format!(": {detail}")
+        };
         return Err(BackendError::ExecFailed(format!(
-            "`{bin} {}` exited with {:?}",
+            "`{bin} {}` exited with {:?}{suffix}",
             args.join(" "),
             status.code()
         )));
@@ -254,35 +283,43 @@ impl ColabBurst {
             .spawn()
             .map_err(|e| BackendError::ExecFailed(e.to_string()))?;
 
-        let wait_fut = async {
-            let status = child.wait().await?;
-            let mut stdout_str = String::new();
-            let mut stderr_str = String::new();
-            if let Some(mut out) = child.stdout.take() {
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+        let out_task = tokio::spawn(async move {
+            let mut buf = String::new();
+            if let Some(mut out) = stdout_pipe {
                 use tokio::io::AsyncReadExt;
-                let _ = out.read_to_string(&mut stdout_str).await;
+                let _ = out.read_to_string(&mut buf).await;
             }
-            if let Some(mut err) = child.stderr.take() {
+            buf
+        });
+        let err_task = tokio::spawn(async move {
+            let mut buf = String::new();
+            if let Some(mut err) = stderr_pipe {
                 use tokio::io::AsyncReadExt;
-                let _ = err.read_to_string(&mut stderr_str).await;
+                let _ = err.read_to_string(&mut buf).await;
             }
-            Ok::<_, std::io::Error>((status, stdout_str, stderr_str))
-        };
+            buf
+        });
 
-        let result = tokio::select! {
+        let status = tokio::select! {
             biased;
             _ = cancel.cancelled() => {
                 quel_mux::terminate_process_group(&mut child, Duration::from_millis(500)).await;
+                out_task.abort();
+                err_task.abort();
                 let _ = self.shutdown().await;
                 return Err(BackendError::ExecFailed("Colab GPU job cancelled (session torn down)".into()));
             }
-            res = wait_fut => res.map_err(|e| BackendError::ExecFailed(e.to_string()))?,
+            res = child.wait() => res.map_err(|e| BackendError::ExecFailed(e.to_string()))?,
         };
+        let (out_res, err_res) = tokio::join!(out_task, err_task);
+        let stdout = out_res.unwrap_or_default();
+        let stderr = err_res.unwrap_or_default();
 
         // Auto-teardown on exit so zero compute units leak
         let _ = self.shutdown().await;
 
-        let (status, stdout, stderr) = result;
         Ok(ExecOutput {
             exit_code: status.code().unwrap_or(-1),
             stdout,
@@ -359,7 +396,12 @@ impl ExecutionBackend for ColabBurst {
 
         self.mark_active(Instant::now()).await;
 
-        let remote_cmd = req.command.join(" ");
+        let remote_cmd = req
+            .command
+            .iter()
+            .map(|a| crate::exec::posix_single_quote(a))
+            .collect::<Vec<_>>()
+            .join(" ");
         let out = Command::new(&self.colab_bin)
             .args(["ssh", "-s", &self.session_name, "--", &remote_cmd])
             .output()
@@ -420,5 +462,38 @@ mod tests {
                 .await
         );
         assert!(!burst.is_session_active());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_oneshot_drains_large_stdout_and_stderr_without_pipe_deadlock() {
+        // Fake `colab` script that succeeds on `usage` / `stop` and writes >128 KiB to both
+        // stdout and stderr on `run` (which deadlocks if child.wait() runs before draining pipes).
+        let dir = std::env::temp_dir().join(format!("quel-colab-pipe-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake_colab = dir.join("colab");
+        let script = r#"#!/bin/sh
+if [ "$1" = "usage" ] || [ "$1" = "stop" ]; then
+  exit 0
+fi
+python3 -c 'import sys; sys.stdout.write("A"*140000); sys.stdout.flush(); sys.stderr.write("B"*140000); sys.stderr.flush()'
+"#;
+        std::fs::write(&fake_colab, script).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_colab, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut burst = ColabBurst::new("quel-pipe-test", "T4");
+        burst.colab_bin = fake_colab.to_string_lossy().into_owned();
+        let out = tokio::time::timeout(
+            Duration::from_secs(10),
+            burst.run_oneshot("dummy.py", &[]),
+        )
+        .await
+        .expect("must not deadlock on >64KiB stdout/stderr")
+        .unwrap();
+        assert_eq!(out.exit_code, 0);
+        assert_eq!(out.stdout.len(), 140_000);
+        assert_eq!(out.stderr.len(), 140_000);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

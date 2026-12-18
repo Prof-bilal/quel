@@ -50,7 +50,7 @@ pub use storyboard::{
 };
 
 pub use gemini_image::{
-    NanoBananaModel, NanoBananaResult, build_nano_banana_request_body,
+    ExtractedGeminiImage, NanoBananaModel, NanoBananaResult, build_nano_banana_request_body,
     extract_image_from_gemini_response, generate_agnes_image_with_key,
     generate_cloudflare_flux_image, generate_cloudflare_flux_image_with_creds,
     generate_huggingface_flux_image, generate_huggingface_flux_image_with_token,
@@ -191,8 +191,31 @@ pub fn classify_follow_up_image_edit(
     latest_artifact: Option<&crate::models::ThreadArtifact>,
 ) -> Option<FollowUpImageRoute> {
     let art = latest_artifact?;
-    let lower = text.trim().to_lowercase();
-    if lower.is_empty() {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.len() > 240 {
+        return None;
+    }
+    // Never hijack slash commands or Creative Director `/imagegen` LLM prompts.
+    if trimmed.starts_with('/') || trimmed.contains("QUEL STUDIO CREATIVE DIRECTOR PROTOCOL") {
+        return None;
+    }
+    let lower = trimmed.to_lowercase();
+
+    // Never hijack requests to create a brand-new image/logo/asset (those must go to the LLM).
+    let is_new_creation = lower.contains("create a ")
+        || lower.contains("create an ")
+        || lower.contains("generate a ")
+        || lower.contains("generate an ")
+        || lower.contains("design a ")
+        || lower.contains("design an ")
+        || lower.contains("draw a ")
+        || lower.contains("draw an ")
+        || lower.contains("make a new")
+        || lower.contains("make a ")
+        || lower.contains("make an ")
+        || lower.contains("new image")
+        || lower.contains("new logo");
+    if is_new_creation {
         return None;
     }
 
@@ -210,15 +233,18 @@ pub fn classify_follow_up_image_edit(
         || lower.contains("palette")
         || lower.contains("lighting")
         || lower.contains("screenshot");
-    let has_edit_verb = lower.contains("change")
-        || lower.contains("swap")
-        || lower.contains("replace")
-        || lower.contains("edit")
-        || lower.contains("update")
-        || lower.contains("make")
-        || lower.contains("add ")
+    let has_edit_verb = lower.contains("change ")
+        || lower.contains("swap ")
+        || lower.contains("replace ")
+        || lower.contains("edit ")
+        || lower.contains("update ")
         || lower.contains("remove ")
-        || lower.contains("turn ");
+        || lower.contains("turn ")
+        || lower.starts_with("change")
+        || lower.starts_with("swap")
+        || lower.starts_with("replace")
+        || lower.starts_with("edit")
+        || lower.starts_with("remove");
     let is_semantic_kw = has_visual_subject && has_edit_verb;
 
     if !is_semantic_kw {

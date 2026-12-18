@@ -3,7 +3,6 @@ use crate::traits::SecretStore;
 use anyhow::{Context, Result};
 use base64::Engine as _;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 /// Free Edge Tier daily allowance on Cloudflare Workers AI.
@@ -41,12 +40,9 @@ impl Default for CloudflareWorkersAiDriver {
 
 impl CloudflareWorkersAiDriver {
     pub fn new() -> Self {
-        let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(90))
-            .build()
-            .expect("reqwest client");
-        Self { http }
+        Self {
+            http: crate::http::shared_http_client().clone(),
+        }
     }
 
     pub fn endpoint_url(account_id: &str, model: CloudflareModel) -> String {
@@ -64,15 +60,16 @@ impl CloudflareWorkersAiDriver {
         reference_images_b64: &[String],
     ) -> Result<serde_json::Value> {
         assert_commercial_safe_model(model.model_id())?;
+        let clamped = crate::studio::gemini_image::clamp_cloudflare_prompt(prompt);
         if model.supports_multi_ref() && !reference_images_b64.is_empty() {
             Ok(serde_json::json!({
-                "prompt": prompt,
+                "prompt": clamped,
                 "reference_images": reference_images_b64,
                 "steps": 4,
             }))
         } else {
             Ok(serde_json::json!({
-                "prompt": prompt,
+                "prompt": clamped,
                 "steps": 4,
             }))
         }

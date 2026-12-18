@@ -2,8 +2,10 @@ use crate::studio::backend::{
     LicenseClass, MediaBackend, MediaBackendError, MediaKind, MediaOutput, MediaRequest,
     StudioModelEntry, StudioTier,
 };
+use crate::studio::drivers::{CloudflareModel, CloudflareWorkersAiDriver};
 use async_trait::async_trait;
-use serde_json::json;
+use base64::Engine as _;
+use serde_json::{Value, json};
 use std::time::Duration;
 
 pub const CLOUDFLARE_STUDIO_CATALOG: &[StudioModelEntry] = &[
@@ -79,6 +81,36 @@ impl CloudflareStudioBackend {
             _ => "@cf/black-forest-labs/flux-1-schnell",
         }
     }
+
+    pub(crate) fn resolve_driver_model(model: &str, kind: MediaKind) -> CloudflareModel {
+        if model.contains("flux-1-schnell") {
+            CloudflareModel::Flux1Schnell
+        } else if model.contains("flux-2-klein")
+            || matches!(kind, MediaKind::CharacterConsistentImage)
+        {
+            CloudflareModel::Flux2Klein4B
+        } else {
+            CloudflareModel::Flux1Schnell
+        }
+    }
+
+    pub(crate) fn decode_cloudflare_image_json(payload: &Value) -> Result<Vec<u8>, MediaBackendError> {
+        let img_b64 = payload
+            .pointer("/result/image")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                MediaBackendError::ProviderFailure(
+                    "Cloudflare Workers AI response missing `/result/image` base64".into(),
+                )
+            })?;
+        base64::engine::general_purpose::STANDARD
+            .decode(img_b64)
+            .map_err(|e| {
+                MediaBackendError::ProviderFailure(format!(
+                    "failed decoding Cloudflare `/result/image` base64: {e}"
+                ))
+            })
+    }
 }
 
 #[async_trait]
@@ -122,32 +154,49 @@ impl MediaBackend for CloudflareStudioBackend {
             .model
             .clone()
             .unwrap_or_else(|| Self::default_model_for_kind(req.kind).to_string());
-        let url = format!("https://api.cloudflare.com/client/v4/accounts/{acct}/ai/run/{model}");
 
-        let body = match req.kind {
-            MediaKind::VoiceoverTts => json!({
-                "prompt": req.prompt,
-                "lang": req.voice.as_deref().unwrap_or("en"),
-            }),
-            _ => json!({
-                "prompt": req.prompt,
-                "width": req.width,
-                "height": req.height,
-            }),
+        let is_image_kind = matches!(
+            req.kind,
+            MediaKind::Image | MediaKind::CharacterConsistentImage
+        );
+
+        let (url, body) = if is_image_kind {
+            let cf_model = Self::resolve_driver_model(&model, req.kind);
+            let mut refs_b64 = Vec::new();
+            if cf_model.supports_multi_ref() {
+                for p in &req.reference_images {
+                    if let Ok(raw) = tokio::fs::read(p).await {
+                        refs_b64.push(base64::engine::general_purpose::STANDARD.encode(raw));
+                    }
+                }
+            }
+            let payload = CloudflareWorkersAiDriver::build_payload(cf_model, &req.prompt, &refs_b64)
+                .map_err(|e| MediaBackendError::ProviderFailure(e.to_string()))?;
+            (CloudflareWorkersAiDriver::endpoint_url(acct, cf_model), payload)
+        } else {
+            let url = format!("https://api.cloudflare.com/client/v4/accounts/{acct}/ai/run/{model}");
+            let payload = match req.kind {
+                MediaKind::VoiceoverTts => json!({
+                    "prompt": req.prompt,
+                    "lang": req.voice.as_deref().unwrap_or("en"),
+                }),
+                _ => json!({
+                    "prompt": req.prompt,
+                }),
+            };
+            (url, payload)
         };
 
-        let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(45))
-            .build()
-            .map_err(|e| MediaBackendError::ProviderFailure(e.to_string()))?;
-        let resp = client
-            .post(&url)
-            .bearer_auth(tok)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| MediaBackendError::ProviderFailure(e.to_string()))?;
+        let client = crate::http::shared_http_client();
+        let resp = crate::http::send_with_transient_retry(|| {
+            client
+                .post(&url)
+                .timeout(Duration::from_secs(90))
+                .bearer_auth(tok)
+                .json(&body)
+        })
+        .await
+        .map_err(|e| MediaBackendError::ProviderFailure(e.to_string()))?;
         let status = resp.status().as_u16();
         if status == 402 || status == 429 {
             return Err(MediaBackendError::QuotaExhausted {
@@ -168,10 +217,18 @@ impl MediaBackend for CloudflareStudioBackend {
                 "HTTP {status}: {text}"
             )));
         }
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| MediaBackendError::ProviderFailure(e.to_string()))?;
+        let bytes = if is_image_kind {
+            let payload: Value = resp
+                .json()
+                .await
+                .map_err(|e| MediaBackendError::ProviderFailure(e.to_string()))?;
+            Self::decode_cloudflare_image_json(&payload)?
+        } else {
+            resp.bytes()
+                .await
+                .map_err(|e| MediaBackendError::ProviderFailure(e.to_string()))?
+                .to_vec()
+        };
         if let Some(parent) = req.output_path.parent() {
             let _ = tokio::fs::create_dir_all(parent).await;
         }
@@ -188,5 +245,30 @@ impl MediaBackend for CloudflareStudioBackend {
             est_cost_usd: 0.0,
             notes: "Generated at $0 via Cloudflare Workers AI".into(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cloudflare_backend_decodes_base64_result_image_and_sends_steps() {
+        let cf_model = CloudflareStudioBackend::resolve_driver_model(
+            "@cf/black-forest-labs/flux-1-schnell",
+            MediaKind::Image,
+        );
+        let payload = CloudflareWorkersAiDriver::build_payload(cf_model, "dark hero", &[]).unwrap();
+        assert_eq!(payload["steps"], 4);
+
+        let resp_json = json!({
+            "success": true,
+            "result": { "image": "iVBORw0KGgpPSw==" }
+        });
+        let bytes = CloudflareStudioBackend::decode_cloudflare_image_json(&resp_json).unwrap();
+        assert_eq!(bytes, b"\x89PNG\r\n\x1a\nOK");
+
+        let bad_json = json!({ "success": true, "result": {} });
+        assert!(CloudflareStudioBackend::decode_cloudflare_image_json(&bad_json).is_err());
     }
 }
