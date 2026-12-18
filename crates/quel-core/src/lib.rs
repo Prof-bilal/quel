@@ -76,15 +76,24 @@ pub use orchestrator::{
 pub use runtime::model_sync::canonical_provider_key;
 pub use runtime::slm_boost::{boost_prompt_for_model, is_small_model, should_escalate_to_frontier};
 pub use runtime::{
-    CliSandbox, PermissionFlagStyle, PromptDelivery, RUNTIME_DESCRIPTORS, RuntimeDescriptor,
-    STANDARD_TOOL_MANIFEST, StreamMode, ToolCategory, ToolGuardDecision, ToolSpec,
-    UNSANDBOXED_BANNER, append_model_flag, append_permission_flags, build_launch_command,
+    CliSandbox, NativeHttpProvider, PermissionFlagStyle, PromptDelivery, RUNTIME_DESCRIPTORS,
+    RuntimeDescriptor, STANDARD_TOOL_MANIFEST, StreamMode, ToolCategory, ToolGuardDecision,
+    ToolSpec, UNSANDBOXED_BANNER, append_model_flag, append_permission_flags,
+    apply_protective_child_env, build_launch_command,
     build_live_providers, default_model_for_provider, dispatch_cli_turn,
-    dispatch_cli_turn_with_mode, dispatch_cli_turn_with_runner, filter_tool_manifest_for_bot,
-    filter_tool_names_for_bot, find_in_path, guard_tool_call_for_bot, load_local_skill_content,
-    models_for_provider, parse_warden_egress_blocked_line, probe_local_runtimes,
-    runtime_descriptor, scan_local_skills, sync_models_for_provider,
-    sync_models_for_provider_with_secrets, tier1_http::Tier1OllamaClient,
+    dispatch_cli_turn_with_mode, dispatch_cli_turn_with_mode_and_session,
+    dispatch_cli_turn_with_runner, dispatch_cli_turn_with_runner_and_session,
+    filter_tool_manifest_for_bot, filter_tool_names_for_bot, find_in_path,
+    format_runtime_model, guard_tool_call_for_bot, is_expired_session_error, is_non_coding_bot,
+    load_local_skill_content, models_for_provider, native_http_provider_from_runtime,
+    parse_warden_egress_blocked_line, probe_local_runtimes, protective_child_env_with,
+    resolve_non_coding_native_route, resolve_non_coding_native_route_with, runtime_descriptor,
+    safe_build_jobs, scan_local_skills,
+    strip_runtime_prefix, sync_models_for_provider, sync_models_for_provider_with_secrets,
+    tier1_http::{
+        Tier1OllamaClient, stream_native_http_cancellable,
+        stream_native_http_cancellable_with_key,
+    },
 };
 pub use scheduler::SystemdUserScheduler;
 pub use secrets::KeychainSecretStore;
@@ -120,8 +129,10 @@ pub use studio::{
     generate_agnes_image_with_key,
     generate_cloudflare_flux_image, generate_cloudflare_flux_image_with_creds,
     generate_huggingface_flux_image, generate_huggingface_flux_image_with_token,
-    generate_nano_banana_image, generate_pollinations_flux_image, higgsfield_referral_url,
+    generate_local_brand_svg_image, generate_nano_banana_image,
+    generate_pollinations_flux_image, higgsfield_referral_url, is_svg_vector_request,
     parse_image_command_args, parse_vtt_to_beats, render_local_imagegen_svg,
+    render_svg_string_to_png,
     resolve_gemini_api_key, resolve_image_aspect_ratio, sanitize_segment, scan_local_media_assets,
     scan_watch_folders_for_new_images, studio_project_root, validate_studio_path,
 };

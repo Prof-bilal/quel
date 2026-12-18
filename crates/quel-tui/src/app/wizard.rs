@@ -79,8 +79,7 @@ impl App {
                     return;
                 }
                 KeyCode::Char('2') => {
-                    self.state.screen = Screen::Board;
-                    self.focus = FocusPane::Main;
+                    self.open_modal(Screen::Board);
                     self.state.status_toast =
                         Some(format!("Assign a task to {handle} on Org Board"));
                     return;

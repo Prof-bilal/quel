@@ -19,6 +19,308 @@ use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+/// Cap parallel Cargo build jobs to half the available CPUs (at least 1) so constrained laptops
+/// with zram do not thrash during `cargo build` / `cargo test`.
+pub fn safe_build_jobs() -> usize {
+    (std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        / 2)
+    .max(1)
+}
+
+/// Protective child environment defaults, filtered by `is_set` so user-set values always win.
+pub fn protective_child_env_with<F>(is_set: F) -> Vec<(&'static str, String)>
+where
+    F: Fn(&str) -> bool,
+{
+    let safe_jobs = safe_build_jobs().to_string();
+    let defaults: [(&'static str, String); 4] = [
+        ("CARGO_BUILD_JOBS", safe_jobs),
+        ("NODE_OPTIONS", "--max-old-space-size=1536".to_string()),
+        ("OPENCODE_DISABLE_LSP_DOWNLOAD", "true".to_string()),
+        ("OPENCODE_DISABLE_LSP", "true".to_string()),
+    ];
+    defaults
+        .into_iter()
+        .filter(|(key, _)| !is_set(key))
+        .collect()
+}
+
+/// Inject protective defaults into an agent child process unless the user already set them.
+pub fn apply_protective_child_env(cmd: &mut Command) {
+    for (key, value) in protective_child_env_with(|k| std::env::var_os(k).is_some()) {
+        cmd.env(key, value);
+    }
+}
+
+/// Strip one or more leading `{runtime}/` prefixes from a model name.
+pub fn strip_runtime_prefix<'a>(runtime: &str, model: &'a str) -> &'a str {
+    let rt = runtime.trim();
+    let mut cur = model.trim();
+    if rt.is_empty() {
+        return cur;
+    }
+    while let Some((prefix, rest)) = cur.split_once('/') {
+        if prefix.trim().eq_ignore_ascii_case(rt) {
+            cur = rest.trim_start_matches('/');
+        } else {
+            break;
+        }
+    }
+    cur
+}
+
+/// Format `runtime/model` without duplicating the runtime prefix (`opencode/opencode/x` ->
+/// `opencode/x`).
+pub fn format_runtime_model(runtime: &str, model: &str) -> String {
+    let rt = runtime.trim();
+    let short = strip_runtime_prefix(rt, model);
+    if rt.is_empty() {
+        short.to_string()
+    } else if short.is_empty() {
+        rt.to_string()
+    } else {
+        format!("{rt}/{short}")
+    }
+}
+
+/// Detect CLI errors caused by a stale/unknown resumed session ID so the caller can retry fresh.
+pub fn is_expired_session_error(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    let mentions_session = lower.contains("session")
+        || lower.contains("conversation")
+        || lower.contains("resume");
+    if !mentions_session {
+        return false;
+    }
+    [
+        "not found",
+        "unknown",
+        "expired",
+        "does not exist",
+        "no such",
+        "invalid session",
+        "invalid resume",
+        "could not find",
+        "cannot find",
+        "couldn't find",
+        "no conversation",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+/// Native Rust HTTP chat providers that avoid spawning heavy CLI runtimes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeHttpProvider {
+    Ollama,
+    OpenAi,
+    OpenRouter,
+    Anthropic,
+    Gemini,
+}
+
+impl NativeHttpProvider {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ollama => "ollama/native",
+            Self::OpenAi => "openai/native",
+            Self::OpenRouter => "openrouter/native",
+            Self::Anthropic => "anthropic/native",
+            Self::Gemini => "gemini/native",
+        }
+    }
+}
+
+pub fn native_http_provider_from_runtime(runtime: &str) -> Option<NativeHttpProvider> {
+    match runtime.trim().to_ascii_lowercase().as_str() {
+        "ollama" | "ollama/native" => Some(NativeHttpProvider::Ollama),
+        "openai/native" => Some(NativeHttpProvider::OpenAi),
+        "openrouter/native" => Some(NativeHttpProvider::OpenRouter),
+        "anthropic/native" => Some(NativeHttpProvider::Anthropic),
+        "gemini/native" => Some(NativeHttpProvider::Gemini),
+        _ => None,
+    }
+}
+
+/// Non-coding bots (`@Image`, creative/planner/research/growth) that do not edit files or run shell.
+pub fn is_non_coding_bot(bot: &Bot) -> bool {
+    if bot.powers.edit_worktree || bot.powers.run_shell {
+        return false;
+    }
+    if matches!(bot.role, BotRole::CodingBuilder | BotRole::Reviewer) {
+        return false;
+    }
+    if matches!(bot.role, BotRole::GrowthBot | BotRole::ResearchRea) {
+        return true;
+    }
+    let handle = bot.handle.trim_start_matches('@').to_ascii_lowercase();
+    [
+        "image",
+        "img",
+        "creative",
+        "design",
+        "planner",
+        "plan",
+        "research",
+        "researcher",
+        "rea",
+        "growth",
+        "marketing",
+    ]
+    .iter()
+    .any(|kw| handle.contains(kw))
+}
+
+fn env_nonempty(key: &str) -> bool {
+    std::env::var(key)
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false)
+}
+
+fn ollama_configured_locally() -> bool {
+    env_nonempty("OLLAMA_HOST") || find_in_path("ollama").is_some()
+}
+
+fn default_native_provider_available(provider: &str) -> bool {
+    match provider {
+        "anthropic" => env_nonempty("ANTHROPIC_API_KEY"),
+        "openai" => env_nonempty("OPENAI_API_KEY"),
+        "gemini" => env_nonempty("GEMINI_API_KEY") || env_nonempty("GOOGLE_API_KEY"),
+        "openrouter" => env_nonempty("OPENROUTER_API_KEY"),
+        "ollama" => ollama_configured_locally(),
+        _ => false,
+    }
+}
+
+/// For non-coding bots currently routed to the heavy `opencode` CLI, prefer the native Rust HTTP
+/// provider when a provider key or local Ollama is available. Returns `(runtime, model)`.
+pub fn resolve_non_coding_native_route(
+    bot: Option<&Bot>,
+    runtime: &str,
+    model: &str,
+) -> Option<(String, String)> {
+    resolve_non_coding_native_route_with(bot, runtime, model, default_native_provider_available)
+}
+
+/// Same as [`resolve_non_coding_native_route`] with a custom provider-availability check
+/// (`"anthropic"`, `"openai"`, `"gemini"`, `"openrouter"`, `"ollama"`).
+pub fn resolve_non_coding_native_route_with<F>(
+    bot: Option<&Bot>,
+    runtime: &str,
+    model: &str,
+    is_available: F,
+) -> Option<(String, String)>
+where
+    F: Fn(&str) -> bool,
+{
+    if !runtime.trim().eq_ignore_ascii_case("opencode") {
+        return None;
+    }
+    let bot = bot?;
+    if !is_non_coding_bot(bot) {
+        return None;
+    }
+    let model_trimmed = model.trim();
+    let lower_model = model_trimmed.to_ascii_lowercase();
+    let model_is_default = model_trimmed.is_empty()
+        || lower_model == "default"
+        || lower_model == "opencode-default";
+    // `opencode`-specific models (e.g. `opencode/big-pickle`) cannot run on native providers:
+    // treat them as an explicit pin to `opencode`.
+    let opencode_specific = lower_model.starts_with("opencode/")
+        || (lower_model.starts_with("opencode-") && !model_is_default)
+        || lower_model.contains("big-pickle");
+    if opencode_specific {
+        return None;
+    }
+    if model_is_default {
+        if is_available("ollama") {
+            return Some((
+                NativeHttpProvider::Ollama.label().into(),
+                "qwen2.5-coder".to_string(),
+            ));
+        }
+        if is_available("openrouter") {
+            return Some((
+                NativeHttpProvider::OpenRouter.label().into(),
+                "openrouter/auto".to_string(),
+            ));
+        }
+        if is_available("gemini") {
+            return Some((
+                NativeHttpProvider::Gemini.label().into(),
+                "gemini-2.5-flash".to_string(),
+            ));
+        }
+        if is_available("anthropic") {
+            return Some((
+                NativeHttpProvider::Anthropic.label().into(),
+                "claude-sonnet-4-6".to_string(),
+            ));
+        }
+        if is_available("openai") {
+            return Some((
+                NativeHttpProvider::OpenAi.label().into(),
+                "gpt-4.1-mini".to_string(),
+            ));
+        }
+        return None;
+    }
+    let provider_hint = if !bot.provider.trim().is_empty() {
+        bot.provider.trim().to_ascii_lowercase()
+    } else {
+        runtime.trim().to_ascii_lowercase()
+    };
+    let strip_model_prefix = |prefix: &str| {
+        if model_trimmed.len() >= prefix.len()
+            && model_trimmed[..prefix.len()].eq_ignore_ascii_case(prefix)
+        {
+            model_trimmed[prefix.len()..].trim_start_matches('/')
+        } else {
+            model_trimmed
+        }
+    };
+    let wants_anthropic = provider_hint == "anthropic"
+        || lower_model.starts_with("claude")
+        || lower_model.starts_with("anthropic/");
+    if wants_anthropic && is_available("anthropic") {
+        let m = strip_model_prefix("anthropic/");
+        return Some((NativeHttpProvider::Anthropic.label().into(), m.to_string()));
+    }
+    let wants_openai = provider_hint == "openai"
+        || lower_model.starts_with("gpt-")
+        || lower_model.starts_with("o1")
+        || lower_model.starts_with("o3")
+        || lower_model.starts_with("o4")
+        || lower_model.starts_with("openai/");
+    if wants_openai && is_available("openai") {
+        let m = strip_model_prefix("openai/");
+        return Some((NativeHttpProvider::OpenAi.label().into(), m.to_string()));
+    }
+    let wants_gemini = provider_hint == "gemini"
+        || lower_model.starts_with("gemini-")
+        || lower_model.starts_with("google/");
+    if wants_gemini && is_available("gemini") {
+        let m = strip_model_prefix("google/");
+        return Some((NativeHttpProvider::Gemini.label().into(), m.to_string()));
+    }
+    if is_available("openrouter") {
+        return Some((
+            NativeHttpProvider::OpenRouter.label().into(),
+            model_trimmed.to_string(),
+        ));
+    }
+    if is_available("ollama") {
+        return Some((
+            NativeHttpProvider::Ollama.label().into(),
+            model_trimmed.to_string(),
+        ));
+    }
+    None
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamMode {
     JsonLines,
@@ -1099,6 +1401,16 @@ pub fn build_launch_command(
                 .chain(args.iter().cloned())
                 .collect();
             apply_runtime_profile(runtime_lower, &real_bin, sandbox.network_mode, &mut spec);
+            for key in [
+                "CARGO_BUILD_JOBS",
+                "NODE_OPTIONS",
+                "OPENCODE_DISABLE_LSP_DOWNLOAD",
+                "OPENCODE_DISABLE_LSP",
+            ] {
+                if !spec.allow_env.iter().any(|e| e == key) {
+                    spec.allow_env.push(key.to_string());
+                }
+            }
             spec.sanitize_mount_paths();
             let (cmd, path) = runner.build_run_command_presanitized(run_id, &mut spec)?;
             (cmd, Some(path))
@@ -1112,6 +1424,21 @@ pub fn build_launch_command(
     cmd.current_dir(&effective_cwd);
     cmd.env("NO_PROXY", "127.0.0.1,localhost,::1")
         .env("no_proxy", "127.0.0.1,localhost,::1");
+    apply_protective_child_env(&mut cmd);
+    // Lower CPU + I/O priority of agent/build processes on Linux (inherited by grandchildren).
+    #[cfg(target_os = "linux")]
+    unsafe {
+        cmd.pre_exec(|| {
+            let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 10);
+            let _ = libc::syscall(
+                libc::SYS_ioprio_set,
+                1 as libc::c_long,
+                0 as libc::c_long,
+                (3u32 << 13) as libc::c_long,
+            );
+            Ok(())
+        });
+    }
     Ok((cmd, policy_path))
 }
 
@@ -1171,6 +1498,36 @@ pub async fn dispatch_cli_turn_with_mode(
     .await
 }
 
+/// Dispatch a CLI turn with an optional saved session ID (`--session` / `--resume`).
+#[allow(clippy::too_many_arguments)]
+pub async fn dispatch_cli_turn_with_mode_and_session(
+    runtime: &str,
+    model: &str,
+    effort: &str,
+    system_prompt: &str,
+    user_prompt: &str,
+    sandbox: &CliSandbox,
+    permission_mode: PermissionMode,
+    resume_session: Option<&str>,
+    tx: mpsc::Sender<TurnEvent>,
+    cancel: CancellationToken,
+) -> Result<String> {
+    dispatch_cli_turn_with_runner_and_session(
+        &WardenRunner::default_runner(),
+        runtime,
+        model,
+        effort,
+        system_prompt,
+        user_prompt,
+        sandbox,
+        permission_mode,
+        resume_session,
+        tx,
+        cancel,
+    )
+    .await
+}
+
 /// Same as [`dispatch_cli_turn_with_mode`] with an injectable [`WardenRunner`] (used by tests).
 #[allow(clippy::too_many_arguments)]
 pub async fn dispatch_cli_turn_with_runner(
@@ -1182,6 +1539,99 @@ pub async fn dispatch_cli_turn_with_runner(
     user_prompt: &str,
     sandbox: &CliSandbox,
     permission_mode: PermissionMode,
+    tx: mpsc::Sender<TurnEvent>,
+    cancel: CancellationToken,
+) -> Result<String> {
+    dispatch_cli_turn_with_runner_and_session(
+        runner,
+        runtime,
+        model,
+        effort,
+        system_prompt,
+        user_prompt,
+        sandbox,
+        permission_mode,
+        None,
+        tx,
+        cancel,
+    )
+    .await
+}
+
+/// Dispatch with a saved session ID, retrying once without it when the CLI reports an
+/// unknown/expired session.
+#[allow(clippy::too_many_arguments)]
+pub async fn dispatch_cli_turn_with_runner_and_session(
+    runner: &WardenRunner,
+    runtime: &str,
+    model: &str,
+    effort: &str,
+    system_prompt: &str,
+    user_prompt: &str,
+    sandbox: &CliSandbox,
+    permission_mode: PermissionMode,
+    resume_session: Option<&str>,
+    tx: mpsc::Sender<TurnEvent>,
+    cancel: CancellationToken,
+) -> Result<String> {
+    let resume = resume_session.map(str::to_string);
+    let tx_for_attempt = tx.clone();
+    retry_expired_session(resume, &tx, move |sid| {
+        let tx = tx_for_attempt.clone();
+        let cancel = cancel.clone();
+        async move {
+            dispatch_cli_turn_once(
+                runner,
+                runtime,
+                model,
+                effort,
+                system_prompt,
+                user_prompt,
+                sandbox,
+                permission_mode,
+                sid.as_deref(),
+                tx,
+                cancel,
+            )
+            .await
+        }
+    })
+    .await
+}
+
+/// Retry once without a session when a resumed turn reports an unknown/expired session.
+async fn retry_expired_session<F, Fut>(
+    resume: Option<String>,
+    tx: &mpsc::Sender<TurnEvent>,
+    mut attempt: F,
+) -> Result<String>
+where
+    F: FnMut(Option<String>) -> Fut,
+    Fut: std::future::Future<Output = Result<String>>,
+{
+    let resume = resume.filter(|s| !s.trim().is_empty());
+    let had_resume = resume.is_some();
+    let first = attempt(resume).await;
+    match first {
+        Err(err) if had_resume && is_expired_session_error(&err.to_string()) => {
+            let _ = tx.send(TurnEvent::SessionId(String::new())).await;
+            attempt(None).await
+        }
+        other => other,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_cli_turn_once(
+    runner: &WardenRunner,
+    runtime: &str,
+    model: &str,
+    effort: &str,
+    system_prompt: &str,
+    user_prompt: &str,
+    sandbox: &CliSandbox,
+    permission_mode: PermissionMode,
+    resume_session: Option<&str>,
     tx: mpsc::Sender<TurnEvent>,
     cancel: CancellationToken,
 ) -> Result<String> {
@@ -1217,6 +1667,20 @@ pub async fn dispatch_cli_turn_with_runner(
 
     // Apply native CLI permission flags for the chosen PermissionMode (plan / approve-edits / auto / full)
     append_permission_flags(&rt_lower, permission_mode, cwd, &mut args);
+
+    if let Some(session_id) = resume_session.filter(|s| !s.trim().is_empty()) {
+        match rt_lower.as_str() {
+            "opencode" => {
+                args.push("--session".into());
+                args.push(session_id.trim().to_string());
+            }
+            "claude" => {
+                args.push("--resume".into());
+                args.push(session_id.trim().to_string());
+            }
+            _ => {}
+        }
+    }
 
     if prompt_as_flag {
         args.push("-p".into());
@@ -1306,10 +1770,7 @@ pub async fn dispatch_cli_turn_with_runner(
         .and_then(|p| p.file_name())
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "workspace".into());
-    let short_model = match model.trim().split_once('/') {
-        Some((prefix, rest)) if prefix.eq_ignore_ascii_case(runtime.trim()) => rest.trim(),
-        _ => model.trim(),
-    };
+    let short_model = strip_runtime_prefix(runtime, model);
     let launch_summary = match (short_model.is_empty(), dir_label.is_empty()) {
         (true, _) => dir_label.clone(),
         (false, true) => short_model.to_string(),
@@ -1350,6 +1811,7 @@ pub async fn dispatch_cli_turn_with_runner(
     let mut streamed_partial_deltas = false;
     let mut was_cancelled = false;
 
+    let mut last_session_id: Option<String> = None;
     if json_stream_mode {
         let mut out_lines = BufReader::new(stdout).lines();
         loop {
@@ -1374,6 +1836,13 @@ pub async fn dispatch_cli_turn_with_runner(
             for ev in emitted {
                 if let TurnEvent::AskQuestion(ref card) = ev {
                     captured_ask_prompt = Some(card.prompt.clone());
+                }
+                if let TurnEvent::SessionId(ref sid) = ev {
+                    let sid = sid.trim().to_string();
+                    if last_session_id.as_deref() == Some(sid.as_str()) {
+                        continue;
+                    }
+                    last_session_id = Some(sid);
                 }
                 let _ = tx.send(ev).await;
             }
@@ -1469,19 +1938,30 @@ pub async fn dispatch_cli_turn_with_runner(
             })
             .await;
     }
-    let _ = tx
-        .send(TurnEvent::ToolFinished {
-            name: runtime.to_string(),
-            ok: status.success(),
-            summary: format!("Finished `{runtime}` ({model}) in {dir_label}"),
-        })
-        .await;
-    if !status.success() {
+    if status.success() {
+        let _ = tx
+            .send(TurnEvent::ToolFinished {
+                name: runtime.to_string(),
+                ok: true,
+                summary: format!("Finished `{runtime}` ({model}) in {dir_label}"),
+            })
+            .await;
+    } else {
         let detail = resolve_cli_error_detail(
             last_json_error.as_deref(),
             &err_buf,
             Some(&full_text),
         );
+        if resume_session.is_some() && is_expired_session_error(&detail) {
+            anyhow::bail!("`{runtime}` exited with {:?}: {detail}", status.code());
+        }
+        let _ = tx
+            .send(TurnEvent::ToolFinished {
+                name: runtime.to_string(),
+                ok: false,
+                summary: format!("Finished `{runtime}` ({model}) in {dir_label}"),
+            })
+            .await;
         anyhow::bail!("`{runtime}` exited with {:?}: {detail}", status.code());
     }
     if full_text.trim().is_empty() {
@@ -1500,7 +1980,7 @@ pub async fn dispatch_cli_turn_with_runner(
     let _ = tx
         .send(TurnEvent::Finished {
             full_text: trimmed.clone(),
-            model: format!("{runtime}/{model}"),
+            model: format_runtime_model(runtime, model),
         })
         .await;
     Ok(trimmed)
@@ -2173,12 +2653,61 @@ pub(crate) fn resolve_cli_error_detail(
     }
 }
 
+const CLI_TOOL_SUMMARY_POINTERS: &[&str] = &[
+    "/part/state/title",
+    "/part/state/input/command",
+    "/part/state/input/cmd",
+    "/part/state/input/filePath",
+    "/part/state/input/file_path",
+    "/part/state/input/path",
+    "/part/state/input/pattern",
+    "/part/state/input/query",
+    "/part/state/input/url",
+    "/input/command",
+    "/input/filePath",
+    "/input/file_path",
+    "/input/path",
+    "/input/pattern",
+    "/input/query",
+];
+
+/// Extract a useful tool argument from a CLI stream-json event. Empty values and values that
+/// merely repeat the tool name are skipped so UI rows never show `read · read`.
+fn extract_cli_tool_summary(val: &serde_json::Value, name: &str) -> String {
+    let tool_name = name.trim();
+    for ptr in CLI_TOOL_SUMMARY_POINTERS {
+        if let Some(raw) = val.pointer(ptr).and_then(|v| v.as_str()) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case(tool_name) {
+                return trimmed.chars().take(72).collect();
+            }
+        }
+    }
+    String::new()
+}
+
+/// Parse one structured CLI stream JSON line into live events.
+pub fn parse_stream_json_line(val: &serde_json::Value) -> Option<Vec<TurnEvent>> {
+    parse_cli_stream_json_events(val)
+}
+
 /// Parse structured NDJSON streaming lines from `opencode run --format json`,
 /// `claude --output-format stream-json`, `codex exec --json`, and `gemini --output-format stream-json`
 /// into live Thinking, ToolStarted, ToolFinished, and Delta events.
 pub fn parse_cli_stream_json_events(val: &serde_json::Value) -> Option<Vec<TurnEvent>> {
     let mut events = Vec::new();
     let kind = val.get("type").and_then(|t| t.as_str()).unwrap_or("");
+    if let Some(sid) = val
+        .get("sessionID")
+        .or_else(|| val.get("session_id"))
+        .or_else(|| val.pointer("/part/sessionID"))
+        .or_else(|| val.pointer("/part/session_id"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        events.push(TurnEvent::SessionId(sid.to_string()));
+    }
 
     match kind {
         // OpenCode `--format json` events (`reasoning`, `tool_use`, `text`, `step_start`, `step_finish`)
@@ -2209,16 +2738,7 @@ pub fn parse_cli_stream_json_events(val: &serde_json::Value) -> Option<Vec<TurnE
                 .and_then(|v| v.as_str())
                 .unwrap_or("running");
             let ask_card = extract_ask_card_from_tool_use(&name, val);
-            let mut summary = val
-                .pointer("/part/state/title")
-                .or_else(|| val.pointer("/part/state/input/command"))
-                .or_else(|| val.pointer("/part/state/input/filePath"))
-                .or_else(|| val.pointer("/input/command"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .chars()
-                .take(72)
-                .collect::<String>();
+            let mut summary = extract_cli_tool_summary(val, &name);
             if summary.is_empty()
                 && let Some(ref card) = ask_card
             {
@@ -2344,16 +2864,7 @@ pub fn parse_cli_stream_json_events(val: &serde_json::Value) -> Option<Vec<TurnE
                                 .unwrap_or("tool")
                                 .to_string();
                             let ask_card = extract_ask_card_from_tool_use(&name, b);
-                            let mut summary: String = b
-                                .pointer("/input/command")
-                                .or_else(|| b.pointer("/input/file_path"))
-                                .or_else(|| b.pointer("/input/path"))
-                                .or_else(|| b.pointer("/input/query"))
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .chars()
-                                .take(72)
-                                .collect();
+                            let mut summary = extract_cli_tool_summary(b, &name);
                             if summary.is_empty()
                                 && let Some(ref card) = ask_card
                             {
@@ -2426,7 +2937,13 @@ pub fn parse_cli_stream_json_events(val: &serde_json::Value) -> Option<Vec<TurnE
             }
             Some(events)
         }
-        _ => None,
+        _ => {
+            if events.is_empty() {
+                None
+            } else {
+                Some(events)
+            }
+        }
     }
 }
 
@@ -3035,6 +3552,83 @@ mod sandbox_tests {
     }
 
     #[test]
+    fn stream_tool_use_extracts_real_arguments_and_never_echoes_tool_name() {
+        let glob = serde_json::json!({
+            "type": "tool_use",
+            "part": {
+                "tool": "glob",
+                "state": {"status": "running", "input": {"pattern": "crates/**/*.rs"}}
+            }
+        });
+        let evs = parse_stream_json_line(&glob).expect("glob event");
+        assert!(matches!(
+            &evs[0],
+            TurnEvent::ToolStarted { name, summary }
+                if name == "glob" && summary == "crates/**/*.rs"
+        ));
+
+        let grep = serde_json::json!({
+            "type": "tool_use",
+            "part": {
+                "tool": "grep",
+                "state": {"status": "running", "input": {"pattern": "\"fn parse\""}}
+            }
+        });
+        let evs = parse_stream_json_line(&grep).expect("grep event");
+        assert!(matches!(
+            &evs[0],
+            TurnEvent::ToolStarted { name, summary }
+                if name == "grep" && summary == "\"fn parse\""
+        ));
+
+        let read_file_path = serde_json::json!({
+            "type": "tool_use",
+            "part": {
+                "tool": "read",
+                "state": {"status": "completed", "input": {"file_path": "src/main.rs"}}
+            }
+        });
+        let evs = parse_stream_json_line(&read_file_path).expect("read file_path event");
+        assert!(matches!(
+            &evs[0],
+            TurnEvent::ToolFinished { name, ok: true, summary }
+                if name == "read" && summary == "src/main.rs"
+        ));
+
+        let read_path = serde_json::json!({
+            "type": "tool_use",
+            "part": {
+                "tool": "read",
+                "state": {
+                    "status": "running",
+                    "title": "read",
+                    "input": {"path": "README.md"}
+                }
+            }
+        });
+        let evs = parse_stream_json_line(&read_path).expect("read path event");
+        assert!(matches!(
+            &evs[0],
+            TurnEvent::ToolStarted { name, summary }
+                if name == "read" && summary == "README.md"
+        ));
+
+        let echo = serde_json::json!({
+            "type": "tool_use",
+            "part": {
+                "tool": "read",
+                "state": {"status": "running", "input": {"path": "READ"}}
+            }
+        });
+        let evs = parse_stream_json_line(&echo).expect("echo event");
+        assert!(matches!(
+            &evs[0],
+            TurnEvent::ToolStarted { name, summary }
+                if name == "read" && summary.is_empty()
+        ));
+    }
+
+    #[test]
     fn claude_stream_event_deltas_stream_live_and_skip_assistant_replay() {
         let mut full_text = String::new();
         let mut last_err = None;
@@ -3442,5 +4036,318 @@ warden run: resource limit exceeded: memory (2048MB)"#;
                 "aarch64 — ARM64".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn parse_stream_json_line_extracts_opencode_and_claude_session_ids() {
+        let opencode: serde_json::Value = serde_json::json!({
+            "type": "text",
+            "sessionID": "ses_open_123",
+            "part": { "text": "hello", "sessionID": "ses_part_ignored" }
+        });
+        let evs = parse_stream_json_line(&opencode).expect("opencode events");
+        assert!(
+            evs.iter()
+                .any(|e| matches!(e, TurnEvent::SessionId(id) if id == "ses_open_123")),
+            "expected opencode session ID, got {evs:?}"
+        );
+
+        let claude: serde_json::Value = serde_json::json!({
+            "type": "system",
+            "subtype": "init",
+            "session_id": "claude-sess-456"
+        });
+        let evs = parse_stream_json_line(&claude).expect("claude events");
+        assert!(
+            evs.iter()
+                .any(|e| matches!(e, TurnEvent::SessionId(id) if id == "claude-sess-456")),
+            "expected claude session ID, got {evs:?}"
+        );
+
+        let part_only: serde_json::Value = serde_json::json!({
+            "type": "custom",
+            "part": { "sessionID": "ses_part_789" }
+        });
+        let evs = parse_stream_json_line(&part_only).expect("part session events");
+        assert!(
+            evs.iter()
+                .any(|e| matches!(e, TurnEvent::SessionId(id) if id == "ses_part_789"))
+        );
+    }
+
+    #[test]
+    fn strip_runtime_prefix_removes_duplicate_runtime_segments() {
+        assert_eq!(
+            strip_runtime_prefix("opencode", "opencode/big-pickle"),
+            "big-pickle"
+        );
+        assert_eq!(
+            format_runtime_model("opencode", "opencode/big-pickle"),
+            "opencode/big-pickle"
+        );
+        assert_eq!(
+            format_runtime_model("opencode", "opencode/opencode/big-pickle"),
+            "opencode/big-pickle"
+        );
+        assert_eq!(
+            format_runtime_model("claude", "claude-sonnet-4-6"),
+            "claude/claude-sonnet-4-6"
+        );
+    }
+
+    #[test]
+    fn safe_build_jobs_is_at_least_one_and_env_defaults_never_override() {
+        assert!(safe_build_jobs() >= 1);
+        let defaults = protective_child_env_with(|_| false);
+        let keys: Vec<&str> = defaults.iter().map(|(k, _)| *k).collect();
+        assert!(keys.contains(&"CARGO_BUILD_JOBS"));
+        assert!(keys.contains(&"NODE_OPTIONS"));
+        assert!(keys.contains(&"OPENCODE_DISABLE_LSP_DOWNLOAD"));
+        assert!(keys.contains(&"OPENCODE_DISABLE_LSP"));
+        let jobs = defaults
+            .iter()
+            .find(|(k, _)| *k == "CARGO_BUILD_JOBS")
+            .map(|(_, v)| v.parse::<usize>().unwrap())
+            .unwrap();
+        assert_eq!(jobs, safe_build_jobs());
+
+        // User-set values must not be overridden.
+        let filtered = protective_child_env_with(|k| {
+            matches!(k, "CARGO_BUILD_JOBS" | "NODE_OPTIONS")
+        });
+        assert!(
+            filtered
+                .iter()
+                .all(|(k, _)| !matches!(*k, "CARGO_BUILD_JOBS" | "NODE_OPTIONS")),
+            "user-set env must be preserved: {filtered:?}"
+        );
+        assert!(
+            filtered
+                .iter()
+                .any(|(k, v)| *k == "OPENCODE_DISABLE_LSP" && v == "true")
+        );
+    }
+
+    fn non_coding_image_bot(model: &str) -> Bot {
+        Bot {
+            name: "Image".into(),
+            handle: "@Image".into(),
+            role: BotRole::GrowthBot,
+            pool: crate::models::PoolState::Cold,
+            runtime: "opencode".into(),
+            provider: "opencode".into(),
+            model: model.into(),
+            effort: "high".into(),
+            worktree: ".".into(),
+            rss_mib: 0.0,
+            status_text: String::new(),
+            instructions: String::new(),
+            powers: BotRole::GrowthBot.default_powers(),
+            avatar: String::new(),
+        }
+    }
+
+    #[test]
+    fn non_coding_native_route_prefers_native_falls_back_and_respects_pin() {
+        let image_bot = non_coding_image_bot("claude-sonnet-4-6");
+
+        // No native provider configured -> fall back to opencode.
+        assert_eq!(
+            resolve_non_coding_native_route_with(Some(&image_bot), "opencode", "claude-sonnet-4-6", |_| false),
+            None,
+            "must fall back to opencode when no native provider is configured"
+        );
+
+        // Anthropic available -> native Rust HTTP provider (~5 MiB), not opencode.
+        assert_eq!(
+            resolve_non_coding_native_route_with(Some(&image_bot), "opencode", "claude-sonnet-4-6", |p| p == "anthropic"),
+            Some(("anthropic/native".to_string(), "claude-sonnet-4-6".to_string()))
+        );
+
+        // OpenAI available -> native Rust HTTP provider.
+        assert_eq!(
+            resolve_non_coding_native_route_with(Some(&image_bot), "opencode", "openai/gpt-4.1", |p| p == "openai"),
+            Some(("openai/native".to_string(), "gpt-4.1".to_string()))
+        );
+
+        // Default opencode model with local Ollama available -> native Ollama.
+        let default_bot = non_coding_image_bot("opencode-default");
+        assert_eq!(
+            resolve_non_coding_native_route_with(Some(&default_bot), "opencode", "opencode-default", |p| p == "ollama"),
+            Some(("ollama/native".to_string(), "qwen2.5-coder".to_string()))
+        );
+
+        // Explicit opencode-specific model is pinned to opencode even when native keys exist.
+        let pinned = non_coding_image_bot("opencode/big-pickle");
+        assert_eq!(
+            resolve_non_coding_native_route_with(Some(&pinned), "opencode", "opencode/big-pickle", |_| true),
+            None,
+            "explicit opencode-specific model must stay on opencode"
+        );
+
+        // Coding bots are never routed away from their CLI runtime.
+        let mut coder = image_bot.clone();
+        coder.powers.edit_worktree = true;
+        assert_eq!(
+            resolve_non_coding_native_route_with(Some(&coder), "opencode", "claude-sonnet-4-6", |_| true),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn expired_session_error_clears_id_and_retries_once_without_session() {
+        use std::sync::{Arc, Mutex};
+        let (tx, mut rx) = mpsc::channel(4);
+        let seen: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_attempt = seen.clone();
+        let result = retry_expired_session(Some("stale-session".into()), &tx, move |sid| {
+            let seen = seen_attempt.clone();
+            async move {
+                seen.lock().unwrap().push(sid.clone());
+                if sid.is_some() {
+                    anyhow::bail!("Error: session not found: stale-session")
+                } else {
+                    Ok("fresh reply".to_string())
+                }
+            }
+        })
+        .await
+        .expect("retry without session should succeed");
+        assert_eq!(result, "fresh reply");
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![Some("stale-session".to_string()), None]
+        );
+        assert!(
+            matches!(rx.recv().await, Some(TurnEvent::SessionId(id)) if id.is_empty()),
+            "expired session must clear the saved session ID before retrying"
+        );
+    }
+
+    #[tokio::test]
+    async fn non_session_error_is_not_retried() {
+        use std::sync::{Arc, Mutex};
+        let (tx, _rx) = mpsc::channel(4);
+        let calls = Arc::new(Mutex::new(0usize));
+        let calls_attempt = calls.clone();
+        let err = retry_expired_session(Some("valid-session".into()), &tx, move |_sid| {
+            let calls = calls_attempt.clone();
+            async move {
+                *calls.lock().unwrap() += 1;
+                anyhow::bail!("authentication failed")
+            }
+        })
+        .await
+        .expect_err("non-session error must fail");
+        assert!(err.to_string().contains("authentication failed"));
+        assert_eq!(*calls.lock().unwrap(), 1, "must not retry unrelated errors");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dispatch_passes_session_flag_and_retries_without_it_on_expired_session() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let wt = tmp_worktree();
+        let bin_dir = wt.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let log = wt.join("args.log");
+
+        // Fake CLI: log its args, fail when a session flag is present, then succeed on retry.
+        let script = format!(
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$*\" >> '{log}'\n\
+             case \" $* \" in\n\
+               *\" --session \"*|*\" --resume \"*)\n\
+                 echo 'Error: session not found: stale-session' >&2\n\
+                 exit 1\n\
+                 ;;\n\
+             esac\n\
+             printf '%s\\n' '{{\"type\":\"text\",\"part\":{{\"type\":\"text\",\"text\":\"fresh reply\"}}}}'\n",
+            log = log.display()
+        );
+
+        // Point the binary lookup at the fake CLIs without changing the process PATH.
+        let path_env = std::env::var("PATH").unwrap_or_default();
+        let mut cache_keys = Vec::new();
+        for name in ["opencode", "claude"] {
+            let bin = bin_dir.join(name);
+            std::fs::write(&bin, &script).unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let key = (path_env.clone(), name.to_string());
+            PATH_BIN_CACHE
+                .write()
+                .unwrap()
+                .insert(key.clone(), Some(bin));
+            cache_keys.push(key);
+        }
+
+        struct CacheGuard(Vec<(String, String)>);
+        impl Drop for CacheGuard {
+            fn drop(&mut self) {
+                if let Ok(mut cache) = PATH_BIN_CACHE.write() {
+                    for key in &self.0 {
+                        cache.remove(key);
+                    }
+                }
+            }
+        }
+        let _cache_guard = CacheGuard(cache_keys);
+
+        let runner = WardenRunner::new("/nonexistent/warden-missing", &wt);
+        let sb = CliSandbox::new(wt.clone(), coder_policy(&wt)).allow_unsandboxed(true);
+
+        for (runtime, flag) in [("opencode", "--session"), ("claude", "--resume")] {
+            let _ = std::fs::remove_file(&log);
+            let (tx, mut rx) = mpsc::channel(64);
+            let reply = dispatch_cli_turn_with_runner_and_session(
+                &runner,
+                runtime,
+                "default",
+                "high",
+                "",
+                "hello",
+                &sb,
+                PermissionMode::AutoAcceptEdits,
+                Some("stale-session"),
+                tx,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{runtime} dispatch failed: {e}"));
+            assert_eq!(reply, "fresh reply", "{runtime}");
+
+            let log_text = std::fs::read_to_string(&log).unwrap();
+            let lines: Vec<&str> = log_text.lines().collect();
+            assert_eq!(lines.len(), 2, "{runtime} must run twice: {log_text}");
+            assert!(
+                lines[0].contains(&format!("{flag} stale-session")),
+                "{runtime} first call must pass {flag}: {}",
+                lines[0]
+            );
+            assert!(
+                !lines[1].contains("--session") && !lines[1].contains("--resume"),
+                "{runtime} retry must not pass a session flag: {}",
+                lines[1]
+            );
+            assert!(
+                lines[1].contains("hello"),
+                "{runtime} retry must still send the prompt: {}",
+                lines[1]
+            );
+
+            let mut cleared = false;
+            while let Ok(ev) = rx.try_recv() {
+                if matches!(ev, TurnEvent::SessionId(ref id) if id.is_empty()) {
+                    cleared = true;
+                }
+            }
+            assert!(
+                cleared,
+                "{runtime} must clear the saved session ID before retry"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&wt);
     }
 }

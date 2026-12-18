@@ -614,6 +614,20 @@ impl App {
             return;
         }
 
+        // Global Ctrl+K toggles the Command Palette above every screen.
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('k') | KeyCode::Char('K'))
+        {
+            self.command_palette_open = !self.command_palette_open;
+            self.command_palette_query.clear();
+            self.command_palette_selected = 0;
+            return;
+        }
+        if self.command_palette_open {
+            self.handle_command_palette_key(key);
+            return;
+        }
+
         // Global Ctrl+I attaches the latest image detected by /watch-downloads
         if key.modifiers.contains(KeyModifiers::CONTROL)
             && matches!(key.code, KeyCode::Char('i') | KeyCode::Char('I'))
@@ -709,6 +723,17 @@ impl App {
         // Must intercept Esc, q, 1/2/3, /, ?, Tab BEFORE global hotkeys so search never gets stuck or quits the app!
         if self.is_connect_mcp_search_active() {
             self.handle_connect_mcp_search_key(key);
+            return;
+        }
+
+        // Utility screens are floating modals over the chat canvas.
+        // Esc closes the modal instantly and returns focus to the composer.
+        if self.active_modal.is_some() {
+            if key.code == KeyCode::Esc {
+                self.close_modal();
+                return;
+            }
+            self.handle_main_key(key);
             return;
         }
 
@@ -1052,19 +1077,22 @@ impl App {
     }
 
     pub(super) fn handle_main_key(&mut self, key: KeyEvent) {
-        if key.code == KeyCode::Char('q') {
+        if self.active_modal.is_none() && key.code == KeyCode::Char('q') {
             self.should_quit = true;
             return;
         }
-        if matches!(key.code, KeyCode::Char('G') | KeyCode::End) {
+        if self.active_modal.is_none()
+            && matches!(key.code, KeyCode::Char('G') | KeyCode::End)
+        {
             self.auto_follow = true;
         }
 
         // Screen-aware Up/Down/j/k navigation (no global double-mutation or unbounded cursor!)
         let is_up = matches!(key.code, KeyCode::Up | KeyCode::Char('k'));
         let is_down = matches!(key.code, KeyCode::Down | KeyCode::Char('j'));
+        let active_screen = self.active_screen();
         if is_up || is_down {
-            match &self.state.screen {
+            match &active_screen {
                 Screen::TeamChat | Screen::DirectChat { .. } => {
                     if is_up {
                         self.scroll_chat_up(2);
@@ -1177,7 +1205,7 @@ impl App {
             }
         }
 
-        match self.state.screen.clone() {
+        match active_screen {
             Screen::Entry => match key.code {
                 KeyCode::Char('1') if self.first_run_setup => self.quick_create_first_bot(),
                 KeyCode::Char('2') if self.first_run_setup => {
@@ -1375,7 +1403,7 @@ impl App {
             Screen::Plugins => match key.code {
                 KeyCode::Char('m') => {
                     self.connect.tab = ConnectTab::McpMarketplace;
-                    self.state.screen = Screen::Connect;
+                    self.open_modal(Screen::Connect);
                     self.state.status_toast =
                         Some("Opened Curated MCP Marketplace (/connect mcp)".into());
                 }
@@ -2379,9 +2407,51 @@ impl App {
 
     pub(super) fn is_connect_mcp_search_active(&self) -> bool {
         self.focus == FocusPane::Main
-            && self.state.screen == Screen::Connect
+            && self.active_screen() == Screen::Connect
             && self.connect.tab == ConnectTab::McpMarketplace
             && self.connect.mcp_search_active
+    }
+
+    pub(super) fn handle_command_palette_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                self.command_palette_open = false;
+                self.command_palette_query.clear();
+                self.command_palette_selected = 0;
+            }
+            KeyCode::Up => {
+                self.command_palette_selected = self.command_palette_selected.saturating_sub(1);
+            }
+            KeyCode::Down => {
+                let len = self.filtered_command_palette_items().len();
+                if len > 0 {
+                    self.command_palette_selected =
+                        (self.command_palette_selected + 1).min(len - 1);
+                }
+            }
+            KeyCode::Enter => {
+                let items = self.filtered_command_palette_items();
+                if let Some(item) = items.get(self.command_palette_selected).cloned() {
+                    self.command_palette_open = false;
+                    self.command_palette_query.clear();
+                    self.command_palette_selected = 0;
+                    self.execute_command_palette_action(item.action);
+                }
+            }
+            KeyCode::Backspace => {
+                self.command_palette_query.pop();
+                self.command_palette_selected = 0;
+            }
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                self.command_palette_query.push(c);
+                self.command_palette_selected = 0;
+            }
+            _ => {}
+        }
     }
 
     pub(super) fn handle_connect_mcp_search_key(&mut self, key: KeyEvent) {

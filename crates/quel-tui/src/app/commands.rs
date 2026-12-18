@@ -1,5 +1,30 @@
 use super::*;
 
+/// Slash commands that open a utility screen as a modal over the chat canvas.
+const MODAL_SLASH_COMMANDS: &[&str] = &[
+    "/board",
+    "/kanban",
+    "/vault",
+    "/docs",
+    "/plugins",
+    "/mcp",
+    "/skills",
+    "/connect",
+    "/box",
+    "/remote",
+    "/lessons",
+    "/agent-tube",
+    "/qlesson",
+    "/workflows",
+    "/loops",
+    "/dev-studio",
+    "/studio",
+    "/providers",
+    "/models",
+    "/settings",
+    "/config",
+];
+
 impl App {
     pub fn active_popup_options(&self) -> Vec<PopupOption> {
         let active_line = self
@@ -414,8 +439,11 @@ impl App {
         let cmd = parts.next().unwrap_or("").to_lowercase();
         let arg = parts.next();
 
-        self.main_scroll = 0;
-        self.auto_follow = true;
+        // Utility screens open as modals over chat: keep the chat scroll position intact.
+        if !MODAL_SLASH_COMMANDS.contains(&cmd.as_str()) {
+            self.main_scroll = 0;
+            self.auto_follow = true;
+        }
         self.list_cursor = 0;
         let mut keep_composer = false;
 
@@ -473,6 +501,7 @@ impl App {
                 self.state.status_toast = Some("Reset current session".into());
             }
             "/chat" | "/dm" => {
+                self.active_modal = None;
                 let handle = arg
                     .map(|a| {
                         if a.starts_with('@') {
@@ -527,6 +556,7 @@ impl App {
                 }
             }
             "/team" | "/room" => {
+                self.active_modal = None;
                 self.state.screen = Screen::TeamChat;
                 self.state.status_toast =
                     Some("Team Chat · Press y/n/d on Main pane to approve".into());
@@ -565,23 +595,19 @@ impl App {
                 }
             }
             "/board" | "/kanban" => {
-                self.state.screen = Screen::Board;
-                self.focus = FocusPane::Main;
+                self.open_modal(Screen::Board);
                 self.state.status_toast = Some("Kanban Org Board · WIP leases active".into());
             }
             "/vault" | "/docs" => {
-                self.state.screen = Screen::Vault;
-                self.focus = FocusPane::Main;
+                self.open_modal(Screen::Vault);
                 self.state.status_toast = Some("Docs Vault · RepoSpine semantic index".into());
             }
             "/plugins" | "/mcp" => {
-                self.state.screen = Screen::Plugins;
-                self.focus = FocusPane::Main;
+                self.open_modal(Screen::Plugins);
                 self.state.status_toast = Some("MCP Plugins · Space/Enter to toggle server".into());
             }
             "/skills" => {
-                self.state.screen = Screen::Skills;
-                self.focus = FocusPane::Main;
+                self.open_modal(Screen::Skills);
                 self.state.status_toast =
                     Some("Multi-Select Skills · Space: check · a: all · n: /create-skill".into());
             }
@@ -612,8 +638,7 @@ impl App {
                     Some("colab") | Some("gpu") => self.connect.tab = ConnectTab::Colab,
                     _ => {}
                 }
-                self.state.screen = Screen::Connect;
-                self.focus = FocusPane::Main;
+                self.open_modal(Screen::Connect);
                 if let Some(tx) = &self.dispatch_tx {
                     let _ = tx.send(BackendDispatch::ProbeColab);
                     let _ = tx.send(BackendDispatch::DiscoverTailscale);
@@ -623,13 +648,11 @@ impl App {
                 );
             }
             "/lessons" | "/agent-tube" | "/qlesson" => {
-                self.state.screen = Screen::Lessons;
-                self.focus = FocusPane::Main;
+                self.open_modal(Screen::Lessons);
                 self.state.status_toast = Some("AgentTube .qlesson Library (Phase 7)".into());
             }
             "/workflows" | "/loops" => {
-                self.state.screen = Screen::Workflows;
-                self.focus = FocusPane::Main;
+                self.open_modal(Screen::Workflows);
                 self.state.status_toast =
                     Some("Autonomous Objective Loops · Space to pause/resume".into());
             }
@@ -641,8 +664,7 @@ impl App {
             }
             "/dev-studio" | "/studio" => {
                 self.refresh_studio_assets();
-                self.state.screen = Screen::DevStudio;
-                self.focus = FocusPane::Main;
+                self.open_modal(Screen::DevStudio);
                 if let Some(tx) = &self.dispatch_tx {
                     let _ = tx.send(BackendDispatch::ProbeCloudKeyStatuses);
                 }
@@ -688,6 +710,7 @@ impl App {
                             self.state.screen = Screen::TeamChat;
                         }
                     }
+                    self.active_modal = None;
                     let tid = match &self.state.screen {
                         Screen::DirectChat { bot_handle } => {
                             self.active_thread_key_for_bot(bot_handle)
@@ -695,6 +718,11 @@ impl App {
                         _ => "team".into(),
                     };
                     let reference_images = self.reference_images_for_prompt(&tid, &raw_idea);
+                    let image_provider = if is_svg_vector_request(&raw_idea) {
+                        ImageGenProvider::LocalBrandSvg
+                    } else {
+                        self.studio_image_provider
+                    };
                     let (resolved_arch, directed_prompt) = direct_image_prompt_with_refs(
                         &raw_idea,
                         req_arch,
@@ -723,7 +751,7 @@ impl App {
                             (
                                 directed_prompt.clone(),
                                 resolved_arch.label().to_string(),
-                                self.studio_image_provider.label().to_string(),
+                                image_provider.label().to_string(),
                             ),
                         );
                         let (turn_id, cancel) = self.allocate_turn_token();
@@ -734,20 +762,16 @@ impl App {
                             cancel,
                             thread_id: tid.clone(),
                             prompt: directed_prompt,
-                            provider: self.studio_image_provider,
+                            provider: image_provider,
                             out_dir,
                             reference_images,
                             aspect_ratio,
                         });
                         self.thread_runs.insert(
                             turn_id,
-                            ThreadRunState::new(
-                                self.studio_image_provider.label().into(),
-                                None,
-                                false,
-                            )
-                            .with_target(tid.clone(), "@studio", None)
-                            .bind_turn(turn_id, cancel_for_run),
+                            ThreadRunState::new(image_provider.label().into(), None, false)
+                                .with_target(tid.clone(), "@studio", None)
+                                .bind_turn(turn_id, cancel_for_run),
                         );
                         self.record_tool_started_for_turn(
                             turn_id,
@@ -756,13 +780,13 @@ impl App {
                             format!(
                                 "{} · {}",
                                 resolved_arch.label(),
-                                self.studio_image_provider.label()
+                                image_provider.label()
                             ),
                         );
                         self.state.status_toast = Some(format!(
                             "Generating {} image via {}...",
                             resolved_arch.label(),
-                            self.studio_image_provider.label()
+                            image_provider.label()
                         ));
                     } else {
                         self.state.status_toast = Some(format!(
@@ -801,6 +825,7 @@ impl App {
                             self.state.screen = Screen::TeamChat;
                         }
                     }
+                    self.active_modal = None;
                     let tid = match &self.state.screen {
                         Screen::DirectChat { bot_handle } => {
                             self.active_thread_key_for_bot(bot_handle)
@@ -927,8 +952,7 @@ impl App {
                 self.state.status_toast = Some("ModelCheck A/B Arena & quel-rea Explorer".into());
             }
             "/providers" | "/models" => {
-                self.state.screen = Screen::Providers;
-                self.focus = FocusPane::Main;
+                self.open_modal(Screen::Providers);
                 self.sync_all_detected_providers();
                 self.state.status_toast =
                     Some("Providers · syncing live models (r: rescan · b: backend)".into());
@@ -944,8 +968,7 @@ impl App {
                 ));
             }
             "/settings" | "/config" => {
-                self.state.screen = Screen::Settings;
-                self.focus = FocusPane::Main;
+                self.open_modal(Screen::Settings);
                 self.state.status_toast =
                     Some("Settings · Press b to toggle ExecutionBackend".into());
             }

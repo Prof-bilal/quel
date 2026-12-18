@@ -537,6 +537,28 @@ pub fn detect_video_style_preset(user_idea: &str) -> VideoStylePreset {
     }
 }
 
+/// Detect prompts that need exact vector output instead of a generative raster model.
+pub fn is_svg_vector_request(prompt: &str) -> bool {
+    let low = prompt.to_ascii_lowercase();
+    [
+        "benchmark",
+        "chart",
+        "comparison",
+        "compare",
+        "diagram",
+        "architecture",
+        "flowchart",
+        "flow chart",
+        "graph",
+        "data card",
+        "text card",
+        "infographic",
+        " vs ",
+    ]
+    .iter()
+    .any(|needle| low.contains(needle))
+}
+
 /// Build the 4-Stage Research-First Art-Director prompt so bots NEVER generate generic AI slop
 /// or repeat the same gray-grid look. Includes Nano Banana 3 image strategy, automatic TTS voiceover,
 /// word-synced captions, and mandatory HyperFrames pre-render visual QA (`lint` + `snapshot`).
@@ -579,19 +601,37 @@ pub fn build_creative_director_prompt(
         String::new()
     };
 
+    let provider_low = provider_label.to_ascii_lowercase();
+    let local_svg_provider = provider_low.contains("local brand svg")
+        || provider_low.contains("local_svg")
+        || provider_low.contains("local svg");
+    let data_visual_request = is_svg_vector_request(user_idea);
+    let svg_protocol = if kind == CreativePowerKind::ImageGen
+        && (local_svg_provider || data_visual_request)
+    {
+        "\n\n=== EXACT VECTOR SVG PROTOCOL ([[QUEL_RENDER_SVG]]) ===\n\
+         When the active provider is LocalBrandSvg OR the user asks for a benchmark, chart, comparison, diagram, architecture visual, or clean text/data card, DO NOT send text-heavy graphics to FLUX.\n\
+         Instead, output one self-contained, clean 16:9 (viewBox=\"0 0 1600 900\") SVG inside:\n\
+         [[QUEL_RENDER_SVG]]<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1600 900\">...</svg>[[/QUEL_RENDER_SVG]]\n\
+         Use the exact real numbers, labels, and units from the user request. Use crisp system sans-serif/monospace fonts (`Inter, DejaVu Sans, sans-serif` and `DejaVu Sans Mono, monospace`). Keep generous whitespace, zero clipped text, and zero gridline clutter.\n\
+         Quel extracts the SVG and renders it locally with pure-Rust resvg into `.svg` + 2x `.png` in under 50ms at $0 offline."
+    } else {
+        ""
+    };
+
     format!(
         "=== QUEL STUDIO CREATIVE DIRECTOR PROTOCOL ({}) ===\n\
          Target Deliverable: {deliverable}\n\
          Selected Engine: {provider_label}\n\
          Auto-Matched Visual Style: {}\n\
-         User Request: \"{idea}\"\n\n\
+         User Request: \"{idea}\"\n\
          CRITICAL RULES:\n\
          - NEVER repeat a boring default gray background with grid lines unless explicitly requested.\n\
          - NEVER jump straight into generic AI slop. Follow these stages strictly:\n\
          1. [UNDERSTAND]: Identify purpose, audience, mood, aspect ratio (16:9 / 9:16 / 1:1), and bespoke palette. Ask 1-2 crisp questions only if critical info is missing.\n\
          2. [RESEARCH]: Research real visual references, motion/typography patterns, and editorial layouts tailored to this exact format.\n\
          3. [ART DIRECTION PLAN]: Write a crisp Creative Brief (Concept, Bespoke Palette hex codes, Visual Assets to generate via Gemini Nano Banana 3, Typography, Negative Constraints).\n\
-         4. [GENERATE REAL VISUAL ASSETS]: Generate crisp raster PNG visuals/characters via Gemini Nano Banana 3 (`agy` subscription $0 or `gemini-3.1-flash-image` / `gemini-3-pro-image`) and save to `.quel/media/images/` (embed real PNGs inside HyperFrames HTML — avoid crude placeholder boxes).{audio_and_qa}\n\
+         4. [GENERATE REAL VISUAL ASSETS]: Generate crisp raster PNG visuals/characters via Gemini Nano Banana 3 (`agy` subscription $0 or `gemini-3.1-flash-image` / `gemini-3-pro-image`) and save to `.quel/media/images/` (embed real PNGs inside HyperFrames HTML — avoid crude placeholder boxes).{audio_and_qa}{svg_protocol}\n\
          Save final output in `.quel/media/` so the user can press `[o]` in `/dev-studio` immediately.",
         kind.command(),
         style.label(),

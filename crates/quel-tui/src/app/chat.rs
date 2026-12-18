@@ -663,6 +663,66 @@ impl App {
         true
     }
 
+    fn dispatch_local_svg_render(&mut self, thread_id: &str, svg_xml: String) -> bool {
+        let Some(tx) = self.dispatch_tx.clone() else {
+            return false;
+        };
+        let provider = ImageGenProvider::LocalBrandSvg;
+        self.last_dispatched_image_meta.insert(
+            thread_id.to_string(),
+            (
+                svg_xml.clone(),
+                "local-svg".into(),
+                provider.label().to_string(),
+            ),
+        );
+        let (turn_id, cancel) = self.allocate_turn_token();
+        let out_dir = self.active_project_dir().join(".quel/media/images");
+        let cancel_for_run = cancel.clone();
+        let _ = tx.send(BackendDispatch::GenerateImage {
+            turn_id,
+            cancel,
+            thread_id: thread_id.to_string(),
+            prompt: svg_xml,
+            provider,
+            out_dir,
+            reference_images: Vec::new(),
+            aspect_ratio: Some("16:9".into()),
+        });
+        self.thread_runs.insert(
+            turn_id,
+            ThreadRunState::new(provider.label().into(), None, false)
+                .with_target(thread_id, "@studio", None)
+                .bind_turn(turn_id, cancel_for_run),
+        );
+        self.record_tool_started_for_turn(
+            turn_id,
+            thread_id,
+            "generate_image".into(),
+            "exact vector SVG · resvg ($0 offline)".into(),
+        );
+        self.state.status_toast = Some(
+            "Rendering exact vector SVG locally with resvg ($0 offline)...".into(),
+        );
+        true
+    }
+
+    fn is_imagegen_request_in_thread(&self, thread_id: &str) -> bool {
+        let msgs = if thread_id == "team" {
+            self.state.team_messages.as_slice()
+        } else {
+            self.direct_messages_for_thread(thread_id)
+        };
+        msgs.iter()
+            .rev()
+            .find(|m| m.is_user)
+            .is_some_and(|m| {
+                m.body.contains("QUEL STUDIO CREATIVE DIRECTOR PROTOCOL")
+                    || m.body.contains("[[QUEL_RENDER_SVG]]")
+                    || m.body.to_ascii_lowercase().contains("/imagegen")
+            })
+    }
+
     /// Immediately hard-cancel ALL running turns / subprocesses (Ctrl+C while busy, or orphaned tokens),
     /// preserving partial replies with `⏹ Cancelled by user`.
     pub fn cancel_active_turns(&mut self) -> bool {
@@ -1115,6 +1175,8 @@ impl App {
                     self.active_effort.clone(),
                 )
             };
+            let (runtime, model) =
+                self.route_non_coding_native(bot_opt.as_ref(), runtime, model);
 
             // Phase 7: Small-Model Frontier Scaffolding + AgentTube .qlesson injection
             system_prompt = boost_prompt_for_model(
@@ -1310,6 +1372,7 @@ impl App {
                 self.active_effort.clone(),
             )
         };
+        let (runtime, model) = self.route_non_coding_native(bot_opt.as_ref(), runtime, model);
 
         if self.dispatch_tx.is_some() {
             let mut system_prompt = if let Some(ref bot) = bot_opt {
@@ -1447,6 +1510,7 @@ impl App {
         } else {
             "high".to_string()
         };
+        let (provider, model) = self.route_non_coding_native(Some(bot), provider, model);
 
         let placeholder = ChatMessage {
             sender: bot.name.clone(),
@@ -1601,6 +1665,10 @@ impl App {
         let allow_unsandboxed = self.allow_unsandboxed;
         let sandbox_network_mode = self.sandbox_network_mode;
         let retry_req = req.clone();
+        let resume_session = self
+            .cli_session_ids
+            .get(&(req.thread_id.clone(), req.bot_handle.clone()))
+            .cloned();
         let sent = self.dispatch_tx.as_ref().is_some_and(|tx| {
             tx.send(BackendDispatch::ChatTurn {
                 turn_id,
@@ -1617,16 +1685,16 @@ impl App {
                 permission_mode: effective_mode,
                 system_prompt: req.system_prompt,
                 user_prompt: req.user_prompt,
+                resume_session,
             })
             .is_ok()
         });
         if sent {
             self.auto_follow = true;
             let runtime_label = format!(
-                "{} · {}/{} [{}]",
+                "{} · {} [{}]",
                 req.bot_handle,
-                req.runtime,
-                req.model,
+                quel_core::format_runtime_model(&req.runtime, &req.model),
                 effective_mode.label()
             );
             let placeholder_idx = if req.thread_id == "team" {
@@ -1907,9 +1975,19 @@ impl App {
             self.pending_action_approval = None;
         }
 
-        // Extract and strip any `<quel_image_gen>...</quel_image_gen>` and `[[QUEL_CREATE_BOT: ...]]` blocks.
-        let extracted_images = extract_quel_image_gen_blocks(&full_text);
+        // Extract and strip `[[QUEL_RENDER_SVG]]` blocks first, then imagegen/bot directives.
+        let allow_fenced_svg = self.is_imagegen_request_in_thread(thread_id);
+        let extracted_svgs = extract_quel_render_svg_blocks(&full_text, allow_fenced_svg);
+        let extracted_images = extract_quel_image_gen_blocks(&extracted_svgs.cleaned_text);
         let extracted_bots = extract_quel_create_bot_actions(&extracted_images.cleaned_text);
+        for _ in &extracted_svgs.svgs {
+            run_tools.push(ToolCallRecord {
+                name: "generate_image".into(),
+                summary: "exact vector SVG · resvg ($0 offline)".into(),
+                ok: Some(true),
+                duration_ms: None,
+            });
+        }
         for req in &extracted_images.requests {
             run_tools.push(ToolCallRecord {
                 name: "generate_image".into(),
@@ -2162,6 +2240,11 @@ impl App {
             return;
         }
 
+        if let Some(svg_xml) = extracted_svgs.svgs.into_iter().next() {
+            let _ = self.dispatch_local_svg_render(thread_id, svg_xml);
+            return;
+        }
+
         if !extracted_images.requests.is_empty() {
             let mut reqs = extracted_images.requests.into_iter();
             if let Some(first) = reqs.next()
@@ -2179,6 +2262,105 @@ impl App {
         if !self.is_busy() {
             self.emit_osc(Osc7501State::Idle);
         }
+    }
+}
+
+struct ExtractedSvgBlocks {
+    cleaned_text: String,
+    svgs: Vec<String>,
+}
+
+const SVG_RENDER_CONFIRMATION: &str =
+    "Rendering exact vector SVG locally with resvg ($0 offline).";
+
+fn extract_svg_from_payload(payload: &str) -> Option<String> {
+    let trimmed = payload.trim();
+    let body = if let Some(rest) = trimmed.strip_prefix("```") {
+        let content = rest.find('\n').map(|nl| &rest[nl + 1..]).unwrap_or(rest);
+        let content = content.trim_end();
+        content.strip_suffix("```").unwrap_or(content).trim()
+    } else {
+        trimmed
+    };
+    let lower = body.to_ascii_lowercase();
+    let start = lower.find("<svg")?;
+    let end_rel = lower[start..].find("</svg>")?;
+    let end = start + end_rel + "</svg>".len();
+    body.get(start..end).map(|s| s.trim().to_string())
+}
+
+fn extract_quel_render_svg_blocks(reply: &str, allow_fenced_svg: bool) -> ExtractedSvgBlocks {
+    const OPEN: &str = "[[QUEL_RENDER_SVG]]";
+    const CLOSE: &str = "[[/QUEL_RENDER_SVG]]";
+
+    let mut cleaned = String::with_capacity(reply.len());
+    let mut svgs = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(rel_start) = reply[cursor..].find(OPEN) {
+        let start = cursor + rel_start;
+        let payload_start = start + OPEN.len();
+        let Some(rel_end) = reply[payload_start..].find(CLOSE) else {
+            break;
+        };
+        let payload_end = payload_start + rel_end;
+        let after_close = payload_end + CLOSE.len();
+        cleaned.push_str(&reply[cursor..start]);
+        if let Some(svg_xml) = extract_svg_from_payload(&reply[payload_start..payload_end]) {
+            svgs.push(svg_xml);
+            cleaned.push_str(SVG_RENDER_CONFIRMATION);
+        } else {
+            cleaned.push_str(&reply[start..after_close]);
+        }
+        cursor = after_close;
+    }
+    cleaned.push_str(&reply[cursor..]);
+
+    if allow_fenced_svg {
+        let mut fenced_cleaned = String::with_capacity(cleaned.len());
+        let mut fence_cursor = 0usize;
+        while let Some(rel_start) = cleaned[fence_cursor..].find("```svg") {
+            let start = fence_cursor + rel_start;
+            let after_fence = start + "```svg".len();
+            let Some(nl_rel) = cleaned[after_fence..].find('\n') else {
+                break;
+            };
+            let body_start = after_fence + nl_rel + 1;
+            let Some(end_rel) = cleaned[body_start..].find("```") else {
+                break;
+            };
+            let body_end = body_start + end_rel;
+            let after_block = body_end + "```".len();
+            if let Some(svg_xml) = extract_svg_from_payload(&cleaned[body_start..body_end]) {
+                fenced_cleaned.push_str(&cleaned[fence_cursor..start]);
+                fenced_cleaned.push_str(SVG_RENDER_CONFIRMATION);
+                svgs.push(svg_xml);
+                fence_cursor = after_block;
+            } else {
+                fenced_cleaned.push_str(&cleaned[fence_cursor..start]);
+                fenced_cleaned.push_str(&cleaned[start..after_block]);
+                fence_cursor = after_block;
+            }
+        }
+        fenced_cleaned.push_str(&cleaned[fence_cursor..]);
+        cleaned = fenced_cleaned;
+    }
+
+    let mut normalized = String::with_capacity(cleaned.len());
+    let mut newline_run = 0usize;
+    for ch in cleaned.chars() {
+        if ch == '\n' {
+            newline_run += 1;
+            if newline_run <= 2 {
+                normalized.push(ch);
+            }
+        } else {
+            newline_run = 0;
+            normalized.push(ch);
+        }
+    }
+    ExtractedSvgBlocks {
+        cleaned_text: normalized.trim().to_string(),
+        svgs,
     }
 }
 

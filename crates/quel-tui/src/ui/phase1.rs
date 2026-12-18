@@ -91,6 +91,117 @@ fn format_pill_duration(ms: u64) -> String {
     }
 }
 
+fn is_runtime_launcher(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "opencode" | "claude" | "codex" | "gemini" | "agy" | "kiro" | "ollama"
+    )
+}
+
+fn is_read_tool(lower_name: &str) -> bool {
+    matches!(lower_name, "read" | "read_file" | "view_file" | "cat")
+}
+
+fn is_search_tool(lower_name: &str) -> bool {
+    matches!(
+        lower_name,
+        "glob" | "grep" | "search" | "find" | "rg" | "list_dir"
+    )
+}
+
+fn is_edit_tool(lower_name: &str) -> bool {
+    matches!(
+        lower_name,
+        "edit" | "write" | "write_file" | "patch" | "apply_patch" | "replace"
+    )
+}
+
+fn is_command_tool(lower_name: &str) -> bool {
+    matches!(lower_name, "shell" | "bash" | "run_command" | "sh" | "exec")
+}
+
+fn summary_is_useful(name: &str, summary: &str) -> bool {
+    let summary = summary.trim();
+    !summary.is_empty() && !summary.eq_ignore_ascii_case(name.trim())
+}
+
+fn clean_phase_arg(tc: &quel_core::ToolCallRecord) -> String {
+    let arg = short_phase_arg(&tc.summary);
+    if summary_is_useful(&tc.name, &arg) {
+        arg
+    } else {
+        String::new()
+    }
+}
+
+/// Filter out the synthetic top-level runtime launcher when real child tools exist.
+fn tool_calls_for_display(
+    tool_calls: &[quel_core::ToolCallRecord],
+) -> Vec<&quel_core::ToolCallRecord> {
+    let has_real_child = tool_calls.iter().any(|tc| !is_runtime_launcher(&tc.name));
+    tool_calls
+        .iter()
+        .filter(|tc| !has_real_child || !is_runtime_launcher(&tc.name))
+        .collect()
+}
+
+fn tool_row_detail(tc: &quel_core::ToolCallRecord) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if summary_is_useful(&tc.name, &tc.summary) {
+        parts.push(tc.summary.trim().to_string());
+    }
+    if let Some(ms) = tc.duration_ms.filter(|&ms| ms > 0) {
+        parts.push(format!("{ms}ms"));
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!("· {}", parts.join(" · "))
+    }
+}
+
+/// Group live child tool calls into compact Claude Code-style counters.
+pub fn format_live_tool_summary(tool_calls: &[quel_core::ToolCallRecord]) -> String {
+    let (mut reads, mut searches, mut edits, mut cmds, mut other) = (0usize, 0usize, 0usize, 0usize, 0usize);
+    for tc in tool_calls {
+        let lower = tc.name.trim().to_ascii_lowercase();
+        if is_runtime_launcher(&lower) {
+            continue;
+        }
+        if is_read_tool(&lower) {
+            reads += 1;
+        } else if is_search_tool(&lower) {
+            searches += 1;
+        } else if is_edit_tool(&lower) {
+            edits += 1;
+        } else if is_command_tool(&lower) {
+            cmds += 1;
+        } else {
+            other += 1;
+        }
+    }
+    let mut parts = Vec::new();
+    if reads > 0 {
+        parts.push(format!("{reads} {}", if reads == 1 { "read" } else { "reads" }));
+    }
+    if searches > 0 {
+        parts.push(format!(
+            "{searches} {}",
+            if searches == 1 { "search" } else { "searches" }
+        ));
+    }
+    if edits > 0 {
+        parts.push(format!("{edits} {}", if edits == 1 { "edit" } else { "edits" }));
+    }
+    if cmds > 0 {
+        parts.push(format!("{cmds} {}", if cmds == 1 { "cmd" } else { "cmds" }));
+    }
+    if other > 0 {
+        parts.push(format!("{other} {}", if other == 1 { "tool" } else { "tools" }));
+    }
+    parts.join(", ")
+}
+
 /// Compute the concise live phase label for an active turn (`Thinking…`, `Reading <arg>…`,
 /// `Running <tool> (<arg>)…`, `Generating image (<type>)…`, or `Writing…`).
 fn hash_body(body: &str) -> u64 {
@@ -149,8 +260,8 @@ fn push_cached_markdown_body<'a>(
 pub fn live_phase_label(run: &crate::app::ThreadRunState, msg_body: &str) -> String {
     if let Some(tc) = run.tool_calls.iter().rev().find(|tc| tc.ok.is_none()) {
         let name = tc.name.trim();
-        let lower = name.to_lowercase();
-        let arg = short_phase_arg(&tc.summary);
+        let lower = name.to_ascii_lowercase();
+        let arg = clean_phase_arg(tc);
         if lower.contains("image") {
             return if arg.is_empty() {
                 "Generating image…".to_string()
@@ -158,28 +269,45 @@ pub fn live_phase_label(run: &crate::app::ThreadRunState, msg_body: &str) -> Str
                 format!("Generating image ({arg})…")
             };
         }
-        if matches!(lower.as_str(), "read" | "read_file" | "view_file" | "cat") {
+        if is_read_tool(&lower) {
             return if arg.is_empty() {
-                "Reading…".to_string()
+                "Reading file…".to_string()
             } else {
                 format!("Reading {arg}…")
             };
         }
-        if matches!(lower.as_str(), "bash" | "shell" | "run_command" | "sh") {
+        if is_search_tool(&lower) {
             return if arg.is_empty() {
-                "Running…".to_string()
+                "Searching…".to_string()
+            } else {
+                format!("Searching {arg}…")
+            };
+        }
+        if is_command_tool(&lower) {
+            return if arg.is_empty() {
+                "Running command…".to_string()
             } else {
                 format!("Running {arg}…")
             };
         }
-        if matches!(
-            lower.as_str(),
-            "opencode" | "claude" | "codex" | "gemini" | "agy" | "kiro" | "ollama"
-        ) {
-            return if arg.is_empty() {
+        if is_runtime_launcher(&lower) {
+            let runtime_arg = if arg.is_empty() {
+                String::new()
+            } else {
+                let prefix = format!("{name}/");
+                if arg
+                    .get(..prefix.len())
+                    .is_some_and(|head| head.eq_ignore_ascii_case(&prefix))
+                {
+                    arg.get(prefix.len()..).unwrap_or("").trim().to_string()
+                } else {
+                    arg
+                }
+            };
+            return if runtime_arg.is_empty() {
                 format!("Running {name}…")
             } else {
-                format!("Running {name} ({arg})…")
+                format!("Running {name} ({runtime_arg})…")
             };
         }
         return if arg.is_empty() {
@@ -203,84 +331,144 @@ fn push_live_header_status<'a>(
 ) {
     let phase = live_phase_label(run, msg_body);
     spans.push(Span::styled(
-        format!(
-            " · {spinner} {phase} · {:.1}s",
-            run.started_at.elapsed().as_secs_f32()
-        ),
+        format!(" · {spinner} {phase}"),
         theme::amber_bold(),
     ));
-    let completed_tools = run.tool_calls.iter().filter(|tc| tc.ok.is_some()).count();
-    if completed_tools > 0 {
+    let live_summary = format_live_tool_summary(&run.tool_calls);
+    if !live_summary.is_empty() {
         spans.push(Span::styled(
-            format!(
-                " · {completed_tools} {}",
-                if completed_tools == 1 { "tool" } else { "tools" }
-            ),
+            format!(" · {live_summary}"),
             theme::muted_style(),
         ));
     }
+    spans.push(Span::styled(
+        format!(" · {:.1}s", run.started_at.elapsed().as_secs_f32()),
+        theme::amber_bold(),
+    ));
+}
+
+#[derive(Default)]
+struct PillGroupAcc {
+    count: usize,
+    total_ms: u64,
+    all_ok: bool,
+    first_name: String,
+    first_arg: String,
+}
+
+impl PillGroupAcc {
+    fn add(&mut self, tc: &quel_core::ToolCallRecord, arg: String) {
+        if self.count == 0 {
+            self.all_ok = true;
+            self.first_name = tc.name.trim().to_string();
+            self.first_arg = arg;
+        }
+        self.count += 1;
+        self.total_ms += tc.duration_ms.unwrap_or(0);
+        self.all_ok &= tc.ok != Some(false);
+    }
+
+    fn duration_suffix(&self) -> String {
+        if self.total_ms > 0 {
+            format!(" · {}", format_pill_duration(self.total_ms))
+        } else {
+            String::new()
+        }
+    }
+}
+
+enum PillItem {
+    Read,
+    Search,
+    Cmd,
+    Single(usize),
 }
 
 /// Group completed tool calls into compact inline pills (`✓ Read 3 files · 1.2s`, `✓ Ran cargo test · 4.1s`).
 pub fn format_tool_pills(tool_calls: &[quel_core::ToolCallRecord]) -> Vec<(bool, String)> {
-    let mut pills = Vec::new();
-    let mut i = 0;
-    while i < tool_calls.len() {
-        let tc = &tool_calls[i];
-        let lower = tc.name.to_lowercase();
-        let is_read = matches!(lower.as_str(), "read" | "read_file" | "view_file" | "cat");
-        if is_read {
-            let mut count = 1usize;
-            let mut total_ms = tc.duration_ms.unwrap_or(0);
-            let mut all_ok = tc.ok != Some(false);
-            while i + count < tool_calls.len() {
-                let next = &tool_calls[i + count];
-                let nl = next.name.to_lowercase();
-                if matches!(nl.as_str(), "read" | "read_file" | "view_file" | "cat") {
-                    total_ms += next.duration_ms.unwrap_or(0);
-                    all_ok &= next.ok != Some(false);
-                    count += 1;
-                } else {
-                    break;
-                }
+    let visible = tool_calls_for_display(tool_calls);
+    let mut order: Vec<PillItem> = Vec::new();
+    let mut reads = PillGroupAcc::default();
+    let mut searches = PillGroupAcc::default();
+    let mut cmds = PillGroupAcc::default();
+
+    for (idx, tc) in visible.iter().enumerate() {
+        let lower = tc.name.trim().to_ascii_lowercase();
+        let arg = clean_phase_arg(tc);
+        if is_read_tool(&lower) {
+            if reads.count == 0 {
+                order.push(PillItem::Read);
             }
-            if count > 1 {
-                let dur = if total_ms > 0 {
-                    format!(" · {}", format_pill_duration(total_ms))
+            reads.add(tc, arg);
+        } else if is_search_tool(&lower) {
+            if searches.count == 0 {
+                order.push(PillItem::Search);
+            }
+            searches.add(tc, arg);
+        } else if is_command_tool(&lower) {
+            if cmds.count == 0 {
+                order.push(PillItem::Cmd);
+            }
+            cmds.add(tc, arg);
+        } else {
+            order.push(PillItem::Single(idx));
+        }
+    }
+
+    let mut pills = Vec::new();
+    for item in order {
+        match item {
+            PillItem::Read => {
+                let dur = reads.duration_suffix();
+                let label = if reads.count > 1 {
+                    format!("Read {} files{dur}", reads.count)
+                } else if reads.first_arg.is_empty() {
+                    format!("Read file{dur}")
                 } else {
-                    String::new()
+                    format!("Read {}{dur}", reads.first_arg)
                 };
-                pills.push((all_ok, format!("Read {count} files{dur}")));
-                i += count;
-                continue;
+                pills.push((reads.all_ok, label));
+            }
+            PillItem::Search => {
+                let dur = searches.duration_suffix();
+                let label = if searches.count > 1 {
+                    format!("Searched {} patterns{dur}", searches.count)
+                } else if searches.first_arg.is_empty() {
+                    format!("Searched pattern{dur}")
+                } else {
+                    format!("Searched {}{dur}", searches.first_arg)
+                };
+                pills.push((searches.all_ok, label));
+            }
+            PillItem::Cmd => {
+                let dur = cmds.duration_suffix();
+                let label = if cmds.count > 1 {
+                    format!("Ran {} cmds{dur}", cmds.count)
+                } else if cmds.first_arg.is_empty() {
+                    format!("Ran {}{dur}", cmds.first_name)
+                } else {
+                    format!("Ran {}{dur}", cmds.first_arg)
+                };
+                pills.push((cmds.all_ok, label));
+            }
+            PillItem::Single(idx) => {
+                let tc = visible[idx];
+                let ok = tc.ok != Some(false);
+                let dur = tc
+                    .duration_ms
+                    .filter(|&ms| ms > 0)
+                    .map(|ms| format!(" · {}", format_pill_duration(ms)))
+                    .unwrap_or_default();
+                let arg = clean_phase_arg(tc);
+                let name = tc.name.trim();
+                let label = if arg.is_empty() {
+                    format!("{name}{dur}")
+                } else {
+                    format!("{name} {arg}{dur}")
+                };
+                pills.push((ok, label));
             }
         }
-
-        let ok = tc.ok != Some(false);
-        let dur = tc
-            .duration_ms
-            .map(|ms| format!(" · {}", format_pill_duration(ms)))
-            .unwrap_or_default();
-        let arg = short_phase_arg(&tc.summary);
-        let label = if matches!(lower.as_str(), "bash" | "shell" | "run_command" | "sh") {
-            if arg.is_empty() {
-                format!("Ran {}{dur}", tc.name)
-            } else {
-                format!("Ran {arg}{dur}")
-            }
-        } else if is_read {
-            if arg.is_empty() {
-                format!("Read file{dur}")
-            } else {
-                format!("Read {arg}{dur}")
-            }
-        } else if arg.is_empty() {
-            format!("{}{dur}", tc.name)
-        } else {
-            format!("{} {arg}{dur}", tc.name)
-        };
-        pills.push((ok, label));
-        i += 1;
     }
     pills
 }
@@ -334,27 +522,25 @@ fn push_activity_section<'a>(
                 )));
             }
         }
-        // Streaming: always show live tool rows even after response body tokens begin arriving
-        for tc in &run.tool_calls {
+        // Expanded live view only: show real tool rows without timing spam or duplicate names.
+        for tc in tool_calls_for_display(&run.tool_calls) {
             let (glyph, st) = match tc.ok {
                 None => (spinner, theme::amber_bold()),
                 Some(true) => ("✓", theme::emerald_style()),
                 Some(false) => ("✗", theme::coral_style()),
             };
-            let dur = tc
-                .duration_ms
-                .map(|ms| format!(" · {ms}ms"))
-                .unwrap_or_default();
-            lines.push(Line::from(vec![
-                Span::styled(format!("  {glyph} "), st),
-                Span::styled(
-                    format!("{} ", tc.name),
-                    Style::default()
-                        .fg(theme::PRIMARY)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(format!("· {}{dur}", tc.summary), theme::muted_style()),
-            ]));
+            let detail = tool_row_detail(tc);
+            let name_style = Style::default()
+                .fg(theme::PRIMARY)
+                .add_modifier(Modifier::BOLD);
+            let mut spans = vec![Span::styled(format!("  {glyph} "), st)];
+            if detail.is_empty() {
+                spans.push(Span::styled(tc.name.trim().to_string(), name_style));
+            } else {
+                spans.push(Span::styled(format!("{} ", tc.name.trim()), name_style));
+                spans.push(Span::styled(detail, theme::muted_style()));
+            }
+            lines.push(Line::from(spans));
         }
         return;
     }
@@ -424,26 +610,24 @@ fn push_activity_section<'a>(
                 )));
             }
         }
-        for tc in &msg.tool_calls {
+        for tc in tool_calls_for_display(&msg.tool_calls) {
             let (glyph, st) = match tc.ok {
                 None => ("·", theme::muted_style()),
                 Some(true) => ("✓", theme::emerald_style()),
                 Some(false) => ("✗", theme::coral_style()),
             };
-            let dur = tc
-                .duration_ms
-                .map(|ms| format!(" · {ms}ms"))
-                .unwrap_or_default();
-            lines.push(Line::from(vec![
-                Span::styled(format!("    {glyph} "), st),
-                Span::styled(
-                    format!("{} ", tc.name),
-                    Style::default()
-                        .fg(theme::PRIMARY)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(format!("· {}{dur}", tc.summary), theme::muted_style()),
-            ]));
+            let detail = tool_row_detail(tc);
+            let name_style = Style::default()
+                .fg(theme::PRIMARY)
+                .add_modifier(Modifier::BOLD);
+            let mut spans = vec![Span::styled(format!("    {glyph} "), st)];
+            if detail.is_empty() {
+                spans.push(Span::styled(tc.name.trim().to_string(), name_style));
+            } else {
+                spans.push(Span::styled(format!("{} ", tc.name.trim()), name_style));
+                spans.push(Span::styled(detail, theme::muted_style()));
+            }
+            lines.push(Line::from(spans));
         }
     }
 }
@@ -1116,6 +1300,85 @@ mod tests {
         assert!(rendered.iter().any(|l| l.contains("❯ 2. Yes, don't ask again")));
         assert!(rendered.iter().any(|l| l.contains("↑/↓ select")));
         assert!(!rendered.iter().any(|l| l.contains('│')));
+    }
+
+    fn tool_call(name: &str, summary: &str, ok: Option<bool>, duration_ms: Option<u64>) -> ToolCallRecord {
+        ToolCallRecord {
+            name: name.into(),
+            summary: summary.into(),
+            ok,
+            duration_ms,
+        }
+    }
+
+    #[test]
+    fn live_tool_summary_groups_reads_searches_and_commands() {
+        let mut calls = vec![tool_call("opencode", "big-pickle in quel", Some(true), None)];
+        for i in 0..8 {
+            calls.push(tool_call("read", &format!("src/file{i}.rs"), Some(true), None));
+        }
+        for i in 0..4 {
+            calls.push(tool_call("glob", &format!("*.{i}"), Some(true), None));
+        }
+        for i in 0..5 {
+            calls.push(tool_call("grep", &format!("pattern{i}"), None, None));
+        }
+        for i in 0..3 {
+            calls.push(tool_call("shell", &format!("echo {i}"), Some(true), None));
+        }
+        assert_eq!(
+            format_live_tool_summary(&calls),
+            "8 reads, 9 searches, 3 cmds"
+        );
+        assert_eq!(format_live_tool_summary(&[]), "");
+    }
+
+    #[test]
+    fn tool_pills_group_searches_commands_and_skip_runtime_launcher() {
+        let pills = format_tool_pills(&[
+            tool_call("opencode", "big-pickle in quel", Some(true), Some(0)),
+            tool_call("read", "src/main.rs", Some(true), Some(0)),
+            tool_call("glob", "*.rs", Some(true), Some(0)),
+            tool_call("grep", "Parser", Some(true), Some(0)),
+            tool_call("bash", "cargo test", Some(true), Some(0)),
+            tool_call("shell", "cargo check", Some(true), Some(0)),
+        ]);
+        assert_eq!(
+            pills,
+            vec![
+                (true, "Read src/main.rs".to_string()),
+                (true, "Searched 2 patterns".to_string()),
+                (true, "Ran 2 cmds".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn expanded_tool_rows_hide_zero_ms_and_duplicate_names() {
+        let msg = ChatMessage {
+            sender: "Builder".into(),
+            handle: "@builder".into(),
+            timestamp: "now".into(),
+            body: "Done.".into(),
+            thinking: None,
+            thinking_expanded: true,
+            tool_calls: vec![
+                tool_call("read", "read", Some(true), Some(0)),
+                tool_call("read", "src/main.rs", Some(true), Some(0)),
+            ],
+            duration_ms: Some(0),
+            ask_card: None,
+            is_user: false,
+        };
+        let mut lines = Vec::new();
+        push_activity_section(&mut lines, &msg, None, "⠋");
+        let rendered: Vec<String> = lines
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>())
+            .collect();
+        assert!(rendered.iter().all(|l| !l.contains("0ms")));
+        assert!(rendered.iter().all(|l| !l.contains("read · read")));
+        assert!(rendered.iter().any(|l| l.contains("src/main.rs")));
     }
 
     #[test]

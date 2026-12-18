@@ -16,6 +16,7 @@ keyring = { workspace = true }
 quel-mux = { path = "../quel-mux" }
 rand = { workspace = true }
 reqwest = { workspace = true }
+resvg = "0.51"
 rusqlite = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

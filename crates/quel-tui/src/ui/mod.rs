@@ -14,7 +14,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Padding, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListItem, Padding, Paragraph, Wrap};
 
 pub fn render(frame: &mut Frame, app: &App) {
     let area = frame.area();
@@ -84,6 +84,11 @@ pub fn render(frame: &mut Frame, app: &App) {
 
     render_composer(frame, app, right_rows[1]);
 
+    // Utility screens float over the chat canvas as centered modals.
+    if let Some(modal_screen) = &app.active_modal {
+        render_modal_screen(frame, app, modal_screen, area);
+    }
+
     // Floating rounded overlays (help_open drawn LAST so z-order matches input priority)
     if app.slash_popup_open {
         render_slash_popup(frame, app, right_rows[1]);
@@ -128,6 +133,9 @@ pub fn render(frame: &mut Frame, app: &App) {
     }
     if app.help_open {
         render_help_modal(frame, area);
+    }
+    if app.command_palette_open {
+        render_command_palette(frame, app, area);
     }
 }
 
@@ -420,7 +428,11 @@ pub fn pool_color(pool: PoolState) -> ratatui::style::Color {
 
 fn render_main_stage(frame: &mut Frame, app: &App, area: Rect) {
     let focused = app.focus == FocusPane::Main;
-    match &app.state.screen {
+    render_screen(frame, app, &app.state.screen, area, focused);
+}
+
+fn render_screen(frame: &mut Frame, app: &App, screen: &Screen, area: Rect, focused: bool) {
+    match screen {
         Screen::Entry => phase1::render_entry(frame, app, area, focused),
         Screen::TeamChat => phase1::render_team_chat(frame, app, area, focused),
         Screen::DirectChat { bot_handle } => {
@@ -444,6 +456,103 @@ fn render_main_stage(frame: &mut Frame, app: &App, area: Rect) {
         Screen::Connect => connect::render_connect_screen(frame, app, area, focused),
         Screen::Lessons => lessons::render_lessons_screen(frame, app, area, focused),
     }
+}
+
+fn modal_screen_title(screen: &Screen) -> &'static str {
+    match screen {
+        Screen::Skills => "Skills",
+        Screen::Plugins => "Plugins",
+        Screen::Providers => "Providers",
+        Screen::Settings => "Settings",
+        Screen::DevStudio => "Dev Studio",
+        Screen::Vault => "Vault",
+        Screen::Workflows => "Workflows",
+        Screen::Connect => "Connect",
+        Screen::Board => "Board",
+        Screen::Lessons => "Lessons",
+        _ => "Screen",
+    }
+}
+
+fn centered_modal_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
+    let w = ((area.width as u32 * percent_x as u32) / 100) as u16;
+    let h = ((area.height as u32 * percent_y as u32) / 100) as u16;
+    let w = w.max(4.min(area.width)).min(area.width);
+    let h = h.max(4.min(area.height)).min(area.height);
+    let x = area.x + area.width.saturating_sub(w) / 2;
+    let y = area.y + area.height.saturating_sub(h) / 2;
+    Rect::new(x, y, w, h)
+}
+
+fn render_modal_screen(frame: &mut Frame, app: &App, screen: &Screen, area: Rect) {
+    let modal_area = centered_modal_rect(86, 84, area);
+    frame.render_widget(Clear, modal_area);
+    let title = format!("{} [Esc to close] ", modal_screen_title(screen));
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme::BORDER))
+        .style(Style::default().bg(theme::BG).fg(theme::PRIMARY))
+        .title_top(Line::from(Span::styled(title, theme::amber_bold())).right_aligned());
+    let inner = block.inner(modal_area);
+    frame.render_widget(block, modal_area);
+    if inner.width > 0 && inner.height > 0 {
+        render_screen(frame, app, screen, inner, true);
+    }
+}
+
+fn render_command_palette(frame: &mut Frame, app: &App, area: Rect) {
+    let width = area.width.saturating_sub(4).min(68).max(1).min(area.width);
+    let height = area.height.saturating_sub(4).min(14).max(1).min(area.height);
+    let x = area.x + area.width.saturating_sub(width) / 2;
+    let y = area.y + area.height.saturating_sub(height) / 2;
+    let modal = Rect::new(x, y, width, height);
+    frame.render_widget(Clear, modal);
+
+    let items = app.filtered_command_palette_items();
+    let mut lines = vec![
+        Line::from(vec![
+            Span::styled("  > ", theme::amber_bold()),
+            Span::styled(
+                app.command_palette_query.clone(),
+                Style::default().fg(theme::PRIMARY),
+            ),
+            Span::styled("█", theme::amber_bold()),
+        ]),
+        Line::from(""),
+    ];
+    if items.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  (no matches)",
+            theme::muted_style(),
+        )));
+    } else {
+        let max_rows = height.saturating_sub(4) as usize;
+        let start = app
+            .command_palette_selected
+            .saturating_sub(max_rows.saturating_sub(1));
+        for (idx, item) in items
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(max_rows.max(1))
+        {
+            let sel = idx == app.command_palette_selected;
+            let marker = if sel { "▸ " } else { "  " };
+            let style = if sel {
+                theme::amber_bold()
+            } else {
+                Style::default().fg(theme::PRIMARY)
+            };
+            lines.push(Line::from(vec![
+                Span::styled(format!("  {marker}"), style),
+                Span::styled(item.label.clone(), style),
+                Span::styled(format!("  {}", item.hint), theme::muted_style()),
+            ]));
+        }
+    }
+    let block = theme::modal_block("Command Palette (Ctrl+K)");
+    frame.render_widget(Paragraph::new(lines).block(block), modal);
 }
 
 /// Soft-wrap composer text at `inner_width.max(10)` display columns, preserving explicit newlines.

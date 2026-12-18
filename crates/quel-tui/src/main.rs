@@ -16,8 +16,10 @@ use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use quel_core::{
-    CliSandbox, ColabStatus, QuelStore, TailscalePeer, Tier1OllamaClient, TurnEvent, WardenRunner,
-    discover_tailscale_linux_peers, dispatch_cli_turn_with_mode, probe_colab_status,
+    CliSandbox, ColabStatus, NativeHttpProvider, QuelStore, SecretStore, TailscalePeer,
+    Tier1OllamaClient, TurnEvent, WardenRunner, discover_tailscale_linux_peers,
+    dispatch_cli_turn_with_mode_and_session, native_http_provider_from_runtime,
+    probe_colab_status, stream_native_http_cancellable_with_key,
     sync_models_for_provider_with_secrets,
 };
 use quel_mux::{CgroupCaps, MemoryPressure, OmarchyStatus, Osc7501State, WorkerPool};
@@ -95,6 +97,11 @@ enum CoreEvent {
         thread_id: String,
         card: quel_core::AskQuestionCard,
     },
+    SessionId {
+        turn_id: u64,
+        thread_id: String,
+        session_id: String,
+    },
     SandboxStatus {
         ready: bool,
     },
@@ -113,6 +120,7 @@ enum CoreEvent {
         provider: quel_core::CloudProviderId,
     },
     CloudKeyStatuses(Vec<quel_core::CloudProviderId>),
+    NativeKeysDetected(Vec<String>),
     ClipboardImage(std::path::PathBuf),
     ClipboardText(String),
     StudioAssetsRefreshed(Vec<quel_core::StudioAsset>),
@@ -363,6 +371,8 @@ async fn main() -> Result<()> {
                                     "Saved secret `{alias}` ({:?})",
                                     ks.backend_kind()
                                 )));
+                                let native_keys = probe_native_keychain_keys(ks.as_ref()).await;
+                                let _ = tx_out.send(CoreEvent::NativeKeysDetected(native_keys));
                                 if let Some(sync_key) = provider_key_for_secret_alias(&alias) {
                                     let models = sync_models_for_provider_with_secrets(
                                         sync_key,
@@ -510,6 +520,8 @@ async fn main() -> Result<()> {
                     tokio::spawn(async move {
                         let connected = probe_connected_cloud_providers(ks.as_ref()).await;
                         let _ = tx_out.send(CoreEvent::CloudKeyStatuses(connected));
+                        let native_keys = probe_native_keychain_keys(ks.as_ref()).await;
+                        let _ = tx_out.send(CoreEvent::NativeKeysDetected(native_keys));
                     });
                 }
                 BackendDispatch::DeleteProviderKey { provider } => {
@@ -777,6 +789,9 @@ async fn main() -> Result<()> {
                                         ))
                                     }
                                 }
+                                quel_core::ImageGenProvider::LocalBrandSvg => {
+                                    quel_core::generate_local_brand_svg_image(&prompt, &out_dir)
+                                }
                                 other => Err(anyhow::anyhow!(
                                     "{} runs via chat bot / MCP rather than direct Rust API",
                                     other.label()
@@ -838,9 +853,11 @@ async fn main() -> Result<()> {
                     permission_mode,
                     system_prompt,
                     user_prompt,
+                    resume_session,
                 } => {
                     let tx_out = worker_core_tx.clone();
                     let client = ollama.clone();
+                    let ks = secret_store.clone();
                     let job_thread_id = thread_id.clone();
                     let job = tokio::spawn(async move {
                         let (turn_tx, mut turn_rx) = mpsc::channel::<TurnEvent>(64);
@@ -921,33 +938,64 @@ async fn main() -> Result<()> {
                                             card,
                                         });
                                     }
+                                    TurnEvent::SessionId(session_id) => {
+                                        let _ = tx_stream.send(CoreEvent::SessionId {
+                                            turn_id,
+                                            thread_id: tid_stream.clone(),
+                                            session_id,
+                                        });
+                                    }
                                 }
                             }
                         });
 
-                        let is_ollama = runtime.contains("ollama");
-                        let failure: Option<String> = if is_ollama {
-                            // Stream directly with the configured model (zero per-turn `list_models` round-trip);
-                            // only query `/api/tags` on HTTP 404 to fall back to the first installed model.
+                        let native_provider = native_http_provider_from_runtime(&runtime);
+                        let failure: Option<String> = if let Some(provider) = native_provider {
                             let chosen = if model.trim().is_empty()
                                 || model.eq_ignore_ascii_case("default")
                             {
-                                "qwen2.5-coder".to_string()
+                                if provider == NativeHttpProvider::Ollama {
+                                    "qwen2.5-coder".to_string()
+                                } else {
+                                    model.clone()
+                                }
                             } else {
                                 model.clone()
                             };
-                            match client
-                                .stream_chat_cancellable(
-                                    &chosen,
-                                    &system_prompt,
-                                    &user_prompt,
-                                    turn_tx.clone(),
-                                    cancel.clone(),
-                                )
-                                .await
+                            let key_alias = match provider {
+                                NativeHttpProvider::OpenAi => Some("openai_api_key"),
+                                NativeHttpProvider::Anthropic => Some("anthropic_api_key"),
+                                NativeHttpProvider::Gemini => Some("gemini_api_key"),
+                                NativeHttpProvider::OpenRouter => Some("openrouter_api_key"),
+                                NativeHttpProvider::Ollama => None,
+                            };
+                            let key_override = match key_alias {
+                                Some(alias) => ks
+                                    .get(alias)
+                                    .await
+                                    .ok()
+                                    .flatten()
+                                    .map(|s| s.trim().to_string())
+                                    .filter(|s| !s.is_empty()),
+                                None => None,
+                            };
+                            match stream_native_http_cancellable_with_key(
+                                provider,
+                                &chosen,
+                                &system_prompt,
+                                &user_prompt,
+                                key_override.as_deref(),
+                                turn_tx.clone(),
+                                cancel.clone(),
+                            )
+                            .await
                             {
                                 Ok(_) => None,
-                                Err(err) if err.to_string().contains("404") => {
+                                Err(err)
+                                    if provider == NativeHttpProvider::Ollama
+                                        && err.to_string().contains("404") =>
+                                {
+                                    // Fall back to the first installed local model on HTTP 404.
                                     match client.list_models().await {
                                         Ok(models) if !models.is_empty() => {
                                             let fallback_model = models[0].clone();
@@ -962,9 +1010,9 @@ async fn main() -> Result<()> {
                                                 .await
                                             {
                                                 Ok(_) => None,
-                                                Err(retry_err) => {
-                                                    Some(format!("Ollama error: {retry_err}"))
-                                                }
+                                                Err(retry_err) => Some(format!(
+                                                    "Ollama error: {retry_err}"
+                                                )),
                                             }
                                         }
                                         _ => {
@@ -978,7 +1026,8 @@ async fn main() -> Result<()> {
                                 Err(err) => {
                                     drop(turn_tx);
                                     Some(format!(
-                                        "[{bot_handle}] Ollama error ({chosen}): {err}"
+                                        "[{bot_handle}] {} error ({chosen}): {err}",
+                                        provider.label()
                                     ))
                                 }
                             }
@@ -986,7 +1035,7 @@ async fn main() -> Result<()> {
                             let sandbox = CliSandbox::new(worktree, warden_policy)
                                 .allow_unsandboxed(allow_unsandboxed)
                                 .with_network_mode(sandbox_network_mode);
-                            match dispatch_cli_turn_with_mode(
+                            match dispatch_cli_turn_with_mode_and_session(
                                 &runtime,
                                 &model,
                                 &effort,
@@ -994,6 +1043,7 @@ async fn main() -> Result<()> {
                                 &user_prompt,
                                 &sandbox,
                                 permission_mode,
+                                resume_session.as_deref(),
                                 turn_tx,
                                 cancel.clone(),
                             )
@@ -1257,6 +1307,13 @@ async fn main() -> Result<()> {
                                 app.record_turn_pid(&thread_id, pid);
                             }
                         }
+                        CoreEvent::SessionId {
+                            turn_id,
+                            thread_id,
+                            session_id,
+                        } => {
+                            app.record_cli_session_id_for_turn(turn_id, &thread_id, session_id);
+                        }
                         CoreEvent::SandboxStatus { ready } => {
                             app.warden_ready = Some(ready);
                         }
@@ -1310,6 +1367,9 @@ async fn main() -> Result<()> {
                                     app.request_model_sync(sync_key);
                                 }
                             }
+                        }
+                        CoreEvent::NativeKeysDetected(keys) => {
+                            app.native_keychain_providers = keys.into_iter().collect();
                         }
                         CoreEvent::ClipboardImage(path) => {
                             let label = app.attach_composer_image(path);
@@ -1498,6 +1558,25 @@ async fn generate_cloudflare_flux2_with_refs(
         ),
         bytes_written,
     })
+}
+
+async fn probe_native_keychain_keys(ks: &dyn quel_core::SecretStore) -> Vec<String> {
+    let mut keys = Vec::new();
+    for (provider, alias) in [
+        ("openai", "openai_api_key"),
+        ("anthropic", "anthropic_api_key"),
+    ] {
+        let has_key = ks
+            .get(alias)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|s| !s.trim().is_empty());
+        if has_key {
+            keys.push(provider.to_string());
+        }
+    }
+    keys
 }
 
 async fn probe_connected_cloud_providers(

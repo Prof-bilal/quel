@@ -1,3 +1,4 @@
+use super::NativeHttpProvider;
 use crate::traits::TurnEvent;
 use anyhow::Result;
 use serde::Deserialize;
@@ -191,6 +192,198 @@ impl Tier1OllamaClient {
     }
 }
 
+fn env_key(names: &[&str], override_key: Option<&str>) -> Result<String> {
+    override_key
+        .map(|k| k.trim().to_string())
+        .filter(|k| !k.is_empty())
+        .or_else(|| {
+            names
+                .iter()
+                .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()))
+        })
+        .ok_or_else(|| anyhow::anyhow!("missing API key (set {})", names.join(" or ")))
+}
+
+fn extract_sse_delta(provider: NativeHttpProvider, val: &serde_json::Value) -> Option<String> {
+    let text = match provider {
+        NativeHttpProvider::OpenAi | NativeHttpProvider::OpenRouter => val
+            .pointer("/choices/0/delta/content")
+            .and_then(|v| v.as_str()),
+        NativeHttpProvider::Anthropic => val
+            .pointer("/delta/text")
+            .or_else(|| val.pointer("/content_block/delta/text"))
+            .and_then(|v| v.as_str()),
+        NativeHttpProvider::Gemini => val
+            .pointer("/candidates/0/content/parts/0/text")
+            .and_then(|v| v.as_str()),
+        NativeHttpProvider::Ollama => None,
+    }?;
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+/// Stream a chat turn over a native Rust HTTP provider (`openai`, `openrouter`, `anthropic`,
+/// `gemini`, or local `ollama`) without spawning a heavy CLI process.
+pub async fn stream_native_http_cancellable(
+    provider: NativeHttpProvider,
+    model: &str,
+    system_prompt: &str,
+    user_prompt: &str,
+    tx: mpsc::Sender<TurnEvent>,
+    cancel: CancellationToken,
+) -> Result<String> {
+    stream_native_http_cancellable_with_key(
+        provider,
+        model,
+        system_prompt,
+        user_prompt,
+        None,
+        tx,
+        cancel,
+    )
+    .await
+}
+
+/// Same as [`stream_native_http_cancellable`] with an explicit API key (e.g. loaded from the OS
+/// keychain) that takes precedence over environment variables.
+pub async fn stream_native_http_cancellable_with_key(
+    provider: NativeHttpProvider,
+    model: &str,
+    system_prompt: &str,
+    user_prompt: &str,
+    override_key: Option<&str>,
+    tx: mpsc::Sender<TurnEvent>,
+    cancel: CancellationToken,
+) -> Result<String> {
+    if provider == NativeHttpProvider::Ollama {
+        return Tier1OllamaClient::localhost()
+            .stream_chat_cancellable(model, system_prompt, user_prompt, tx, cancel)
+            .await;
+    }
+    if cancel.is_cancelled() {
+        let _ = tx
+            .send(TurnEvent::Cancelled {
+                partial_text: String::new(),
+            })
+            .await;
+        return Ok(String::new());
+    }
+    let http = crate::http::shared_http_client();
+    let mut req = match provider {
+        NativeHttpProvider::OpenAi | NativeHttpProvider::OpenRouter => {
+            let (key, url) = if provider == NativeHttpProvider::OpenAi {
+                (
+                    env_key(&["OPENAI_API_KEY"], override_key)?,
+                    "https://api.openai.com/v1/chat/completions",
+                )
+            } else {
+                (
+                    env_key(&["OPENROUTER_API_KEY"], override_key)?,
+                    "https://openrouter.ai/api/v1/chat/completions",
+                )
+            };
+            http.post(url)
+                .bearer_auth(key)
+                .json(&json!({
+                    "model": model,
+                    "stream": true,
+                    "messages": [
+                        { "role": "system", "content": system_prompt },
+                        { "role": "user", "content": user_prompt }
+                    ]
+                }))
+        }
+        NativeHttpProvider::Anthropic => {
+            let key = env_key(&["ANTHROPIC_API_KEY"], override_key)?;
+            http.post("https://api.anthropic.com/v1/messages")
+                .header("x-api-key", key)
+                .header("anthropic-version", "2023-06-01")
+                .json(&json!({
+                    "model": model,
+                    "max_tokens": 4096,
+                    "stream": true,
+                    "system": system_prompt,
+                    "messages": [{ "role": "user", "content": user_prompt }]
+                }))
+        }
+        NativeHttpProvider::Gemini => {
+            let key = env_key(&["GEMINI_API_KEY", "GOOGLE_API_KEY"], override_key)?;
+            let url = format!(
+                "https://generativelanguage.googleapis.com/v1beta/models/{}:streamGenerateContent?alt=sse&key={}",
+                model, key
+            );
+            http.post(url).json(&json!({
+                "systemInstruction": { "parts": [{ "text": system_prompt }] },
+                "contents": [{ "role": "user", "parts": [{ "text": user_prompt }] }]
+            }))
+        }
+        NativeHttpProvider::Ollama => unreachable!(),
+    };
+    req = req.header("accept", "text/event-stream");
+    let send_fut = req.send();
+    let mut resp = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            let _ = tx
+                .send(TurnEvent::Cancelled {
+                    partial_text: String::new(),
+                })
+                .await;
+            return Ok(String::new());
+        }
+        res = send_fut => res?.error_for_status()?,
+    };
+
+    let mut full_text = String::new();
+    let mut byte_buf: Vec<u8> = Vec::new();
+    'stream: loop {
+        let next_chunk = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                drop(resp);
+                let _ = tx
+                    .send(TurnEvent::Cancelled {
+                        partial_text: full_text.clone(),
+                    })
+                    .await;
+                return Ok(full_text);
+            }
+            chunk = resp.chunk() => chunk?,
+        };
+        let Some(chunk) = next_chunk else {
+            break;
+        };
+        byte_buf.extend_from_slice(&chunk);
+        while let Some(nl) = byte_buf.iter().position(|&b| b == b'\n') {
+            let raw_bytes: Vec<u8> = byte_buf.drain(..=nl).collect();
+            let raw_line = String::from_utf8_lossy(&raw_bytes);
+            let trimmed = raw_line.trim();
+            let Some(data) = trimmed.strip_prefix("data:") else {
+                continue;
+            };
+            let data = data.trim();
+            if data.is_empty() {
+                continue;
+            }
+            if data == "[DONE]" {
+                break 'stream;
+            }
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(data)
+                && let Some(delta) = extract_sse_delta(provider, &val)
+            {
+                full_text.push_str(&delta);
+                let _ = tx.send(TurnEvent::Delta(delta)).await;
+            }
+        }
+    }
+    let _ = tx
+        .send(TurnEvent::Finished {
+            full_text: full_text.clone(),
+            model: model.to_string(),
+        })
+        .await;
+    Ok(full_text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -208,5 +401,60 @@ mod tests {
             .expect("cancelled turn should return Ok");
         assert!(res.is_empty());
         assert!(matches!(rx.recv().await, Some(TurnEvent::Cancelled { .. })));
+    }
+
+    #[test]
+    fn sse_delta_parses_openai_and_openrouter_content() {
+        let chunk = serde_json::json!({
+            "choices": [{ "delta": { "content": "hello" } }]
+        });
+        assert_eq!(
+            extract_sse_delta(NativeHttpProvider::OpenAi, &chunk),
+            Some("hello".to_string())
+        );
+        assert_eq!(
+            extract_sse_delta(NativeHttpProvider::OpenRouter, &chunk),
+            Some("hello".to_string())
+        );
+        let empty = serde_json::json!({
+            "choices": [{ "delta": { "content": "" } }]
+        });
+        assert_eq!(extract_sse_delta(NativeHttpProvider::OpenAi, &empty), None);
+    }
+
+    #[test]
+    fn sse_delta_parses_anthropic_text_delta() {
+        let chunk = serde_json::json!({
+            "type": "content_block_delta",
+            "delta": { "type": "text_delta", "text": "world" }
+        });
+        assert_eq!(
+            extract_sse_delta(NativeHttpProvider::Anthropic, &chunk),
+            Some("world".to_string())
+        );
+        let nested = serde_json::json!({
+            "content_block": { "delta": { "text": "nested" } }
+        });
+        assert_eq!(
+            extract_sse_delta(NativeHttpProvider::Anthropic, &nested),
+            Some("nested".to_string())
+        );
+        let other = serde_json::json!({ "delta": { "type": "message_start" } });
+        assert_eq!(extract_sse_delta(NativeHttpProvider::Anthropic, &other), None);
+    }
+
+    #[test]
+    fn sse_delta_parses_gemini_candidate_text() {
+        let chunk = serde_json::json!({
+            "candidates": [{ "content": { "parts": [{ "text": "gemini" }] } }]
+        });
+        assert_eq!(
+            extract_sse_delta(NativeHttpProvider::Gemini, &chunk),
+            Some("gemini".to_string())
+        );
+        let empty = serde_json::json!({
+            "candidates": [{ "content": { "parts": [{ "text": "" }] } }]
+        });
+        assert_eq!(extract_sse_delta(NativeHttpProvider::Gemini, &empty), None);
     }
 }

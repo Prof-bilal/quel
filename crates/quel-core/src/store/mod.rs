@@ -8,6 +8,7 @@ use crate::traits::ScheduledJob;
 use anyhow::{Context, Result};
 use chrono::Utc;
 use rusqlite::{Connection, params};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
@@ -98,59 +99,121 @@ impl QuelStore {
             [],
             |r| r.get(0),
         )?;
-        if current_version >= 2 {
-            return Ok(());
-        }
-
-        let tx = conn.transaction()?;
-        let alter_stmts = [
-            "ALTER TABLE bots ADD COLUMN provider TEXT NOT NULL DEFAULT ''",
-            "ALTER TABLE bots ADD COLUMN model TEXT NOT NULL DEFAULT ''",
-            "ALTER TABLE bots ADD COLUMN effort TEXT NOT NULL DEFAULT 'high'",
-            "ALTER TABLE bots ADD COLUMN avatar TEXT NOT NULL DEFAULT ''",
-            "ALTER TABLE threads ADD COLUMN project_path TEXT NOT NULL DEFAULT ''",
-            "ALTER TABLE threads ADD COLUMN default_bot_handle TEXT NOT NULL DEFAULT ''",
-            "ALTER TABLE threads ADD COLUMN title TEXT NOT NULL DEFAULT ''",
-            "ALTER TABLE threads ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0",
-            "ALTER TABLE messages ADD COLUMN tool_calls_json TEXT NOT NULL DEFAULT '[]'",
-            "ALTER TABLE messages ADD COLUMN duration_ms INTEGER",
-        ];
-        for sql in alter_stmts {
-            if let Err(err) = tx.execute(sql, []) {
-                let msg = err.to_string().to_lowercase();
-                if !msg.contains("duplicate column name") {
-                    return Err(err.into());
+        if current_version < 2 {
+            let tx = conn.transaction()?;
+            let alter_stmts = [
+                "ALTER TABLE bots ADD COLUMN provider TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE bots ADD COLUMN model TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE bots ADD COLUMN effort TEXT NOT NULL DEFAULT 'high'",
+                "ALTER TABLE bots ADD COLUMN avatar TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE threads ADD COLUMN project_path TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE threads ADD COLUMN default_bot_handle TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE threads ADD COLUMN title TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE threads ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0",
+                "ALTER TABLE messages ADD COLUMN tool_calls_json TEXT NOT NULL DEFAULT '[]'",
+                "ALTER TABLE messages ADD COLUMN duration_ms INTEGER",
+            ];
+            for sql in alter_stmts {
+                if let Err(err) = tx.execute(sql, []) {
+                    let msg = err.to_string().to_lowercase();
+                    if !msg.contains("duplicate column name") {
+                        return Err(err.into());
+                    }
                 }
             }
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS kv_settings (
+                    key   TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS thread_artifacts (
+                    id                  TEXT PRIMARY KEY,
+                    thread_id           TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+                    path                TEXT NOT NULL,
+                    kind                TEXT NOT NULL,
+                    prompt              TEXT NOT NULL DEFAULT '',
+                    style_type          TEXT NOT NULL DEFAULT '',
+                    provider            TEXT NOT NULL DEFAULT '',
+                    parent_artifact_id  TEXT,
+                    created_at          INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_thread_artifacts_thread
+                    ON thread_artifacts(thread_id, created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_threads_project_path
+                    ON threads(project_path);",
+            )?;
+            let now = Utc::now().timestamp();
+            tx.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (2, ?1)",
+                params![now],
+            )?;
+            tx.commit()?;
         }
-        tx.execute_batch(
-            "CREATE TABLE IF NOT EXISTS kv_settings (
-                key   TEXT PRIMARY KEY,
-                value TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS thread_artifacts (
-                id                  TEXT PRIMARY KEY,
-                thread_id           TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
-                path                TEXT NOT NULL,
-                kind                TEXT NOT NULL,
-                prompt              TEXT NOT NULL DEFAULT '',
-                style_type          TEXT NOT NULL DEFAULT '',
-                provider            TEXT NOT NULL DEFAULT '',
-                parent_artifact_id  TEXT,
-                created_at          INTEGER NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_thread_artifacts_thread
-                ON thread_artifacts(thread_id, created_at DESC);
-            CREATE INDEX IF NOT EXISTS idx_threads_project_path
-                ON threads(project_path);",
-        )?;
-        let now = Utc::now().timestamp();
-        tx.execute(
-            "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (2, ?1)",
-            params![now],
-        )?;
-        tx.commit()?;
+
+        if current_version < 3 {
+            let now = Utc::now().timestamp();
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS cli_session_ids (
+                    thread_id   TEXT NOT NULL,
+                    bot_handle  TEXT NOT NULL,
+                    session_id  TEXT NOT NULL,
+                    updated_at  INTEGER NOT NULL,
+                    PRIMARY KEY (thread_id, bot_handle)
+                );",
+            )?;
+            conn.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (3, ?1)",
+                params![now],
+            )?;
+        }
         Ok(())
+    }
+
+    /// Persist the latest CLI session ID for a `(thread_id, bot_handle)` pair.
+    pub fn save_cli_session_id(
+        &self,
+        thread_id: &str,
+        bot_handle: &str,
+        session_id: &str,
+    ) -> Result<()> {
+        if session_id.trim().is_empty() {
+            return self.clear_cli_session_id(thread_id, bot_handle);
+        }
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "INSERT INTO cli_session_ids (thread_id, bot_handle, session_id, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(thread_id, bot_handle) DO UPDATE SET
+                session_id = excluded.session_id,
+                updated_at = excluded.updated_at",
+            params![thread_id, bot_handle, session_id.trim(), Utc::now().timestamp()],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_cli_session_id(&self, thread_id: &str, bot_handle: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "DELETE FROM cli_session_ids WHERE thread_id = ?1 AND bot_handle = ?2",
+            params![thread_id, bot_handle],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_cli_session_ids(&self) -> Result<HashMap<(String, String), String>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare(
+            "SELECT thread_id, bot_handle, session_id FROM cli_session_ids ORDER BY updated_at ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(((row.get::<_, String>(0)?, row.get::<_, String>(1)?), row.get(2)?))
+        })?;
+        let mut ids = HashMap::new();
+        for row in rows {
+            let (key, session_id) = row?;
+            ids.insert(key, session_id);
+        }
+        Ok(ids)
     }
 
     pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
@@ -922,7 +985,7 @@ mod tests {
         let version: i64 = store
             .with_conn(|c| Ok(c.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r.get(0))?))
             .unwrap();
-        assert_eq!(version, 2);
+        assert_eq!(version, 3);
 
         // Index on threads(project_path) exists
         let has_idx: bool = store
@@ -978,7 +1041,51 @@ mod tests {
         let v2: i64 = reopened
             .with_conn(|c| Ok(c.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r.get(0))?))
             .unwrap();
-        assert_eq!(v2, 2);
+        assert_eq!(v2, 3);
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn cli_session_ids_persist_and_clear_per_thread_bot_pair() {
+        let store = QuelStore::open_in_memory().unwrap();
+        store
+            .save_cli_session_id("direct:@builder", "@builder", "ses_123")
+            .unwrap();
+        store
+            .save_cli_session_id("thread:abc", "@builder", "ses_456")
+            .unwrap();
+        let loaded = store.list_cli_session_ids().unwrap();
+        assert_eq!(
+            loaded
+                .get(&("direct:@builder".to_string(), "@builder".to_string()))
+                .map(String::as_str),
+            Some("ses_123")
+        );
+        assert_eq!(
+            loaded
+                .get(&("thread:abc".to_string(), "@builder".to_string()))
+                .map(String::as_str),
+            Some("ses_456")
+        );
+        store
+            .save_cli_session_id("direct:@builder", "@builder", "ses_789")
+            .unwrap();
+        assert_eq!(
+            store
+                .list_cli_session_ids()
+                .unwrap()
+                .get(&("direct:@builder".to_string(), "@builder".to_string()))
+                .map(String::as_str),
+            Some("ses_789")
+        );
+        store
+            .clear_cli_session_id("direct:@builder", "@builder")
+            .unwrap();
+        assert!(
+            !store
+                .list_cli_session_ids()
+                .unwrap()
+                .contains_key(&("direct:@builder".to_string(), "@builder".to_string()))
+        );
     }
 }

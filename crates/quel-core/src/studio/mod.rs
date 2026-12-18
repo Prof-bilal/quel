@@ -7,6 +7,7 @@ pub mod providers;
 pub mod router;
 pub mod runner;
 pub mod storyboard;
+pub mod svg_render;
 pub mod tts;
 
 pub use project::{
@@ -43,6 +44,7 @@ pub use drivers::{
     GeminiBatchDriver, MediaDriverTier, OpenRouterStudioDriver, PaidApiProvider, ReplicateDriver,
     assert_commercial_safe_model,
 };
+pub use svg_render::{generate_local_brand_svg_image, render_svg_string_to_png};
 pub use storyboard::{
     AssemblySpec, CharacterDna, CharacterLock, KeyframeConditioning, LockedShot, MotionClass,
     PipelineStage, ScenePlate, ShotRenderRoute, StoryboardManifest, VISION_AUDIT_PASS_THRESHOLD,
@@ -63,8 +65,9 @@ pub use media_powers::{
     REFERENCE_IMAGE_LOCK, StoryboardScene, VideoCreatorPlan, VideoGenProvider, VideoStylePreset,
     build_creative_director_prompt, build_videocreator_plan, classify_image_archetype,
     detect_video_style_preset, direct_image_prompt, direct_image_prompt_with_refs,
-    estimate_imagegen_cost, estimate_videogen_cost, parse_image_command_args,
-    render_local_imagegen_svg, resolve_image_aspect_ratio, scan_local_media_assets,
+    estimate_imagegen_cost, estimate_videogen_cost, is_svg_vector_request,
+    parse_image_command_args, render_local_imagegen_svg, resolve_image_aspect_ratio,
+    scan_local_media_assets,
 };
 pub use tts::{TtsEngine, detect_best_tts_engine};
 

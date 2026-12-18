@@ -111,6 +111,27 @@ impl DevStudioAssetFilter {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommandPaletteAction {
+    OpenModal(Screen),
+    SwitchBot(String),
+    ToggleSidebar,
+    TogglePermissionMode,
+    NewThread,
+}
+
+#[derive(Debug, Clone)]
+pub struct CommandPaletteItem {
+    pub label: String,
+    pub hint: String,
+    pub action: CommandPaletteAction,
+}
+
+fn fuzzy_subsequence(query: &str, text: &str) -> bool {
+    let mut chars = text.chars();
+    query.chars().all(|q| chars.any(|c| c == q))
+}
+
 pub fn cloud_provider_for_image_provider(provider: ImageGenProvider) -> Option<CloudProviderId> {
     match provider {
         ImageGenProvider::CloudflareFluxFree => Some(CloudProviderId::CloudflareWorkersAi),
@@ -401,6 +422,8 @@ pub enum BackendDispatch {
         permission_mode: PermissionMode,
         system_prompt: String,
         user_prompt: String,
+        /// Saved CLI session ID for Turn 2+ (`--session` for opencode, `--resume` for claude).
+        resume_session: Option<String>,
     },
     /// Abort the running job of `thread_id` (drops the child process; `kill_on_drop` + group kill).
     CancelTurn {
@@ -571,6 +594,11 @@ pub struct App {
 
     // Modals & split pane
     pub help_open: bool,
+    /// Utility screen shown as a floating modal over the chat canvas.
+    pub active_modal: Option<Screen>,
+    pub command_palette_open: bool,
+    pub command_palette_query: String,
+    pub command_palette_selected: usize,
     pub wizard: Option<CreateBotWizard>,
     pub skill_wizard: Option<CreateSkillWizard>,
     pub schedule_wizard: Option<ScheduleWizard>,
@@ -593,6 +621,8 @@ pub struct App {
     pub watch_downloads_seen: std::collections::HashSet<std::path::PathBuf>,
     pub last_watched_image: Option<std::path::PathBuf>,
     pub connected_cloud_providers: std::collections::HashSet<CloudProviderId>,
+    /// Native HTTP providers whose API key was found in the OS keychain (`openai`, `anthropic`, ...).
+    pub native_keychain_providers: std::collections::HashSet<String>,
     pub split_pty_open: bool,
     pub active_pty_idx: usize,
 
@@ -628,6 +658,8 @@ pub struct App {
     // Per-turn parallel run state keyed by `turn_id` (so parallel `@a @b` in the same thread never collide),
     // per-thread message cache, unread badges, project scan cache & delegation jump target
     pub thread_runs: std::collections::HashMap<u64, ThreadRunState>,
+    // Saved CLI resume session IDs keyed by `(thread_id, bot_handle)`.
+    pub cli_session_ids: std::collections::HashMap<(String, String), String>,
     pub thread_messages_cache: std::collections::HashMap<String, Vec<ChatMessage>>,
     pub markdown_render_cache:
         std::cell::RefCell<std::collections::HashMap<(String, usize), CachedMessageRender>>,
@@ -698,6 +730,10 @@ impl App {
             sidebar_open: true,
             pty_manager: crate::pty_manager::PtyManager::default(),
             help_open: false,
+            active_modal: None,
+            command_palette_open: false,
+            command_palette_query: String::new(),
+            command_palette_selected: 0,
             wizard: None,
             skill_wizard: None,
             schedule_wizard: None,
@@ -720,6 +756,7 @@ impl App {
             watch_downloads_seen: std::collections::HashSet::new(),
             last_watched_image: None,
             connected_cloud_providers: std::collections::HashSet::new(),
+            native_keychain_providers: std::collections::HashSet::new(),
             split_pty_open: false,
             active_pty_idx: 0,
             main_scroll: 0,
@@ -744,6 +781,7 @@ impl App {
             pending_osc_7501: None,
             toast_expires_at: None,
             thread_runs: std::collections::HashMap::new(),
+            cli_session_ids: std::collections::HashMap::new(),
             thread_messages_cache: std::collections::HashMap::new(),
             markdown_render_cache: std::cell::RefCell::new(std::collections::HashMap::new()),
             project_scan_cache: std::collections::HashMap::new(),
@@ -850,6 +888,7 @@ impl App {
             .first()
             .map(|b| b.handle.clone())
             .unwrap_or_else(|| "@builder".into());
+        let cli_session_ids = store.list_cli_session_ids().unwrap_or_default();
         let mut workspace_threads = store
             .list_workspace_threads(&active_proj_path)
             .unwrap_or_default();
@@ -960,6 +999,10 @@ impl App {
             sidebar_open: true,
             pty_manager: crate::pty_manager::PtyManager::default(),
             help_open: false,
+            active_modal: None,
+            command_palette_open: false,
+            command_palette_query: String::new(),
+            command_palette_selected: 0,
             wizard: None,
             skill_wizard: None,
             schedule_wizard: None,
@@ -982,6 +1025,7 @@ impl App {
             watch_downloads_seen: std::collections::HashSet::new(),
             last_watched_image: None,
             connected_cloud_providers: std::collections::HashSet::new(),
+            native_keychain_providers: std::collections::HashSet::new(),
             split_pty_open: false,
             active_pty_idx: 0,
             main_scroll: 0,
@@ -1006,6 +1050,7 @@ impl App {
             pending_osc_7501: None,
             toast_expires_at: None,
             thread_runs: std::collections::HashMap::new(),
+            cli_session_ids,
             thread_messages_cache: std::collections::HashMap::new(),
             markdown_render_cache: std::cell::RefCell::new(std::collections::HashMap::new()),
             project_scan_cache: std::collections::HashMap::new(),
@@ -1208,6 +1253,95 @@ impl App {
         }
     }
 
+    /// Store a CLI session ID emitted during a turn, keyed by `(thread_id, bot_handle)`, and
+    /// persist it in SQLite. An empty ID clears the saved session.
+    pub fn record_cli_session_id_for_turn(
+        &mut self,
+        turn_id: u64,
+        thread_id: &str,
+        session_id: String,
+    ) {
+        let bot_handle = self
+            .thread_runs
+            .get(&turn_id)
+            .map(|r| r.bot_handle.clone())
+            .filter(|h| !h.is_empty())
+            .or_else(|| {
+                thread_id
+                    .strip_prefix("direct:")
+                    .or_else(|| thread_id.strip_prefix("dm:"))
+                    .map(str::to_string)
+            })
+            .unwrap_or_default();
+        if bot_handle.is_empty() {
+            return;
+        }
+        self.record_cli_session_id(thread_id, &bot_handle, session_id);
+    }
+
+    /// Whether a native Rust HTTP provider is configured (env key, connected keychain provider,
+    /// or local Ollama binary/host).
+    pub fn native_provider_configured(&self, provider: &str) -> bool {
+        let env_set = |key: &str| {
+            std::env::var(key)
+                .map(|v| !v.trim().is_empty())
+                .unwrap_or(false)
+        };
+        let keychain_has = |p: &str| self.native_keychain_providers.contains(p);
+        match provider {
+            "anthropic" => env_set("ANTHROPIC_API_KEY") || keychain_has("anthropic"),
+            "openai" => env_set("OPENAI_API_KEY") || keychain_has("openai"),
+            "gemini" => {
+                env_set("GEMINI_API_KEY")
+                    || env_set("GOOGLE_API_KEY")
+                    || self
+                        .connected_cloud_providers
+                        .contains(&CloudProviderId::GoogleAiStudio)
+            }
+            "openrouter" => {
+                env_set("OPENROUTER_API_KEY")
+                    || self
+                        .connected_cloud_providers
+                        .contains(&CloudProviderId::OpenRouter)
+            }
+            "ollama" => {
+                env_set("OLLAMA_HOST") || quel_core::find_in_path("ollama").is_some()
+            }
+            _ => false,
+        }
+    }
+
+    /// Route non-coding `opencode` bots to a native Rust HTTP provider when one is configured.
+    fn route_non_coding_native(
+        &self,
+        bot: Option<&Bot>,
+        runtime: String,
+        model: String,
+    ) -> (String, String) {
+        match quel_core::resolve_non_coding_native_route_with(bot, &runtime, &model, |p| {
+            self.native_provider_configured(p)
+        }) {
+            Some(route) => route,
+            None => (runtime, model),
+        }
+    }
+
+    pub fn record_cli_session_id(&mut self, thread_id: &str, bot_handle: &str, session_id: String) {
+        let trimmed = session_id.trim().to_string();
+        let key = (thread_id.to_string(), bot_handle.to_string());
+        if trimmed.is_empty() {
+            self.cli_session_ids.remove(&key);
+            if let Some(store) = &self.store {
+                let _ = store.clear_cli_session_id(thread_id, bot_handle);
+            }
+        } else {
+            self.cli_session_ids.insert(key, trimmed.clone());
+            if let Some(store) = &self.store {
+                let _ = store.save_cli_session_id(thread_id, bot_handle, &trimmed);
+            }
+        }
+    }
+
     pub fn pool_next_deadline(&self) -> Option<std::time::Instant> {
         self.pool.as_ref().and_then(|p| p.next_deadline())
     }
@@ -1402,9 +1536,114 @@ impl App {
         self.state.screen = Screen::DirectChat {
             bot_handle: handle.to_string(),
         };
+        self.active_modal = None;
         self.focus = FocusPane::Composer;
         self.auto_follow = true;
         self.main_scroll = 0;
+    }
+
+    /// Screen that currently receives key routing (modal overlay wins over the chat canvas).
+    pub fn active_screen(&self) -> Screen {
+        self.active_modal
+            .clone()
+            .unwrap_or_else(|| self.state.screen.clone())
+    }
+
+    /// Open a utility screen as a floating modal over the chat canvas.
+    pub fn open_modal(&mut self, screen: Screen) {
+        self.active_modal = Some(screen);
+        self.focus = FocusPane::Main;
+        self.list_cursor = 0;
+        self.slash_popup_open = false;
+        self.slash_explicitly_selected = false;
+    }
+
+    /// Close the active modal and return focus to the composer without touching chat state.
+    pub fn close_modal(&mut self) {
+        self.active_modal = None;
+        self.focus = FocusPane::Composer;
+    }
+
+    pub fn command_palette_items(&self) -> Vec<CommandPaletteItem> {
+        let mut items = Vec::new();
+        for (screen, label, hint) in [
+            (Screen::Skills, "Skills", "/skills"),
+            (Screen::Plugins, "Plugins", "/plugins"),
+            (Screen::Providers, "Providers", "/providers"),
+            (Screen::Settings, "Settings", "/settings"),
+            (Screen::DevStudio, "Dev Studio", "/dev-studio"),
+            (Screen::Vault, "Vault", "/vault"),
+            (Screen::Workflows, "Workflows", "/workflows"),
+            (Screen::Connect, "Connect", "/connect"),
+            (Screen::Board, "Board", "/board"),
+            (Screen::Lessons, "Lessons", "/lessons"),
+        ] {
+            items.push(CommandPaletteItem {
+                label: format!("Open {label}"),
+                hint: hint.to_string(),
+                action: CommandPaletteAction::OpenModal(screen),
+            });
+        }
+        for bot in &self.state.bots {
+            items.push(CommandPaletteItem {
+                label: format!("Switch to {}", bot.handle),
+                hint: "bot".into(),
+                action: CommandPaletteAction::SwitchBot(bot.handle.clone()),
+            });
+        }
+        items.push(CommandPaletteItem {
+            label: "Toggle sidebar".into(),
+            hint: "Ctrl+B".into(),
+            action: CommandPaletteAction::ToggleSidebar,
+        });
+        items.push(CommandPaletteItem {
+            label: "Toggle permission mode".into(),
+            hint: "Shift+Tab".into(),
+            action: CommandPaletteAction::TogglePermissionMode,
+        });
+        items.push(CommandPaletteItem {
+            label: "New thread".into(),
+            hint: "/thread new".into(),
+            action: CommandPaletteAction::NewThread,
+        });
+        items
+    }
+
+    pub fn filtered_command_palette_items(&self) -> Vec<CommandPaletteItem> {
+        let query = self.command_palette_query.trim().to_lowercase();
+        self.command_palette_items()
+            .into_iter()
+            .filter(|item| {
+                query.is_empty()
+                    || fuzzy_subsequence(&query, &item.label.to_lowercase())
+                    || fuzzy_subsequence(&query, &item.hint.to_lowercase())
+            })
+            .collect()
+    }
+
+    pub fn execute_command_palette_action(&mut self, action: CommandPaletteAction) {
+        match action {
+            CommandPaletteAction::OpenModal(screen) => self.open_modal(screen),
+            CommandPaletteAction::SwitchBot(handle) => {
+                self.open_direct_chat(&handle);
+                self.state.status_toast = Some(format!("Chatting with {handle}"));
+            }
+            CommandPaletteAction::ToggleSidebar => {
+                self.sidebar_open = !self.sidebar_open;
+                if !self.sidebar_open && self.focus == FocusPane::Sidebar {
+                    self.focus = FocusPane::Composer;
+                }
+            }
+            CommandPaletteAction::TogglePermissionMode => {
+                let next = self.permission_mode.next();
+                self.set_permission_mode(next);
+                self.state.status_toast = Some(format!(
+                    "Permission mode -> {}",
+                    self.permission_mode.badge_label()
+                ));
+            }
+            CommandPaletteAction::NewThread => self.create_workspace_thread(None),
+        }
     }
 
     /// Thread id of the chat currently focused in the main pane.
@@ -1473,6 +1712,7 @@ impl App {
         if idx >= self.workspace_threads.len() {
             return;
         }
+        self.active_modal = None;
         self.active_thread_idx = idx;
         self.thread_switcher_cursor = idx;
         self.main_scroll = 0;
@@ -2549,9 +2789,11 @@ mod tests {
     #[test]
     fn connect_vps_paths_tabs_and_mcp_search_never_get_stuck() {
         let mut app = App::new();
+        app.state.screen = Screen::TeamChat;
         app.execute_slash_command("/connect");
         assert_eq!(app.focus, FocusPane::Main);
-        assert_eq!(app.state.screen, Screen::Connect);
+        assert_eq!(app.active_modal, Some(Screen::Connect));
+        assert_eq!(app.state.screen, Screen::TeamChat);
 
         // Press 2 -> VPS tab, then a/b/c switch Path A / B / C cleanly
         app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
@@ -3418,6 +3660,94 @@ mod tests {
     }
 
     #[test]
+    fn finish_stream_turn_extracts_quel_render_svg_and_dispatches_local_brand_svg() {
+        let mut app = App::new_demo();
+        let (tx, mut rx) = mpsc::unbounded_channel::<BackendDispatch>();
+        app.dispatch_tx = Some(tx);
+        app.open_direct_chat("@builder");
+        let tid = "direct:@builder";
+
+        app.push_message_to_thread(
+            tid,
+            ChatMessage {
+                sender: "Builder".into(),
+                handle: "@builder".into(),
+                timestamp: "now".into(),
+                body: String::new(),
+                thinking: None,
+                thinking_expanded: false,
+                tool_calls: Vec::new(),
+                duration_ms: None,
+                ask_card: None,
+                is_user: false,
+            },
+        );
+        app.thread_runs.insert(
+            1,
+            ThreadRunState::new("claude/sonnet".into(), None, false)
+                .with_target(tid, "@builder", None)
+                .bind_turn(1, CancellationToken::new()),
+        );
+
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 900"><rect width="1600" height="900" fill="#FFFFFF"/><text x="96" y="180" font-size="56" fill="#111827">Rust daemon 0.47 MB</text></svg>"##;
+        let reply = format!(
+            "Here is the exact benchmark chart.\n\n[[QUEL_RENDER_SVG]]{svg}[[/QUEL_RENDER_SVG]]"
+        );
+        app.finish_stream_turn(tid, reply, "claude/sonnet");
+
+        let last_msg = app.state.direct_messages.last().expect("bot message");
+        assert!(!last_msg.body.contains("<svg"));
+        assert!(last_msg.body.contains("Rendering exact vector SVG locally"));
+        assert!(
+            last_msg
+                .tool_calls
+                .iter()
+                .any(|tc| tc.name == "generate_image" && tc.summary.contains("resvg"))
+        );
+
+        let dispatched = rx.try_recv().expect("dispatched GenerateImage");
+        match dispatched {
+            BackendDispatch::GenerateImage {
+                thread_id,
+                prompt,
+                provider,
+                ..
+            } => {
+                assert_eq!(thread_id, tid);
+                assert_eq!(provider, ImageGenProvider::LocalBrandSvg);
+                assert_eq!(prompt, svg);
+            }
+            other => panic!("expected GenerateImage for SVG block, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn image_command_routes_benchmark_and_diagram_prompts_to_local_brand_svg() {
+        for prompt in [
+            "/image white bg: Rust daemon = 0.47 MB, Python = 10.89 MB benchmark",
+            "/image latency chart for our API",
+            "/image provider comparison card",
+            "/image system architecture diagram",
+        ] {
+            let mut app = App::new_demo();
+            let (tx, mut rx) = mpsc::unbounded_channel::<BackendDispatch>();
+            app.dispatch_tx = Some(tx);
+            app.open_direct_chat("@builder");
+            app.execute_slash_command(prompt);
+            let dispatched = rx.try_recv().expect("expected GenerateImage dispatch");
+            match dispatched {
+                BackendDispatch::GenerateImage {
+                    provider, prompt, ..
+                } => {
+                    assert_eq!(provider, ImageGenProvider::LocalBrandSvg, "prompt: {prompt}");
+                    assert!(prompt.contains("0.47 MB") || prompt.contains("latency") || prompt.contains("provider") || prompt.contains("architecture"));
+                }
+                other => panic!("expected GenerateImage, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
     fn image_command_forwards_composer_attachment_reference_image() {
         let tmp = std::env::temp_dir().join(format!("quel-image-ref-{}", uuid_like()));
         std::fs::create_dir_all(&tmp).unwrap();
@@ -3880,6 +4210,18 @@ mod tests {
         );
 
         run.tool_calls[3].ok = Some(true);
+        run.tool_calls.push(ToolCallRecord {
+            name: "grep".into(),
+            summary: "fn main".into(),
+            ok: None,
+            duration_ms: None,
+        });
+        assert_eq!(
+            crate::ui::phase1::live_phase_label(&run, ""),
+            "Searching fn main…"
+        );
+
+        run.tool_calls[4].ok = Some(true);
         assert_eq!(
             crate::ui::phase1::live_phase_label(&run, "Here is the fix:"),
             "Writing…"
@@ -4438,8 +4780,8 @@ mod tests {
             Some(PendingActionKind::CreatePrivilegedBot { .. })
         ));
 
-        // 3. Pressing '1' on another screen must NOT trigger approval
-        app.state.screen = Screen::Settings;
+        // 3. Pressing '1' while a utility modal is open must NOT trigger approval
+        app.open_modal(Screen::Settings);
         app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
         assert!(app.pending_action_approval.is_some());
 
@@ -4710,6 +5052,138 @@ mod tests {
         ));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn utility_slash_command_opens_modal_and_esc_restores_chat_composer_and_thread() {
+        let mut app = App::new_demo();
+        app.state.screen = Screen::DirectChat {
+            bot_handle: "@builder".into(),
+        };
+        app.composer_lines = vec!["draft message".into()];
+        app.composer_row = 0;
+        app.main_scroll = 7;
+        app.auto_follow = false;
+
+        app.execute_slash_command("/skills");
+        assert_eq!(app.active_modal, Some(Screen::Skills));
+        assert_eq!(
+            app.state.screen,
+            Screen::DirectChat {
+                bot_handle: "@builder".into()
+            }
+        );
+        assert_eq!(app.focus, FocusPane::Main);
+
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.active_modal, None);
+        assert_eq!(app.focus, FocusPane::Composer);
+        assert_eq!(app.composer_text(), "draft message");
+        assert_eq!(app.main_scroll, 7);
+        assert_eq!(
+            app.state.screen,
+            Screen::DirectChat {
+                bot_handle: "@builder".into()
+            }
+        );
+    }
+
+    #[test]
+    fn ctrl_k_palette_filters_to_plugins_opens_modal_and_esc_returns_to_chat() {
+        let mut app = App::new_demo();
+        app.state.screen = Screen::TeamChat;
+        app.focus = FocusPane::Composer;
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
+        assert!(app.command_palette_open);
+        assert!(app.command_palette_query.is_empty());
+        assert_eq!(app.command_palette_selected, 0);
+
+        for ch in "plug".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        let filtered = app.filtered_command_palette_items();
+        assert!(
+            filtered
+                .first()
+                .is_some_and(|item| item.label.contains("Plugins")),
+            "expected Plugins first, got {:?}",
+            filtered.iter().map(|i| &i.label).collect::<Vec<_>>()
+        );
+
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(!app.command_palette_open);
+        assert_eq!(app.active_modal, Some(Screen::Plugins));
+        assert_eq!(app.state.screen, Screen::TeamChat);
+
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.active_modal, None);
+        assert_eq!(app.state.screen, Screen::TeamChat);
+        assert_eq!(app.focus, FocusPane::Composer);
+    }
+
+    #[test]
+    fn command_palette_empty_filter_keeps_palette_open_and_enter_is_noop() {
+        let mut app = App::new_demo();
+        app.state.screen = Screen::TeamChat;
+        app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
+        for ch in "zzzz".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        assert!(app.filtered_command_palette_items().is_empty());
+
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.command_palette_open);
+        assert_eq!(app.active_modal, None);
+        assert_eq!(app.state.screen, Screen::TeamChat);
+    }
+
+    #[test]
+    fn command_palette_up_down_selection_stays_in_bounds() {
+        let mut app = App::new_demo();
+        app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
+        let len = app.filtered_command_palette_items().len();
+        assert!(len > 1);
+
+        app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(app.command_palette_selected, 0);
+
+        for _ in 0..(len + 5) {
+            app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        }
+        assert_eq!(app.command_palette_selected, len - 1);
+
+        for _ in 0..(len + 5) {
+            app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        }
+        assert_eq!(app.command_palette_selected, 0);
+    }
+
+    #[test]
+    fn command_palette_esc_closes_palette_without_changing_active_modal() {
+        let mut app = App::new_demo();
+        app.state.screen = Screen::TeamChat;
+        app.open_modal(Screen::Skills);
+        app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
+        assert!(app.command_palette_open);
+
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!app.command_palette_open);
+        assert_eq!(app.active_modal, Some(Screen::Skills));
+        assert_eq!(app.state.screen, Screen::TeamChat);
+    }
+
+    #[test]
+    fn native_provider_configured_detects_keychain_openai_and_anthropic_keys() {
+        let mut app = App::new_demo();
+        app.native_keychain_providers.insert("openai".into());
+        assert!(app.native_provider_configured("openai"));
+        assert!(!app.native_provider_configured("anthropic"));
+
+        app.native_keychain_providers.clear();
+        app.native_keychain_providers.insert("anthropic".into());
+        assert!(app.native_provider_configured("anthropic"));
+        assert!(!app.native_provider_configured("openai"));
     }
 
     fn uuid_like() -> String {

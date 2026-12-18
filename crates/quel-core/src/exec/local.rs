@@ -1,4 +1,5 @@
 use crate::exec::{BackendError, ExecOutput, ExecRequest, ExecutionBackend};
+use crate::runtime::find_in_path;
 use crate::security::{WardenError, WardenPolicySpec, WardenRunner};
 use async_trait::async_trait;
 use quel_mux::HeavyCmdSemaphore;
@@ -33,6 +34,8 @@ impl WardenLocal {
         req: ExecRequest,
         cancel: CancellationToken,
     ) -> Result<ExecOutput, BackendError> {
+        let mut req = req;
+        req.command = wrap_heavy_command_for_priority(req.command);
         let cmd_str = req.command.join(" ");
         let _permit = if req.heavy_burst || HeavyCmdSemaphore::is_heavy_command(&cmd_str) {
             match self
@@ -77,6 +80,30 @@ impl WardenLocal {
     }
 }
 
+/// Wrap heavy build/test commands with `nice -n 10` and `ionice -c 3` when available so the
+/// desktop compositor and Quel TUI stay responsive on low-memory laptops.
+fn wrap_heavy_command_for_priority(command: Vec<String>) -> Vec<String> {
+    let cmd_str = command.join(" ");
+    if !HeavyCmdSemaphore::is_heavy_command(&cmd_str) {
+        return command;
+    }
+    let first = command
+        .first()
+        .map(|s| s.as_str())
+        .unwrap_or_default();
+    if matches!(first, "nice" | "ionice") {
+        return command;
+    }
+    let mut out = command;
+    if find_in_path("ionice").is_some() {
+        out.splice(0..0, ["ionice".to_string(), "-c".to_string(), "3".to_string()]);
+    }
+    if find_in_path("nice").is_some() {
+        out.splice(0..0, ["nice".to_string(), "-n".to_string(), "10".to_string()]);
+    }
+    out
+}
+
 #[async_trait]
 impl ExecutionBackend for WardenLocal {
     fn id(&self) -> &'static str {
@@ -88,6 +115,8 @@ impl ExecutionBackend for WardenLocal {
     }
 
     async fn execute(&self, req: ExecRequest) -> Result<ExecOutput, BackendError> {
+        let mut req = req;
+        req.command = wrap_heavy_command_for_priority(req.command);
         let cmd_str = req.command.join(" ");
         let _permit = if req.heavy_burst || HeavyCmdSemaphore::is_heavy_command(&cmd_str) {
             Some(
