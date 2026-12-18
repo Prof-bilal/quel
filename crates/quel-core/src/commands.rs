@@ -250,6 +250,14 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         destructive: false,
     },
     SlashCommand {
+        name: "/sandbox",
+        aliases: &["/warden"],
+        args_hint: "[dev|strict|hosts|clear]",
+        description: "Switch Warden network mode (dev/strict) or manage allowed hosts",
+        category: "System",
+        destructive: false,
+    },
+    SlashCommand {
         name: "/home",
         aliases: &["/entry"],
         args_hint: "",

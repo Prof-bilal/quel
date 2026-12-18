@@ -39,6 +39,7 @@ pub use drivers::{
     AGNES_IMAGE_20_FLASH, AGNES_IMAGE_21_FLASH, AgnesAiDriver, CLOUDFLARE_FREE_NEURONS_PER_DAY,
     CloudflareModel, CloudflareWorkersAiDriver, ColabGpuDriver, ColabGpuModel, ColabGpuTier,
     ColabJobSpec, CommercialModelDescriptor, EXCLUDED_MODEL_PATTERNS, FalAiDriver,
+    dimensions_for_aspect_ratio,
     GeminiBatchDriver, MediaDriverTier, OpenRouterStudioDriver, PaidApiProvider, ReplicateDriver,
     assert_commercial_safe_model,
 };
@@ -59,11 +60,11 @@ pub use gemini_image::{
 
 pub use media_powers::{
     AspectPreset, CreativePowerKind, ImageGenProvider, ImageStyleArchetype, MediaCostEstimate,
-    StoryboardScene, VideoCreatorPlan, VideoGenProvider, VideoStylePreset,
+    REFERENCE_IMAGE_LOCK, StoryboardScene, VideoCreatorPlan, VideoGenProvider, VideoStylePreset,
     build_creative_director_prompt, build_videocreator_plan, classify_image_archetype,
-    detect_video_style_preset, direct_image_prompt, estimate_imagegen_cost,
-    estimate_videogen_cost, parse_image_command_args, render_local_imagegen_svg,
-    scan_local_media_assets,
+    detect_video_style_preset, direct_image_prompt, direct_image_prompt_with_refs,
+    estimate_imagegen_cost, estimate_videogen_cost, parse_image_command_args,
+    render_local_imagegen_svg, resolve_image_aspect_ratio, scan_local_media_assets,
 };
 pub use tts::{TtsEngine, detect_best_tts_engine};
 

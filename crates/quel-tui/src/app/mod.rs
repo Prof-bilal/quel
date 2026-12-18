@@ -267,6 +267,8 @@ pub struct PendingActionApproval {
     pub thread_id: String,
     pub bot_handle: String,
     pub kind: PendingActionKind,
+    /// 0-based highlighted option in the 3-choice inline approval card.
+    pub selected: usize,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -395,6 +397,7 @@ pub enum BackendDispatch {
         warden_policy: WardenPolicySpec,
         /// Explicit user opt-in (`--allow-unsandboxed`) to run on the host when warden is unavailable.
         allow_unsandboxed: bool,
+        sandbox_network_mode: SandboxNetworkMode,
         permission_mode: PermissionMode,
         system_prompt: String,
         user_prompt: String,
@@ -419,6 +422,8 @@ pub enum BackendDispatch {
         prompt: String,
         provider: ImageGenProvider,
         out_dir: std::path::PathBuf,
+        reference_images: Vec<std::path::PathBuf>,
+        aspect_ratio: Option<String>,
     },
     StartOpenRouterPkce {
         cancel: CancellationToken,
@@ -553,8 +558,10 @@ pub struct App {
     pub active_model: String,
     pub active_effort: String,
     pub permission_mode: PermissionMode,
+    pub sandbox_network_mode: SandboxNetworkMode,
     pub session_allowlist: SessionAllowlist,
     pub pending_action_approval: Option<PendingActionApproval>,
+    pub pending_egress_queue: std::collections::VecDeque<PendingActionApproval>,
     pub workspace_warden_allow_hosts: std::collections::HashMap<(String, String), Vec<String>>,
     pub synced_models: std::collections::HashMap<String, Vec<String>>,
     pub sidebar_open: bool,
@@ -682,8 +689,10 @@ impl App {
             active_model: "claude-sonnet-4-6".into(),
             active_effort: "high".into(),
             permission_mode: PermissionMode::AutoAcceptEdits,
+            sandbox_network_mode: SandboxNetworkMode::Dev,
             session_allowlist: SessionAllowlist::default(),
             pending_action_approval: None,
+            pending_egress_queue: std::collections::VecDeque::new(),
             workspace_warden_allow_hosts: std::collections::HashMap::new(),
             synced_models: std::collections::HashMap::new(),
             sidebar_open: true,
@@ -786,6 +795,7 @@ impl App {
             })
             .collect();
 
+        let saved_sandbox_mode = load_sandbox_network_mode(&store);
         let default_provider = state
             .providers
             .first()
@@ -941,8 +951,10 @@ impl App {
             active_model: initial_model,
             active_effort: initial_effort,
             permission_mode: saved_permission_mode,
+            sandbox_network_mode: saved_sandbox_mode,
             session_allowlist: SessionAllowlist::default(),
             pending_action_approval: None,
+            pending_egress_queue: std::collections::VecDeque::new(),
             workspace_warden_allow_hosts: std::collections::HashMap::new(),
             synced_models: std::collections::HashMap::new(),
             sidebar_open: true,
@@ -1739,6 +1751,7 @@ impl App {
             thread_id,
             bot_handle,
             kind,
+            selected: 0,
         });
         self.auto_follow = true;
         self.emit_osc(Osc7501State::NeedsApproval { count: 1 });
@@ -1797,7 +1810,7 @@ impl App {
                 None,
             )
         };
-        self.pending_action_approval = Some(PendingActionApproval {
+        let card = PendingActionApproval {
             thread_id: thread_id.to_string(),
             bot_handle,
             kind: PendingActionKind::WardenEgressBlocked {
@@ -1806,11 +1819,37 @@ impl App {
                 project_key,
                 retry_request,
             },
-        });
+            selected: 0,
+        };
+        if let Some(existing) = &self.pending_action_approval {
+            let already_active = matches!(
+                &existing.kind,
+                PendingActionKind::WardenEgressBlocked { host: h, .. }
+                    if existing.thread_id == thread_id && h == &host
+            );
+            let already_queued = self.pending_egress_queue.iter().any(|c| {
+                c.thread_id == thread_id
+                    && matches!(
+                        &c.kind,
+                        PendingActionKind::WardenEgressBlocked { host: h, .. } if h == &host
+                    )
+            });
+            if !already_active && !already_queued {
+                self.pending_egress_queue.push_back(card);
+            }
+            let total = 1 + self.pending_egress_queue.len();
+            self.emit_osc(Osc7501State::NeedsApproval { count: total });
+            self.state.status_toast = Some(format!(
+                "Warden blocked `{host}` (+{} queued) — ↑/↓ + Enter or 1/2/3 (Esc to keep blocked)",
+                self.pending_egress_queue.len()
+            ));
+            return;
+        }
+        self.pending_action_approval = Some(card);
         self.auto_follow = true;
         self.emit_osc(Osc7501State::NeedsApproval { count: 1 });
         self.state.status_toast = Some(format!(
-            "Warden blocked host `{host}` — focus chat & press 1/2/3"
+            "Warden blocked `{host}` — ↑/↓ + Enter or 1/2/3 (Esc to keep blocked)"
         ));
     }
 
@@ -1888,6 +1927,9 @@ impl App {
                     }
                     self.state.status_toast = Some(format!("Kept `{host}` blocked by Warden"));
                 }
+            }
+            if self.pending_action_approval.is_none() {
+                self.pending_action_approval = self.pending_egress_queue.pop_front();
             }
             return;
         }
@@ -3376,6 +3418,41 @@ mod tests {
     }
 
     #[test]
+    fn image_command_forwards_composer_attachment_reference_image() {
+        let tmp = std::env::temp_dir().join(format!("quel-image-ref-{}", uuid_like()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let png = tmp.join("my-pic.png");
+        std::fs::write(&png, b"fake-png").unwrap();
+
+        let mut app = App::new_demo();
+        let (tx, mut rx) = mpsc::unbounded_channel::<BackendDispatch>();
+        app.dispatch_tx = Some(tx);
+        app.open_direct_chat("@builder");
+        app.attach_composer_image(png.clone());
+
+        app.execute_slash_command("/image add my pic and create a youtube thumbnail");
+        let dispatched = rx.try_recv().expect("expected GenerateImage dispatch");
+        match dispatched {
+            BackendDispatch::GenerateImage {
+                reference_images,
+                aspect_ratio,
+                prompt,
+                ..
+            } => {
+                assert_eq!(reference_images, vec![png.clone()]);
+                assert_eq!(aspect_ratio.as_deref(), Some("16:9"));
+                assert!(prompt.starts_with("REFERENCE IMAGE LOCK:"));
+            }
+            other => panic!("expected GenerateImage, got {other:?}"),
+        }
+        assert!(app
+            .latest_thread_artifacts("direct:@builder", 5)
+            .iter()
+            .any(|a| a.kind == "pasted_image" && a.path == png.to_string_lossy()));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn imagegen_routes_through_llm_while_raw_img_bypasses_directly() {
         let mut app = App::new_demo();
         let (tx, mut rx) = mpsc::unbounded_channel::<BackendDispatch>();
@@ -3419,10 +3496,10 @@ mod tests {
         assert_eq!(app.state.bots.len(), initial_bots);
         assert!(app.pending_destructive_command.is_none());
 
-        // Description-only query (`/warden` only matches description of `/approve` and `/settings`)
+        // Description-only query (`/keychain` only matches description of `/providers` and `/settings`)
         app.state.screen = Screen::Entry;
         app.focus = FocusPane::Composer;
-        for ch in "/warden".chars() {
+        for ch in "/keychain".chars() {
             app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
         }
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
@@ -3431,7 +3508,7 @@ mod tests {
             app.state
                 .status_toast
                 .as_deref()
-                .is_some_and(|t| t.contains("Unknown command: /warden"))
+                .is_some_and(|t| t.contains("Unknown command: /keychain"))
         );
     }
 
@@ -3679,6 +3756,72 @@ mod tests {
     }
 
     #[test]
+    fn inline_action_approval_works_from_composer_without_tab() {
+        let mut app = App::new_demo();
+        app.open_direct_chat("@builder");
+        app.permission_mode = PermissionMode::AutoAcceptEdits;
+        app.focus = FocusPane::Composer;
+        app.clear_composer();
+
+        // Down -> Enter picks option 2 from Composer and does NOT send a chat message.
+        assert!(!app.request_action_approval(
+            "direct:@builder".into(),
+            "@builder".into(),
+            PendingActionKind::ShellCommand {
+                command: "cargo test --workspace".into(),
+            },
+        ));
+        let msgs_before = app.state.direct_messages.len();
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(app.pending_action_approval.as_ref().unwrap().selected, 1);
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.pending_action_approval.is_none());
+        assert!(app.is_action_auto_allowed(&PendingActionKind::ShellCommand {
+            command: "cargo test -p quel-tui".into(),
+        }));
+        assert_eq!(app.state.direct_messages.len(), msgs_before);
+        assert_eq!(app.composer_text(), "");
+
+        // Char('1') immediately resolves option 1 from Composer.
+        app.permission_mode = PermissionMode::Manual;
+        app.session_allowlist.allow_edits = false;
+        assert!(!app.request_action_approval(
+            "direct:@builder".into(),
+            "@builder".into(),
+            PendingActionKind::FileEdit {
+                path: "src/main.rs".into(),
+                diff_preview: "+// ok".into(),
+            },
+        ));
+        app.focus = FocusPane::Composer;
+        app.clear_composer();
+        let msgs_before = app.state.direct_messages.len();
+        app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
+        assert!(app.pending_action_approval.is_none());
+        assert_eq!(app.state.status_toast.as_deref(), Some("Allowed action once"));
+        assert_eq!(app.state.direct_messages.len(), msgs_before);
+        assert_eq!(app.composer_text(), "");
+
+        // Esc resolves option 3 and clears pending_action_approval.
+        assert!(!app.request_action_approval(
+            "direct:@builder".into(),
+            "@builder".into(),
+            PendingActionKind::ShellCommand {
+                command: "git status".into(),
+            },
+        ));
+        app.focus = FocusPane::Composer;
+        app.clear_composer();
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.pending_action_approval.is_none());
+        assert_eq!(
+            app.state.status_toast.as_deref(),
+            Some("Action cancelled — tell the agent what to do instead")
+        );
+        assert_eq!(app.focus, FocusPane::Composer);
+    }
+
+    #[test]
     fn live_phase_labels_tool_pills_tips_and_idle_spinner_pause() {
         let mut app = App::new_demo();
         assert!(!app.is_busy());
@@ -3697,7 +3840,7 @@ mod tests {
         });
         assert_eq!(
             crate::ui::phase1::live_phase_label(&run, ""),
-            "Calling tool: read_file (src/main.rs)…"
+            "Reading src/main.rs…"
         );
 
         run.tool_calls[0].ok = Some(true);
@@ -3713,6 +3856,30 @@ mod tests {
         );
 
         run.tool_calls[1].ok = Some(true);
+        run.tool_calls.push(ToolCallRecord {
+            name: "opencode".into(),
+            summary: "big-pickle in quel".into(),
+            ok: None,
+            duration_ms: None,
+        });
+        assert_eq!(
+            crate::ui::phase1::live_phase_label(&run, ""),
+            "Running opencode (big-pickle in quel)…"
+        );
+
+        run.tool_calls[2].ok = Some(true);
+        run.tool_calls.push(ToolCallRecord {
+            name: "bash".into(),
+            summary: "cargo test".into(),
+            ok: None,
+            duration_ms: None,
+        });
+        assert_eq!(
+            crate::ui::phase1::live_phase_label(&run, ""),
+            "Running cargo test…"
+        );
+
+        run.tool_calls[3].ok = Some(true);
         assert_eq!(
             crate::ui::phase1::live_phase_label(&run, "Here is the fix:"),
             "Writing…"
@@ -4271,13 +4438,15 @@ mod tests {
             Some(PendingActionKind::CreatePrivilegedBot { .. })
         ));
 
-        // 3. Pressing '1' while focused on Composer or another screen must NOT trigger approval
-        app.focus = FocusPane::Composer;
+        // 3. Pressing '1' on another screen must NOT trigger approval
+        app.state.screen = Screen::Settings;
         app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
         assert!(app.pending_action_approval.is_some());
 
-        // 4. Focusing Main on the owning thread and pressing '1' approves & persists
-        app.focus = FocusPane::Main;
+        // 4. Back on the owning thread with Composer focused, '1' approves immediately (no Tab)
+        app.open_direct_chat("@builder");
+        app.focus = FocusPane::Composer;
+        app.clear_composer();
         app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
         assert!(app.pending_action_approval.is_none());
         assert!(app.state.bots.iter().any(|b| b.handle == "@helper"));
@@ -4387,11 +4556,13 @@ mod tests {
             Some(PendingActionKind::WardenEgressBlocked { host, .. }) if host == "api.blocked-vendor.io"
         ));
 
-        // Typing '1' in Composer must NOT hijack the card
+        // Typing '1' in a non-empty Composer must NOT hijack the card
         app.focus = FocusPane::Composer;
+        app.clear_composer();
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
         app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
         assert!(app.pending_action_approval.is_some());
-        assert_eq!(app.composer_text(), "1");
+        assert_eq!(app.composer_text(), "a1");
         app.clear_composer();
 
         // Focusing Main and pressing '1' allows once & retries with host in warden_policy
@@ -4492,6 +4663,53 @@ mod tests {
             }
             other => panic!("expected follow-up ChatTurn, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn sandbox_command_toggles_dev_strict_persists_and_egress_queue_preserves_multiple_hosts() {
+        let dir = std::env::temp_dir().join(format!("quel-sandbox-cmd-{}", uuid_like()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = QuelStore::open(dir.join("test.db")).unwrap();
+
+        let (mut app, _rx) = live_app_two_bots();
+        app.store = Some(store);
+        assert_eq!(app.sandbox_network_mode, SandboxNetworkMode::Dev);
+
+        // /sandbox strict persists to kv_settings
+        app.execute_slash_command("/sandbox strict");
+        assert_eq!(app.sandbox_network_mode, SandboxNetworkMode::Strict);
+        assert_eq!(
+            load_sandbox_network_mode(app.store.as_ref().unwrap()),
+            SandboxNetworkMode::Strict
+        );
+
+        // /sandbox dev persists back to Dev
+        app.execute_slash_command("/sandbox dev");
+        assert_eq!(app.sandbox_network_mode, SandboxNetworkMode::Dev);
+        assert_eq!(
+            load_sandbox_network_mode(app.store.as_ref().unwrap()),
+            SandboxNetworkMode::Dev
+        );
+
+        // Multiple egress blocks queue instead of overwriting the first card
+        app.open_direct_chat("@bot1");
+        app.record_warden_egress_blocked(1, "direct:@bot1", "first.example.com".into());
+        app.record_warden_egress_blocked(1, "direct:@bot1", "second.example.com".into());
+        assert_eq!(app.pending_egress_queue.len(), 1);
+        assert!(matches!(
+            app.pending_action_approval.as_ref().map(|c| &c.kind),
+            Some(PendingActionKind::WardenEgressBlocked { host, .. }) if host == "first.example.com"
+        ));
+
+        app.focus = FocusPane::Main;
+        app.handle_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE));
+        assert!(app.pending_egress_queue.is_empty());
+        assert!(matches!(
+            app.pending_action_approval.as_ref().map(|c| &c.kind),
+            Some(PendingActionKind::WardenEgressBlocked { host, .. }) if host == "second.example.com"
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn uuid_like() -> String {

@@ -696,6 +696,16 @@ fn render_composer(frame: &mut Frame, app: &App, area: Rect) {
         format!("[{}]", app.permission_mode.badge_label()),
         perm_style,
     ));
+    if app.allow_unsandboxed {
+        right_spans.push(Span::styled(" ", theme::muted_style()));
+        right_spans.push(Span::styled(
+            "[UNSANDBOXED]",
+            theme::coral_style().add_modifier(Modifier::BOLD),
+        ));
+    } else if app.sandbox_network_mode == quel_core::SandboxNetworkMode::Strict {
+        right_spans.push(Span::styled(" ", theme::muted_style()));
+        right_spans.push(Span::styled("[strict-net]", theme::amber_bold()));
+    }
     frame.render_widget(
         Paragraph::new(Line::from(right_spans).right_aligned()),
         meta[1],

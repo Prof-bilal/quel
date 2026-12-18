@@ -39,7 +39,7 @@ impl ExecPolicy {
             allow_hosts: Vec::new(),
             allow_env: vec!["PATH".into(), "HOME".into(), "TERM".into()],
             memory_mb: 1024,
-            timeout_secs: 300,
+            timeout_secs: 3600,
         }
     }
 }

@@ -560,12 +560,78 @@ async fn main() -> Result<()> {
                     prompt,
                     provider,
                     out_dir,
+                    reference_images,
+                    aspect_ratio,
                 } => {
                     let tx_out = worker_core_tx.clone();
                     let ks = secret_store.clone();
                     let job_thread_id = thread_id.clone();
                     let job = tokio::spawn(async move {
                         use quel_core::SecretStore;
+                        let mut provider = provider;
+                        let mut auto_upgrade_note: Option<String> = None;
+                        if !reference_images.is_empty() {
+                            let selected_supports_refs = matches!(
+                                provider,
+                                quel_core::ImageGenProvider::NanoBananaFlash
+                                    | quel_core::ImageGenProvider::NanoBananaLite
+                                    | quel_core::ImageGenProvider::NanoBananaPro
+                                    | quel_core::ImageGenProvider::CloudflareFluxFree
+                            );
+                            if !selected_supports_refs {
+                                let gemini_key = ks
+                                    .get("gemini_api_key")
+                                    .await
+                                    .ok()
+                                    .flatten()
+                                    .map(|s| s.to_string())
+                                    .or_else(quel_core::resolve_gemini_api_key)
+                                    .filter(|s| !s.trim().is_empty());
+                                if gemini_key.is_some() {
+                                    provider = quel_core::ImageGenProvider::NanoBananaFlash;
+                                    auto_upgrade_note = Some(
+                                        "Auto-upgraded to Gemini Nano Banana to preserve your reference image"
+                                            .into(),
+                                    );
+                                } else {
+                                    let cf_token = ks
+                                        .get("cloudflare_api_token")
+                                        .await
+                                        .ok()
+                                        .flatten()
+                                        .map(|s| s.to_string())
+                                        .or_else(|| std::env::var("CLOUDFLARE_API_TOKEN").ok())
+                                        .or_else(|| std::env::var("CF_API_TOKEN").ok())
+                                        .filter(|s| !s.trim().is_empty());
+                                    let cf_account = ks
+                                        .get("cloudflare_account_id")
+                                        .await
+                                        .ok()
+                                        .flatten()
+                                        .map(|s| s.to_string())
+                                        .or_else(|| std::env::var("CLOUDFLARE_ACCOUNT_ID").ok())
+                                        .or_else(|| std::env::var("CF_ACCOUNT_ID").ok())
+                                        .filter(|s| !s.trim().is_empty());
+                                    if cf_token.is_some() && cf_account.is_some() {
+                                        provider =
+                                            quel_core::ImageGenProvider::CloudflareFluxFree;
+                                        auto_upgrade_note = Some(
+                                            "Auto-upgraded to Cloudflare FLUX.2 to preserve your reference image"
+                                                .into(),
+                                        );
+                                    } else {
+                                        let msg = "Reference image compositing needs a multimodal image provider. Set GEMINI_API_KEY for Gemini Nano Banana, or configure Cloudflare credentials for FLUX.2-dev (Workers AI FLUX.2-klein-4B). Refusing to generate a generic image without your attached photo."
+                                            .to_string();
+                                        let _ = tx_out.send(CoreEvent::ImageError {
+                                            turn_id,
+                                            thread_id,
+                                            message: msg,
+                                        });
+                                        return;
+                                    }
+                                }
+                            }
+                        }
                         let gen_fut = async {
                             match provider {
                                 quel_core::ImageGenProvider::PollinationsFluxFree => {
@@ -599,6 +665,17 @@ async fn main() -> Result<()> {
                                     }
                                 }
                                 quel_core::ImageGenProvider::CloudflareFluxFree => {
+                                    if !reference_images.is_empty() {
+                                        generate_cloudflare_flux2_with_refs(
+                                            ks.as_ref(),
+                                            &prompt,
+                                            &reference_images,
+                                            &out_dir,
+                                            aspect_ratio.as_deref(),
+                                            &cancel,
+                                        )
+                                        .await
+                                    } else {
                                     let token = ks
                                         .get("cloudflare_api_token")
                                         .await
@@ -629,6 +706,7 @@ async fn main() -> Result<()> {
                                             "Cloudflare API Token + Account ID needed — opened masked prompt bar (https://dash.cloudflare.com/profile/api-tokens)"
                                         ))
                                     }
+                                    }
                                 }
                                 quel_core::ImageGenProvider::NanoBananaFlash
                                 | quel_core::ImageGenProvider::NanoBananaLite
@@ -652,7 +730,12 @@ async fn main() -> Result<()> {
                                             _ => quel_core::NanoBananaModel::FlashImage,
                                         };
                                         quel_core::generate_nano_banana_image(
-                                            &prompt, model, &key, &out_dir,
+                                            &prompt,
+                                            model,
+                                            &key,
+                                            &out_dir,
+                                            &reference_images,
+                                            aspect_ratio.as_deref(),
                                         )
                                         .await
                                     } else {
@@ -711,7 +794,15 @@ async fn main() -> Result<()> {
                         };
 
                         match result {
-                            Ok(res) => {
+                            Ok(mut res) => {
+                                if let Some(note) = auto_upgrade_note {
+                                    let base = res.caption.take().unwrap_or_default();
+                                    res.caption = Some(if base.trim().is_empty() {
+                                        note
+                                    } else {
+                                        format!("{base}\n{note}")
+                                    });
+                                }
                                 let _ = tx_out.send(CoreEvent::ImageGenerated {
                                     turn_id,
                                     thread_id,
@@ -743,6 +834,7 @@ async fn main() -> Result<()> {
                     worktree,
                     warden_policy,
                     allow_unsandboxed,
+                    sandbox_network_mode,
                     permission_mode,
                     system_prompt,
                     user_prompt,
@@ -892,7 +984,8 @@ async fn main() -> Result<()> {
                             }
                         } else {
                             let sandbox = CliSandbox::new(worktree, warden_policy)
-                                .allow_unsandboxed(allow_unsandboxed);
+                                .allow_unsandboxed(allow_unsandboxed)
+                                .with_network_mode(sandbox_network_mode);
                             match dispatch_cli_turn_with_mode(
                                 &runtime,
                                 &model,
@@ -1330,6 +1423,81 @@ async fn main() -> Result<()> {
     )?;
     terminal.show_cursor()?;
     Ok(())
+}
+
+async fn generate_cloudflare_flux2_with_refs(
+    ks: &dyn quel_core::SecretStore,
+    prompt: &str,
+    reference_images: &[std::path::PathBuf],
+    out_dir: &std::path::Path,
+    aspect_ratio: Option<&str>,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<quel_core::NanoBananaResult> {
+    use quel_core::MediaBackend;
+
+    let token = ks
+        .get("cloudflare_api_token")
+        .await
+        .ok()
+        .flatten()
+        .map(|s| s.to_string())
+        .or_else(|| std::env::var("CLOUDFLARE_API_TOKEN").ok())
+        .or_else(|| std::env::var("CF_API_TOKEN").ok())
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "Cloudflare API token not configured for FLUX.2 reference-image generation"
+            )
+        })?;
+    let account = ks
+        .get("cloudflare_account_id")
+        .await
+        .ok()
+        .flatten()
+        .map(|s| s.to_string())
+        .or_else(|| std::env::var("CLOUDFLARE_ACCOUNT_ID").ok())
+        .or_else(|| std::env::var("CF_ACCOUNT_ID").ok())
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "Cloudflare Account ID not configured for FLUX.2 reference-image generation"
+            )
+        })?;
+
+    std::fs::create_dir_all(out_dir)?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let output_path = out_dir.join(format!("cf-flux2-{stamp}.jpg"));
+    let mut req = quel_core::MediaRequest::image(prompt.to_string(), output_path);
+    req.kind = quel_core::MediaKind::CharacterConsistentImage;
+    req.model = Some("@cf/black-forest-labs/flux-2-klein-4b".into());
+    req.reference_images = reference_images.to_vec();
+    let (width, height) = quel_core::dimensions_for_aspect_ratio(aspect_ratio);
+    req.width = width;
+    req.height = height;
+
+    let backend = quel_core::CloudflareStudioBackend {
+        account_id: Some(account),
+        api_token: Some(token),
+    };
+    let out = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => anyhow::bail!("Cloudflare reference-image generation cancelled"),
+        res = backend.generate(&req) => res.map_err(|e| anyhow::anyhow!(e.to_string()))?,
+    };
+    let bytes_written = std::fs::metadata(&out.path)
+        .map(|m| m.len() as usize)
+        .unwrap_or(0);
+    Ok(quel_core::NanoBananaResult {
+        path: out.path,
+        model: "@cf/black-forest-labs/flux-2-klein-4b".into(),
+        caption: Some(
+            "Generated via Cloudflare FLUX.2 (FLUX.2-klein-4B) using reference image(s)".into(),
+        ),
+        bytes_written,
+    })
 }
 
 async fn probe_connected_cloud_providers(

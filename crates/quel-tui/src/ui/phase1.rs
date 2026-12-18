@@ -61,12 +61,25 @@ pub fn render_entry(frame: &mut Frame, app: &App, area: Rect, _focused: bool) {
 }
 
 fn short_phase_arg(raw: &str) -> String {
-    let trimmed = raw.trim();
+    let one_line = raw
+        .lines()
+        .next()
+        .unwrap_or("")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut trimmed = one_line.trim();
+    while let Some(stripped) = trimmed
+        .strip_suffix("...")
+        .or_else(|| trimmed.strip_suffix('…'))
+    {
+        trimmed = stripped.trim_end();
+    }
     if trimmed.chars().count() <= 32 {
         trimmed.to_string()
     } else {
         let head: String = trimmed.chars().take(31).collect();
-        format!("{head}…")
+        format!("{}…", head.trim_end())
     }
 }
 
@@ -78,8 +91,8 @@ fn format_pill_duration(ms: u64) -> String {
     }
 }
 
-/// Compute the live phase label for an active turn (`Thinking…`, `Calling tool: <name> (<arg>)…`,
-/// `Generating image (<type>)…`, or `Writing…`).
+/// Compute the concise live phase label for an active turn (`Thinking…`, `Reading <arg>…`,
+/// `Running <tool> (<arg>)…`, `Generating image (<type>)…`, or `Writing…`).
 fn hash_body(body: &str) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -110,7 +123,7 @@ fn push_cached_markdown_body<'a>(
         lines.extend(hit.lines.iter().cloned());
         return hit.wrapped_height;
     }
-    let rendered = render_markdown(&msg.body, "  ");
+    let rendered = render_markdown(&msg.body, "  ", inner_width);
     let wrapped_height = crate::ui::word_wrapped_line_count(&rendered, inner_width);
     lines.extend(rendered.iter().cloned());
     let mut cache = app.markdown_render_cache.borrow_mut();
@@ -135,24 +148,76 @@ fn push_cached_markdown_body<'a>(
 
 pub fn live_phase_label(run: &crate::app::ThreadRunState, msg_body: &str) -> String {
     if let Some(tc) = run.tool_calls.iter().rev().find(|tc| tc.ok.is_none()) {
+        let name = tc.name.trim();
+        let lower = name.to_lowercase();
         let arg = short_phase_arg(&tc.summary);
-        if tc.name.to_lowercase().contains("image") {
+        if lower.contains("image") {
             return if arg.is_empty() {
                 "Generating image…".to_string()
             } else {
                 format!("Generating image ({arg})…")
             };
         }
+        if matches!(lower.as_str(), "read" | "read_file" | "view_file" | "cat") {
+            return if arg.is_empty() {
+                "Reading…".to_string()
+            } else {
+                format!("Reading {arg}…")
+            };
+        }
+        if matches!(lower.as_str(), "bash" | "shell" | "run_command" | "sh") {
+            return if arg.is_empty() {
+                "Running…".to_string()
+            } else {
+                format!("Running {arg}…")
+            };
+        }
+        if matches!(
+            lower.as_str(),
+            "opencode" | "claude" | "codex" | "gemini" | "agy" | "kiro" | "ollama"
+        ) {
+            return if arg.is_empty() {
+                format!("Running {name}…")
+            } else {
+                format!("Running {name} ({arg})…")
+            };
+        }
         return if arg.is_empty() {
-            format!("Calling tool: {}…", tc.name)
+            format!("{name}…")
         } else {
-            format!("Calling tool: {} ({arg})…", tc.name)
+            format!("{name} ({arg})…")
         };
     }
     if !msg_body.trim().is_empty() || !run.stream_buffer.trim().is_empty() {
         "Writing…".to_string()
     } else {
         "Thinking…".to_string()
+    }
+}
+
+fn push_live_header_status<'a>(
+    spans: &mut Vec<Span<'a>>,
+    run: &crate::app::ThreadRunState,
+    msg_body: &str,
+    spinner: &'static str,
+) {
+    let phase = live_phase_label(run, msg_body);
+    spans.push(Span::styled(
+        format!(
+            " · {spinner} {phase} · {:.1}s",
+            run.started_at.elapsed().as_secs_f32()
+        ),
+        theme::amber_bold(),
+    ));
+    let completed_tools = run.tool_calls.iter().filter(|tc| tc.ok.is_some()).count();
+    if completed_tools > 0 {
+        spans.push(Span::styled(
+            format!(
+                " · {completed_tools} {}",
+                if completed_tools == 1 { "tool" } else { "tools" }
+            ),
+            theme::muted_style(),
+        ));
     }
 }
 
@@ -229,7 +294,11 @@ fn push_activity_section<'a>(
     spinner: &'static str,
 ) {
     if let Some(run) = active_run {
-        // Streaming: show live thinking preview (last 3 lines) + spinner + elapsed time
+        // Streaming stays strictly 1 line on the message header unless the user expands with `t`.
+        if !msg.thinking_expanded {
+            return;
+        }
+        // Expanded live view: show live thinking preview (last 4 lines) + tool rows
         let live_thinking = if !run.thinking_buffer.trim().is_empty() {
             Some(run.thinking_buffer.as_str())
         } else {
@@ -379,6 +448,78 @@ fn push_activity_section<'a>(
     }
 }
 
+fn render_scrolled_chat<'a>(
+    frame: &mut Frame,
+    app: &App,
+    lines: Vec<Line<'a>>,
+    area: Rect,
+    block: Block<'_>,
+) {
+    let full_inner = block.inner(area);
+    let total_lines = crate::ui::word_wrapped_line_count(&lines, full_inner.width.max(1));
+    let full_max_scroll = total_lines
+        .saturating_sub(full_inner.height as usize)
+        .min(u16::MAX as usize) as u16;
+    let preview_scroll = if app.auto_follow {
+        full_max_scroll
+    } else {
+        app.main_scroll.min(full_max_scroll)
+    };
+    let show_badge = !app.auto_follow
+        && preview_scroll < full_max_scroll
+        && full_inner.height >= 2;
+
+    let chat_area = if show_badge {
+        Rect::new(
+            area.x,
+            area.y,
+            area.width,
+            area.height.saturating_sub(1),
+        )
+    } else {
+        area
+    };
+    let visible_height = if show_badge {
+        full_inner.height.saturating_sub(1)
+    } else {
+        full_inner.height
+    };
+    let max_scroll = total_lines
+        .saturating_sub(visible_height as usize)
+        .min(u16::MAX as usize) as u16;
+    app.last_max_scroll.set(max_scroll);
+    let scroll_y = if app.auto_follow {
+        max_scroll
+    } else {
+        app.main_scroll.min(max_scroll)
+    };
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .block(block)
+            .scroll((scroll_y, 0)),
+        chat_area,
+    );
+    if show_badge {
+        let delta = max_scroll.saturating_sub(scroll_y);
+        let badge = Line::from(Span::styled(
+            format!(" ↑ {delta} lines · G/End to follow "),
+            theme::amber_bold(),
+        ))
+        .right_aligned();
+        let badge_area = Rect::new(
+            area.x,
+            area.y + area.height.saturating_sub(1),
+            area.width.saturating_sub(2),
+            1,
+        );
+        frame.render_widget(
+            Paragraph::new(badge).style(Style::default().bg(theme::SURFACE)),
+            badge_area,
+        );
+    }
+}
+
 /// Minimal borderless Team Chat stream (shows inline diff/approval strip ONLY when approvals exist).
 pub fn render_team_chat(frame: &mut Frame, app: &App, area: Rect, focused: bool) {
     let has_approval = !app.state.approvals.is_empty();
@@ -448,19 +589,12 @@ pub fn render_team_chat(frame: &mut Frame, app: &App, area: Rect, focused: bool)
         let mut header_spans = vec![
             Span::styled("● ", theme::emerald_style()),
             Span::styled(format!("{sender_avatar} "), Style::default().fg(avatar_color)),
-            Span::styled(format!("{} ", msg.handle), theme::amber_bold()),
-            Span::styled(&msg.timestamp, theme::muted_style()),
+            Span::styled(msg.handle.clone(), theme::amber_bold()),
         ];
         if let Some(run) = team_run.filter(|_| is_streaming) {
-            let phase = live_phase_label(run, &msg.body);
-            header_spans.push(Span::styled(
-                format!(
-                    "   {} {phase} · {:.1}s",
-                    app.spinner_glyph(),
-                    run.started_at.elapsed().as_secs_f32()
-                ),
-                theme::amber_bold(),
-            ));
+            push_live_header_status(&mut header_spans, run, &msg.body, app.spinner_glyph());
+        } else {
+            header_spans.push(Span::styled(format!(" · {}", msg.timestamp), theme::muted_style()));
         }
         lines.push(Line::from(header_spans));
 
@@ -471,19 +605,7 @@ pub fn render_team_chat(frame: &mut Frame, app: &App, area: Rect, focused: bool)
             app.spinner_glyph(),
         );
 
-        if msg.body.is_empty() && is_streaming {
-            if let Some(run) = team_run {
-                let phase = live_phase_label(run, &msg.body);
-                lines.push(Line::from(Span::styled(
-                    format!(
-                        "  {} {phase} · {:.1}s",
-                        app.spinner_glyph(),
-                        run.started_at.elapsed().as_secs_f32()
-                    ),
-                    theme::muted_style(),
-                )));
-            }
-        } else if is_streaming {
+        if is_streaming {
             for raw in msg.body.lines() {
                 lines.push(Line::from(Span::styled(
                     format!("  │ {raw}"),
@@ -527,44 +649,14 @@ pub fn render_team_chat(frame: &mut Frame, app: &App, area: Rect, focused: bool)
     if let Some(card) = &app.pending_action_approval
         && card.thread_id == "team"
     {
-        push_inline_action_approval_card(&mut lines, app, card);
+        push_inline_action_approval_card(&mut lines, app, card, team_inner_w);
     }
 
     let block = Block::default()
         .borders(Borders::NONE)
         .padding(Padding::new(2, 2, 1, 0))
         .style(Style::default().bg(theme::BG));
-    let inner = block.inner(chunks[0]);
-    let total_lines = crate::ui::word_wrapped_line_count(&lines, inner.width.max(1));
-    let para = Paragraph::new(lines).wrap(Wrap { trim: false });
-    let max_scroll = total_lines
-        .saturating_sub(inner.height as usize)
-        .min(u16::MAX as usize) as u16;
-    app.last_max_scroll.set(max_scroll);
-    let scroll_y = if app.auto_follow {
-        max_scroll
-    } else {
-        app.main_scroll.min(max_scroll)
-    };
-    frame.render_widget(para.block(block).scroll((scroll_y, 0)), chunks[0]);
-    if !app.auto_follow && scroll_y < max_scroll && chunks[0].height >= 2 {
-        let delta = max_scroll.saturating_sub(scroll_y);
-        let badge = Line::from(Span::styled(
-            format!(" ↑ {delta} lines · G/End to follow "),
-            theme::amber_bold(),
-        ))
-        .right_aligned();
-        let badge_area = Rect::new(
-            chunks[0].x,
-            chunks[0].y + chunks[0].height.saturating_sub(1),
-            chunks[0].width.saturating_sub(2),
-            1,
-        );
-        frame.render_widget(
-            Paragraph::new(badge).style(Style::default().bg(theme::SURFACE)),
-            badge_area,
-        );
-    }
+    render_scrolled_chat(frame, app, lines, chunks[0], block);
 
     if has_approval && let Some(item) = app.state.approvals.get(app.state.selected_approval) {
         let mut diff_lines = vec![Line::from(vec![
@@ -731,19 +823,12 @@ pub fn render_direct_chat(
         let mut header_spans = vec![
             Span::styled("● ", theme::emerald_style()),
             Span::styled(format!("{sender_avatar} "), Style::default().fg(avatar_color)),
-            Span::styled(format!("{} ", msg.handle), theme::amber_bold()),
-            Span::styled(&msg.timestamp, theme::muted_style()),
+            Span::styled(msg.handle.clone(), theme::amber_bold()),
         ];
         if let Some(run) = dm_run.filter(|_| is_streaming) {
-            let phase = live_phase_label(run, &msg.body);
-            header_spans.push(Span::styled(
-                format!(
-                    "   {} {phase} · {:.1}s",
-                    app.spinner_glyph(),
-                    run.started_at.elapsed().as_secs_f32()
-                ),
-                theme::amber_bold(),
-            ));
+            push_live_header_status(&mut header_spans, run, &msg.body, app.spinner_glyph());
+        } else {
+            header_spans.push(Span::styled(format!(" · {}", msg.timestamp), theme::muted_style()));
         }
         lines.push(Line::from(header_spans));
 
@@ -754,19 +839,7 @@ pub fn render_direct_chat(
             app.spinner_glyph(),
         );
 
-        if msg.body.is_empty() && is_streaming {
-            if let Some(run) = dm_run {
-                let phase = live_phase_label(run, &msg.body);
-                lines.push(Line::from(Span::styled(
-                    format!(
-                        "  {} {phase} · {:.1}s",
-                        app.spinner_glyph(),
-                        run.started_at.elapsed().as_secs_f32()
-                    ),
-                    theme::muted_style(),
-                )));
-            }
-        } else if is_streaming {
+        if is_streaming {
             for raw in msg.body.lines() {
                 lines.push(Line::from(Span::styled(
                     format!("  │ {raw}"),
@@ -811,74 +884,43 @@ pub fn render_direct_chat(
     if let Some(card) = &app.pending_action_approval
         && card.thread_id == dm_thread_id
     {
-        push_inline_action_approval_card(&mut lines, app, card);
+        push_inline_action_approval_card(&mut lines, app, card, dm_inner_w);
     }
 
     let block = Block::default()
         .borders(Borders::NONE)
         .padding(Padding::new(2, 2, 1, 0))
         .style(Style::default().bg(theme::BG));
-    let inner = block.inner(area);
-    let total_lines = crate::ui::word_wrapped_line_count(&lines, inner.width.max(1));
-    let para = Paragraph::new(lines).wrap(Wrap { trim: false });
-    let max_scroll = total_lines
-        .saturating_sub(inner.height as usize)
-        .min(u16::MAX as usize) as u16;
-    app.last_max_scroll.set(max_scroll);
-    let scroll_y = if app.auto_follow {
-        max_scroll
-    } else {
-        app.main_scroll.min(max_scroll)
-    };
-    frame.render_widget(para.block(block).scroll((scroll_y, 0)), area);
-    if !app.auto_follow && scroll_y < max_scroll && area.height >= 2 {
-        let delta = max_scroll.saturating_sub(scroll_y);
-        let badge = Line::from(Span::styled(
-            format!(" ↑ {delta} lines · G/End to follow "),
-            theme::amber_bold(),
-        ))
-        .right_aligned();
-        let badge_area = Rect::new(
-            area.x,
-            area.y + area.height.saturating_sub(1),
-            area.width.saturating_sub(2),
-            1,
-        );
-        frame.render_widget(
-            Paragraph::new(badge).style(Style::default().bg(theme::SURFACE)),
-            badge_area,
-        );
-    }
+    render_scrolled_chat(frame, app, lines, area, block);
 }
 
-/// Render an inline Claude Code–style per-action approval card directly inside the chat stream.
+/// Render an inline Claude Code–style per-action approval selector directly inside the chat stream.
 fn push_inline_action_approval_card<'a>(
     lines: &mut Vec<Line<'a>>,
-    app: &'a App,
-    card: &'a crate::app::PendingActionApproval,
+    app: &App,
+    card: &crate::app::PendingActionApproval,
+    width: u16,
 ) {
     use crate::app::{PendingActionKind, command_prefix_for_allowlist};
     use quel_core::PermissionMode;
 
+    let rule_w = width.max(1) as usize;
     lines.push(Line::from(Span::styled(
-        format!(
-            "  ┌─ Action Approval · {} ({}) ─────────────────────────────",
-            card.bot_handle,
-            app.permission_mode.badge_label()
-        ),
-        theme::amber_bold(),
+        "─".repeat(rule_w),
+        theme::muted_style(),
     )));
 
+    let badge = app.permission_mode.badge_label();
+    let meta = format!(" · {} ({badge})", card.bot_handle);
+    let title_st = Style::default()
+        .fg(theme::PRIMARY)
+        .add_modifier(Modifier::BOLD);
     match &card.kind {
         PendingActionKind::FileEdit { path, diff_preview } => {
             lines.push(Line::from(vec![
-                Span::styled("  │ Edit file: ", theme::muted_style()),
-                Span::styled(
-                    path.clone(),
-                    Style::default()
-                        .fg(theme::PRIMARY)
-                        .add_modifier(Modifier::BOLD),
-                ),
+                Span::styled("Edit file: ", theme::muted_style()),
+                Span::styled(path.clone(), title_st),
+                Span::styled(meta, theme::muted_style()),
             ]));
             for dl in diff_preview.lines().take(6) {
                 let st = if dl.starts_with('+') {
@@ -888,94 +930,67 @@ fn push_inline_action_approval_card<'a>(
                 } else {
                     theme::muted_style()
                 };
-                lines.push(Line::from(Span::styled(format!("  │   {dl}"), st)));
+                lines.push(Line::from(Span::styled(format!("  {dl}"), st)));
             }
         }
         PendingActionKind::ShellCommand { command } => {
             lines.push(Line::from(vec![
-                Span::styled("  │ Run command: ", theme::muted_style()),
-                Span::styled(
-                    command.clone(),
-                    Style::default()
-                        .fg(theme::PRIMARY)
-                        .add_modifier(Modifier::BOLD),
-                ),
+                Span::styled("Run command: ", theme::muted_style()),
+                Span::styled(command.clone(), title_st),
+                Span::styled(meta, theme::muted_style()),
             ]));
         }
         PendingActionKind::CreatePrivilegedBot {
             bot, access_tag, ..
         } => {
             lines.push(Line::from(vec![
-                Span::styled("  │ Create privileged bot: ", theme::muted_style()),
+                Span::styled("Create privileged bot: ", theme::muted_style()),
                 Span::styled(
-                    format!("{} {} ({} · {access_tag})", bot.resolved_avatar(), bot.handle, bot.role.label()),
-                    Style::default()
-                        .fg(theme::PRIMARY)
-                        .add_modifier(Modifier::BOLD),
+                    format!(
+                        "{} {} ({} · {access_tag})",
+                        bot.resolved_avatar(),
+                        bot.handle,
+                        bot.role.label()
+                    ),
+                    title_st,
                 ),
+                Span::styled(meta, theme::muted_style()),
             ]));
         }
         PendingActionKind::WardenEgressBlocked { host, .. } => {
             lines.push(Line::from(vec![
-                Span::styled("  │ 🛡 Warden blocked host: ", theme::coral_style().add_modifier(Modifier::BOLD)),
                 Span::styled(
-                    host.clone(),
-                    Style::default()
-                        .fg(theme::PRIMARY)
-                        .add_modifier(Modifier::BOLD),
+                    "🛡 Warden blocked host: ",
+                    theme::coral_style().add_modifier(Modifier::BOLD),
                 ),
+                Span::styled(host.clone(), title_st),
+                Span::styled(meta, theme::muted_style()),
             ]));
         }
     }
 
-    lines.push(Line::from(Span::styled("  │", theme::amber_bold())));
-    if let PendingActionKind::WardenEgressBlocked { host, runtime, .. } = &card.kind {
-        lines.push(Line::from(vec![
-            Span::styled("  │ [1] ", theme::emerald_style().add_modifier(Modifier::BOLD)),
-            Span::styled("Allow once & retry turn", Style::default().fg(theme::PRIMARY)),
-        ]));
-        lines.push(Line::from(vec![
-            Span::styled("  │ [2] ", theme::amber_bold()),
-            Span::styled(
-                format!("Allow `{host}` for `{runtime}` in this workspace & retry"),
-                Style::default().fg(theme::PRIMARY),
-            ),
-        ]));
-        lines.push(Line::from(vec![
-            Span::styled("  │ [3] ", theme::coral_style()),
-            Span::styled("Keep blocked", Style::default().fg(theme::PRIMARY)),
-        ]));
+    let labels: Vec<String> = if let PendingActionKind::WardenEgressBlocked {
+        host, runtime, ..
+    } = &card.kind
+    {
+        vec![
+            "Allow once & retry turn".to_string(),
+            format!("Allow `{host}` for `{runtime}` in this workspace & retry"),
+            "Keep blocked".to_string(),
+        ]
     } else if matches!(card.kind, PendingActionKind::CreatePrivilegedBot { .. }) {
-        lines.push(Line::from(vec![
-            Span::styled("  │ [1] ", theme::emerald_style().add_modifier(Modifier::BOLD)),
-            Span::styled("Approve & create bot with requested powers", Style::default().fg(theme::PRIMARY)),
-        ]));
-        lines.push(Line::from(vec![
-            Span::styled("  │ [2] ", theme::amber_bold()),
-            Span::styled("Create as read-only instead (safe downgrade)", Style::default().fg(theme::PRIMARY)),
-        ]));
-        lines.push(Line::from(vec![
-            Span::styled("  │ [3] ", theme::coral_style()),
-            Span::styled("Reject bot creation", Style::default().fg(theme::PRIMARY)),
-        ]));
+        vec![
+            "Approve & create bot with requested powers".to_string(),
+            "Create as read-only instead (safe downgrade)".to_string(),
+            "Reject bot creation".to_string(),
+        ]
     } else if app.permission_mode == PermissionMode::Plan {
-        lines.push(Line::from(vec![
-            Span::styled("  │ [1] ", theme::emerald_style().add_modifier(Modifier::BOLD)),
-            Span::styled("Switch to Auto-Accept Edits & run", Style::default().fg(theme::PRIMARY)),
-        ]));
-        lines.push(Line::from(vec![
-            Span::styled("  │ [2] ", theme::amber_bold()),
-            Span::styled("Switch to Manual", Style::default().fg(theme::PRIMARY)),
-        ]));
-        lines.push(Line::from(vec![
-            Span::styled("  │ [3] ", theme::muted_style()),
-            Span::styled("Keep planning", theme::muted_style()),
-        ]));
+        vec![
+            "Switch to Auto-Accept Edits & run".to_string(),
+            "Switch to Manual".to_string(),
+            "Keep planning".to_string(),
+        ]
     } else {
-        lines.push(Line::from(vec![
-            Span::styled("  │ [1] ", theme::emerald_style().add_modifier(Modifier::BOLD)),
-            Span::styled("Yes (allow this action once)", Style::default().fg(theme::PRIMARY)),
-        ]));
         let opt2 = match &card.kind {
             PendingActionKind::FileEdit { .. } => {
                 "Yes, don't ask again in this session (unlock file edits)".to_string()
@@ -993,21 +1008,124 @@ fn push_inline_action_approval_card<'a>(
                 "Create as read-only instead".to_string()
             }
         };
-        lines.push(Line::from(vec![
-            Span::styled("  │ [2] ", theme::amber_bold()),
-            Span::styled(opt2, Style::default().fg(theme::PRIMARY)),
-        ]));
-        lines.push(Line::from(vec![
-            Span::styled("  │ [3] ", theme::coral_style()),
-            Span::styled(
-                "No, tell the agent what to do instead",
-                Style::default().fg(theme::PRIMARY),
-            ),
-        ]));
+        vec![
+            "Yes (allow this action once)".to_string(),
+            opt2,
+            "No, tell the agent what to do instead".to_string(),
+        ]
+    };
+
+    lines.push(Line::from(""));
+    for (idx, label) in labels.into_iter().enumerate() {
+        if card.selected == idx {
+            let selected_style = Style::default()
+                .fg(theme::PRIMARY)
+                .add_modifier(Modifier::BOLD)
+                .bg(theme::SURFACE);
+            lines.push(Line::from(vec![
+                Span::styled("  ❯ ", theme::amber_bold()),
+                Span::styled(format!("{}. ", idx + 1), selected_style),
+                Span::styled(label, selected_style),
+            ]));
+        } else {
+            lines.push(Line::from(vec![
+                Span::styled("    ", theme::muted_style()),
+                Span::styled(format!("{}. ", idx + 1), theme::muted_style()),
+                Span::styled(label, Style::default().fg(theme::PRIMARY)),
+            ]));
+        }
     }
     lines.push(Line::from(Span::styled(
-        "  └────────────────────────────────────────────────────────────",
-        theme::amber_bold(),
+        "  ↑/↓ select · Enter confirm · 1-3 quick pick · Esc cancel",
+        theme::muted_style(),
     )));
     lines.push(Line::from(""));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::ThreadRunState;
+    use quel_core::{ChatMessage, ToolCallRecord};
+
+    fn streaming_msg(thinking_expanded: bool) -> ChatMessage {
+        ChatMessage {
+            sender: "Builder".into(),
+            handle: "@builder".into(),
+            timestamp: "now".into(),
+            body: String::new(),
+            thinking: Some("planning the change".into()),
+            thinking_expanded,
+            tool_calls: Vec::new(),
+            duration_ms: None,
+            ask_card: None,
+            is_user: false,
+        }
+    }
+
+    #[test]
+    fn streaming_activity_section_emits_zero_lines_unless_expanded() {
+        let mut run = ThreadRunState::new("opencode".into(), None, false);
+        run.thinking_buffer = "planning the change".into();
+        run.tool_calls.push(ToolCallRecord {
+            name: "read_file".into(),
+            summary: "src/main.rs".into(),
+            ok: None,
+            duration_ms: None,
+        });
+
+        let msg = streaming_msg(false);
+        let mut lines = Vec::new();
+        push_activity_section(&mut lines, &msg, Some(&run), "⠋");
+        assert!(
+            lines.is_empty(),
+            "live streaming must emit 0 extra activity lines by default"
+        );
+
+        let expanded = streaming_msg(true);
+        let mut expanded_lines = Vec::new();
+        push_activity_section(&mut expanded_lines, &expanded, Some(&run), "⠋");
+        assert!(
+            !expanded_lines.is_empty(),
+            "pressing t must still show live thinking/tools"
+        );
+    }
+
+    #[test]
+    fn approval_card_renders_selected_row_and_never_panics_on_narrow_width() {
+        let app = App::new_demo();
+        let card = crate::app::PendingActionApproval {
+            thread_id: "direct:@builder".into(),
+            bot_handle: "@builder".into(),
+            kind: crate::app::PendingActionKind::ShellCommand {
+                command: "cargo test".into(),
+            },
+            selected: 1,
+        };
+        for width in [0u16, 1, 10, 19, 80] {
+            let mut lines = Vec::new();
+            push_inline_action_approval_card(&mut lines, &app, &card, width);
+            assert!(lines.len() >= 5);
+        }
+        let mut lines = Vec::new();
+        push_inline_action_approval_card(&mut lines, &app, &card, 80);
+        let rendered: Vec<String> = lines
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>())
+            .collect();
+        assert!(rendered.iter().any(|l| l.contains("❯ 2. Yes, don't ask again")));
+        assert!(rendered.iter().any(|l| l.contains("↑/↓ select")));
+        assert!(!rendered.iter().any(|l| l.contains('│')));
+    }
+
+    #[test]
+    fn short_phase_arg_truncates_utf8_safely_without_double_ellipsis() {
+        let raw = "日本語のファイル名がとても長いプロジェクトのソースコードです。さらに長い説明が続きます…";
+        let short = short_phase_arg(raw);
+        assert!(short.ends_with('…'));
+        assert!(!short.ends_with("……"));
+        assert!(short.chars().count() <= 32);
+        assert_eq!(short_phase_arg("src/main.rs…"), "src/main.rs");
+        assert_eq!(short_phase_arg("a\nb"), "a");
+    }
 }

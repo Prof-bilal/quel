@@ -5,7 +5,10 @@ pub mod paid_api;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
-pub use cloudflare::{CLOUDFLARE_FREE_NEURONS_PER_DAY, CloudflareModel, CloudflareWorkersAiDriver};
+pub use cloudflare::{
+    CLOUDFLARE_FREE_NEURONS_PER_DAY, CloudflareModel, CloudflareWorkersAiDriver,
+    dimensions_for_aspect_ratio,
+};
 pub use colab_gpu::{ColabGpuDriver, ColabGpuModel, ColabGpuTier, ColabJobSpec};
 pub use paid_api::{
     AGNES_IMAGE_20_FLASH, AGNES_IMAGE_21_FLASH, AgnesAiDriver, FalAiDriver, GeminiBatchDriver,

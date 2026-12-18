@@ -791,6 +791,49 @@ impl App {
             return;
         }
 
+        // Inline per-action approval card: keyboard-first selector from Main OR Composer.
+        let card_on_focused_thread = self.pending_action_approval.as_ref().is_some_and(|card| {
+            self.focused_thread_id().as_deref() == Some(card.thread_id.as_str())
+        });
+        if card_on_focused_thread && !self.slash_popup_open {
+            let composer_empty = self.composer_text().trim().is_empty();
+            let plain_char = !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+            match key.code {
+                KeyCode::Up => {
+                    if let Some(card) = &mut self.pending_action_approval {
+                        card.selected = card.selected.saturating_sub(1);
+                    }
+                    return;
+                }
+                KeyCode::Down => {
+                    if let Some(card) = &mut self.pending_action_approval {
+                        card.selected = (card.selected + 1) % 3;
+                    }
+                    return;
+                }
+                KeyCode::Enter if composer_empty => {
+                    let choice = self
+                        .pending_action_approval
+                        .as_ref()
+                        .map(|c| (c.selected.min(2) + 1) as u8)
+                        .unwrap_or(1);
+                    self.resolve_inline_action_approval(choice);
+                    return;
+                }
+                KeyCode::Char(c @ ('1' | '2' | '3')) if composer_empty && plain_char => {
+                    self.resolve_inline_action_approval((c as u8) - b'0');
+                    return;
+                }
+                KeyCode::Esc => {
+                    self.resolve_inline_action_approval(3);
+                    return;
+                }
+                _ => {}
+            }
+        }
+
         // Deterministic Esc Priority:
         // 1. Modals (already handled above)
         // 2. Inline composer popup (slash / @ / $)
@@ -882,30 +925,6 @@ impl App {
         if key.code == KeyCode::PageDown && !self.slash_popup_open {
             self.scroll_chat_down(8);
             return;
-        }
-
-        // Inline per-action approval card quick keys (1, 2, 3) ONLY when Main pane is focused
-        // on the exact thread that owns the approval card (never hijack other screens or composer).
-        if let Some(card) = &self.pending_action_approval
-            && !self.slash_popup_open
-            && self.focus == FocusPane::Main
-            && self.focused_thread_id().as_deref() == Some(card.thread_id.as_str())
-        {
-            match key.code {
-                KeyCode::Char('1') => {
-                    self.resolve_inline_action_approval(1);
-                    return;
-                }
-                KeyCode::Char('2') => {
-                    self.resolve_inline_action_approval(2);
-                    return;
-                }
-                KeyCode::Char('3') => {
-                    self.resolve_inline_action_approval(3);
-                    return;
-                }
-                _ => {}
-            }
         }
 
         // Global Shift+Tab (BackTab or Tab+SHIFT across all Linux terminals) cycles PermissionMode
@@ -1728,6 +1747,11 @@ impl App {
                                 prompt: "Minimalist dark graphite developer product hero card for QUEL AI agent workspace, crisp Swiss typography, warm amber accent, studio lighting, ultra clean".into(),
                                 provider: self.studio_image_provider,
                                 out_dir,
+                                reference_images: Vec::new(),
+                                aspect_ratio: Some(
+                                    if self.studio_aspect_9x16 { "9:16" } else { "16:9" }
+                                        .to_string(),
+                                ),
                             });
                             self.thread_runs.insert(
                                 turn_id,

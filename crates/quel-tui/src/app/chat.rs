@@ -42,6 +42,49 @@ pub fn find_unknown_mention(text: &str, bots: &[Bot]) -> Option<String> {
     })
 }
 
+fn is_supported_reference_image(path: &std::path::Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .is_some_and(|ext| matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp"))
+}
+
+fn prompt_requests_reference_image(prompt: &str) -> bool {
+    let low = prompt.to_lowercase();
+    [
+        "this pic",
+        "this photo",
+        "this image",
+        "my pic",
+        "my photo",
+        "my image",
+        "add this",
+        "use that image",
+        "use this image",
+        "with my pic",
+        "from above",
+        "that pic",
+        "that photo",
+        "above image",
+        "shown above",
+        "attached image",
+        "reference image",
+        "make the text bigger",
+        "darker background",
+        "change background",
+        "change the background",
+        "remove background",
+        "remove the background",
+        "edit this image",
+        "edit the photo",
+    ]
+    .iter()
+    .any(|needle| low.contains(needle))
+}
+
 impl App {
     pub fn quick_spawn_specialist_bot(
         &mut self,
@@ -463,6 +506,79 @@ impl App {
         );
     }
 
+    /// Collect existing image files from composer attachments, or recent thread image artifacts
+    /// when the prompt refers back to an earlier image / edit request (max 3 auto artifacts).
+    pub(super) fn reference_images_for_prompt(
+        &self,
+        thread_id: &str,
+        prompt: &str,
+    ) -> Vec<std::path::PathBuf> {
+        let mut from_attachments: Vec<std::path::PathBuf> = Vec::new();
+        for att in &self.composer_attachments {
+            if is_supported_reference_image(&att.path)
+                && !from_attachments.contains(&att.path)
+            {
+                from_attachments.push(att.path.clone());
+            }
+            if from_attachments.len() >= 4 {
+                break;
+            }
+        }
+        if !from_attachments.is_empty() {
+            return from_attachments;
+        }
+        let recent = self.latest_thread_artifacts(thread_id, 20);
+        let latest_is_pasted = recent
+            .first()
+            .is_some_and(|a| a.kind == "pasted_image");
+        if !prompt_requests_reference_image(prompt) && !latest_is_pasted {
+            return Vec::new();
+        }
+        let mut out: Vec<std::path::PathBuf> = Vec::new();
+        for art in recent {
+            let path = std::path::PathBuf::from(&art.path);
+            if is_supported_reference_image(&path) && !out.contains(&path) {
+                out.push(path);
+            }
+            if out.len() >= 3 {
+                break;
+            }
+        }
+        out
+    }
+
+    /// Persist composer image attachments as thread artifacts so later tweaks reuse the same photo.
+    pub(super) fn record_composer_attachments_as_artifacts(
+        &mut self,
+        thread_id: &str,
+        prompt: &str,
+    ) {
+        let paths: Vec<std::path::PathBuf> = self
+            .composer_attachments
+            .iter()
+            .map(|a| a.path.clone())
+            .filter(|p| is_supported_reference_image(p))
+            .collect();
+        for path in paths {
+            let p_str = path.to_string_lossy().into_owned();
+            let already = self
+                .latest_thread_artifacts(thread_id, 5)
+                .iter()
+                .any(|a| a.path == p_str);
+            if !already {
+                self.record_thread_artifact(
+                    thread_id,
+                    &p_str,
+                    "pasted_image",
+                    prompt,
+                    "attachment",
+                    "clipboard",
+                    None,
+                );
+            }
+        }
+    }
+
     pub fn latest_thread_artifacts(&self, thread_id: &str, limit: usize) -> Vec<ThreadArtifact> {
         if let Some(cached) = self.thread_artifacts_cache.get(thread_id)
             && !cached.is_empty()
@@ -482,6 +598,31 @@ impl App {
             return false;
         };
         let summary = Self::format_image_gen_summary(&req);
+        let mut reference_images = self.reference_images_for_prompt(thread_id, &req.prompt);
+        if reference_images.is_empty()
+            && req.rationale.to_lowercase().contains("follow-up")
+            && let Some(base) = self
+                .latest_thread_artifacts(thread_id, 5)
+                .into_iter()
+                .map(|a| std::path::PathBuf::from(a.path))
+                .find(|p| is_supported_reference_image(p))
+        {
+            reference_images.push(base);
+        }
+        let requested_arch = ImageStyleArchetype::from_str_loose(&req.image_type)
+            .unwrap_or(ImageStyleArchetype::Auto);
+        let aspect_ratio = if !req.aspect_ratio.trim().is_empty() {
+            Some(req.aspect_ratio.trim().to_string())
+        } else {
+            resolve_image_aspect_ratio(&req.prompt, requested_arch).map(str::to_string)
+        };
+        let prompt = if !reference_images.is_empty()
+            && !req.prompt.contains("REFERENCE IMAGE LOCK")
+        {
+            format!("{REFERENCE_IMAGE_LOCK}\n{}", req.prompt)
+        } else {
+            req.prompt.clone()
+        };
         self.last_dispatched_image_meta.insert(
             thread_id.to_string(),
             (
@@ -497,9 +638,11 @@ impl App {
             turn_id,
             cancel,
             thread_id: thread_id.to_string(),
-            prompt: req.prompt,
+            prompt,
             provider: self.studio_image_provider,
             out_dir,
+            reference_images,
+            aspect_ratio,
         });
         self.thread_runs.insert(
             turn_id,
@@ -1456,6 +1599,7 @@ impl App {
             extra_allow_hosts,
         );
         let allow_unsandboxed = self.allow_unsandboxed;
+        let sandbox_network_mode = self.sandbox_network_mode;
         let retry_req = req.clone();
         let sent = self.dispatch_tx.as_ref().is_some_and(|tx| {
             tx.send(BackendDispatch::ChatTurn {
@@ -1469,6 +1613,7 @@ impl App {
                 worktree,
                 warden_policy,
                 allow_unsandboxed,
+                sandbox_network_mode,
                 permission_mode: effective_mode,
                 system_prompt: req.system_prompt,
                 user_prompt: req.user_prompt,

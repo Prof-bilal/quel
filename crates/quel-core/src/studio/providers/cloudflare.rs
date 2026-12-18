@@ -160,19 +160,27 @@ impl MediaBackend for CloudflareStudioBackend {
             MediaKind::Image | MediaKind::CharacterConsistentImage
         );
 
-        let (url, body) = if is_image_kind {
+        let (url, body_bytes, content_type) = if is_image_kind {
             let cf_model = Self::resolve_driver_model(&model, req.kind);
-            let mut refs_b64 = Vec::new();
+            let url = CloudflareWorkersAiDriver::endpoint_url(acct, cf_model);
             if cf_model.supports_multi_ref() {
-                for p in &req.reference_images {
-                    if let Ok(raw) = tokio::fs::read(p).await {
-                        refs_b64.push(base64::engine::general_purpose::STANDARD.encode(raw));
-                    }
-                }
-            }
-            let payload = CloudflareWorkersAiDriver::build_payload(cf_model, &req.prompt, &refs_b64)
+                let (bytes, ct) = CloudflareWorkersAiDriver::build_multipart_request(
+                    cf_model,
+                    &req.prompt,
+                    &req.reference_images,
+                    req.width,
+                    req.height,
+                )
                 .map_err(|e| MediaBackendError::ProviderFailure(e.to_string()))?;
-            (CloudflareWorkersAiDriver::endpoint_url(acct, cf_model), payload)
+                (url, bytes, ct)
+            } else {
+                let payload =
+                    CloudflareWorkersAiDriver::build_payload(cf_model, &req.prompt, &[])
+                        .map_err(|e| MediaBackendError::ProviderFailure(e.to_string()))?;
+                let bytes = serde_json::to_vec(&payload)
+                    .map_err(|e| MediaBackendError::ProviderFailure(e.to_string()))?;
+                (url, bytes, "application/json".to_string())
+            }
         } else {
             let url = format!("https://api.cloudflare.com/client/v4/accounts/{acct}/ai/run/{model}");
             let payload = match req.kind {
@@ -184,7 +192,9 @@ impl MediaBackend for CloudflareStudioBackend {
                     "prompt": req.prompt,
                 }),
             };
-            (url, payload)
+            let bytes = serde_json::to_vec(&payload)
+                .map_err(|e| MediaBackendError::ProviderFailure(e.to_string()))?;
+            (url, bytes, "application/json".to_string())
         };
 
         let client = crate::http::shared_http_client();
@@ -193,7 +203,8 @@ impl MediaBackend for CloudflareStudioBackend {
                 .post(&url)
                 .timeout(Duration::from_secs(90))
                 .bearer_auth(tok)
-                .json(&body)
+                .header(reqwest::header::CONTENT_TYPE, content_type.clone())
+                .body(body_bytes.clone())
         })
         .await
         .map_err(|e| MediaBackendError::ProviderFailure(e.to_string()))?;

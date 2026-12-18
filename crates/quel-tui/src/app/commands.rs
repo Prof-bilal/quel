@@ -677,8 +677,6 @@ impl App {
                         "Usage: /image [--type auto|technical|informative|diagram|editorial|ui-mockup|photo] <prompt>".into(),
                     );
                 } else {
-                    let (resolved_arch, directed_prompt) =
-                        direct_image_prompt(&raw_idea, req_arch);
                     if !matches!(
                         self.state.screen,
                         Screen::DirectChat { .. } | Screen::TeamChat
@@ -696,6 +694,15 @@ impl App {
                         }
                         _ => "team".into(),
                     };
+                    let reference_images = self.reference_images_for_prompt(&tid, &raw_idea);
+                    let (resolved_arch, directed_prompt) = direct_image_prompt_with_refs(
+                        &raw_idea,
+                        req_arch,
+                        !reference_images.is_empty(),
+                    );
+                    let aspect_ratio =
+                        resolve_image_aspect_ratio(&raw_idea, req_arch).map(str::to_string);
+                    self.record_composer_attachments_as_artifacts(&tid, &raw_idea);
                     let user_msg = ChatMessage {
                         sender: "You".into(),
                         handle: "@you".into(),
@@ -729,6 +736,8 @@ impl App {
                             prompt: directed_prompt,
                             provider: self.studio_image_provider,
                             out_dir,
+                            reference_images,
+                            aspect_ratio,
                         });
                         self.thread_runs.insert(
                             turn_id,
@@ -798,6 +807,18 @@ impl App {
                         }
                         _ => "team".into(),
                     };
+                    let reference_images = self.reference_images_for_prompt(&tid, &idea);
+                    self.record_composer_attachments_as_artifacts(&tid, &idea);
+                    let aspect_ratio =
+                        resolve_image_aspect_ratio(&idea, ImageStyleArchetype::Auto)
+                            .map(str::to_string);
+                    let dispatch_prompt = if !reference_images.is_empty()
+                        && !idea.contains("REFERENCE IMAGE LOCK")
+                    {
+                        format!("{REFERENCE_IMAGE_LOCK}\n{idea}")
+                    } else {
+                        idea.clone()
+                    };
                     let user_msg = ChatMessage {
                         sender: "You".into(),
                         handle: "@you".into(),
@@ -820,9 +841,11 @@ impl App {
                             turn_id,
                             cancel,
                             thread_id: tid.clone(),
-                            prompt: idea.clone(),
+                            prompt: dispatch_prompt,
                             provider: self.studio_image_provider,
                             out_dir,
+                            reference_images,
+                            aspect_ratio,
                         });
                         self.thread_runs.insert(
                             turn_id,
@@ -925,6 +948,48 @@ impl App {
                 self.focus = FocusPane::Main;
                 self.state.status_toast =
                     Some("Settings · Press b to toggle ExecutionBackend".into());
+            }
+            "/sandbox" | "/warden" => {
+                let sub = arg.map(|s| s.trim()).unwrap_or("");
+                let sub_lower = sub.to_ascii_lowercase();
+                if sub_lower == "hosts" {
+                    let proj = self.active_project_dir().to_string_lossy().into_owned();
+                    let summary = if let Some(store) = &self.store {
+                        let pairs = list_workspace_warden_allow_hosts(store, &proj);
+                        if pairs.is_empty() {
+                            "No custom workspace Warden hosts saved.".to_string()
+                        } else {
+                            pairs
+                                .into_iter()
+                                .map(|(rt, hs)| format!("{rt}: {}", hs.join(", ")))
+                                .collect::<Vec<_>>()
+                                .join(" · ")
+                        }
+                    } else {
+                        "No SQLite store active.".to_string()
+                    };
+                    self.state.status_toast = Some(summary);
+                } else if sub_lower == "clear" {
+                    let proj = self.active_project_dir().to_string_lossy().into_owned();
+                    if let Some(store) = &self.store {
+                        let _ = clear_workspace_warden_allow_hosts(store, &proj, None);
+                    }
+                    self.workspace_warden_allow_hosts.clear();
+                    self.state.status_toast =
+                        Some("Cleared all saved workspace Warden egress hosts".into());
+                } else if let Some(mode) = SandboxNetworkMode::from_str_loose(sub) {
+                    self.sandbox_network_mode = mode;
+                    if let Some(store) = &self.store {
+                        let _ = save_sandbox_network_mode(store, mode);
+                    }
+                    self.state.status_toast =
+                        Some(format!("Sandbox network mode -> {}", mode.label()));
+                } else {
+                    self.state.status_toast = Some(format!(
+                        "Sandbox: {} · use `/sandbox dev`, `/sandbox strict`, `/sandbox hosts`, or `/sandbox clear`",
+                        self.sandbox_network_mode.label()
+                    ));
+                }
             }
             "/home" | "/entry" => {
                 self.state.screen = Screen::Entry;

@@ -422,10 +422,17 @@ impl ExecutionBackend for ColabBurst {
     async fn shutdown(&self) -> Result<(), BackendError> {
         self.session_active.store(false, Ordering::SeqCst);
         *self.last_activity.lock().await = None;
-        let _ = Command::new(&self.colab_bin)
-            .args(["stop", "-s", &self.session_name])
-            .output()
-            .await;
+        // Never block watchdog teardown on an interactive `colab login` prompt.
+        let _ = tokio::time::timeout(
+            Duration::from_secs(5),
+            Command::new(&self.colab_bin)
+                .args(["stop", "-s", &self.session_name])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .output(),
+        )
+        .await;
         Ok(())
     }
 }
@@ -436,7 +443,9 @@ mod tests {
 
     #[tokio::test]
     async fn idle_watchdog_stops_vm_at_300s() {
-        let burst = ColabBurst::new("quel-test-burst", "T4");
+        let mut burst = ColabBurst::new("quel-test-burst", "T4");
+        // Fake missing CLI: the test must not run real `colab stop` or wait on a login prompt.
+        burst.colab_bin = "quel-missing-colab-for-test".into();
         let t0 = Instant::now();
         burst.mark_active(t0).await;
         assert!(burst.is_session_active());

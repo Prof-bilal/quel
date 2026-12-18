@@ -89,9 +89,11 @@ pub use runtime::{
 pub use scheduler::SystemdUserScheduler;
 pub use secrets::KeychainSecretStore;
 pub use security::{
+    DEV_NETWORK_ALLOW_HOSTS, GitHookSnapshot, SANDBOX_NETWORK_MODE_KV_KEY, SandboxNetworkMode,
     WardenError, WardenExecResult, WardenPolicySpec, WardenRunner,
-    load_workspace_warden_allow_hosts, persist_workspace_warden_allow_host,
-    warden_allow_hosts_kv_key,
+    clear_workspace_warden_allow_hosts, is_valid_egress_host, list_workspace_warden_allow_hosts,
+    load_sandbox_network_mode, load_workspace_warden_allow_hosts, persist_workspace_warden_allow_host,
+    remove_workspace_warden_allow_host, save_sandbox_network_mode, warden_allow_hosts_kv_key,
 };
 pub use skills::{
     CreatedSkill, SkillDraft, create_skill_on_disk, render_skill_markdown, slugify_skill_name,
@@ -106,19 +108,21 @@ pub use studio::{
     HostStudioRunner, ImageGenProvider, ImageStyleArchetype, LOCAL_STUDIO_CATALOG, LicenseClass,
     LocalStudioBackend, MediaBackend, MediaBackendError, MediaCostEstimate, MediaKind, MediaOutput,
     MediaRequest, NanoBananaModel, NanoBananaResult, PixelEditOp, PositioningBrief,
-    ResolutionPreset, SafeZone, ShotKind, StoryboardScene, StoryboardShot, StudioBible,
-    StudioModelEntry, StudioProject, StudioRouter, StudioRouterConfig, StudioTier, TtsEngine,
-    VideoCreatorPlan, VideoGenProvider, VideoStylePreset, VisualAnchor, VoiceProfile,
+    REFERENCE_IMAGE_LOCK, ResolutionPreset, SafeZone, ShotKind, StoryboardScene, StoryboardShot,
+    StudioBible, StudioModelEntry, StudioProject, StudioRouter, StudioRouterConfig, StudioTier,
+    TtsEngine, VideoCreatorPlan, VideoGenProvider, VideoStylePreset, VisualAnchor, VoiceProfile,
     apply_pixel_edits_to_file, build_creative_director_prompt, build_dual_export_ffmpeg_args,
     build_keyframe_ffmpeg_args, build_videocreator_plan, classify_follow_up_image_edit,
     classify_image_archetype, classify_model_license, compile_karaoke_ass, detect_best_tts_engine,
-    detect_video_style_preset, direct_image_prompt, estimate_imagegen_cost,
-    estimate_videogen_cost, format_ass_time, full_studio_catalog, generate_agnes_image_with_key,
+    detect_video_style_preset, dimensions_for_aspect_ratio, direct_image_prompt,
+    direct_image_prompt_with_refs, estimate_imagegen_cost, estimate_videogen_cost, format_ass_time,
+    full_studio_catalog,
+    generate_agnes_image_with_key,
     generate_cloudflare_flux_image, generate_cloudflare_flux_image_with_creds,
     generate_huggingface_flux_image, generate_huggingface_flux_image_with_token,
     generate_nano_banana_image, generate_pollinations_flux_image, higgsfield_referral_url,
     parse_image_command_args, parse_vtt_to_beats, render_local_imagegen_svg,
-    resolve_gemini_api_key, sanitize_segment, scan_local_media_assets,
+    resolve_gemini_api_key, resolve_image_aspect_ratio, sanitize_segment, scan_local_media_assets,
     scan_watch_folders_for_new_images, studio_project_root, validate_studio_path,
 };
 pub use traits::{ScheduledJob, SecretBackendKind, SecretError, SecretStore, TurnEvent};

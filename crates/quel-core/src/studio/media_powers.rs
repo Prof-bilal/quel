@@ -173,6 +173,7 @@ pub enum ImageStyleArchetype {
     Editorial,
     UiMockup,
     Photo,
+    Thumbnail,
 }
 
 impl ImageStyleArchetype {
@@ -185,6 +186,7 @@ impl ImageStyleArchetype {
             Self::Editorial => "editorial",
             Self::UiMockup => "ui-mockup",
             Self::Photo => "photo",
+            Self::Thumbnail => "thumbnail",
         }
     }
 
@@ -197,6 +199,8 @@ impl ImageStyleArchetype {
             "editorial" | "hero" | "poster" | "blog" => Some(Self::Editorial),
             "ui-mockup" | "ui" | "mockup" | "wireframe" | "screen" => Some(Self::UiMockup),
             "photo" | "photorealistic" | "realistic" | "camera" => Some(Self::Photo),
+            "thumbnail" | "youtube-thumbnail" | "yt-thumbnail" | "yt" | "cover" | "banner"
+            | "vlog" => Some(Self::Thumbnail),
             _ => None,
         }
     }
@@ -242,7 +246,16 @@ pub fn classify_image_archetype(
         return requested;
     }
     let low = prompt.to_lowercase();
-    if low.contains("diagram")
+    if low.contains("thumbnail")
+        || low.contains("youtube")
+        || contains_word(&low, "yt")
+        || contains_word(&low, "cover")
+        || contains_word(&low, "banner")
+        || contains_word(&low, "vlog")
+        || VERTICAL_WORDS.iter().any(|w| contains_word(&low, w))
+    {
+        ImageStyleArchetype::Thumbnail
+    } else if low.contains("diagram")
         || low.contains("flowchart")
         || low.contains("sequence")
         || low.contains("pipeline")
@@ -288,16 +301,71 @@ pub fn classify_image_archetype(
     }
 }
 
+fn contains_word(low: &str, word: &str) -> bool {
+    low.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| tok == word)
+}
+
+const VERTICAL_WORDS: &[&str] = &[
+    "reel", "reels", "short", "shorts", "story", "stories", "vertical",
+];
+
+/// Explicit prompt aspect intent, in precedence order: vertical -> square -> landscape.
+fn explicit_aspect_ratio(prompt: &str) -> Option<&'static str> {
+    let low = prompt.to_lowercase();
+    if low.contains("9:16") || VERTICAL_WORDS.iter().any(|w| contains_word(&low, w)) {
+        return Some("9:16");
+    }
+    if low.contains("1:1") || contains_word(&low, "avatar") || contains_word(&low, "square") {
+        return Some("1:1");
+    }
+    if low.contains("16:9") {
+        return Some("16:9");
+    }
+    None
+}
+
+/// Resolve an image aspect ratio from prompt intent; Thumbnail defaults to 16:9 only when no explicit ratio is given.
+pub fn resolve_image_aspect_ratio(
+    prompt: &str,
+    requested: ImageStyleArchetype,
+) -> Option<&'static str> {
+    if let Some(ratio) = explicit_aspect_ratio(prompt) {
+        return Some(ratio);
+    }
+    if classify_image_archetype(prompt, requested) == ImageStyleArchetype::Thumbnail {
+        return Some("16:9");
+    }
+    None
+}
+
+pub const REFERENCE_IMAGE_LOCK: &str = "REFERENCE IMAGE LOCK: Use the EXACT person, facial identity, expression, object, logo, or screenshot shown in the attached reference image(s). Do NOT replace the subject with a generic person or stock asset. Cut out / integrate the exact reference subject cleanly with matched lighting, crisp edges, and strong foreground-background separation.";
+
 /// Lightweight prompt-director step: classifies `Auto` and rewrites a raw request into a concrete,
 /// non-generic visual prompt with composition, color palette, typography rules, and negative constraints.
 pub fn direct_image_prompt(
     raw_prompt: &str,
     requested: ImageStyleArchetype,
 ) -> (ImageStyleArchetype, String) {
+    direct_image_prompt_with_refs(raw_prompt, requested, false)
+}
+
+/// Prompt director with an optional strict subject-lock prefix when reference images are attached.
+pub fn direct_image_prompt_with_refs(
+    raw_prompt: &str,
+    requested: ImageStyleArchetype,
+    has_refs: bool,
+) -> (ImageStyleArchetype, String) {
     let resolved = classify_image_archetype(raw_prompt, requested);
     let clean_raw = raw_prompt.trim();
     if clean_raw.contains("Negative constraints:") {
-        return (resolved, clean_raw.to_string());
+        let body = clean_raw.to_string();
+        let directed = if has_refs && !body.contains("REFERENCE IMAGE LOCK:") {
+            format!("{REFERENCE_IMAGE_LOCK}\n{body}")
+        } else {
+            body
+        };
+        return (resolved, directed);
     }
     let (composition, palette, typography) = match resolved {
         ImageStyleArchetype::Technical => (
@@ -330,6 +398,25 @@ pub fn direct_image_prompt(
             "True-to-life filmic color grading, rich shadows, warm skin/material highlights, zero oversaturation",
             "Zero overlaid text or captions",
         ),
+        ImageStyleArchetype::Thumbnail => {
+            match explicit_aspect_ratio(clean_raw) {
+                Some("9:16") => (
+                    "High-impact 9:16 vertical Shorts/Reels thumbnail framing with a clear hero foreground subject anchored on the upper or lower third, dramatic rim lighting, and clean background depth separation",
+                    "Punchy high-contrast color palette with saturated focal accents and deep clean shadows — zero stock-photo flatness",
+                    "At most 2-4 huge ultra-legible bold words only if text is requested; zero cluttered tiny text",
+                ),
+                Some("1:1") => (
+                    "High-impact 1:1 square thumbnail framing with a clear centered or rule-of-thirds foreground subject, dramatic rim lighting and clean background depth separation",
+                    "Punchy high-contrast color palette with saturated focal accents and deep clean shadows — zero stock-photo flatness",
+                    "At most 2-4 huge ultra-legible bold words only if text is requested; zero cluttered tiny text",
+                ),
+                _ => (
+                    "High-impact 16:9 YouTube thumbnail framing with a clear foreground subject anchored on the left or right third, dramatic rim lighting and clean background depth separation",
+                    "Punchy high-contrast color palette with saturated focal accents and deep clean shadows — zero stock-photo flatness",
+                    "At most 2-4 huge ultra-legible bold words only if text is requested; zero cluttered tiny text",
+                ),
+            }
+        }
         ImageStyleArchetype::Auto => unreachable!(),
     };
 
@@ -337,6 +424,11 @@ pub fn direct_image_prompt(
         "{clean_raw}. Style archetype: {}. Composition: {composition}. Color palette: {palette}. Typography rules: {typography}. Negative constraints: no generic glowing purple/cyan AI brain clichés, no garbled watermark text, no cluttered busy background, no plastic 3D stock look.",
         resolved.label()
     );
+    let directed = if has_refs && !directed.contains("REFERENCE IMAGE LOCK:") {
+        format!("{REFERENCE_IMAGE_LOCK}\n{directed}")
+    } else {
+        directed
+    };
     (resolved, directed)
 }
 
@@ -791,6 +883,54 @@ mod tests {
         let paid_vid = estimate_videogen_cost(VideoGenProvider::GoogleVeo, 10);
         assert!(paid_vid.requires_approval);
         assert!(paid_vid.est_usd >= 0.70);
+    }
+
+    #[test]
+    fn thumbnail_classification_aspect_ratio_and_reference_lock() {
+        let prompt = "add my pic and create a youtube thumbnail";
+        assert_eq!(
+            classify_image_archetype(prompt, ImageStyleArchetype::Auto),
+            ImageStyleArchetype::Thumbnail
+        );
+        assert_eq!(
+            resolve_image_aspect_ratio(prompt, ImageStyleArchetype::Auto),
+            Some("16:9")
+        );
+        assert_eq!(
+            resolve_image_aspect_ratio(
+                "make a youtube short vertical cover",
+                ImageStyleArchetype::Auto
+            ),
+            Some("9:16")
+        );
+        assert_eq!(
+            resolve_image_aspect_ratio(
+                "square 1:1 YouTube thumbnail",
+                ImageStyleArchetype::Auto
+            ),
+            Some("1:1")
+        );
+        assert_eq!(
+            resolve_image_aspect_ratio("16:9 product diagram", ImageStyleArchetype::Auto),
+            Some("16:9")
+        );
+        let (_, square_directed) = direct_image_prompt_with_refs(
+            "square 1:1 YouTube thumbnail",
+            ImageStyleArchetype::Auto,
+            true,
+        );
+        assert!(square_directed.contains("High-impact 1:1 square thumbnail framing"));
+        let (resolved, directed) =
+            direct_image_prompt_with_refs(prompt, ImageStyleArchetype::Auto, true);
+        assert_eq!(resolved, ImageStyleArchetype::Thumbnail);
+        assert!(directed.starts_with("REFERENCE IMAGE LOCK:"));
+        assert!(directed.contains("Use the EXACT person"));
+        assert!(directed.contains("High-impact 16:9 YouTube thumbnail framing"));
+        assert!(directed.contains("zero stock-photo flatness"));
+        assert!(directed.contains("2-4 huge ultra-legible bold words"));
+        let (_, no_refs) =
+            direct_image_prompt_with_refs("technical kernel diagram", ImageStyleArchetype::Auto, false);
+        assert!(!no_refs.contains("REFERENCE IMAGE LOCK"));
     }
 
     #[test]

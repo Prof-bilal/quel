@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, bail};
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -47,15 +48,53 @@ pub fn resolve_gemini_api_key() -> Option<String> {
 }
 
 /// Build the official Gemini `generateContent` JSON payload for Nano Banana image generation.
-pub fn build_nano_banana_request_body(prompt: &str) -> Value {
-    json!({
-        "contents": [{
-            "parts": [{ "text": prompt }]
-        }],
-        "generationConfig": {
-            "responseModalities": ["IMAGE", "TEXT"]
-        }
-    })
+/// Reference images are sent as `inlineData` parts before the text prompt so the model edits/composites
+/// the exact attached subject instead of generating a generic stock image.
+pub fn build_nano_banana_request_body(
+    prompt: &str,
+    reference_images: &[PathBuf],
+    aspect_ratio: Option<&str>,
+) -> Result<Value> {
+    let mut parts = Vec::new();
+    for path in reference_images.iter().take(4) {
+        let Some(mime) = image_mime_for_path(path) else {
+            continue;
+        };
+        let Ok(bytes) = std::fs::read(path) else {
+            continue;
+        };
+        let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+        parts.push(json!({
+            "inlineData": {
+                "mimeType": mime,
+                "data": data
+            }
+        }));
+    }
+    parts.push(json!({ "text": prompt }));
+
+    let mut generation_config = json!({ "responseModalities": ["IMAGE", "TEXT"] });
+    if let Some(ar) = aspect_ratio.map(str::trim).filter(|ar| !ar.is_empty()) {
+        generation_config["imageConfig"] = json!({ "aspectRatio": ar });
+    }
+
+    Ok(json!({
+        "contents": [{ "parts": parts }],
+        "generationConfig": generation_config
+    }))
+}
+
+fn image_mime_for_path(path: &Path) -> Option<&'static str> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())?;
+    match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,25 +152,26 @@ pub async fn generate_nano_banana_image(
     model: NanoBananaModel,
     api_key: &str,
     out_dir: &Path,
+    reference_images: &[PathBuf],
+    aspect_ratio: Option<&str>,
 ) -> Result<NanoBananaResult> {
     let url = format!(
         "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent",
         model.api_id()
     );
     let client = crate::http::shared_http_client();
-    let req_body = build_nano_banana_request_body(prompt);
-    let resp = crate::http::send_with_transient_retry(|| {
-        client
-            .post(&url)
-            .timeout(Duration::from_secs(90))
-            .header("x-goog-api-key", api_key)
-            .json(&req_body)
-    })
-    .await
-    .context("failed calling Gemini Nano Banana API")?;
+    let req_body = build_nano_banana_request_body(prompt, reference_images, aspect_ratio)?;
+    let resp = send_nano_banana_request(&client, &url, api_key, &req_body).await?;
 
-    let status = resp.status();
-    let body_text = resp.text().await.unwrap_or_default();
+    let mut status = resp.status();
+    let mut body_text = resp.text().await.unwrap_or_default();
+    // Some models reject imageConfig; retry cleanly without aspectRatio on HTTP 400.
+    if status == reqwest::StatusCode::BAD_REQUEST && aspect_ratio.is_some() {
+        let fallback_body = build_nano_banana_request_body(prompt, reference_images, None)?;
+        let resp = send_nano_banana_request(&client, &url, api_key, &fallback_body).await?;
+        status = resp.status();
+        body_text = resp.text().await.unwrap_or_default();
+    }
     if !status.is_success() {
         bail!(
             "Gemini Nano Banana API error ({status}): {}",
@@ -168,6 +208,23 @@ pub async fn generate_nano_banana_image(
         caption,
         bytes_written: bytes.len(),
     })
+}
+
+async fn send_nano_banana_request(
+    client: &reqwest::Client,
+    url: &str,
+    api_key: &str,
+    body: &Value,
+) -> Result<reqwest::Response> {
+    crate::http::send_with_transient_retry(|| {
+        client
+            .post(url)
+            .timeout(Duration::from_secs(90))
+            .header("x-goog-api-key", api_key)
+            .json(body)
+    })
+    .await
+    .context("failed calling Gemini Nano Banana API")
 }
 
 /// Minimal pure-Rust URL percent-encoder for prompt query paths.
@@ -494,7 +551,12 @@ mod tests {
 
     #[test]
     fn builds_payload_and_decodes_inline_png() {
-        let req = build_nano_banana_request_body("A warm editorial illustration of a solo founder");
+        let req = build_nano_banana_request_body(
+            "A warm editorial illustration of a solo founder",
+            &[],
+            None,
+        )
+        .unwrap();
         assert_eq!(
             req.pointer("/generationConfig/responseModalities/0")
                 .and_then(|v| v.as_str()),
@@ -519,6 +581,40 @@ mod tests {
             extracted.caption.as_deref(),
             Some("Generated editorial hero")
         );
+    }
+
+    #[test]
+    fn embeds_reference_inline_data_before_text_and_sets_aspect_ratio() {
+        let tmp = std::env::temp_dir().join(format!("quel-gemini-ref-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let png = tmp.join("subject.png");
+        std::fs::write(&png, b"PNGDATA").unwrap();
+        let missing = tmp.join("missing.jpg");
+        let body = build_nano_banana_request_body(
+            "Create a bold YouTube thumbnail with this person",
+            &[png.clone(), missing],
+            Some("16:9"),
+        )
+        .unwrap();
+        let parts = body
+            .pointer("/contents/0/parts")
+            .and_then(|v| v.as_array())
+            .unwrap();
+        assert_eq!(parts.len(), 2, "missing files must be skipped cleanly");
+        assert_eq!(parts[0]["inlineData"]["mimeType"], "image/png");
+        assert_eq!(parts[0]["inlineData"]["data"], "UE5HREFUQQ==");
+        assert_eq!(
+            parts[1]["text"].as_str(),
+            Some("Create a bold YouTube thumbnail with this person")
+        );
+        assert_eq!(
+            body.pointer("/generationConfig/imageConfig/aspectRatio")
+                .and_then(|v| v.as_str()),
+            Some("16:9")
+        );
+        let no_ar = build_nano_banana_request_body("plain", &[], None).unwrap();
+        assert!(no_ar.pointer("/generationConfig/imageConfig").is_none());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
