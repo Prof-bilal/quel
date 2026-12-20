@@ -86,6 +86,19 @@ pub use runtime::model_sync::{
     sync_custom_provider_report, sync_models_for_provider_report_live,
     sync_models_for_provider_report_with_secrets,
 };
+pub use runtime::opencode_pool::{
+    OpencodeEventState, SseParser, dispatch_opencode_pooled, find_bridge_bin,
+    map_opencode_event, maybe_run_pool_bridge, parse_sse_text, pool_enabled, run_pool_bridge,
+};
+pub use runtime::memory_governor::{
+    AgentKind, AgentMemoryGuard, MemoryGovernor, ReclaimEvent, global_memory_governor,
+    idle_reclaim_secs, try_reclaim_pid_cgroup,
+};
+pub use runtime::pool::{
+    ActiveTurnGuard, DaemonProtocol, LaunchFn, PoolDispatchOutcome, PoolKey, PooledDaemon,
+    WorkspaceDaemonPool, daemon_pool_enabled, dispatch_acp_pooled_with_pool,
+    dispatch_openai_compat_pooled_with_pool, global_workspace_pool,
+};
 pub use runtime::slm_boost::{boost_prompt_for_model, is_small_model, should_escalate_to_frontier};
 pub use runtime::{
     CliSandbox, NativeHttpProvider, PermissionFlagStyle, PromptDelivery, RUNTIME_DESCRIPTORS,

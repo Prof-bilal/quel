@@ -3,8 +3,8 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, RwLock};
-use std::time::{Duration, Instant, SystemTime};
+use std::sync::{Arc, LazyLock, Mutex as StdMutex, RwLock};
+use std::time::{Duration, Instant};
 use tokio::process::Command;
 
 #[derive(Debug, thiserror::Error)]
@@ -326,7 +326,7 @@ pub(crate) fn contains_forbidden_mount_component(path: &Path) -> bool {
 ///   package registries, VCS, and common LLM/media hosts so coding & build tasks don't hang.
 /// - `Strict` (opt-in via `/sandbox strict`): restricts egress strictly to the active runtime's
 ///   narrow `allow_hosts` list plus workspace-persisted overrides and triggers the inline `1/2/3` card.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SandboxNetworkMode {
     #[default]
@@ -502,12 +502,20 @@ pub struct WardenRunner {
 }
 
 const PREFLIGHT_TTL: Duration = Duration::from_secs(120);
+const PREFLIGHT_FAIL_TTL: Duration = Duration::from_secs(5);
 
 static PREFLIGHT_CACHE: LazyLock<RwLock<HashMap<PathBuf, Instant>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
 
-static SECRET_SCAN_CACHE: LazyLock<RwLock<HashMap<PathBuf, SystemTime>>> =
+/// Short-lived failure cache so parallel agent launches do not each block serially on a broken
+/// `warden doctor`. Cleared by `invalidate_preflight_cache` on launch failures.
+static PREFLIGHT_FAILURES: LazyLock<RwLock<HashMap<PathBuf, (Instant, String)>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
+
+/// Per-binary async single-flight lock: only one `warden doctor` runs per binary at a time and
+/// every concurrent caller waits for that one result instead of spawning its own doctor.
+static PREFLIGHT_LOCKS: LazyLock<StdMutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>> =
+    LazyLock::new(|| StdMutex::new(HashMap::new()));
 
 impl WardenRunner {
     pub fn new(warden_bin: impl Into<PathBuf>, policy_dir: impl Into<PathBuf>) -> Self {
@@ -532,39 +540,86 @@ impl WardenRunner {
         if let Ok(mut cache) = PREFLIGHT_CACHE.write() {
             cache.remove(&self.warden_bin);
         }
+        if let Ok(mut failures) = PREFLIGHT_FAILURES.write() {
+            failures.remove(&self.warden_bin);
+        }
     }
 
-    /// Fail-closed preflight: requires `warden doctor` exit 0 AND `Status: READY` on stdout or stderr.
-    /// Cached per `warden_bin` for 120 s and invalidated on `warden run` launch failure.
-    pub async fn preflight(&self) -> Result<(), WardenError> {
+    /// Return a cached `warden doctor` verdict if still fresh, otherwise `None`.
+    fn cached_preflight_verdict(&self) -> Option<Result<(), WardenError>> {
         if let Ok(cache) = PREFLIGHT_CACHE.read()
             && let Some(&ts) = cache.get(&self.warden_bin)
             && ts.elapsed() < PREFLIGHT_TTL
         {
-            return Ok(());
+            return Some(Ok(()));
         }
+        if let Ok(failures) = PREFLIGHT_FAILURES.read()
+            && let Some((ts, msg)) = failures.get(&self.warden_bin)
+            && ts.elapsed() < PREFLIGHT_FAIL_TTL
+        {
+            return Some(Err(WardenError::SandboxUnavailable(msg.clone())));
+        }
+        None
+    }
 
-        let out = Command::new(&self.warden_bin)
+    /// Fail-closed preflight: requires `warden doctor` exit 0 AND `Status: READY` on stdout or stderr.
+    /// Cached per `warden_bin` for 120 s and invalidated on `warden run` launch failure.
+    /// Concurrent launches coalesce on a per-binary async lock so `doctor` runs once, never
+    /// serially for every parallel agent.
+    pub async fn preflight(&self) -> Result<(), WardenError> {
+        if let Some(verdict) = self.cached_preflight_verdict() {
+            return verdict;
+        }
+        let lock = {
+            let mut locks = PREFLIGHT_LOCKS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            locks
+                .entry(self.warden_bin.clone())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .clone()
+        };
+        let guard = lock.lock_owned().await;
+        if let Some(verdict) = self.cached_preflight_verdict() {
+            return verdict;
+        }
+        let _guard = guard;
+
+        let out = match Command::new(&self.warden_bin)
             .arg("doctor")
             .output()
             .await
-            .map_err(|e| {
-                WardenError::SandboxUnavailable(format!(
+        {
+            Ok(out) => out,
+            Err(e) => {
+                let msg = format!(
                     "failed to invoke `{}`: {e}",
                     self.warden_bin.display()
-                ))
-            })?;
+                );
+                if let Ok(mut failures) = PREFLIGHT_FAILURES.write() {
+                    failures.insert(self.warden_bin.clone(), (Instant::now(), msg.clone()));
+                }
+                return Err(WardenError::SandboxUnavailable(msg));
+            }
+        };
 
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
         let combined = strip_ansi_escapes(&format!("{stdout}\n{stderr}"));
         if !out.status.success() || !combined.contains("Status: READY") {
-            return Err(WardenError::SandboxUnavailable(format!(
+            let msg = format!(
                 "warden doctor not READY (exit {:?}): {} {}",
                 out.status.code(),
                 stdout.trim(),
                 stderr.trim()
-            )));
+            );
+            if let Ok(mut failures) = PREFLIGHT_FAILURES.write() {
+                failures.insert(self.warden_bin.clone(), (Instant::now(), msg.clone()));
+            }
+            return Err(WardenError::SandboxUnavailable(msg));
+        }
+        if let Ok(mut failures) = PREFLIGHT_FAILURES.write() {
+            failures.remove(&self.warden_bin);
         }
         if let Ok(mut cache) = PREFLIGHT_CACHE.write() {
             cache.insert(self.warden_bin.clone(), Instant::now());
@@ -575,26 +630,12 @@ impl WardenRunner {
     /// Belt-and-suspenders worktree secret scan before launching Warden:
     /// rejects any `.env*`, `*.pem`, `*.key`, `id_rsa*`, `id_ed25519*`, or symlinks pointing to
     /// sensitive files or outside the canonicalized worktree root.
-    /// Clean results are cached by `(canonical_worktree, dir_mtime)`.
     pub fn scan_worktree_for_secrets(worktree: &Path) -> Result<(), WardenError> {
         if !worktree.exists() {
             return Ok(());
         }
         let root = std::fs::canonicalize(worktree).unwrap_or_else(|_| worktree.to_path_buf());
-        let mtime = std::fs::metadata(&root).and_then(|m| m.modified()).ok();
-        if let Some(mt) = mtime
-            && let Ok(cache) = SECRET_SCAN_CACHE.read()
-            && cache.get(&root) == Some(&mt)
-        {
-            return Ok(());
-        }
-        scan_dir_recursive(&root, 0)?;
-        if let Some(mt) = mtime
-            && let Ok(mut cache) = SECRET_SCAN_CACHE.write()
-        {
-            cache.insert(root, mt);
-        }
-        Ok(())
+        scan_dir_recursive(&root, 0)
     }
 
     /// Async wrapper for [`Self::scan_worktree_for_secrets`] running off the Tokio reactor via

@@ -1,5 +1,8 @@
 pub mod custom_registry;
+pub mod memory_governor;
 pub mod model_sync;
+pub mod opencode_pool;
+pub mod pool;
 pub mod slm_boost;
 pub mod tier1_http;
 
@@ -1397,8 +1400,9 @@ fn apply_runtime_profile(
     let cache_key = (rt_lower.to_string(), bin_path.to_path_buf());
     let static_readable = if let Ok(cache) = RUNTIME_READ_MOUNTS_CACHE.read()
         && let Some(cached) = cache.get(&cache_key)
+        && cached.at.elapsed() < MOUNT_RESOLUTION_TTL
     {
-        cached.clone()
+        cached.paths.clone()
     } else {
         // Binary + its install prefix (mise / nvm / bun / pnpm / ~/.local) + runtime interpreters
         // (node / bun / python3) must be readable; `$HOME` itself and secret dirs never are.
@@ -1492,7 +1496,13 @@ fn apply_runtime_profile(
             if cache.len() >= 256 {
                 cache.clear();
             }
-            cache.insert(cache_key, deduped.clone());
+            cache.insert(
+                cache_key,
+                CachedRuntimeReadMounts {
+                    paths: deduped.clone(),
+                    at: Instant::now(),
+                },
+            );
         }
         deduped
     };
@@ -1845,6 +1855,106 @@ pub async fn dispatch_cli_turn_with_runner_and_session(
     tx: mpsc::Sender<TurnEvent>,
     cancel: CancellationToken,
 ) -> Result<String> {
+    // Shared Warden-sandboxed daemon pool for ACP and OpenAI-compatible CLI runtimes.
+    // The opencode branch stays separate below so its existing behavior is unchanged.
+    if !runtime.trim().eq_ignore_ascii_case("opencode")
+        && pool::daemon_pool_enabled()
+        && let Some(protocol) = pool::DaemonProtocol::for_runtime(runtime.trim())
+    {
+        let resume = resume_session
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string);
+        let outcome = match protocol {
+            pool::DaemonProtocol::AcpJsonRpc => {
+                pool::dispatch_acp_pooled_with_pool(
+                    pool::global_workspace_pool(),
+                    runner,
+                    runtime,
+                    model,
+                    effort,
+                    system_prompt,
+                    user_prompt,
+                    sandbox,
+                    resume.as_deref(),
+                    tx.clone(),
+                    cancel.clone(),
+                )
+                .await
+            }
+            pool::DaemonProtocol::OpenAiCompatHttp => {
+                pool::dispatch_openai_compat_pooled_with_pool(
+                    pool::global_workspace_pool(),
+                    runner,
+                    runtime,
+                    model,
+                    system_prompt,
+                    user_prompt,
+                    sandbox,
+                    tx.clone(),
+                    cancel.clone(),
+                )
+                .await
+            }
+            pool::DaemonProtocol::OpenCodeHttpSse => Ok(pool::PoolDispatchOutcome::Unavailable(
+                "OpenCode HTTP/SSE uses its own pool branch".to_string(),
+            )),
+        };
+        match outcome {
+            Ok(pool::PoolDispatchOutcome::Done(text)) => return Ok(text),
+            Ok(pool::PoolDispatchOutcome::Unavailable(reason)) => {
+                eprintln!(
+                    "[quel] shared daemon pool unavailable for `{runtime}` ({reason}); falling back to standalone CLI turn"
+                );
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    // Shared Warden-sandboxed `opencode serve` daemon pool: N concurrent agents share 1 Bun daemon.
+    if runtime.trim().eq_ignore_ascii_case("opencode") && opencode_pool::pool_enabled() {
+        let resume = resume_session
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string);
+        let had_resume = resume.is_some();
+        let attempt = |sid: Option<String>, tx: mpsc::Sender<TurnEvent>| {
+            let cancel = cancel.clone();
+            let sandbox = sandbox.clone();
+            async move {
+                opencode_pool::dispatch_opencode_pooled(
+                    runner,
+                    runtime,
+                    model,
+                    effort,
+                    system_prompt,
+                    user_prompt,
+                    &sandbox,
+                    permission_mode,
+                    sid.as_deref(),
+                    tx,
+                    cancel,
+                )
+                .await
+            }
+        };
+        let first = attempt(resume.clone(), tx.clone()).await;
+        let outcome = match first {
+            Err(err) if had_resume && is_expired_session_error(&err.to_string()) => {
+                let _ = tx.send(TurnEvent::SessionId(String::new())).await;
+                attempt(None, tx.clone()).await
+            }
+            other => other,
+        };
+        match outcome {
+            Ok(pool::PoolDispatchOutcome::Done(text)) => return Ok(text),
+            Ok(pool::PoolDispatchOutcome::Unavailable(reason)) => {
+                eprintln!(
+                    "[quel] OpenCode daemon pool unavailable ({reason}); falling back to standalone `opencode run`"
+                );
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
     let resume = resume_session.map(str::to_string);
     let tx_for_attempt = tx.clone();
     retry_expired_session(resume, &tx, move |sid| {
@@ -2036,6 +2146,13 @@ async fn dispatch_cli_turn_once(
     };
     let _policy_guard = PolicyFileGuard(policy_path);
     let mut group_guard = ProcessGroupGuard(child.id());
+    let _memory_guard = child.id().map(|pid| {
+        crate::runtime::memory_governor::AgentMemoryGuard::start(
+            pid,
+            &rt_lower,
+            crate::runtime::memory_governor::AgentKind::CliProcess,
+        )
+    });
     if let Some(pid) = child.id() {
         let _ = tx.send(TurnEvent::Spawned { pid }).await;
     }
@@ -2656,32 +2773,32 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-type PathBinCacheMap = HashMap<(String, String), Option<PathBuf>>;
-type RuntimeMountCacheMap = HashMap<(String, PathBuf), Vec<PathBuf>>;
+const MOUNT_RESOLUTION_TTL: Duration = Duration::from_secs(30);
 
-static PATH_BIN_CACHE: LazyLock<RwLock<PathBinCacheMap>> =
-    LazyLock::new(|| RwLock::new(HashMap::new()));
+#[derive(Clone)]
+struct CachedRuntimeReadMounts {
+    paths: Vec<PathBuf>,
+    at: Instant,
+}
+
+type RuntimeMountCacheMap = HashMap<(String, PathBuf), CachedRuntimeReadMounts>;
 
 static RUNTIME_READ_MOUNTS_CACHE: LazyLock<RwLock<RuntimeMountCacheMap>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
 
-pub fn find_in_path(bin: &str) -> Option<PathBuf> {
-    let path_env = std::env::var("PATH").unwrap_or_default();
-    let cache_key = (path_env.clone(), bin.to_string());
-    if let Ok(cache) = PATH_BIN_CACHE.read()
-        && let Some(hit) = cache.get(&cache_key)
-    {
-        return hit.clone();
-    }
+#[cfg(test)]
+static TEST_BIN_OVERRIDES: LazyLock<RwLock<HashMap<String, PathBuf>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
 
-    let found = find_in_path_uncached(bin, &path_env);
-    if let Ok(mut cache) = PATH_BIN_CACHE.write() {
-        if cache.len() >= 256 {
-            cache.clear();
-        }
-        cache.insert(cache_key, found.clone());
+pub fn find_in_path(bin: &str) -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Ok(overrides) = TEST_BIN_OVERRIDES.read()
+        && let Some(path) = overrides.get(bin)
+    {
+        return Some(path.clone());
     }
-    found
+    let path_env = std::env::var("PATH").unwrap_or_default();
+    find_in_path_uncached(bin, &path_env)
 }
 
 fn find_in_path_uncached(bin: &str, path_env: &str) -> Option<PathBuf> {
@@ -4554,31 +4671,24 @@ warden run: resource limit exceeded: memory (2048MB)"#;
         );
 
         // Point the binary lookup at the fake CLIs without changing the process PATH.
-        let path_env = std::env::var("PATH").unwrap_or_default();
-        let mut cache_keys = Vec::new();
         for name in ["opencode", "claude"] {
             let bin = bin_dir.join(name);
             std::fs::write(&bin, &script).unwrap();
             std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let key = (path_env.clone(), name.to_string());
-            PATH_BIN_CACHE
+            TEST_BIN_OVERRIDES
                 .write()
                 .unwrap()
-                .insert(key.clone(), Some(bin));
-            cache_keys.push(key);
+                .insert(name.to_string(), bin);
         }
-
-        struct CacheGuard(Vec<(String, String)>);
-        impl Drop for CacheGuard {
+        struct OverrideGuard;
+        impl Drop for OverrideGuard {
             fn drop(&mut self) {
-                if let Ok(mut cache) = PATH_BIN_CACHE.write() {
-                    for key in &self.0 {
-                        cache.remove(key);
-                    }
-                }
+                let mut map = TEST_BIN_OVERRIDES.write().unwrap();
+                map.remove("opencode");
+                map.remove("claude");
             }
         }
-        let _cache_guard = CacheGuard(cache_keys);
+        let _override_guard = OverrideGuard;
 
         let runner = WardenRunner::new("/nonexistent/warden-missing", &wt);
         let sb = CliSandbox::new(wt.clone(), coder_policy(&wt)).allow_unsandboxed(true);
