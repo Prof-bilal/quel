@@ -1,0 +1,105 @@
+{
+  "arm": "base",
+  "condition": "A",
+  "run_id": "1",
+  "valid": true,
+  "retry_events": [],
+  "task_retry_count": 0,
+  "warden_audit_trace_env": null,
+  "failure_classes": [],
+  "attempt_used": 1,
+  "attempts": [
+    {
+      "attempt": 1,
+      "valid": true,
+      "retryable": false,
+      "failure_classes": [],
+      "tasks_ok": 1,
+      "tasks_total": 1,
+      "log_dir": "/home/abullah/Documents/agent-lean/quel/bench/results/2026-12-20-final/logs/base-1/attempt-1"
+    }
+  ],
+  "opencode_version": "opencode v2.6.4",
+  "opencode_bin": "/home/abullah/.local/bin/opencode",
+  "started_at": "2026-12-20T08:10:16",
+  "model": "opencode/deepseek-v4.1-flash-free",
+  "prompt": "Inspect this project top-level files and README. Do not modify any files. Then reply with a 100-word summary of what the project does.",
+  "timeout_s": 120.0,
+  "interval_s": 1.0,
+  "launch_stagger_s": 0.1,
+  "projects": [
+    "/home/abullah/Projects/ModelChecker"
+  ],
+  "summary": {
+    "peak_process_count": 5,
+    "disk_write_mb": 4.38,
+    "swap_delta_mib": 22.8,
+    "first_answer_s": 2.539,
+    "samples": 8,
+    "peak_total_pss_mib": 538.78,
+    "peak_total_rss_mib": 647.61,
+    "min_mem_available_mib": 2704.9,
+    "min_mem_available_pct": 36.93,
+    "psi_memory_some_max_avg10": 0.18,
+    "psi_memory_full_max_avg10": 0.18,
+    "psi_memory_some_stall_ms": 37.4,
+    "psi_memory_full_stall_ms": 37.2,
+    "psi_io_some_stall_ms": 38.3,
+    "psi_cpu_some_stall_ms": 19.7,
+    "psi_io_some_max_avg10": 2.64,
+    "disk_sectors_read": 76032,
+    "disk_sectors_written": 8976,
+    "vmstat_delta": {
+      "pswpin": 0,
+      "pswpout": 0,
+      "pgscan_direct": 0,
+      "pgsteal_direct": 0,
+      "pgmajfault": 23
+    },
+    "swap_used_start_mib": 8.5,
+    "swap_used_end_mib": 31.3,
+    "cgroup_memory_events_delta": {
+      "oom": 0,
+      "max": 0,
+      "sock_throttled": 0,
+      "low": 0,
+      "oom_group_kill": 0,
+      "oom_kill": 0,
+      "high": 0
+    },
+    "tasks_ok": 1,
+    "tasks_total": 1,
+    "time_to_first_output_s": [
+      2.539
+    ],
+    "time_to_complete_s": [
+      7.009
+    ],
+    "wall_time_s": 6.923,
+    "usability_max_lag_ms": 0.5,
+    "usability_p95_lag_ms": 0.4,
+    "usability_note": "smooth",
+    "task_retry_count": 0
+  },
+  "agent_results": [
+    {
+      "index": 1,
+      "project": "/home/abullah/Projects/ModelChecker",
+      "pid": 6798,
+      "exit_code": 0,
+      "timed_out": false,
+      "duration_s": 7.009,
+      "first_output_s": 2.539,
+      "stdout_bytes": 30447,
+      "stderr_bytes": 0,
+      "stdout_tail": "ether a new AI model is actually better for a specific shipped capability: you run a versioned, deterministic suite or your own JSONL cases against a model, compare results to a pinned baseline, and get a portable report linking every number to raw model output and the scoring rule. A local project workflow covers `init`, `baseline`, `verify`, and target `compare` for CI verdicts. There is no hosted service, API, database, or telemetry. The landing page is static and illustrative; the npm-published CLI (`modelcheck-cli@0.2.0`) is the built product.\",\"time\":{\"start\":1797736215713,\"end\":1797736216619}}}\n{\"type\":\"step_finish\",\"timestamp\":1797736216630,\"sessionID\":\"ses_d6e9260c5ffeNucxiIDT7Nldpm\",\"part\":{\"id\":\"prt_2916db8360015PpAVzHsjKpbWM\",\"sessionID\":\"ses_d6e9260c5ffeNucxiIDT7Nldpm\",\"messageID\":\"msg_2916dac170014ShHbVyl2QeA7P\",\"type\":\"step-finish\",\"reason\":\"stop\",\"snapshot\":\"0dacc54145956d78b24bc9e6b337c3bfd714d8fb\",\"cost\":0,\"tokens\":{\"input\":16428,\"output\":142,\"reasoning\":1,\"cache\":{\"read\":1792,\"write\":0}}}}\n",
+      "stderr_tail": "",
+      "ok": true,
+      "stdout_log": "/home/abullah/Documents/agent-lean/quel/bench/results/2026-12-20-final/logs/base-1/attempt-1/base-1-1.stdout.log",
+      "stderr_log": "/home/abullah/Documents/agent-lean/quel/bench/results/2026-12-20-final/logs/base-1/attempt-1/base-1-1.stderr.log",
+      "retries": 0,
+      "failure_class": null
+    }
+  ],
+  "agents": 1
+}

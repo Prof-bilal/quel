@@ -1,0 +1,104 @@
+{
+  "arm": "quel",
+  "condition": "D",
+  "agents": [
+    {
+      "index": 1,
+      "project": "/home/abullah/Projects/ModelChecker",
+      "pid": 76568,
+      "exit_code": 0,
+      "timed_out": false,
+      "duration_s": 6.706,
+      "first_output_s": 6.539,
+      "stdout_bytes": 780,
+      "stderr_bytes": 18,
+      "stdout_tail": "I'll inspect the top-level files and README.\n\nModelCheck is a developer tool for measuring how an AI model change affects a capability you ship. Its published CLI (`modelcheck-cli@0.2.0`) runs a small, versioned, deterministic suite of prompts against a chosen model, compares results to a pinned baseline, and generates a portable `report.json`/`report.html` where every number traces back to raw model output and its scoring rule. It also supports a project regression workflow (`init`, `baseline`, `verify`) with YAML configs and CI verdicts. The repo additionally holds a Next.js landing page and extensive specification docs; no hosted service, database, or telemetry exists.\n\nSkipped: didn't read the CLI source or `docs/` in depth; summary is based on top-level docs only.\n",
+      "stderr_tail": "SPAWNED_PID=76590\n",
+      "ok": true,
+      "stdout_log": "/home/abullah/Documents/agent-lean/quel/bench/results/2026-12-19-final/logs/quel-1/attempt-1/quel-1-1.stdout.log",
+      "stderr_log": "/home/abullah/Documents/agent-lean/quel/bench/results/2026-12-19-final/logs/quel-1/attempt-1/quel-1-1.stderr.log",
+      "retries": 0,
+      "failure_class": null
+    }
+  ],
+  "run_id": "1",
+  "valid": true,
+  "retry_events": [],
+  "task_retry_count": 0,
+  "warden_audit_trace_env": null,
+  "failure_classes": [],
+  "attempt_used": 1,
+  "attempts": [
+    {
+      "attempt": 1,
+      "valid": true,
+      "retryable": false,
+      "failure_classes": [],
+      "tasks_ok": 1,
+      "tasks_total": 1,
+      "log_dir": "/home/abullah/Documents/agent-lean/quel/bench/results/2026-12-19-final/logs/quel-1/attempt-1"
+    }
+  ],
+  "opencode_version": "opencode v2.6.4",
+  "opencode_bin": "/home/abullah/.local/bin/opencode",
+  "started_at": "2026-12-19T10:24:06",
+  "model": "opencode/deepseek-v4.1-flash-free",
+  "prompt": "Inspect this project top-level files and README. Do not modify any files. Then reply with a 100-word summary of what the project does.",
+  "timeout_s": 120.0,
+  "interval_s": 1.0,
+  "launch_stagger_s": 0.1,
+  "projects": [
+    "/home/abullah/Projects/ModelChecker"
+  ],
+  "summary": {
+    "peak_process_count": 9,
+    "disk_write_mb": 0.48,
+    "swap_delta_mib": 0.0,
+    "first_answer_s": 6.539,
+    "samples": 8,
+    "peak_total_pss_mib": 509.58,
+    "peak_total_rss_mib": 607.79,
+    "min_mem_available_mib": 3725.1,
+    "min_mem_available_pct": 50.86,
+    "psi_memory_some_max_avg10": 0.0,
+    "psi_memory_full_max_avg10": 0.0,
+    "psi_memory_some_stall_ms": 0.2,
+    "psi_memory_full_stall_ms": 0.2,
+    "psi_io_some_stall_ms": 4.1,
+    "psi_cpu_some_stall_ms": 14.6,
+    "psi_io_some_max_avg10": 0.0,
+    "disk_sectors_read": 60752,
+    "disk_sectors_written": 976,
+    "vmstat_delta": {
+      "pswpin": 0,
+      "pswpout": 0,
+      "pgscan_direct": 0,
+      "pgsteal_direct": 0,
+      "pgmajfault": 0
+    },
+    "swap_used_start_mib": 749.7,
+    "swap_used_end_mib": 749.7,
+    "cgroup_memory_events_delta": {
+      "low": 0,
+      "oom_group_kill": 0,
+      "max": 0,
+      "oom_kill": 0,
+      "sock_throttled": 0,
+      "oom": 0,
+      "high": 0
+    },
+    "tasks_ok": 1,
+    "tasks_total": 1,
+    "time_to_first_output_s": [
+      6.539
+    ],
+    "time_to_complete_s": [
+      6.706
+    ],
+    "wall_time_s": 6.62,
+    "usability_max_lag_ms": 0.5,
+    "usability_p95_lag_ms": 0.1,
+    "usability_note": "smooth",
+    "task_retry_count": 0
+  }
+}

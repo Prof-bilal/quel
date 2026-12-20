@@ -1,0 +1,280 @@
+{
+  "out_dir": "/home/abullah/Documents/agent-lean/quel/bench/results/2026-12-19",
+  "arms": {
+    "base": {
+      "valid_runs": [
+        "1"
+      ],
+      "invalid_runs": [
+        {
+          "run_id": "2",
+          "tasks_ok": 0,
+          "tasks_total": 5
+        },
+        {
+          "run_id": "3",
+          "reason": "missing file"
+        }
+      ],
+      "metrics": {
+        "peak_total_pss_mib": {
+          "median": 1904.09,
+          "min": 1904.09,
+          "max": 1904.09,
+          "n": 1
+        },
+        "peak_total_rss_mib": {
+          "median": 2786.83,
+          "min": 2786.83,
+          "max": 2786.83,
+          "n": 1
+        },
+        "min_mem_available_mib": {
+          "median": 2373.6,
+          "min": 2373.6,
+          "max": 2373.6,
+          "n": 1
+        },
+        "psi_memory_some_stall_ms": {
+          "median": 218.6,
+          "min": 218.6,
+          "max": 218.6,
+          "n": 1
+        },
+        "psi_memory_full_stall_ms": {
+          "median": 142.4,
+          "min": 142.4,
+          "max": 142.4,
+          "n": 1
+        },
+        "psi_memory_some_max_avg10": {
+          "median": 1.45,
+          "min": 1.45,
+          "max": 1.45,
+          "n": 1
+        },
+        "psi_io_some_stall_ms": {
+          "median": 690.8,
+          "min": 690.8,
+          "max": 690.8,
+          "n": 1
+        },
+        "psi_cpu_some_stall_ms": {
+          "median": 902.4,
+          "min": 902.4,
+          "max": 902.4,
+          "n": 1
+        },
+        "disk_sectors_read": {
+          "median": 821824.0,
+          "min": 821824.0,
+          "max": 821824.0,
+          "n": 1
+        },
+        "disk_sectors_written": {
+          "median": 102880.0,
+          "min": 102880.0,
+          "max": 102880.0,
+          "n": 1
+        },
+        "time_to_first_output_s": {
+          "median": 7.95,
+          "min": 7.35,
+          "max": 10.09,
+          "n": 5
+        },
+        "time_to_complete_s": {
+          "median": 21.82,
+          "min": 21.82,
+          "max": 21.83,
+          "n": 5
+        }
+      }
+    },
+    "quel": {
+      "valid_runs": [
+        "1",
+        "2"
+      ],
+      "invalid_runs": [
+        {
+          "run_id": "3",
+          "reason": "missing file"
+        }
+      ],
+      "metrics": {
+        "peak_total_pss_mib": {
+          "median": 1716.36,
+          "min": 1466.13,
+          "max": 1966.59,
+          "n": 2
+        },
+        "peak_total_rss_mib": {
+          "median": 2676.46,
+          "min": 2358.55,
+          "max": 2994.37,
+          "n": 2
+        },
+        "min_mem_available_mib": {
+          "median": 2479.6,
+          "min": 2425.5,
+          "max": 2533.7,
+          "n": 2
+        },
+        "psi_memory_some_stall_ms": {
+          "median": 944.65,
+          "min": 431.9,
+          "max": 1457.4,
+          "n": 2
+        },
+        "psi_memory_full_stall_ms": {
+          "median": 787.6,
+          "min": 424.0,
+          "max": 1151.2,
+          "n": 2
+        },
+        "psi_memory_some_max_avg10": {
+          "median": 3.32,
+          "min": 2.74,
+          "max": 3.89,
+          "n": 2
+        },
+        "psi_io_some_stall_ms": {
+          "median": 23422.7,
+          "min": 475.8,
+          "max": 46369.6,
+          "n": 2
+        },
+        "psi_cpu_some_stall_ms": {
+          "median": 2505.05,
+          "min": 1760.2,
+          "max": 3249.9,
+          "n": 2
+        },
+        "disk_sectors_read": {
+          "median": 2230648.0,
+          "min": 838320.0,
+          "max": 3622976.0,
+          "n": 2
+        },
+        "disk_sectors_written": {
+          "median": 2712360.0,
+          "min": 214784.0,
+          "max": 5209936.0,
+          "n": 2
+        },
+        "time_to_first_output_s": {
+          "median": 46.14,
+          "min": 15.53,
+          "max": 94.67,
+          "n": 10
+        },
+        "time_to_complete_s": {
+          "median": 57.02,
+          "min": 19.32,
+          "max": 94.71,
+          "n": 10
+        }
+      }
+    }
+  },
+  "deltas": {
+    "peak_total_pss_mib": {
+      "arm_a_median": 1904.09,
+      "arm_b_median": 1716.36,
+      "delta": 187.73,
+      "pct": 9.9,
+      "ranges_overlap": true,
+      "beyond_noise": false
+    },
+    "peak_total_rss_mib": {
+      "arm_a_median": 2786.83,
+      "arm_b_median": 2676.46,
+      "delta": 110.37,
+      "pct": 4.0,
+      "ranges_overlap": true,
+      "beyond_noise": false
+    },
+    "min_mem_available_mib": {
+      "arm_a_median": 2373.6,
+      "arm_b_median": 2479.6,
+      "delta": 106.0,
+      "pct": 4.5,
+      "ranges_overlap": false,
+      "beyond_noise": false
+    },
+    "psi_memory_some_stall_ms": {
+      "arm_a_median": 218.6,
+      "arm_b_median": 944.65,
+      "delta": -726.05,
+      "pct": -332.1,
+      "ranges_overlap": true,
+      "beyond_noise": false
+    },
+    "psi_memory_full_stall_ms": {
+      "arm_a_median": 142.4,
+      "arm_b_median": 787.6,
+      "delta": -645.2,
+      "pct": -453.1,
+      "ranges_overlap": true,
+      "beyond_noise": false
+    },
+    "psi_memory_some_max_avg10": {
+      "arm_a_median": 1.45,
+      "arm_b_median": 3.32,
+      "delta": -1.87,
+      "pct": -129.0,
+      "ranges_overlap": true,
+      "beyond_noise": false
+    },
+    "psi_io_some_stall_ms": {
+      "arm_a_median": 690.8,
+      "arm_b_median": 23422.7,
+      "delta": -22731.9,
+      "pct": -3290.7,
+      "ranges_overlap": true,
+      "beyond_noise": false
+    },
+    "psi_cpu_some_stall_ms": {
+      "arm_a_median": 902.4,
+      "arm_b_median": 2505.05,
+      "delta": -1602.65,
+      "pct": -177.6,
+      "ranges_overlap": true,
+      "beyond_noise": false
+    },
+    "disk_sectors_read": {
+      "arm_a_median": 821824.0,
+      "arm_b_median": 2230648.0,
+      "delta": -1408824.0,
+      "pct": -171.4,
+      "ranges_overlap": true,
+      "beyond_noise": false
+    },
+    "disk_sectors_written": {
+      "arm_a_median": 102880.0,
+      "arm_b_median": 2712360.0,
+      "delta": -2609480.0,
+      "pct": -2536.4,
+      "ranges_overlap": true,
+      "beyond_noise": false
+    },
+    "time_to_first_output_s": {
+      "arm_a_median": 7.95,
+      "arm_b_median": 46.14,
+      "delta_b_minus_a": 38.19,
+      "pct_b_minus_a": 480.4,
+      "ranges_overlap": false,
+      "beyond_noise": true
+    },
+    "time_to_complete_s": {
+      "arm_a_median": 21.82,
+      "arm_b_median": 57.02,
+      "delta_b_minus_a": 35.2,
+      "pct_b_minus_a": 161.3,
+      "ranges_overlap": true,
+      "beyond_noise": false
+    }
+  },
+  "verdict": "INCOMPLETE: need 3 valid runs per arm"
+}

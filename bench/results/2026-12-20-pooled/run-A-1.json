@@ -1,0 +1,106 @@
+{
+  "arm": "base",
+  "condition": "A",
+  "agents": 1,
+  "pool_enabled": false,
+  "run_id": "1",
+  "valid": true,
+  "retry_events": [],
+  "task_retry_count": 0,
+  "warden_audit_trace_env": null,
+  "failure_classes": [],
+  "attempt_used": 1,
+  "attempts": [
+    {
+      "attempt": 1,
+      "valid": true,
+      "retryable": false,
+      "failure_classes": [],
+      "tasks_ok": 1,
+      "tasks_total": 1,
+      "log_dir": "/home/abullah/Documents/agent-lean/quel/bench/results/2026-12-20-pooled/logs/base-1/attempt-1"
+    }
+  ],
+  "opencode_version": "opencode v2.6.4",
+  "opencode_bin": "/home/abullah/.local/bin/opencode",
+  "started_at": "2026-12-20T09:17:04",
+  "model": "openai/mock-model",
+  "prompt": "Inspect this project top-level files and README. Do not modify any files. Then reply with a 100-word summary of what the project does.",
+  "timeout_s": 90.0,
+  "interval_s": 1.0,
+  "launch_stagger_s": 0.1,
+  "projects": [
+    "/home/abullah/Projects/ModelChecker"
+  ],
+  "summary": {
+    "peak_process_count": 4,
+    "disk_write_mb": 28.98,
+    "swap_delta_mib": -0.4,
+    "first_answer_s": 3.365,
+    "samples": 5,
+    "peak_total_pss_mib": 546.34,
+    "peak_total_rss_mib": 663.75,
+    "min_mem_available_mib": 2966.2,
+    "min_mem_available_pct": 40.5,
+    "psi_memory_some_max_avg10": 0.18,
+    "psi_memory_full_max_avg10": 0.0,
+    "psi_memory_some_stall_ms": 29.2,
+    "psi_memory_full_stall_ms": 26.4,
+    "psi_io_some_stall_ms": 138.7,
+    "psi_cpu_some_stall_ms": 12.5,
+    "psi_io_some_max_avg10": 1.41,
+    "disk_sectors_read": 358208,
+    "disk_sectors_written": 59360,
+    "vmstat_delta": {
+      "pswpin": 2,
+      "pswpout": 3458,
+      "pgscan_direct": 0,
+      "pgsteal_direct": 0,
+      "pgmajfault": 289
+    },
+    "swap_used_start_mib": 1809.3,
+    "swap_used_end_mib": 1808.9,
+    "cgroup_memory_events_delta": {
+      "oom": 0,
+      "sock_throttled": 0,
+      "low": 0,
+      "high": 0,
+      "oom_kill": 0,
+      "oom_group_kill": 0,
+      "max": 0
+    },
+    "tasks_ok": 1,
+    "tasks_total": 1,
+    "time_to_first_output_s": [
+      3.365
+    ],
+    "time_to_complete_s": [
+      3.503
+    ],
+    "wall_time_s": 3.423,
+    "usability_max_lag_ms": 0.1,
+    "usability_p95_lag_ms": 0.1,
+    "usability_note": "smooth",
+    "task_retry_count": 0
+  },
+  "agent_results": [
+    {
+      "index": 1,
+      "project": "/home/abullah/Projects/ModelChecker",
+      "pid": 66406,
+      "exit_code": 0,
+      "timed_out": false,
+      "duration_s": 3.503,
+      "first_output_s": 3.365,
+      "stdout_bytes": 1517,
+      "stderr_bytes": 0,
+      "stdout_tail": "\"msg_291aadb53001LwPRj09Eoz1EcZ\",\"type\":\"text\",\"text\":\"This mock project is a small demo repository. It contains top level files and a README that describes its purpose. The mock response verifies the shared opencode serve daemon pool works end to end with streaming deltas, tool events, and clean shutdown. This mock project is a small demo repository. It contains top level files and a README that describes its purpose. The mock response verifies the shared opencode serve daemon pool works end to end with streaming deltas, tool events, and clean shutdown. \",\"time\":{\"start\":1797740223388,\"end\":1797740224220}}}\n{\"type\":\"step_finish\",\"timestamp\":1797740224237,\"sessionID\":\"ses_d6e552a78ffec2Kaf77b838rMy\",\"part\":{\"id\":\"prt_291aadeed001442uWVD5vO20lm\",\"sessionID\":\"ses_d6e552a78ffec2Kaf77b838rMy\",\"messageID\":\"msg_291aadb53001LwPRj09Eoz1EcZ\",\"type\":\"step-finish\",\"reason\":\"stop\",\"snapshot\":\"0dacc54145956d78b24bc9e6b337c3bfd714d8fb\",\"cost\":0,\"tokens\":{\"input\":10,\"output\":20,\"reasoning\":0,\"cache\":{\"read\":0,\"write\":0}}}}\n",
+      "stderr_tail": "",
+      "ok": true,
+      "stdout_log": "/home/abullah/Documents/agent-lean/quel/bench/results/2026-12-20-pooled/logs/base-1/attempt-1/base-1-1.stdout.log",
+      "stderr_log": "/home/abullah/Documents/agent-lean/quel/bench/results/2026-12-20-pooled/logs/base-1/attempt-1/base-1-1.stderr.log",
+      "retries": 0,
+      "failure_class": null
+    }
+  ]
+}

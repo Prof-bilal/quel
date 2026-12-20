@@ -1,0 +1,104 @@
+{
+  "arm": "base",
+  "condition": "A",
+  "agents": [
+    {
+      "index": 1,
+      "project": "/home/abullah/Projects/ModelChecker",
+      "pid": 76241,
+      "exit_code": 0,
+      "timed_out": false,
+      "duration_s": 9.71,
+      "first_output_s": 2.209,
+      "stdout_bytes": 29353,
+      "stderr_bytes": 0,
+      "stdout_tail": "put and the scoring rule. A local regression workflow (`init`, `baseline`, `verify`, `compare`) supports CI verdicts with YAML config, JSONL cases, and lockfiles. The repository also holds a Next.js 16 landing page and detailed product/engineering specification docs. There is no hosted service, database, API, or telemetry.\\n\\nI did not inspect the `cli/`, `app/`, `components/`, or `docs/` source trees beyond the README and top-level files; the summary relies on the README's description of shipped functionality, which may lag behind the actual code.\",\"time\":{\"start\":1797657817280,\"end\":1797657819682}}}\n{\"type\":\"step_finish\",\"timestamp\":1797657819693,\"sessionID\":\"ses_d733ea95cffeWrQ2lrglxWRRSC\",\"part\":{\"id\":\"prt_28cc17a2d001pv7zD7d6c67tkT\",\"sessionID\":\"ses_d733ea95cffeWrQ2lrglxWRRSC\",\"messageID\":\"msg_28cc16358001e2mzqTqkOq7cFx\",\"type\":\"step-finish\",\"reason\":\"stop\",\"snapshot\":\"0dacc54145956d78b24bc9e6b337c3bfd714d8fb\",\"cost\":0,\"tokens\":{\"input\":16207,\"output\":204,\"reasoning\":0,\"cache\":{\"read\":1792,\"write\":0}}}}\n",
+      "stderr_tail": "",
+      "ok": true,
+      "stdout_log": "/home/abullah/Documents/agent-lean/quel/bench/results/2026-12-19-final/logs/base-1/attempt-1/base-1-1.stdout.log",
+      "stderr_log": "/home/abullah/Documents/agent-lean/quel/bench/results/2026-12-19-final/logs/base-1/attempt-1/base-1-1.stderr.log",
+      "retries": 0,
+      "failure_class": null
+    }
+  ],
+  "run_id": "1",
+  "valid": true,
+  "retry_events": [],
+  "task_retry_count": 0,
+  "warden_audit_trace_env": null,
+  "failure_classes": [],
+  "attempt_used": 1,
+  "attempts": [
+    {
+      "attempt": 1,
+      "valid": true,
+      "retryable": false,
+      "failure_classes": [],
+      "tasks_ok": 1,
+      "tasks_total": 1,
+      "log_dir": "/home/abullah/Documents/agent-lean/quel/bench/results/2026-12-19-final/logs/base-1/attempt-1"
+    }
+  ],
+  "opencode_version": "opencode v2.6.4",
+  "opencode_bin": "/home/abullah/.local/bin/opencode",
+  "started_at": "2026-12-19T10:23:39",
+  "model": "opencode/deepseek-v4.1-flash-free",
+  "prompt": "Inspect this project top-level files and README. Do not modify any files. Then reply with a 100-word summary of what the project does.",
+  "timeout_s": 120.0,
+  "interval_s": 1.0,
+  "launch_stagger_s": 0.1,
+  "projects": [
+    "/home/abullah/Projects/ModelChecker"
+  ],
+  "summary": {
+    "peak_process_count": 5,
+    "disk_write_mb": 2.6,
+    "swap_delta_mib": 0.0,
+    "first_answer_s": 2.209,
+    "samples": 11,
+    "peak_total_pss_mib": 512.02,
+    "peak_total_rss_mib": 593.51,
+    "min_mem_available_mib": 3779.5,
+    "min_mem_available_pct": 51.6,
+    "psi_memory_some_max_avg10": 0.0,
+    "psi_memory_full_max_avg10": 0.0,
+    "psi_memory_some_stall_ms": 0.2,
+    "psi_memory_full_stall_ms": 0.2,
+    "psi_io_some_stall_ms": 0.7,
+    "psi_cpu_some_stall_ms": 18.7,
+    "psi_io_some_max_avg10": 0.0,
+    "disk_sectors_read": 112,
+    "disk_sectors_written": 5328,
+    "vmstat_delta": {
+      "pswpin": 0,
+      "pswpout": 0,
+      "pgscan_direct": 0,
+      "pgsteal_direct": 0,
+      "pgmajfault": 5
+    },
+    "swap_used_start_mib": 749.7,
+    "swap_used_end_mib": 749.7,
+    "cgroup_memory_events_delta": {
+      "max": 0,
+      "low": 0,
+      "oom": 0,
+      "sock_throttled": 0,
+      "oom_kill": 0,
+      "high": 0,
+      "oom_group_kill": 0
+    },
+    "tasks_ok": 1,
+    "tasks_total": 1,
+    "time_to_first_output_s": [
+      2.209
+    ],
+    "time_to_complete_s": [
+      9.71
+    ],
+    "wall_time_s": 9.621,
+    "usability_max_lag_ms": 0.7,
+    "usability_p95_lag_ms": 0.3,
+    "usability_note": "smooth",
+    "task_retry_count": 0
+  }
+}

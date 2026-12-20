@@ -1,0 +1,795 @@
+{
+  "results_dir": "/home/abullah/Documents/agent-lean/quel/bench/results/2026-12-20-final",
+  "meta": {
+    "date": "2026-12-20",
+    "timestamp": "2026-12-20T08:10:09+0500",
+    "host": {
+      "cpu_model": "AMD Ryzen 5 7430U with Radeon Graphics",
+      "cpus": 12,
+      "mem_total_kib": 7500384,
+      "mem_total_gib": 7.15,
+      "kernel": "7.2.15-4-omarchy",
+      "distro": "Omarchy",
+      "os_release": {
+        "NAME": "Omarchy",
+        "PRETTY_NAME": "Omarchy",
+        "ID": "omarchy",
+        "ID_LIKE": "arch",
+        "BUILD_ID": "4.5.0",
+        "VERSION_ID": "4.5.0",
+        "ANSI_COLOR": "38;2;158;206;106",
+        "HOME_URL": "https://omarchy.org/",
+        "DOCUMENTATION_URL": "https://learn.omacom.io/2/the-omarchy-manual",
+        "SUPPORT_URL": "https://discord.gg/tXFUdasqhY",
+        "BUG_REPORT_URL": "https://github.com/omacom/omarchy/issues",
+        "LOGO": "omarchy"
+      },
+      "hostname": "bilal"
+    },
+    "machine": "AMD Ryzen 5 7430U with Radeon Graphics / 12 vCPU / 7.2 GiB RAM / Linux 7.2.15-4-omarchy / Omarchy",
+    "commit": "70a73af032e09a592503371719aecf1185a450c2",
+    "commit_short": "70a73af",
+    "tools": {
+      "opencode_path": "/home/abullah/.local/bin/opencode",
+      "opencode_version": "opencode v2.6.4",
+      "warden_path": "/home/abullah/.local/bin/warden",
+      "warden_version": "warden version v0.1.16",
+      "warden_mtime": "2026-12-19T09:53:42",
+      "warden_doctor_ready": true,
+      "WARDEN_AUDIT_TRACE": null
+    },
+    "run": {
+      "model": "opencode/deepseek-v4.1-flash-free",
+      "prompt": "Inspect this project top-level files and README. Do not modify any files. Then reply with a 100-word summary of what the project does.",
+      "timeout_s": 120,
+      "runs_per_condition": 3,
+      "cooldown_s": 20
+    }
+  },
+  "conditions": {
+    "A": {
+      "mode": "base",
+      "agents": 1,
+      "runs_total": 3,
+      "runs_valid": 2,
+      "metrics": {
+        "peak_total_pss_mib": {
+          "median": 543.19,
+          "min": 538.78,
+          "max": 547.6,
+          "n": 2
+        },
+        "peak_total_rss_mib": {
+          "median": 652.9,
+          "min": 647.61,
+          "max": 658.2,
+          "n": 2
+        },
+        "min_mem_available_mib": {
+          "median": 2927.3,
+          "min": 2704.9,
+          "max": 3149.7,
+          "n": 2
+        },
+        "psi_memory_some_stall_ms": {
+          "median": 19.25,
+          "min": 1.1,
+          "max": 37.4,
+          "n": 2
+        },
+        "psi_memory_full_stall_ms": {
+          "median": 19.15,
+          "min": 1.1,
+          "max": 37.2,
+          "n": 2
+        },
+        "psi_io_some_stall_ms": {
+          "median": 38.9,
+          "min": 38.3,
+          "max": 39.5,
+          "n": 2
+        },
+        "disk_write_mb": {
+          "median": 9.91,
+          "min": 4.38,
+          "max": 15.45,
+          "n": 2
+        },
+        "peak_process_count": {
+          "median": 5.5,
+          "min": 5.0,
+          "max": 6.0,
+          "n": 2
+        },
+        "first_answer_s": {
+          "median": 2.9,
+          "min": 2.54,
+          "max": 3.26,
+          "n": 2
+        },
+        "wall_time_s": {
+          "median": 5.88,
+          "min": 4.83,
+          "max": 6.92,
+          "n": 2
+        },
+        "swap_delta_mib": {
+          "median": 11.2,
+          "min": -0.4,
+          "max": 22.8,
+          "n": 2
+        },
+        "usability_max_lag_ms": {
+          "median": 0.3,
+          "min": 0.1,
+          "max": 0.5,
+          "n": 2
+        }
+      },
+      "runs": [
+        {
+          "run_id": "1",
+          "valid": true,
+          "tasks_ok": 1,
+          "tasks_total": 1,
+          "peak_total_pss_mib": 538.78,
+          "min_mem_available_mib": 2704.9,
+          "psi_memory_some_stall_ms": 37.4,
+          "psi_io_some_stall_ms": 38.3,
+          "disk_write_mb": 4.38,
+          "wall_time_s": 6.923,
+          "usability_note": "smooth",
+          "task_retry_count": 0
+        },
+        {
+          "run_id": "2",
+          "valid": true,
+          "tasks_ok": 1,
+          "tasks_total": 1,
+          "peak_total_pss_mib": 547.6,
+          "min_mem_available_mib": 3149.7,
+          "psi_memory_some_stall_ms": 1.1,
+          "psi_io_some_stall_ms": 39.5,
+          "disk_write_mb": 15.45,
+          "wall_time_s": 4.827,
+          "usability_note": "smooth",
+          "task_retry_count": 0
+        },
+        {
+          "run_id": "3",
+          "valid": false,
+          "tasks_ok": 0,
+          "tasks_total": 1,
+          "peak_total_pss_mib": 542.06,
+          "min_mem_available_mib": 4000.1,
+          "psi_memory_some_stall_ms": 58.5,
+          "psi_io_some_stall_ms": 155.1,
+          "disk_write_mb": 2.29,
+          "wall_time_s": 2.327,
+          "usability_note": "smooth",
+          "task_retry_count": 0
+        }
+      ]
+    },
+    "B": {
+      "mode": "base",
+      "agents": 5,
+      "runs_total": 3,
+      "runs_valid": 2,
+      "metrics": {
+        "peak_total_pss_mib": {
+          "median": 2086.93,
+          "min": 2057.71,
+          "max": 2116.16,
+          "n": 2
+        },
+        "peak_total_rss_mib": {
+          "median": 3212.92,
+          "min": 3177.26,
+          "max": 3248.58,
+          "n": 2
+        },
+        "min_mem_available_mib": {
+          "median": 1300.35,
+          "min": 1228.5,
+          "max": 1372.2,
+          "n": 2
+        },
+        "psi_memory_some_stall_ms": {
+          "median": 265.55,
+          "min": 8.6,
+          "max": 522.5,
+          "n": 2
+        },
+        "psi_memory_full_stall_ms": {
+          "median": 252.55,
+          "min": 7.1,
+          "max": 498.0,
+          "n": 2
+        },
+        "psi_io_some_stall_ms": {
+          "median": 188.8,
+          "min": 129.9,
+          "max": 247.7,
+          "n": 2
+        },
+        "disk_write_mb": {
+          "median": 55.42,
+          "min": 34.08,
+          "max": 76.76,
+          "n": 2
+        },
+        "peak_process_count": {
+          "median": 26.0,
+          "min": 25.0,
+          "max": 27.0,
+          "n": 2
+        },
+        "first_answer_s": {
+          "median": 5.88,
+          "min": 5.8,
+          "max": 5.96,
+          "n": 2
+        },
+        "wall_time_s": {
+          "median": 17.49,
+          "min": 16.23,
+          "max": 18.75,
+          "n": 2
+        },
+        "swap_delta_mib": {
+          "median": 89.95,
+          "min": -350.7,
+          "max": 530.6,
+          "n": 2
+        },
+        "usability_max_lag_ms": {
+          "median": 2.65,
+          "min": 2.3,
+          "max": 3.0,
+          "n": 2
+        }
+      },
+      "runs": [
+        {
+          "run_id": "1",
+          "valid": true,
+          "tasks_ok": 5,
+          "tasks_total": 5,
+          "peak_total_pss_mib": 2116.16,
+          "min_mem_available_mib": 1228.5,
+          "psi_memory_some_stall_ms": 522.5,
+          "psi_io_some_stall_ms": 247.7,
+          "disk_write_mb": 76.76,
+          "wall_time_s": 18.747,
+          "usability_note": "smooth",
+          "task_retry_count": 0
+        },
+        {
+          "run_id": "2",
+          "valid": true,
+          "tasks_ok": 5,
+          "tasks_total": 5,
+          "peak_total_pss_mib": 2057.71,
+          "min_mem_available_mib": 1372.2,
+          "psi_memory_some_stall_ms": 8.6,
+          "psi_io_some_stall_ms": 129.9,
+          "disk_write_mb": 34.08,
+          "wall_time_s": 16.225,
+          "usability_note": "smooth",
+          "task_retry_count": 0
+        },
+        {
+          "run_id": "3",
+          "valid": false,
+          "tasks_ok": 0,
+          "tasks_total": 5,
+          "peak_total_pss_mib": 1992.92,
+          "min_mem_available_mib": 1926.4,
+          "psi_memory_some_stall_ms": 32.7,
+          "psi_io_some_stall_ms": 9.4,
+          "disk_write_mb": 14.6,
+          "wall_time_s": 4.961,
+          "usability_note": "smooth",
+          "task_retry_count": 0
+        }
+      ]
+    },
+    "C": {
+      "mode": "base",
+      "agents": 10,
+      "runs_total": 3,
+      "runs_valid": 1,
+      "metrics": {
+        "peak_total_pss_mib": {
+          "median": 3297.49,
+          "min": 3297.49,
+          "max": 3297.49,
+          "n": 1
+        },
+        "peak_total_rss_mib": {
+          "median": 5751.8,
+          "min": 5751.8,
+          "max": 5751.8,
+          "n": 1
+        },
+        "min_mem_available_mib": {
+          "median": 782.1,
+          "min": 782.1,
+          "max": 782.1,
+          "n": 1
+        },
+        "psi_memory_some_stall_ms": {
+          "median": 2661.9,
+          "min": 2661.9,
+          "max": 2661.9,
+          "n": 1
+        },
+        "psi_memory_full_stall_ms": {
+          "median": 1653.3,
+          "min": 1653.3,
+          "max": 1653.3,
+          "n": 1
+        },
+        "psi_io_some_stall_ms": {
+          "median": 1107.1,
+          "min": 1107.1,
+          "max": 1107.1,
+          "n": 1
+        },
+        "disk_write_mb": {
+          "median": 69.77,
+          "min": 69.77,
+          "max": 69.77,
+          "n": 1
+        },
+        "peak_process_count": {
+          "median": 50.0,
+          "min": 50.0,
+          "max": 50.0,
+          "n": 1
+        },
+        "first_answer_s": {
+          "median": 7.85,
+          "min": 7.85,
+          "max": 7.85,
+          "n": 1
+        },
+        "wall_time_s": {
+          "median": 32.12,
+          "min": 32.12,
+          "max": 32.12,
+          "n": 1
+        },
+        "swap_delta_mib": {
+          "median": 703.6,
+          "min": 703.6,
+          "max": 703.6,
+          "n": 1
+        },
+        "usability_max_lag_ms": {
+          "median": 28.6,
+          "min": 28.6,
+          "max": 28.6,
+          "n": 1
+        }
+      },
+      "runs": [
+        {
+          "run_id": "1",
+          "valid": true,
+          "tasks_ok": 10,
+          "tasks_total": 10,
+          "peak_total_pss_mib": 3297.49,
+          "min_mem_available_mib": 782.1,
+          "psi_memory_some_stall_ms": 2661.9,
+          "psi_io_some_stall_ms": 1107.1,
+          "disk_write_mb": 69.77,
+          "wall_time_s": 32.124,
+          "usability_note": "smooth",
+          "task_retry_count": 0
+        },
+        {
+          "run_id": "2",
+          "valid": false,
+          "tasks_ok": 0,
+          "tasks_total": 10,
+          "peak_total_pss_mib": 3541.79,
+          "min_mem_available_mib": 807.0,
+          "psi_memory_some_stall_ms": 7676.2,
+          "psi_io_some_stall_ms": 18538.4,
+          "disk_write_mb": 738.88,
+          "wall_time_s": 30.112,
+          "usability_note": "smooth",
+          "task_retry_count": 0
+        },
+        {
+          "run_id": "3",
+          "valid": false,
+          "tasks_ok": 0,
+          "tasks_total": 10,
+          "peak_total_pss_mib": 2993.46,
+          "min_mem_available_mib": 896.2,
+          "psi_memory_some_stall_ms": 263.7,
+          "psi_io_some_stall_ms": 547.1,
+          "disk_write_mb": 118.09,
+          "wall_time_s": 10.778,
+          "usability_note": "smooth",
+          "task_retry_count": 0
+        }
+      ]
+    },
+    "D": {
+      "mode": "quel+warden (strace OFF)",
+      "agents": 1,
+      "runs_total": 3,
+      "runs_valid": 2,
+      "metrics": {
+        "peak_total_pss_mib": {
+          "median": 529.91,
+          "min": 529.5,
+          "max": 530.32,
+          "n": 2
+        },
+        "peak_total_rss_mib": {
+          "median": 610.23,
+          "min": 609.83,
+          "max": 610.63,
+          "n": 2
+        },
+        "min_mem_available_mib": {
+          "median": 2889.25,
+          "min": 2609.9,
+          "max": 3168.6,
+          "n": 2
+        },
+        "psi_memory_some_stall_ms": {
+          "median": 17.05,
+          "min": 5.8,
+          "max": 28.3,
+          "n": 2
+        },
+        "psi_memory_full_stall_ms": {
+          "median": 16.6,
+          "min": 5.6,
+          "max": 27.6,
+          "n": 2
+        },
+        "psi_io_some_stall_ms": {
+          "median": 798.95,
+          "min": 383.8,
+          "max": 1214.1,
+          "n": 2
+        },
+        "disk_write_mb": {
+          "median": 68.84,
+          "min": 17.61,
+          "max": 120.08,
+          "n": 2
+        },
+        "peak_process_count": {
+          "median": 9.0,
+          "min": 9.0,
+          "max": 9.0,
+          "n": 2
+        },
+        "first_answer_s": {
+          "median": 10.38,
+          "min": 9.95,
+          "max": 10.81,
+          "n": 2
+        },
+        "wall_time_s": {
+          "median": 10.41,
+          "min": 10.0,
+          "max": 10.82,
+          "n": 2
+        },
+        "swap_delta_mib": {
+          "median": -1.0,
+          "min": -2.2,
+          "max": 0.2,
+          "n": 2
+        },
+        "usability_max_lag_ms": {
+          "median": 0.65,
+          "min": 0.4,
+          "max": 0.9,
+          "n": 2
+        }
+      },
+      "runs": [
+        {
+          "run_id": "1",
+          "valid": true,
+          "tasks_ok": 1,
+          "tasks_total": 1,
+          "peak_total_pss_mib": 530.32,
+          "min_mem_available_mib": 2609.9,
+          "psi_memory_some_stall_ms": 28.3,
+          "psi_io_some_stall_ms": 1214.1,
+          "disk_write_mb": 120.08,
+          "wall_time_s": 10.001,
+          "usability_note": "smooth",
+          "task_retry_count": 0
+        },
+        {
+          "run_id": "2",
+          "valid": true,
+          "tasks_ok": 1,
+          "tasks_total": 1,
+          "peak_total_pss_mib": 529.5,
+          "min_mem_available_mib": 3168.6,
+          "psi_memory_some_stall_ms": 5.8,
+          "psi_io_some_stall_ms": 383.8,
+          "disk_write_mb": 17.61,
+          "wall_time_s": 10.824,
+          "usability_note": "smooth",
+          "task_retry_count": 0
+        },
+        {
+          "run_id": "3",
+          "valid": false,
+          "tasks_ok": 0,
+          "tasks_total": 1,
+          "peak_total_pss_mib": 458.7,
+          "min_mem_available_mib": 3177.2,
+          "psi_memory_some_stall_ms": 8.0,
+          "psi_io_some_stall_ms": 3703.5,
+          "disk_write_mb": 187.04,
+          "wall_time_s": 12.525,
+          "usability_note": "smooth",
+          "task_retry_count": 0
+        }
+      ]
+    },
+    "E": {
+      "mode": "quel+warden (strace OFF)",
+      "agents": 5,
+      "runs_total": 3,
+      "runs_valid": 2,
+      "metrics": {
+        "peak_total_pss_mib": {
+          "median": 1967.53,
+          "min": 1966.21,
+          "max": 1968.85,
+          "n": 2
+        },
+        "peak_total_rss_mib": {
+          "median": 2957.97,
+          "min": 2955.25,
+          "max": 2960.7,
+          "n": 2
+        },
+        "min_mem_available_mib": {
+          "median": 1433.35,
+          "min": 1429.2,
+          "max": 1437.5,
+          "n": 2
+        },
+        "psi_memory_some_stall_ms": {
+          "median": 75.9,
+          "min": 2.1,
+          "max": 149.7,
+          "n": 2
+        },
+        "psi_memory_full_stall_ms": {
+          "median": 74.75,
+          "min": 1.7,
+          "max": 147.8,
+          "n": 2
+        },
+        "psi_io_some_stall_ms": {
+          "median": 90.8,
+          "min": 29.1,
+          "max": 152.5,
+          "n": 2
+        },
+        "disk_write_mb": {
+          "median": 29.28,
+          "min": 28.17,
+          "max": 30.39,
+          "n": 2
+        },
+        "peak_process_count": {
+          "median": 43.5,
+          "min": 42.0,
+          "max": 45.0,
+          "n": 2
+        },
+        "first_answer_s": {
+          "median": 11.14,
+          "min": 7.54,
+          "max": 14.74,
+          "n": 2
+        },
+        "wall_time_s": {
+          "median": 16.02,
+          "min": 11.32,
+          "max": 20.72,
+          "n": 2
+        },
+        "swap_delta_mib": {
+          "median": 56.0,
+          "min": -39.5,
+          "max": 151.5,
+          "n": 2
+        },
+        "usability_max_lag_ms": {
+          "median": 2.5,
+          "min": 1.4,
+          "max": 3.6,
+          "n": 2
+        }
+      },
+      "runs": [
+        {
+          "run_id": "1",
+          "valid": true,
+          "tasks_ok": 5,
+          "tasks_total": 5,
+          "peak_total_pss_mib": 1966.21,
+          "min_mem_available_mib": 1437.5,
+          "psi_memory_some_stall_ms": 149.7,
+          "psi_io_some_stall_ms": 152.5,
+          "disk_write_mb": 30.39,
+          "wall_time_s": 20.724,
+          "usability_note": "smooth",
+          "task_retry_count": 0
+        },
+        {
+          "run_id": "2",
+          "valid": true,
+          "tasks_ok": 5,
+          "tasks_total": 5,
+          "peak_total_pss_mib": 1968.85,
+          "min_mem_available_mib": 1429.2,
+          "psi_memory_some_stall_ms": 2.1,
+          "psi_io_some_stall_ms": 29.1,
+          "disk_write_mb": 28.17,
+          "wall_time_s": 11.323,
+          "usability_note": "smooth",
+          "task_retry_count": 0
+        },
+        {
+          "run_id": "3",
+          "valid": false,
+          "tasks_ok": 0,
+          "tasks_total": 5,
+          "peak_total_pss_mib": 1658.65,
+          "min_mem_available_mib": 2028.7,
+          "psi_memory_some_stall_ms": 4.9,
+          "psi_io_some_stall_ms": 4.4,
+          "disk_write_mb": 2.22,
+          "wall_time_s": 6.325,
+          "usability_note": "smooth",
+          "task_retry_count": 0
+        }
+      ]
+    },
+    "F": {
+      "mode": "quel+warden (strace OFF)",
+      "agents": 10,
+      "runs_total": 2,
+      "runs_valid": 1,
+      "metrics": {
+        "peak_total_pss_mib": {
+          "median": 3717.95,
+          "min": 3717.95,
+          "max": 3717.95,
+          "n": 1
+        },
+        "peak_total_rss_mib": {
+          "median": 5409.14,
+          "min": 5409.14,
+          "max": 5409.14,
+          "n": 1
+        },
+        "min_mem_available_mib": {
+          "median": 439.9,
+          "min": 439.9,
+          "max": 439.9,
+          "n": 1
+        },
+        "psi_memory_some_stall_ms": {
+          "median": 1131.2,
+          "min": 1131.2,
+          "max": 1131.2,
+          "n": 1
+        },
+        "psi_memory_full_stall_ms": {
+          "median": 892.4,
+          "min": 892.4,
+          "max": 892.4,
+          "n": 1
+        },
+        "psi_io_some_stall_ms": {
+          "median": 623.2,
+          "min": 623.2,
+          "max": 623.2,
+          "n": 1
+        },
+        "disk_write_mb": {
+          "median": 67.55,
+          "min": 67.55,
+          "max": 67.55,
+          "n": 1
+        },
+        "peak_process_count": {
+          "median": 92.0,
+          "min": 92.0,
+          "max": 92.0,
+          "n": 1
+        },
+        "first_answer_s": {
+          "median": 15.16,
+          "min": 15.16,
+          "max": 15.16,
+          "n": 1
+        },
+        "wall_time_s": {
+          "median": 30.92,
+          "min": 30.92,
+          "max": 30.92,
+          "n": 1
+        },
+        "swap_delta_mib": {
+          "median": 323.0,
+          "min": 323.0,
+          "max": 323.0,
+          "n": 1
+        },
+        "usability_max_lag_ms": {
+          "median": 3.3,
+          "min": 3.3,
+          "max": 3.3,
+          "n": 1
+        }
+      },
+      "runs": [
+        {
+          "run_id": "1",
+          "valid": true,
+          "tasks_ok": 10,
+          "tasks_total": 10,
+          "peak_total_pss_mib": 3717.95,
+          "min_mem_available_mib": 439.9,
+          "psi_memory_some_stall_ms": 1131.2,
+          "psi_io_some_stall_ms": 623.2,
+          "disk_write_mb": 67.55,
+          "wall_time_s": 30.919,
+          "usability_note": "smooth",
+          "task_retry_count": 0
+        },
+        {
+          "run_id": "2",
+          "valid": false,
+          "tasks_ok": 5,
+          "tasks_total": 10,
+          "peak_total_pss_mib": 3525.96,
+          "min_mem_available_mib": 500.4,
+          "psi_memory_some_stall_ms": 1665.1,
+          "psi_io_some_stall_ms": 758.1,
+          "disk_write_mb": 134.8,
+          "wall_time_s": 27.432,
+          "usability_note": "smooth",
+          "task_retry_count": 0
+        }
+      ]
+    }
+  },
+  "not_run": [
+    {
+      "condition": "G",
+      "agents": 5,
+      "mode": "quel+warden (idle reclaim/stop)",
+      "notes": "not run: current headless Quel launch path does not expose idle reclaim / idle stop (TUI/governor-only feature); changing runtime behavior was out of scope"
+    },
+    {
+      "condition": "H",
+      "agents": 5,
+      "mode": "quel (sandbox off)",
+      "notes": "not run: current headless Quel launch path always enforces Warden (fail-closed); no supported sandbox-off control arm without changing runtime behavior"
+    }
+  ]
+}
