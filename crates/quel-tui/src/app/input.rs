@@ -1000,6 +1000,198 @@ impl App {
         }
     }
 
+    pub(super) fn handle_custom_add_form_key(&mut self, key: KeyEvent) {
+        let Some(mut form) = self.custom_add_form.take() else {
+            return;
+        };
+        let mut save = false;
+        match key.code {
+            KeyCode::Esc => {
+                self.state.status_toast = Some("Cancelled Add Custom Provider / CLI".into());
+                return;
+            }
+            KeyCode::Backspace => match form.step {
+                CustomAddStep::Id => {
+                    form.id.pop();
+                }
+                CustomAddStep::Target => {
+                    form.target.pop();
+                }
+                CustomAddStep::Key => {
+                    form.key.pop();
+                }
+                CustomAddStep::Kind => {}
+            },
+            KeyCode::Tab if form.step == CustomAddStep::Target && form.kind == CustomAddKind::ApiProvider => {
+                form.format = match form.format {
+                    quel_core::CustomApiFormat::OpenAiCompat => quel_core::CustomApiFormat::Anthropic,
+                    quel_core::CustomApiFormat::Anthropic => quel_core::CustomApiFormat::Gemini,
+                    quel_core::CustomApiFormat::Gemini => quel_core::CustomApiFormat::OpenAiCompat,
+                };
+                form.error = None;
+            }
+            KeyCode::Enter => match form.step {
+                CustomAddStep::Kind => {
+                    form.step = CustomAddStep::Id;
+                    form.error = None;
+                }
+                CustomAddStep::Id => {
+                    let id = form.id.trim().to_ascii_lowercase();
+                    let safe = !id.is_empty()
+                        && id != "."
+                        && id != ".."
+                        && !id.contains("..")
+                        && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+                    if !safe {
+                        form.error = Some("ID must use letters, digits, . _ - (no spaces)".into());
+                    } else {
+                        form.id = id;
+                        form.step = CustomAddStep::Target;
+                        form.error = None;
+                    }
+                }
+                CustomAddStep::Target => {
+                    let target = form.target.trim().to_string();
+                    if target.is_empty() {
+                        form.error = Some(if form.kind == CustomAddKind::ApiProvider {
+                            "Base URL is required".into()
+                        } else {
+                            "Binary name or path is required".into()
+                        });
+                    } else if form.kind == CustomAddKind::ApiProvider {
+                        if !quel_core::validate_http_url(&target) {
+                            form.error = Some("Base URL must start with http:// or https://".into());
+                        } else {
+                            form.target = target;
+                            form.format = quel_core::infer_api_format(&form.target);
+                            form.step = CustomAddStep::Key;
+                            form.error = None;
+                        }
+                    } else {
+                        form.target = target;
+                        save = true;
+                    }
+                }
+                CustomAddStep::Key => {
+                    save = true;
+                }
+            },
+            KeyCode::Char('1') if form.step == CustomAddStep::Kind => {
+                form.kind = CustomAddKind::ApiProvider;
+                form.step = CustomAddStep::Id;
+                form.error = None;
+            }
+            KeyCode::Char('2') if form.step == CustomAddStep::Kind => {
+                form.kind = CustomAddKind::AgentCli;
+                form.step = CustomAddStep::Id;
+                form.error = None;
+            }
+            KeyCode::Char(c)
+                if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                match form.step {
+                    CustomAddStep::Kind => {}
+                    CustomAddStep::Id => {
+                        if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                            form.id.push(c.to_ascii_lowercase());
+                        }
+                    }
+                    CustomAddStep::Target => form.target.push(c),
+                    CustomAddStep::Key => form.key.push(c),
+                }
+            }
+            _ => {}
+        }
+        if save {
+            self.finish_custom_add_form(form);
+        } else {
+            self.custom_add_form = Some(form);
+        }
+    }
+
+    fn finish_custom_add_form(&mut self, form: CustomAddForm) {
+        let id = form.id.trim().to_ascii_lowercase();
+        let save_result = if form.kind == CustomAddKind::ApiProvider {
+            let env_slug: String = id
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '_' })
+                .collect();
+            let cfg = quel_core::CustomProviderConfig {
+                id: id.clone(),
+                name: id.clone(),
+                api_format: form.format,
+                base_url: form.target.trim().trim_end_matches('/').to_string(),
+                api_key_env: if form.key.trim().is_empty()
+                    && form.target.to_ascii_lowercase().contains("127.0.0.1")
+                {
+                    None
+                } else {
+                    Some(format!("{env_slug}_API_KEY"))
+                },
+                default_model: None,
+                models: Vec::new(),
+                models_endpoint: None,
+            };
+            quel_core::upsert_custom_provider(&cfg).map(|_| "provider")
+        } else {
+            let cfg = quel_core::CustomAgentConfig {
+                id: id.clone(),
+                name: id.clone(),
+                binary: form.target.trim().to_string(),
+                args: vec!["{{prompt}}".into()],
+                resume_args: Vec::new(),
+                models_cmd: Vec::new(),
+                output_mode: quel_core::CustomOutputMode::Text,
+                allow_hosts: Vec::new(),
+                config_dirs: Vec::new(),
+            };
+            quel_core::upsert_custom_agent(&cfg).map(|_| "agent")
+        };
+        match save_result {
+            Ok(kind) => {
+                quel_core::refresh_custom_registry_cache();
+                self.state.runtimes = probe_local_runtimes();
+                self.state.providers = build_live_providers(&self.state.runtimes);
+                let key = canonical_provider_key(&id);
+                self.active_provider = id.clone();
+                self.active_model = self
+                    .synced_models
+                    .get(&key)
+                    .and_then(|v| v.first().cloned())
+                    .unwrap_or_else(|| default_model_for_provider(&id).to_string());
+                self.persist_active_brain_to_bot();
+                if let Some(idx) = self
+                    .state
+                    .providers
+                    .iter()
+                    .position(|p| canonical_provider_key(&p.name) == key)
+                {
+                    self.list_cursor = idx;
+                }
+                if !form.key.trim().is_empty() && form.kind == CustomAddKind::ApiProvider {
+                    if let Some(tx) = &self.dispatch_tx {
+                        let _ = tx.send(BackendDispatch::SaveSecret {
+                            alias: format!("custom_provider:{id}"),
+                            value: form.key.trim().to_string(),
+                        });
+                    }
+                }
+                self.sync_all_detected_providers();
+                let warnings = quel_core::load_custom_registry().warnings;
+                self.state.status_toast = Some(if warnings.is_empty() {
+                    format!("Saved custom {kind} `{id}` · syncing live models...")
+                } else {
+                    format!("Saved custom {kind} `{id}` · config warning: {}", warnings.join("; "))
+                });
+            }
+            Err(e) => {
+                let mut form = form;
+                form.error = Some(format!("Save failed: {e}"));
+                self.custom_add_form = Some(form);
+            }
+        }
+    }
+
     pub(super) fn handle_sidebar_key(&mut self, key: KeyEvent) {
         let nodes = self.sidebar_nodes();
         if nodes.is_empty() {
@@ -1454,7 +1646,12 @@ impl App {
                 }
                 _ => {}
             },
-            Screen::Providers => match key.code {
+            Screen::Providers => {
+                if self.custom_add_form.is_some() {
+                    self.handle_custom_add_form_key(key);
+                    return;
+                }
+                match key.code {
                 KeyCode::Char('1') => self.start_cloud_provider_auth(CloudProviderId::OpenRouter),
                 KeyCode::Char('2') => {
                     self.start_cloud_provider_auth(CloudProviderId::GoogleAiStudio)
@@ -1478,13 +1675,30 @@ impl App {
                     ));
                 }
                 KeyCode::Char('r') => {
+                    quel_core::refresh_custom_registry_cache();
                     self.state.runtimes = probe_local_runtimes();
                     self.state.providers = build_live_providers(&self.state.runtimes);
                     self.sync_all_detected_providers();
-                    self.state.status_toast = Some(format!(
-                        "Rescanned PC: {} providers · syncing live models...",
-                        self.state.providers.len()
-                    ));
+                    let warnings = quel_core::load_custom_registry().warnings;
+                    if warnings.is_empty() {
+                        self.state.status_toast = Some(format!(
+                            "Syncing all models for {} providers in parallel...",
+                            self.state.providers.len()
+                        ));
+                    } else {
+                        self.state.status_toast = Some(format!(
+                            "Config warning: {} · syncing {} providers...",
+                            warnings.join("; "),
+                            self.state.providers.len()
+                        ));
+                    }
+                }
+                KeyCode::Char('a') => {
+                    self.custom_add_form = Some(CustomAddForm::new());
+                    self.state.status_toast = Some(
+                        "Add Custom Provider / CLI: [1] API Provider or [2] Agent CLI · Esc cancels"
+                            .into(),
+                    );
                 }
                 KeyCode::Enter | KeyCode::Char(' ') => {
                     let len = self.state.providers.len();
@@ -1507,7 +1721,8 @@ impl App {
                     }
                 }
                 _ => {}
-            },
+                }
+            }
             Screen::Settings => {
                 if key.code == KeyCode::Char('b') || key.code == KeyCode::Enter {
                     self.state.execution_backend = self.state.execution_backend.next();

@@ -337,10 +337,51 @@ impl App {
     }
 
     pub fn sync_all_detected_providers(&self) {
+        let mut providers = Vec::new();
         for p in &self.state.providers {
-            self.request_model_sync(&p.name);
+            let key = canonical_provider_key(&p.name);
+            if !providers.contains(&key) {
+                providers.push(key);
+            }
         }
-        self.request_model_sync(&self.active_provider);
+        let active_key = canonical_provider_key(&self.active_provider);
+        if !providers.contains(&active_key) {
+            providers.push(active_key);
+        }
+        if let Some(tx) = &self.dispatch_tx {
+            let _ = tx.send(BackendDispatch::SyncAllModels { providers });
+        }
+    }
+
+    /// Apply a structured model-sync report: live models, warning, and source counts.
+    pub fn update_synced_models_report(
+        &mut self,
+        provider: String,
+        mut models: Vec<String>,
+        warning: Option<String>,
+        source_summary: String,
+    ) {
+        let key = canonical_provider_key(&provider);
+        let mut dedup = Vec::new();
+        for model in models.drain(..) {
+            let m = model.trim();
+            if !m.is_empty() && !dedup.iter().any(|x| x == m) {
+                dedup.push(m.to_string());
+            }
+        }
+        models = dedup;
+        match &warning {
+            Some(w) if !w.trim().is_empty() => {
+                self.model_sync_warnings.insert(key.clone(), w.clone());
+            }
+            _ => {
+                self.model_sync_warnings.remove(&key);
+            }
+        }
+        if !source_summary.trim().is_empty() {
+            self.model_sync_summaries.insert(key.clone(), source_summary);
+        }
+        self.update_synced_models(provider, models);
     }
 
     /// Update the live synced-models cache ONLY — never overwrite a bot's non-empty saved model.

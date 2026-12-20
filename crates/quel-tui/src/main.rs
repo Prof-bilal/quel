@@ -20,7 +20,7 @@ use quel_core::{
     Tier1OllamaClient, TurnEvent, WardenRunner, discover_tailscale_linux_peers,
     dispatch_cli_turn_with_mode_and_session, native_http_provider_from_runtime,
     probe_colab_status, stream_native_http_cancellable_with_key,
-    sync_models_for_provider_with_secrets,
+    sync_models_for_provider_report_with_secrets,
 };
 use quel_mux::{CgroupCaps, MemoryPressure, OmarchyStatus, Osc7501State, WorkerPool};
 use ratatui::Terminal;
@@ -108,6 +108,8 @@ enum CoreEvent {
     ModelsSynced {
         provider: String,
         models: Vec<String>,
+        warning: Option<String>,
+        source_summary: String,
     },
     ColabProbed(ColabStatus),
     TailscaleDiscovered(Vec<TailscalePeer>),
@@ -171,6 +173,65 @@ fn handle_cancel_turn(
     let _ = tx.send(CoreEvent::TurnCancelled { thread_id });
 }
 
+fn send_models_report(
+    tx: &mpsc::UnboundedSender<CoreEvent>,
+    provider: String,
+    report: quel_core::ModelSyncReport,
+) {
+    let _ = tx.send(CoreEvent::ModelsSynced {
+        provider,
+        models: report.models,
+        warning: report.warning,
+        source_summary: report.source_summary,
+    });
+}
+
+/// Configured/installed providers to refresh in parallel after startup, `[r]`, or key save.
+fn all_syncable_provider_ids(extra: Option<&str>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push = |id: &str| {
+        let key = quel_core::canonical_provider_key(id);
+        if key != "unknown" && !out.iter().any(|x| x == &key) {
+            out.push(key);
+        }
+    };
+    for r in quel_core::probe_local_runtimes() {
+        if r.detected {
+            push(&r.name);
+        }
+    }
+    let registry = quel_core::load_custom_registry();
+    for p in &registry.providers {
+        push(&p.id);
+    }
+    for a in &registry.agents {
+        push(&a.id);
+    }
+    if let Some(extra) = extra {
+        push(extra);
+    }
+    out
+}
+
+fn spawn_provider_syncs(
+    tx_out: &mpsc::UnboundedSender<CoreEvent>,
+    ks: &std::sync::Arc<quel_core::KeychainSecretStore>,
+    providers: Vec<String>,
+) {
+    for provider in providers {
+        let ks = ks.clone();
+        let tx = tx_out.clone();
+        tokio::spawn(async move {
+            let report = sync_models_for_provider_report_with_secrets(
+                &provider,
+                Some(ks.as_ref()),
+            )
+            .await;
+            send_models_report(&tx, provider, report);
+        });
+    }
+}
+
 /// Run the idle sweep; for workers that just went Cold fire the (Linux cgroup/zram) reclaim hook
 /// off-thread and surface its status (or a clear no-op reason) as a toast.
 fn run_pool_sweep(app: &mut App, core_tx: &mpsc::UnboundedSender<CoreEvent>) {
@@ -187,6 +248,10 @@ fn run_pool_sweep(app: &mut App, core_tx: &mpsc::UnboundedSender<CoreEvent>) {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Hidden mode: in-sandbox Unix-socket bridge for the shared `opencode serve` daemon pool.
+    if let Some(code) = quel_core::maybe_run_pool_bridge().await {
+        std::process::exit(code);
+    }
     let args: Vec<String> = std::env::args().collect();
 
     // Fast headless smoke verification
@@ -340,11 +405,18 @@ async fn main() -> Result<()> {
                     let ks = secret_store.clone();
                     let tx_out = worker_core_tx.clone();
                     tokio::spawn(async move {
-                        let models =
-                            sync_models_for_provider_with_secrets(&provider, Some(ks.as_ref()))
-                                .await;
-                        let _ = tx_out.send(CoreEvent::ModelsSynced { provider, models });
+                        let report = sync_models_for_provider_report_with_secrets(
+                            &provider,
+                            Some(ks.as_ref()),
+                        )
+                        .await;
+                        send_models_report(&tx_out, provider, report);
                     });
+                }
+                BackendDispatch::SyncAllModels { providers } => {
+                    let ks = secret_store.clone();
+                    let tx_out = worker_core_tx.clone();
+                    spawn_provider_syncs(&tx_out, &ks, providers);
                 }
                 BackendDispatch::ProbeColab => {
                     let tx_out = worker_core_tx.clone();
@@ -374,15 +446,9 @@ async fn main() -> Result<()> {
                                 let native_keys = probe_native_keychain_keys(ks.as_ref()).await;
                                 let _ = tx_out.send(CoreEvent::NativeKeysDetected(native_keys));
                                 if let Some(sync_key) = provider_key_for_secret_alias(&alias) {
-                                    let models = sync_models_for_provider_with_secrets(
-                                        sync_key,
-                                        Some(ks.as_ref()),
-                                    )
-                                    .await;
-                                    let _ = tx_out.send(CoreEvent::ModelsSynced {
-                                        provider: sync_key.to_string(),
-                                        models,
-                                    });
+                                    // Immediately refresh ALL configured/installed providers in parallel.
+                                    let ids = all_syncable_provider_ids(Some(&sync_key));
+                                    spawn_provider_syncs(&tx_out, &ks, ids);
                                 }
                             }
                             Err(e) => {
@@ -404,15 +470,8 @@ async fn main() -> Result<()> {
                                 let _ = tx_out.send(CoreEvent::StatusToast(format!(
                                     "✓ OpenRouter connected ({key_prefix}...) & saved to OS keychain"
                                 )));
-                                let models = sync_models_for_provider_with_secrets(
-                                    "openrouter",
-                                    Some(ks.as_ref()),
-                                )
-                                .await;
-                                let _ = tx_out.send(CoreEvent::ModelsSynced {
-                                    provider: "openrouter".into(),
-                                    models,
-                                });
+                                let ids = all_syncable_provider_ids(Some("openrouter"));
+                                spawn_provider_syncs(&tx_out, &ks, ids);
                             }
                             Ok(quel_core::OpenRouterAuthOutcome::HeadlessFallback {
                                 auth_url,
@@ -454,15 +513,8 @@ async fn main() -> Result<()> {
                                 let _ = tx_out.send(CoreEvent::StatusToast(format!(
                                     "✓ OpenRouter connected ({prefix}...) & saved to OS keychain"
                                 )));
-                                let models = sync_models_for_provider_with_secrets(
-                                    "openrouter",
-                                    Some(ks.as_ref()),
-                                )
-                                .await;
-                                let _ = tx_out.send(CoreEvent::ModelsSynced {
-                                    provider: "openrouter".into(),
-                                    models,
-                                });
+                                let ids = all_syncable_provider_ids(Some("openrouter"));
+                                spawn_provider_syncs(&tx_out, &ks, ids);
                             }
                             Err(e) => {
                                 let _ = tx_out.send(CoreEvent::StatusToast(format!(
@@ -495,15 +547,11 @@ async fn main() -> Result<()> {
                                 let _ = tx_out.send(CoreEvent::CloudKeyStatuses(connected));
                                 let _ = tx_out.send(CoreEvent::StatusToast(format!("✓ {msg}")));
                                 if let Some(sync_key) = provider_key_for_cloud_provider(provider) {
-                                    let models = sync_models_for_provider_with_secrets(
-                                        sync_key,
-                                        Some(ks.as_ref()),
-                                    )
-                                    .await;
-                                    let _ = tx_out.send(CoreEvent::ModelsSynced {
-                                        provider: sync_key.to_string(),
-                                        models,
-                                    });
+                                    let ids = all_syncable_provider_ids(Some(sync_key));
+                                    spawn_provider_syncs(&tx_out, &ks, ids);
+                                } else {
+                                    let ids = all_syncable_provider_ids(None);
+                                    spawn_provider_syncs(&tx_out, &ks, ids);
                                 }
                             }
                             Err(e) => {
@@ -962,16 +1010,19 @@ async fn main() -> Result<()> {
                             } else {
                                 model.clone()
                             };
-                            let key_alias = match provider {
-                                NativeHttpProvider::OpenAi => Some("openai_api_key"),
-                                NativeHttpProvider::Anthropic => Some("anthropic_api_key"),
-                                NativeHttpProvider::Gemini => Some("gemini_api_key"),
-                                NativeHttpProvider::OpenRouter => Some("openrouter_api_key"),
+                            let key_alias: Option<String> = match provider {
+                                NativeHttpProvider::OpenAi => Some("openai_api_key".into()),
+                                NativeHttpProvider::Anthropic => Some("anthropic_api_key".into()),
+                                NativeHttpProvider::Gemini => Some("gemini_api_key".into()),
+                                NativeHttpProvider::OpenRouter => Some("openrouter_api_key".into()),
                                 NativeHttpProvider::Ollama => None,
+                                NativeHttpProvider::Custom(id) => {
+                                    Some(format!("custom_provider:{id}"))
+                                }
                             };
                             let key_override = match key_alias {
                                 Some(alias) => ks
-                                    .get(alias)
+                                    .get(&alias)
                                     .await
                                     .ok()
                                     .flatten()
@@ -1317,8 +1368,18 @@ async fn main() -> Result<()> {
                         CoreEvent::SandboxStatus { ready } => {
                             app.warden_ready = Some(ready);
                         }
-                        CoreEvent::ModelsSynced { provider, models } => {
-                            app.update_synced_models(provider, models);
+                        CoreEvent::ModelsSynced {
+                            provider,
+                            models,
+                            warning,
+                            source_summary,
+                        } => {
+                            app.update_synced_models_report(
+                                provider,
+                                models,
+                                warning,
+                                source_summary,
+                            );
                         }
                         CoreEvent::ColabProbed(status) => {
                             app.connect.colab_status = status;
@@ -1473,6 +1534,8 @@ async fn main() -> Result<()> {
 
     // Cancel all active turns and reap child process groups before leaving the alternate screen.
     app.cancel_active_turns();
+    // Shut down any shared `opencode serve` daemons so zero orphan processes remain on exit.
+    quel_core::global_workspace_pool().shutdown_all().await;
 
     disable_raw_mode()?;
     execute!(
@@ -1683,15 +1746,23 @@ fn provider_key_for_cloud_provider(provider: quel_core::CloudProviderId) -> Opti
     }
 }
 
-fn provider_key_for_secret_alias(alias: &str) -> Option<&'static str> {
-    match alias.trim().to_lowercase().as_str() {
-        "openrouter_api_key" => Some("openrouter"),
-        "openai_api_key" => Some("openai"),
-        "anthropic_api_key" => Some("anthropic"),
-        "gemini_api_key" => Some("gemini"),
-        "groq_api_key" => Some("groq"),
-        "cloudflare_api_token" | "cloudflare_account_id" => Some("cloudflare"),
-        "higgsfield_api_key" => Some("higgsfield"),
+fn provider_key_for_secret_alias(alias: &str) -> Option<String> {
+    let lower = alias.trim().to_lowercase();
+    if let Some(id) = lower.strip_prefix("custom_provider:") {
+        let id = id.trim();
+        if !id.is_empty() {
+            return Some(id.to_string());
+        }
+    }
+    match lower.as_str() {
+        "openrouter_api_key" => Some("openrouter".into()),
+        "openai_api_key" => Some("openai".into()),
+        "anthropic_api_key" => Some("anthropic".into()),
+        "gemini_api_key" => Some("gemini".into()),
+        "groq_api_key" => Some("groq".into()),
+        "deepseek_api_key" => Some("deepseek".into()),
+        "cloudflare_api_token" | "cloudflare_account_id" => Some("cloudflare".into()),
+        "higgsfield_api_key" => Some("higgsfield".into()),
         _ => None,
     }
 }

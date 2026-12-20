@@ -147,6 +147,61 @@ pub fn cloud_provider_for_image_provider(provider: ImageGenProvider) -> Option<C
     }
 }
 
+/// Guided quick form in `/providers` to add a custom API provider or agent CLI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CustomAddKind {
+    ApiProvider,
+    AgentCli,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CustomAddStep {
+    Kind,
+    Id,
+    Target,
+    Key,
+}
+
+#[derive(Debug, Clone)]
+pub struct CustomAddForm {
+    pub kind: CustomAddKind,
+    pub step: CustomAddStep,
+    pub id: String,
+    pub target: String,
+    pub format: quel_core::CustomApiFormat,
+    pub key: String,
+    pub error: Option<String>,
+}
+
+impl CustomAddForm {
+    pub fn step_label(&self) -> &'static str {
+        match self.step {
+            CustomAddStep::Kind => "choose type",
+            CustomAddStep::Id => "ID",
+            CustomAddStep::Target => {
+                if self.kind == CustomAddKind::ApiProvider {
+                    "base URL"
+                } else {
+                    "binary"
+                }
+            }
+            CustomAddStep::Key => "API key",
+        }
+    }
+
+    pub fn new() -> Self {
+        Self {
+            kind: CustomAddKind::ApiProvider,
+            step: CustomAddStep::Kind,
+            id: String::new(),
+            target: String::new(),
+            format: quel_core::CustomApiFormat::OpenAiCompat,
+            key: String::new(),
+            error: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ProviderAuthPrompt {
     pub provider: CloudProviderId,
@@ -432,6 +487,9 @@ pub enum BackendDispatch {
     SyncModels {
         provider: String,
     },
+    SyncAllModels {
+        providers: Vec<String>,
+    },
     ProbeColab,
     DiscoverTailscale,
     SaveSecret {
@@ -587,6 +645,12 @@ pub struct App {
     pub pending_egress_queue: std::collections::VecDeque<PendingActionApproval>,
     pub workspace_warden_allow_hosts: std::collections::HashMap<(String, String), Vec<String>>,
     pub synced_models: std::collections::HashMap<String, Vec<String>>,
+    /// Concise model-sync warning per provider, shown in `/providers`.
+    pub model_sync_warnings: std::collections::HashMap<String, String>,
+    /// Concise source counts per provider, shown in `/providers`.
+    pub model_sync_summaries: std::collections::HashMap<String, String>,
+    /// Guided `[a] Add Custom Provider / CLI` form state.
+    pub custom_add_form: Option<CustomAddForm>,
     pub sidebar_open: bool,
 
     // Multi-session concurrent background PTY playground manager (replaces blocking TTY handoff)
@@ -727,6 +791,9 @@ impl App {
             pending_egress_queue: std::collections::VecDeque::new(),
             workspace_warden_allow_hosts: std::collections::HashMap::new(),
             synced_models: std::collections::HashMap::new(),
+            model_sync_warnings: std::collections::HashMap::new(),
+            model_sync_summaries: std::collections::HashMap::new(),
+            custom_add_form: None,
             sidebar_open: true,
             pty_manager: crate::pty_manager::PtyManager::default(),
             help_open: false,
@@ -878,6 +945,13 @@ impl App {
             )
         });
 
+        let config_warnings = quel_core::load_custom_registry().warnings;
+        if !config_warnings.is_empty() {
+            state.status_toast = Some(format!(
+                "Config warning: {}",
+                config_warnings.join("; ")
+            ));
+        }
         let active_proj_path = state
             .projects
             .first()
@@ -996,6 +1070,9 @@ impl App {
             pending_egress_queue: std::collections::VecDeque::new(),
             workspace_warden_allow_hosts: std::collections::HashMap::new(),
             synced_models: std::collections::HashMap::new(),
+            model_sync_warnings: std::collections::HashMap::new(),
+            model_sync_summaries: std::collections::HashMap::new(),
+            custom_add_form: None,
             sidebar_open: true,
             pty_manager: crate::pty_manager::PtyManager::default(),
             help_open: false,
@@ -5184,6 +5261,58 @@ mod tests {
         app.native_keychain_providers.insert("anthropic".into());
         assert!(app.native_provider_configured("anthropic"));
         assert!(!app.native_provider_configured("openai"));
+    }
+
+    #[test]
+    fn custom_provider_appears_in_providers_and_can_be_selected_as_active_bot_provider() {
+        let registry = quel_core::CustomRegistry {
+            providers: vec![quel_core::CustomProviderConfig {
+                id: "lmstudio".into(),
+                name: "LM Studio".into(),
+                api_format: quel_core::CustomApiFormat::OpenAiCompat,
+                base_url: "http://127.0.0.1:1234/v1".into(),
+                api_key_env: None,
+                default_model: Some("local-llama".into()),
+                models: vec!["local-llama".into()],
+                models_endpoint: None,
+            }],
+            agents: vec![],
+            warnings: vec![],
+        };
+        let providers = quel_core::build_live_providers_with_registry(&[], &registry);
+        assert!(
+            providers.iter().any(|p| p.name == "lmstudio"),
+            "custom provider must appear in /providers: {providers:?}"
+        );
+
+        let mut app = App::new_demo();
+        app.state.screen = Screen::TeamChat;
+        app.open_modal(Screen::Providers);
+        app.state.providers = providers;
+        app.active_provider = "claude".into();
+        app.active_model = "claude-sonnet-4-6".into();
+        app.list_cursor = app
+            .state
+            .providers
+            .iter()
+            .position(|p| p.name == "lmstudio")
+            .expect("lmstudio entry");
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.active_provider, "lmstudio");
+        assert_eq!(app.active_model, "local-llama");
+
+        // Structured sync warnings are stored per provider and shown in the modal state.
+        app.update_synced_models_report(
+            "lmstudio".into(),
+            vec!["local-llama".into()],
+            Some("remote API: HTTP 401 Unauthorized (check API key)".into()),
+            "remote=0 static=1".into(),
+        );
+        assert!(
+            app.model_sync_warnings
+                .get("lmstudio")
+                .is_some_and(|w| w.contains("HTTP 401"))
+        );
     }
 
     fn uuid_like() -> String {

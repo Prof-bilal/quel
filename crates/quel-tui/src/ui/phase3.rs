@@ -1,4 +1,4 @@
-use crate::app::App;
+use crate::app::{App, CustomAddKind, CustomAddStep};
 use crate::theme;
 use quel_core::{ApprovalStatus, KanbanLane};
 use ratatui::Frame;
@@ -438,13 +438,75 @@ pub fn render_providers(frame: &mut Frame, app: &App, area: Rect, focused: bool)
                 ),
                 theme::emerald_style().add_modifier(Modifier::BOLD),
             ),
-            Span::styled("   [r: rescan PC · Enter: select]", theme::muted_style()),
+            Span::styled(
+                "   [r: Sync All Models · a: Add Custom Provider / CLI · Enter: select]",
+                theme::muted_style(),
+            ),
         ]),
         Line::from(""),
     ];
+    lines.push(Line::from(vec![
+        Span::styled("  [a] ", theme::emerald_style().add_modifier(Modifier::BOLD)),
+        Span::styled(
+            "Add Custom Provider / CLI (Groq, DeepSeek, LM Studio, aider, goose, ...)",
+            Style::default().fg(theme::PRIMARY),
+        ),
+    ]));
+    if let Some(form) = &app.custom_add_form {
+        lines.push(Line::from(""));
+        let kind_label = if form.kind == CustomAddKind::ApiProvider {
+            "API Provider"
+        } else {
+            "Agent CLI"
+        };
+        lines.push(Line::from(Span::styled(
+            format!("  ▸ Add Custom {kind_label} ({})", form.step_label()),
+            theme::amber_bold(),
+        )));
+        match form.step {
+            CustomAddStep::Kind => {
+                lines.push(Line::from(
+                    "    Choose type: [1] API Provider (OpenAI/Anthropic/Gemini compatible)  [2] Agent CLI",
+                ));
+            }
+            CustomAddStep::Id => {
+                lines.push(Line::from(format!("    ID: {}", form.id)));
+            }
+            CustomAddStep::Target => {
+                if form.kind == CustomAddKind::ApiProvider {
+                    lines.push(Line::from(format!(
+                        "    Base URL: {}   (format: {} · Tab cycles format)",
+                        form.target,
+                        form.format.as_str()
+                    )));
+                } else {
+                    lines.push(Line::from(format!(
+                        "    Binary (name in PATH or path): {}",
+                        form.target
+                    )));
+                }
+            }
+            CustomAddStep::Key => {
+                let masked = "•".repeat(form.key.chars().count());
+                lines.push(Line::from(format!(
+                    "    API key (optional, saved to OS keychain): {masked}"
+                )));
+            }
+        }
+        if let Some(err) = &form.error {
+            lines.push(Line::from(Span::styled(
+                format!("    ⚠ {err}"),
+                Style::default().fg(theme::AMBER).add_modifier(Modifier::BOLD),
+            )));
+        }
+        lines.push(Line::from(Span::styled(
+            "    [Enter] next/save   [Esc] cancel",
+            theme::muted_style(),
+        )));
+    }
     if app.state.providers.is_empty() {
         lines.push(Line::from(Span::styled(
-            "  No local AI providers detected yet. Press [r] to rescan PATH & mise shims.",
+            "  No local AI providers detected yet. Press [r] to sync PATH, shims & custom configs.",
             theme::muted_style(),
         )));
     } else {
@@ -493,6 +555,18 @@ pub fn render_providers(frame: &mut Frame, app: &App, area: Rect, focused: bool)
                 ),
                 Span::styled(&p.key_status, theme::muted_style()),
             ]));
+            if let Some(warn) = app.model_sync_warnings.get(&key) {
+                lines.push(Line::from(Span::styled(
+                    format!("      ⚠ sync: {warn}"),
+                    Style::default().fg(theme::AMBER),
+                )));
+            }
+            if let Some(summary) = app.model_sync_summaries.get(&key) {
+                lines.push(Line::from(Span::styled(
+                    format!("      models: {summary}"),
+                    theme::muted_style(),
+                )));
+            }
         }
     }
 
