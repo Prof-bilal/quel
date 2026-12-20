@@ -73,6 +73,14 @@ pub use orchestrator::{
     build_proactive_first_message, extract_completion_summary, extract_mentioned_bots,
     parse_ask_card_from_reply, scan_project_readonly, scan_project_readonly_light,
 };
+pub use runtime::custom_registry::{
+    CustomAgentConfig, CustomApiFormat, CustomOutputMode, CustomProviderConfig, CustomRegistry,
+    agents_path, custom_agent_allow_hosts, custom_agent_config, custom_provider_config,
+    expand_agent_launch_args, expand_agent_template, load_custom_registry,
+    load_custom_registry_from_dir, load_custom_registry_from_paths, providers_path,
+    refresh_custom_registry_cache, render_agent_block, render_provider_block,
+    upsert_custom_agent, upsert_custom_provider, validate_http_url, infer_api_format,
+};
 pub use runtime::model_sync::canonical_provider_key;
 pub use runtime::slm_boost::{boost_prompt_for_model, is_small_model, should_escalate_to_frontier};
 pub use runtime::{
@@ -80,7 +88,8 @@ pub use runtime::{
     RuntimeDescriptor, STANDARD_TOOL_MANIFEST, StreamMode, ToolCategory, ToolGuardDecision,
     ToolSpec, UNSANDBOXED_BANNER, append_model_flag, append_permission_flags,
     apply_protective_child_env, build_launch_command,
-    build_live_providers, default_model_for_provider, dispatch_cli_turn,
+    build_live_providers, build_live_providers_with_registry, default_model_for_provider,
+    dispatch_cli_turn,
     dispatch_cli_turn_with_mode, dispatch_cli_turn_with_mode_and_session,
     dispatch_cli_turn_with_runner, dispatch_cli_turn_with_runner_and_session,
     filter_tool_manifest_for_bot, filter_tool_names_for_bot, find_in_path,

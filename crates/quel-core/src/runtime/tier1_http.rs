@@ -1,4 +1,5 @@
 use super::NativeHttpProvider;
+use super::custom_registry::{self, CustomApiFormat};
 use crate::traits::TurnEvent;
 use anyhow::Result;
 use serde::Deserialize;
@@ -216,6 +217,23 @@ fn extract_sse_delta(provider: NativeHttpProvider, val: &serde_json::Value) -> O
         NativeHttpProvider::Gemini => val
             .pointer("/candidates/0/content/parts/0/text")
             .and_then(|v| v.as_str()),
+        NativeHttpProvider::Custom(id) => {
+            let format = custom_registry::custom_provider_config(id)
+                .map(|c| c.api_format)
+                .unwrap_or(CustomApiFormat::OpenAiCompat);
+            match format {
+                CustomApiFormat::OpenAiCompat => val
+                    .pointer("/choices/0/delta/content")
+                    .and_then(|v| v.as_str()),
+                CustomApiFormat::Anthropic => val
+                    .pointer("/delta/text")
+                    .or_else(|| val.pointer("/content_block/delta/text"))
+                    .and_then(|v| v.as_str()),
+                CustomApiFormat::Gemini => val
+                    .pointer("/candidates/0/content/parts/0/text")
+                    .and_then(|v| v.as_str()),
+            }
+        }
         NativeHttpProvider::Ollama => None,
     }?;
     (!text.is_empty()).then(|| text.to_string())
@@ -315,6 +333,109 @@ pub async fn stream_native_http_cancellable_with_key(
                 "systemInstruction": { "parts": [{ "text": system_prompt }] },
                 "contents": [{ "role": "user", "parts": [{ "text": user_prompt }] }]
             }))
+        }
+        NativeHttpProvider::Custom(id) => {
+            let cfg = custom_registry::custom_provider_config(id).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "custom provider `{id}` is not configured in ~/.config/quel/providers.toml"
+                )
+            })?;
+            let key = override_key
+                .map(|k| k.trim().to_string())
+                .filter(|k| !k.is_empty())
+                .or_else(|| {
+                    cfg.api_key_env.as_deref().and_then(|env| {
+                        std::env::var(env)
+                            .ok()
+                            .map(|v| v.trim().to_string())
+                            .filter(|v| !v.is_empty())
+                    })
+                });
+            if key.is_none() && cfg.api_key_env.is_some() {
+                anyhow::bail!(
+                    "missing API key (set {} or save key in OS keychain alias custom_provider:{})",
+                    cfg.api_key_env.as_deref().unwrap_or("API_KEY"),
+                    id
+                );
+            }
+            let base = cfg.base_url.trim_end_matches('/');
+            match cfg.api_format {
+                CustomApiFormat::OpenAiCompat => {
+                    let url = if base.ends_with("/chat/completions") {
+                        base.to_string()
+                    } else {
+                        format!("{base}/chat/completions")
+                    };
+                    let mut r = http.post(url).json(&json!({
+                        "model": model,
+                        "stream": true,
+                        "messages": [
+                            { "role": "system", "content": system_prompt },
+                            { "role": "user", "content": user_prompt }
+                        ]
+                    }));
+                    if let Some(k) = key.as_deref() {
+                        r = r.bearer_auth(k);
+                    }
+                    r
+                }
+                CustomApiFormat::Anthropic => {
+                    let k = key.ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "missing API key (set {} or save key in OS keychain alias custom_provider:{})",
+                            cfg.api_key_env.as_deref().unwrap_or("API_KEY"),
+                            id
+                        )
+                    })?;
+                    let url = if base.ends_with("/messages") {
+                        base.to_string()
+                    } else if base.ends_with("/v1") {
+                        format!("{base}/messages")
+                    } else {
+                        format!("{base}/v1/messages")
+                    };
+                    let mut r = http
+                        .post(url)
+                        .header("anthropic-version", "2023-06-01")
+                        .json(&json!({
+                            "model": model,
+                            "max_tokens": 4096,
+                            "stream": true,
+                            "system": system_prompt,
+                            "messages": [{ "role": "user", "content": user_prompt }]
+                        }));
+                    if k.starts_with("sk-ant-oat") {
+                        r = r
+                            .bearer_auth(&k)
+                            .header("anthropic-beta", "oauth-2025-04-20");
+                    } else {
+                        r = r.header("x-api-key", &k);
+                    }
+                    r
+                }
+                CustomApiFormat::Gemini => {
+                    let base_norm = if base.ends_with("/v1beta") || base.ends_with("/v1") {
+                        base.to_string()
+                    } else {
+                        format!("{base}/v1beta")
+                    };
+                    let url = format!(
+                        "{base_norm}/models/{model}:streamGenerateContent?alt=sse"
+                    );
+                    let mut r = http.post(url).json(&json!({
+                        "systemInstruction": { "parts": [{ "text": system_prompt }] },
+                        "contents": [{ "role": "user", "parts": [{ "text": user_prompt }] }]
+                    }));
+                    if let Some(k) = key.as_deref() {
+                        if k.starts_with("AIza") {
+                            r = r.header("x-goog-api-key", k);
+                        } else {
+                            r = r.bearer_auth(k);
+                        }
+                    }
+                    r
+                }
+            }
         }
         NativeHttpProvider::Ollama => unreachable!(),
     };
