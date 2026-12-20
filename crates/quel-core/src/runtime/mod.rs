@@ -1165,6 +1165,13 @@ pub async fn sync_models_for_provider_with_secrets(
     model_sync::sync_models_for_provider_with_secrets(provider, secrets).await
 }
 
+pub async fn sync_models_for_provider_report_with_secrets(
+    provider: &str,
+    secrets: Option<&dyn crate::traits::SecretStore>,
+) -> model_sync::ModelSyncReport {
+    model_sync::sync_models_for_provider_report_with_secrets(provider, secrets).await
+}
+
 /// Scan real installed local skills from `~/.gemini/antigravity-cli/skills/`, `~/.agents/skills/`,
 /// and `./skills/` so `/skills`, `/create-bot`, and `$` inline picker show real skills on this PC.
 pub fn scan_local_skills() -> Vec<SkillItem> {

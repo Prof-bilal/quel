@@ -1,13 +1,56 @@
+use crate::runtime::custom_registry::{
+    self, CustomApiFormat, CustomProviderConfig,
+};
 use crate::runtime::{find_in_path, models_for_provider, tier1_http};
 use crate::traits::SecretStore;
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
 const REMOTE_SYNC_TIMEOUT: Duration = Duration::from_secs(6);
+const LOCAL_CLI_SYNC_TIMEOUT: Duration = Duration::from_secs(6);
+const LOCAL_PROTO_SYNC_TIMEOUT: Duration = Duration::from_secs(7);
+
+/// Structured model discovery result for one provider. The TUI shows `warning` in `/providers`
+/// so failed credentials, timeouts, or missing CLIs are never silent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelSyncReport {
+    pub provider: String,
+    pub models: Vec<String>,
+    /// Concise counts per source, e.g. `local=1 cli=12 proto=0 remote=40 cached=0 fallback=5`.
+    pub source_summary: String,
+    /// Exact concise reason when a source failed or a credential is missing.
+    pub warning: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+enum SourceOutcome {
+    #[default]
+    Skipped,
+    Ok(Vec<String>),
+    SkippedReason(String),
+    Failed(String),
+}
+
+impl SourceOutcome {
+    fn models(&self) -> &[String] {
+        match self {
+            Self::Ok(v) => v,
+            _ => &[],
+        }
+    }
+
+    fn problem(&self) -> Option<String> {
+        match self {
+            Self::Failed(e) => Some(e.clone()),
+            Self::SkippedReason(r) if !r.trim().is_empty() => Some(r.clone()),
+            _ => None,
+        }
+    }
+}
 
 /// Normalize provider aliases so cache keys and lookups never mismatch.
 pub fn canonical_provider_key(provider: &str) -> String {
@@ -22,6 +65,7 @@ pub fn canonical_provider_key(provider: &str) -> String {
         "openai" => "openai".into(),
         "anthropic" => "anthropic".into(),
         "groq" => "groq".into(),
+        "deepseek" => "deepseek".into(),
         "higgsfield" => "higgsfield".into(),
         other => {
             let cleaned: String = other
@@ -37,47 +81,150 @@ pub fn canonical_provider_key(provider: &str) -> String {
     }
 }
 
-/// Hybrid Remote + Local Provider Model Discovery:
-/// 1. Local CLI config/cache files on this PC
-/// 2. Direct local CLI / daemon model query (`ollama /api/tags`, `opencode models`, `agy models`, `kiro-cli models`)
-/// 3. Local ACP stdio handshake (`gemini --acp`, `devin acp`) & `codex app-server` `model/list`
-/// 4. Remote official provider models API (6s timeout) whenever a key/token exists in `keyring` or env
-/// 5. Disk cache fallback if all live sources were empty
-/// 6. Built-in fallback catalog always merged (deduplicated, preserving order)
-/// 7. Persisted to `~/.local/share/quel/provider-models/<key>.json`
+/// Hybrid Remote + Local Provider Model Discovery (compatibility wrapper returning model IDs).
 pub async fn sync_models_for_provider_live(provider: &str) -> Vec<String> {
-    sync_models_for_provider_with_secrets(provider, None).await
+    sync_models_for_provider_with_secrets(provider, None)
+        .await
 }
 
 pub async fn sync_models_for_provider_with_secrets(
     provider: &str,
     secrets: Option<&dyn SecretStore>,
 ) -> Vec<String> {
-    let key = canonical_provider_key(provider);
+    sync_models_for_provider_report_with_secrets(provider, secrets)
+        .await
+        .models
+}
 
-    let local_cfg_models = read_local_provider_config_models(&key);
-    let cli_models = query_local_cli_models(&key).await;
-    let proto_models = query_local_protocol_models(&key).await;
-    let remote_models = query_remote_api_models(&key, secrets).await;
-    let cached = load_local_provider_cache(&key).unwrap_or_default();
-    let fallback: Vec<String> = models_for_provider(&key)
+/// Structured discovery: local config, local CLI, local protocol handshake, and remote API run
+/// concurrently with tight per-source timeouts. Custom providers from `providers.toml` plug into
+/// the exact same report path.
+pub async fn sync_models_for_provider_report_with_secrets(
+    provider: &str,
+    secrets: Option<&dyn SecretStore>,
+) -> ModelSyncReport {
+    let key = canonical_provider_key(provider);
+    if let Some(cfg) = custom_registry::custom_provider_config(&key) {
+        return sync_custom_provider_report_with_timeout(&cfg, secrets, REMOTE_SYNC_TIMEOUT).await;
+    }
+    sync_builtin_provider_report(&key, secrets).await
+}
+
+pub async fn sync_models_for_provider_report_live(provider: &str) -> ModelSyncReport {
+    sync_models_for_provider_report_with_secrets(provider, None).await
+}
+
+async fn sync_builtin_provider_report(
+    key: &str,
+    secrets: Option<&dyn SecretStore>,
+) -> ModelSyncReport {
+    let local_fut = async {
+        SourceOutcome::Ok(read_local_provider_config_models(key))
+    };
+    let cli_fut = async {
+        match tokio::time::timeout(
+            LOCAL_CLI_SYNC_TIMEOUT,
+            query_local_cli_models_result(key),
+        )
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(_) => SourceOutcome::Failed(format!(
+                "CLI model query timed out after {}s",
+                LOCAL_CLI_SYNC_TIMEOUT.as_secs()
+            )),
+        }
+    };
+    let proto_fut = async {
+        match tokio::time::timeout(
+            LOCAL_PROTO_SYNC_TIMEOUT,
+            query_local_protocol_models_result(key),
+        )
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(_) => SourceOutcome::Failed(format!(
+                "protocol handshake timed out after {}s",
+                LOCAL_PROTO_SYNC_TIMEOUT.as_secs()
+            )),
+        }
+    };
+    let remote_fut = async {
+        match tokio::time::timeout(
+            Duration::from_secs(8),
+            query_remote_api_models_result(key, secrets),
+        )
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(_) => SourceOutcome::Failed("remote API timed out after 8s".into()),
+        }
+    };
+    let (local, cli, proto, remote) = tokio::join!(local_fut, cli_fut, proto_fut, remote_fut);
+    let local_models = local.models().to_vec();
+    let cli_models = cli.models().to_vec();
+    let proto_models = proto.models().to_vec();
+    let remote_models = remote.models().to_vec();
+    let cached = load_local_provider_cache(key).unwrap_or_default();
+    let fallback: Vec<String> = models_for_provider(key)
         .into_iter()
         .map(str::to_string)
         .collect();
 
     let models = merge_provider_model_sources(
-        local_cfg_models,
-        cli_models,
-        proto_models,
-        remote_models,
-        cached,
-        fallback,
+        local_models.clone(),
+        cli_models.clone(),
+        proto_models.clone(),
+        remote_models.clone(),
+        cached.clone(),
+        fallback.clone(),
     );
-
-    if !models.is_empty() {
-        save_local_provider_cache(&key, &models);
+    let source_summary = format!(
+        "local={} cli={} proto={} remote={} cached={} fallback={}",
+        local_models.len(),
+        cli_models.len(),
+        proto_models.len(),
+        remote_models.len(),
+        cached.len(),
+        fallback.len()
+    );
+    let mut warnings = Vec::new();
+    for (label, outcome) in [("CLI", &cli), ("protocol", &proto), ("remote API", &remote)] {
+        if let Some(problem) = outcome.problem() {
+            warnings.push(format!("{label}: {problem}"));
+        }
     }
-    models
+    let warning = warnings_to_option(warnings);
+    if !models.is_empty() {
+        save_local_provider_cache(key, &models);
+    }
+    ModelSyncReport {
+        provider: key.to_string(),
+        models,
+        source_summary,
+        warning,
+    }
+}
+
+fn warnings_to_option(warnings: Vec<String>) -> Option<String> {
+    if warnings.is_empty() {
+        return None;
+    }
+    let mut unique = Vec::new();
+    for w in warnings {
+        let w = w.trim().to_string();
+        if !w.is_empty() && !unique.iter().any(|x| x == &w) {
+            unique.push(w);
+        }
+    }
+    if unique.is_empty() {
+        return None;
+    }
+    let mut out = unique.join("; ");
+    if out.chars().count() > 240 {
+        out = out.chars().take(237).collect::<String>() + "...";
+    }
+    Some(out)
 }
 
 /// Deterministic merge of all model sources (deduplicated, preserving priority order).
@@ -126,20 +273,179 @@ async fn resolve_secret(
     None
 }
 
-async fn query_remote_api_models(key: &str, secrets: Option<&dyn SecretStore>) -> Vec<String> {
+/// Resolve a credential from OS keychain, standard env vars, AND read-only CLI auth files.
+async fn resolve_provider_credential(
+    key: &str,
+    secrets: Option<&dyn SecretStore>,
+    keychain_alias: &str,
+    env_vars: &[&str],
+) -> Option<String> {
+    if let Some(v) = resolve_secret(secrets, keychain_alias, env_vars).await {
+        return Some(v);
+    }
+    read_cli_auth_token(key)
+}
+
+fn provider_auth_aliases(key: &str) -> Vec<String> {
+    match key {
+        "openai" | "codex" => vec!["openai".into(), "codex".into()],
+        "anthropic" | "claude" => vec!["anthropic".into(), "claude".into()],
+        "gemini" | "agy" => vec!["gemini".into(), "google".into()],
+        other => vec![other.to_string()],
+    }
+}
+
+fn token_from_entry(entry: &Value) -> Option<String> {
+    if let Some(s) = entry.as_str() {
+        let t = s.trim();
+        if !t.is_empty() {
+            return Some(t.to_string());
+        }
+    }
+    for field in ["key", "api_key", "apiKey", "token", "access", "access_token"] {
+        if let Some(s) = entry.get(field).and_then(|v| v.as_str()) {
+            let t = s.trim();
+            if !t.is_empty() {
+                return Some(t.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Read-only CLI auth discovery. Never logs or returns secrets to callers other than the model
+/// API request itself.
+fn read_cli_auth_token(key: &str) -> Option<String> {
+    let home = dirs::home_dir()?;
+    read_cli_auth_token_from_home(&home, key)
+}
+
+fn read_cli_auth_token_from_home(home: &Path, key: &str) -> Option<String> {
+    let aliases = provider_auth_aliases(key);
+
+    // 2. Codex CLI auth (`~/.codex/auth.json`).
+    if key == "openai" || key == "codex" {
+        for rel in [".codex/auth.json"] {
+            if let Ok(raw) = std::fs::read_to_string(home.join(rel))
+                && let Ok(val) = serde_json::from_str::<Value>(&raw)
+            {
+                if let Some(token) = val
+                    .get("OPENAI_API_KEY")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(token.to_string());
+                }
+                if let Some(token) = val
+                    .pointer("/tokens/access_token")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(token.to_string());
+                }
+            }
+        }
+    }
+
+    // 3. Claude CLI auth (`~/.claude/.credentials.json`).
+    if key == "anthropic" || key == "claude" {
+        for rel in [".claude/.credentials.json", ".config/claude/.credentials.json"] {
+            if let Ok(raw) = std::fs::read_to_string(home.join(rel))
+                && let Ok(val) = serde_json::from_str::<Value>(&raw)
+            {
+                for pointer in [
+                    "/claudeAiOauth/accessToken",
+                    "/accessToken",
+                    "/oauth/access_token",
+                ] {
+                    if let Some(token) = val
+                        .pointer(pointer)
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        return Some(token.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Gemini CLI auth (`~/.gemini/oauth_creds.json`, `~/.gemini/settings.json`).
+    if key == "gemini" || key == "agy" {
+        for rel in [".gemini/oauth_creds.json", ".config/gemini/oauth_creds.json"] {
+            if let Ok(raw) = std::fs::read_to_string(home.join(rel))
+                && let Ok(val) = serde_json::from_str::<Value>(&raw)
+                && let Some(token) = val
+                    .get("access_token")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                return Some(token.to_string());
+            }
+        }
+        for rel in [".gemini/settings.json", ".config/gemini/settings.json"] {
+            if let Ok(raw) = std::fs::read_to_string(home.join(rel))
+                && let Ok(val) = serde_json::from_str::<Value>(&raw)
+            {
+                for field in ["apiKey", "api_key"] {
+                    if let Some(token) = val
+                        .get(field)
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        return Some(token.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. OpenCode / shared auth.json files (api key or oauth access token per provider).
+    for rel in [".config/opencode/auth.json", ".local/share/opencode/auth.json"] {
+        if let Ok(raw) = std::fs::read_to_string(home.join(rel))
+            && let Ok(val) = serde_json::from_str::<Value>(&raw)
+            && let Some(obj) = val.as_object()
+        {
+            for alias in &aliases {
+                if let Some(entry) = obj.get(alias)
+                    && let Some(token) = token_from_entry(entry)
+                {
+                    return Some(token);
+                }
+            }
+            if let Some(token) = token_from_entry(&val) {
+                return Some(token);
+            }
+        }
+    }
+
+    None
+}
+
+async fn query_remote_api_models_result(
+    key: &str,
+    secrets: Option<&dyn SecretStore>,
+) -> SourceOutcome {
+    let need_key = "no API key found (checked OS keychain, env, CLI auth)";
     match key {
         "openrouter" => {
-            let Some(token) = resolve_secret(
+            let Some(token) = resolve_provider_credential(
+                key,
                 secrets,
                 crate::auth::OPENROUTER_KEYCHAIN_ALIAS,
                 &["OPENROUTER_API_KEY"],
             )
             .await
             else {
-                return Vec::new();
+                return SourceOutcome::SkippedReason(need_key.into());
             };
-            fetch_remote_models_from_endpoint(
-                key,
+            remote_outcome(
+                "openrouter",
                 "https://openrouter.ai",
                 Some(&token),
                 None,
@@ -147,44 +453,43 @@ async fn query_remote_api_models(key: &str, secrets: Option<&dyn SecretStore>) -
             .await
         }
         "openai" | "codex" => {
-            let Some(token) =
-                resolve_secret(secrets, "openai_api_key", &["OPENAI_API_KEY"]).await
-            else {
-                return Vec::new();
-            };
-            fetch_remote_models_from_endpoint(
-                "openai",
-                "https://api.openai.com",
-                Some(&token),
-                None,
+            let Some(token) = resolve_provider_credential(
+                key,
+                secrets,
+                "openai_api_key",
+                &["OPENAI_API_KEY"],
             )
             .await
+            else {
+                return SourceOutcome::SkippedReason(need_key.into());
+            };
+            remote_outcome("openai", "https://api.openai.com", Some(&token), None).await
         }
         "anthropic" | "claude" => {
-            let Some(token) =
-                resolve_secret(secrets, "anthropic_api_key", &["ANTHROPIC_API_KEY"]).await
-            else {
-                return Vec::new();
-            };
-            fetch_remote_models_from_endpoint(
-                "anthropic",
-                "https://api.anthropic.com",
-                Some(&token),
-                None,
+            let Some(token) = resolve_provider_credential(
+                key,
+                secrets,
+                "anthropic_api_key",
+                &["ANTHROPIC_API_KEY"],
             )
             .await
+            else {
+                return SourceOutcome::SkippedReason(need_key.into());
+            };
+            remote_outcome("anthropic", "https://api.anthropic.com", Some(&token), None).await
         }
         "gemini" => {
-            let Some(token) = resolve_secret(
+            let Some(token) = resolve_provider_credential(
+                key,
                 secrets,
                 "gemini_api_key",
                 &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
             )
             .await
             else {
-                return Vec::new();
+                return SourceOutcome::SkippedReason(need_key.into());
             };
-            fetch_remote_models_from_endpoint(
+            remote_outcome(
                 "gemini",
                 "https://generativelanguage.googleapis.com",
                 Some(&token),
@@ -193,27 +498,41 @@ async fn query_remote_api_models(key: &str, secrets: Option<&dyn SecretStore>) -
             .await
         }
         "groq" => {
-            let Some(token) = resolve_secret(secrets, "groq_api_key", &["GROQ_API_KEY"]).await
-            else {
-                return Vec::new();
-            };
-            fetch_remote_models_from_endpoint(
-                "groq",
-                "https://api.groq.com",
-                Some(&token),
-                None,
+            let Some(token) = resolve_provider_credential(
+                key,
+                secrets,
+                "groq_api_key",
+                &["GROQ_API_KEY"],
             )
             .await
+            else {
+                return SourceOutcome::SkippedReason(need_key.into());
+            };
+            remote_outcome("groq", "https://api.groq.com", Some(&token), None).await
+        }
+        "deepseek" => {
+            let Some(token) = resolve_provider_credential(
+                key,
+                secrets,
+                "deepseek_api_key",
+                &["DEEPSEEK_API_KEY"],
+            )
+            .await
+            else {
+                return SourceOutcome::SkippedReason(need_key.into());
+            };
+            remote_outcome("deepseek", "https://api.deepseek.com", Some(&token), None).await
         }
         "cloudflare" => {
-            let Some(token) = resolve_secret(
+            let Some(token) = resolve_provider_credential(
+                key,
                 secrets,
                 "cloudflare_api_token",
                 &["CLOUDFLARE_API_TOKEN", "CF_API_TOKEN"],
             )
             .await
             else {
-                return Vec::new();
+                return SourceOutcome::SkippedReason(need_key.into());
             };
             let Some(account_id) = resolve_secret(
                 secrets,
@@ -222,9 +541,11 @@ async fn query_remote_api_models(key: &str, secrets: Option<&dyn SecretStore>) -
             )
             .await
             else {
-                return Vec::new();
+                return SourceOutcome::SkippedReason(
+                    "no Cloudflare account ID found (set CLOUDFLARE_ACCOUNT_ID)".into(),
+                );
             };
-            fetch_remote_models_from_endpoint(
+            remote_outcome(
                 "cloudflare",
                 "https://api.cloudflare.com",
                 Some(&token),
@@ -233,12 +554,17 @@ async fn query_remote_api_models(key: &str, secrets: Option<&dyn SecretStore>) -
             .await
         }
         "higgsfield" => {
-            let Some(token) =
-                resolve_secret(secrets, "higgsfield_api_key", &["HIGGSFIELD_API_KEY"]).await
+            let Some(token) = resolve_provider_credential(
+                key,
+                secrets,
+                "higgsfield_api_key",
+                &["HIGGSFIELD_API_KEY"],
+            )
+            .await
             else {
-                return Vec::new();
+                return SourceOutcome::SkippedReason(need_key.into());
             };
-            fetch_remote_models_from_endpoint(
+            remote_outcome(
                 "higgsfield",
                 "https://platform.higgsfield.ai",
                 Some(&token),
@@ -251,20 +577,98 @@ async fn query_remote_api_models(key: &str, secrets: Option<&dyn SecretStore>) -
                 .ok()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| "http://127.0.0.1:11434".to_string());
-            fetch_remote_models_from_endpoint("ollama", &base, None, None).await
+            remote_outcome("ollama", &base, None, None).await
         }
-        _ => Vec::new(),
+        _ => SourceOutcome::Skipped,
     }
 }
 
-/// Fetch and parse models from a provider's official models endpoint (with a 6s timeout).
-/// Exposed for unit testing against mocked local HTTP servers.
-pub async fn fetch_remote_models_from_endpoint(
+async fn remote_outcome(
     provider_key: &str,
     base_url: &str,
     token: Option<&str>,
     account_id: Option<&str>,
-) -> Vec<String> {
+) -> SourceOutcome {
+    match fetch_remote_models_from_endpoint_result(
+        provider_key,
+        base_url,
+        token,
+        account_id,
+        REMOTE_SYNC_TIMEOUT,
+    )
+    .await
+    {
+        Ok(models) if models.is_empty() => SourceOutcome::Failed("returned no models".into()),
+        Ok(models) => SourceOutcome::Ok(models),
+        Err(e) => SourceOutcome::Failed(e),
+    }
+}
+
+async fn send_json_request(
+    req: reqwest::RequestBuilder,
+    timeout: Duration,
+) -> Result<Value, String> {
+    let resp = tokio::time::timeout(timeout, req.send())
+        .await
+        .map_err(|_| format!("timed out after {}", fmt_timeout(timeout)))?
+        .map_err(|e| {
+            if e.is_timeout() {
+                format!("timed out after {}", fmt_timeout(timeout))
+            } else if e.is_connect() {
+                "connection failed (is the endpoint reachable?)".to_string()
+            } else {
+                format!("request failed: {}", truncate_reason(&e.to_string()))
+            }
+        })?;
+    let status = resp.status();
+    if !status.is_success() {
+        let reason = status.canonical_reason().unwrap_or("");
+        let hint = if status.as_u16() == 401 || status.as_u16() == 403 {
+            " (check API key)"
+        } else {
+            ""
+        };
+        return Err(if reason.is_empty() {
+            format!("HTTP {}{}", status.as_u16(), hint)
+        } else {
+            format!("HTTP {} {} {}", status.as_u16(), reason, hint)
+                .trim()
+                .to_string()
+        });
+    }
+    resp.json::<Value>()
+        .await
+        .map_err(|_| "returned invalid JSON".to_string())
+}
+
+fn fmt_timeout(d: Duration) -> String {
+    let secs = d.as_secs_f32();
+    if secs >= 1.0 && (secs.fract() == 0.0) {
+        format!("{}s", secs as u64)
+    } else if secs >= 1.0 {
+        format!("{secs:.1}s")
+    } else {
+        format!("{}ms", d.as_millis())
+    }
+}
+
+fn truncate_reason(s: &str) -> String {
+    let one_line = s.lines().next().unwrap_or("").trim();
+    if one_line.chars().count() > 140 {
+        one_line.chars().take(137).collect::<String>() + "..."
+    } else {
+        one_line.to_string()
+    }
+}
+
+/// Fetch and parse models from a provider's official models endpoint with a tight timeout.
+pub async fn fetch_remote_models_from_endpoint_result(
+    provider_key: &str,
+    base_url: &str,
+    token: Option<&str>,
+    account_id: Option<&str>,
+    timeout: Duration,
+) -> Result<Vec<String>, String> {
     let base = base_url.trim_end_matches('/');
     let client = crate::http::shared_http_client();
 
@@ -288,14 +692,24 @@ pub async fn fetch_remote_models_from_endpoint(
                 .get(format!("{base}/v1/models"))
                 .header("anthropic-version", "2023-06-01");
             if let Some(t) = token {
-                r = r.header("x-api-key", t);
+                if t.starts_with("sk-ant-oat") {
+                    r = r
+                        .bearer_auth(t)
+                        .header("anthropic-beta", "oauth-2025-04-20");
+                } else {
+                    r = r.header("x-api-key", t);
+                }
             }
             r
         }
         "gemini" => {
             let mut r = client.get(format!("{base}/v1beta/models?pageSize=100"));
             if let Some(t) = token {
-                r = r.header("x-goog-api-key", t);
+                if t.starts_with("AIza") {
+                    r = r.header("x-goog-api-key", t);
+                } else {
+                    r = r.bearer_auth(t);
+                }
             }
             r
         }
@@ -306,9 +720,16 @@ pub async fn fetch_remote_models_from_endpoint(
             }
             r
         }
+        "deepseek" => {
+            let mut r = client.get(format!("{base}/models"));
+            if let Some(t) = token {
+                r = r.bearer_auth(t);
+            }
+            r
+        }
         "cloudflare" => {
             let Some(acct) = account_id else {
-                return Vec::new();
+                return Err("no Cloudflare account ID".into());
             };
             let mut r = client.get(format!(
                 "{base}/client/v4/accounts/{acct}/ai/models/search?per_page=100"
@@ -326,46 +747,110 @@ pub async fn fetch_remote_models_from_endpoint(
             r
         }
         "ollama" => client.get(format!("{base}/api/tags")),
-        _ => return Vec::new(),
+        _ => return Err("unsupported provider endpoint".into()),
     };
 
-    let Ok(resp) = tokio::time::timeout(REMOTE_SYNC_TIMEOUT, req.send()).await else {
-        return Vec::new();
-    };
-    let Ok(resp) = resp else {
-        return Vec::new();
-    };
-    if !resp.status().is_success() {
-        return Vec::new();
+    let payload = send_json_request(req, timeout).await?;
+    let models = parse_remote_models_payload(provider_key, &payload);
+    if models.is_empty() {
+        Err("returned no models".into())
+    } else {
+        Ok(models)
     }
-    let Ok(payload) = resp.json::<Value>().await else {
-        return Vec::new();
-    };
-    parse_remote_models_payload(provider_key, &payload)
+}
+
+/// Compatibility wrapper returning an empty list on failure (existing callers/tests).
+pub async fn fetch_remote_models_from_endpoint(
+    provider_key: &str,
+    base_url: &str,
+    token: Option<&str>,
+    account_id: Option<&str>,
+) -> Vec<String> {
+    fetch_remote_models_from_endpoint_result(
+        provider_key,
+        base_url,
+        token,
+        account_id,
+        REMOTE_SYNC_TIMEOUT,
+    )
+    .await
+    .unwrap_or_default()
+}
+
+fn collect_openai_style_models(payload: &Value, out: &mut Vec<String>) {
+    if let Some(arr) = payload.get("data").and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Some(id) = item
+                .get("id")
+                .or_else(|| item.get("name"))
+                .or_else(|| item.get("model"))
+                .and_then(|s| s.as_str())
+            {
+                out.push(id.to_string());
+            } else if let Some(s) = item.as_str() {
+                out.push(s.to_string());
+            }
+        }
+    } else if let Some(arr) = payload.get("models").and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Some(id) = item
+                .get("id")
+                .or_else(|| item.get("name"))
+                .or_else(|| item.get("slug"))
+                .and_then(|s| s.as_str())
+            {
+                out.push(id.to_string());
+            } else if let Some(s) = item.as_str() {
+                out.push(s.to_string());
+            }
+        }
+    } else if let Some(arr) = payload.as_array() {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                out.push(s.to_string());
+            } else if let Some(id) = item.get("id").and_then(|s| s.as_str()) {
+                out.push(id.to_string());
+            }
+        }
+    }
+}
+
+fn collect_gemini_style_models(payload: &Value, out: &mut Vec<String>) {
+    if let Some(arr) = payload.get("models").and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Some(name) = item.get("name").and_then(|s| s.as_str()) {
+                out.push(name.strip_prefix("models/").unwrap_or(name).to_string());
+            } else if let Some(id) = item.get("id").and_then(|s| s.as_str()) {
+                out.push(id.to_string());
+            }
+        }
+    } else {
+        collect_openai_style_models(payload, out);
+    }
+}
+
+fn parse_custom_models_payload(format: CustomApiFormat, payload: &Value) -> Vec<String> {
+    let mut raw = Vec::new();
+    match format {
+        CustomApiFormat::Gemini => collect_gemini_style_models(payload, &mut raw),
+        CustomApiFormat::OpenAiCompat | CustomApiFormat::Anthropic => {
+            collect_openai_style_models(payload, &mut raw)
+        }
+    }
+    let mut dedup = Vec::new();
+    merge_unique(&mut dedup, raw);
+    dedup
 }
 
 /// Parse provider-specific JSON model catalog payloads into canonical model IDs.
 pub fn parse_remote_models_payload(provider_key: &str, payload: &Value) -> Vec<String> {
     let mut out = Vec::new();
     match provider_key {
-        "openrouter" | "openai" | "codex" | "anthropic" | "claude" | "groq" => {
-            if let Some(arr) = payload.get("data").and_then(|v| v.as_array()) {
-                for item in arr {
-                    if let Some(id) = item.get("id").and_then(|s| s.as_str()) {
-                        out.push(id.to_string());
-                    }
-                }
-            }
+        "openrouter" | "openai" | "codex" | "anthropic" | "claude" | "groq" | "deepseek" => {
+            collect_openai_style_models(payload, &mut out);
         }
         "gemini" => {
-            if let Some(arr) = payload.get("models").and_then(|v| v.as_array()) {
-                for item in arr {
-                    if let Some(name) = item.get("name").and_then(|s| s.as_str()) {
-                        let clean = name.strip_prefix("models/").unwrap_or(name);
-                        out.push(clean.to_string());
-                    }
-                }
-            }
+            collect_gemini_style_models(payload, &mut out);
         }
         "cloudflare" => {
             if let Some(arr) = payload.get("result").and_then(|v| v.as_array()) {
@@ -423,6 +908,157 @@ fn merge_unique(target: &mut Vec<String>, incoming: Vec<String>) {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Custom API provider sync (providers.toml)
+// ---------------------------------------------------------------------------------------------
+
+/// Sync one custom provider. `openai_compat` uses `GET {base_url}/models` by default, or the
+/// configured `models_endpoint`, with the key from `custom_provider:<id>` keychain alias,
+/// `api_key_env`, or read-only CLI auth files.
+pub async fn sync_custom_provider_report(
+    cfg: &CustomProviderConfig,
+    secrets: Option<&dyn SecretStore>,
+) -> ModelSyncReport {
+    sync_custom_provider_report_with_timeout(cfg, secrets, REMOTE_SYNC_TIMEOUT).await
+}
+
+pub async fn sync_custom_provider_report_with_timeout(
+    cfg: &CustomProviderConfig,
+    secrets: Option<&dyn SecretStore>,
+    timeout: Duration,
+) -> ModelSyncReport {
+    let alias = cfg.keychain_alias();
+    let mut token = resolve_secret(secrets, &alias, &[]).await;
+    if token.is_none()
+        && let Some(env_name) = cfg.api_key_env.as_deref()
+        && let Ok(v) = std::env::var(env_name)
+    {
+        let t = v.trim().to_string();
+        if !t.is_empty() {
+            token = Some(t);
+        }
+    }
+    if token.is_none() {
+        token = read_cli_auth_token(&cfg.id);
+    }
+
+    let remote = if token.is_none() && cfg.api_key_env.is_some() && !cfg.is_local_endpoint() {
+        SourceOutcome::SkippedReason(format!(
+            "no API key found (set {} or save key in OS keychain alias {})",
+            cfg.api_key_env.as_deref().unwrap_or("API_KEY"),
+            alias
+        ))
+    } else {
+        match tokio::time::timeout(
+            timeout,
+            fetch_custom_models_result(cfg, token.as_deref(), timeout),
+        )
+        .await
+        {
+            Ok(Ok(models)) if models.is_empty() => {
+                SourceOutcome::Failed("returned no models".into())
+            }
+            Ok(Ok(models)) => SourceOutcome::Ok(models),
+            Ok(Err(e)) => SourceOutcome::Failed(e),
+            Err(_) => SourceOutcome::Failed(format!(
+                "timed out after {}",
+                fmt_timeout(timeout)
+            )),
+        }
+    };
+
+    let mut static_models = Vec::new();
+    if let Some(default_model) = &cfg.default_model {
+        merge_unique(&mut static_models, vec![default_model.clone()]);
+    }
+    for model in &cfg.models {
+        merge_unique(&mut static_models, vec![model.clone()]);
+    }
+    let mut models = Vec::new();
+    merge_unique(&mut models, remote.models().to_vec());
+    merge_unique(&mut models, static_models.clone());
+    let cached = load_local_provider_cache(&cfg.id).unwrap_or_default();
+    if models.is_empty() {
+        merge_unique(&mut models, cached.clone());
+    }
+    let mut warning = remote
+        .problem()
+        .map(|p| format!("remote API: {p}"));
+    if models.is_empty() && warning.is_none() {
+        warning = Some("remote API returned no models and no static models are configured".into());
+    }
+    let source_summary = format!(
+        "remote={} static={} cached={} endpoint={}",
+        remote.models().len(),
+        static_models.len(),
+        cached.len(),
+        cfg.resolved_models_endpoint()
+    );
+    if !models.is_empty() {
+        save_local_provider_cache(&cfg.id, &models);
+    }
+    ModelSyncReport {
+        provider: cfg.id.clone(),
+        models,
+        source_summary,
+        warning,
+    }
+}
+
+async fn fetch_custom_models_result(
+    cfg: &CustomProviderConfig,
+    token: Option<&str>,
+    timeout: Duration,
+) -> Result<Vec<String>, String> {
+    let endpoint = cfg.resolved_models_endpoint();
+    let client = crate::http::shared_http_client();
+    let mut req = match cfg.api_format {
+        CustomApiFormat::OpenAiCompat => {
+            let mut r = client.get(&endpoint);
+            if let Some(t) = token {
+                r = r.bearer_auth(t);
+            }
+            r
+        }
+        CustomApiFormat::Anthropic => {
+            let mut r = client.get(&endpoint).header("anthropic-version", "2023-06-01");
+            if let Some(t) = token {
+                if t.starts_with("sk-ant-oat") {
+                    r = r
+                        .bearer_auth(t)
+                        .header("anthropic-beta", "oauth-2025-04-20");
+                } else {
+                    r = r.header("x-api-key", t);
+                }
+            }
+            r
+        }
+        CustomApiFormat::Gemini => {
+            let mut r = client.get(&endpoint);
+            if let Some(t) = token {
+                if t.starts_with("AIza") {
+                    r = r.header("x-goog-api-key", t);
+                } else {
+                    r = r.bearer_auth(t);
+                }
+            }
+            r
+        }
+    };
+    req = req.header("accept", "application/json");
+    let payload = send_json_request(req, timeout).await?;
+    let models = parse_custom_models_payload(cfg.api_format, &payload);
+    if models.is_empty() {
+        Err("returned no models".into())
+    } else {
+        Ok(models)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Local CLI / protocol discovery
+// ---------------------------------------------------------------------------------------------
+
 fn strip_ansi(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
@@ -443,110 +1079,264 @@ fn strip_ansi(input: &str) -> String {
     out
 }
 
-async fn run_cli_with_timeout(bin: &PathBuf, args: &[&str], timeout_secs: u64) -> Option<String> {
+async fn run_cli_with_timeout_result(
+    bin: &PathBuf,
+    args: &[&str],
+    timeout_secs: u64,
+) -> Result<String, String> {
+    let bin_label = bin
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| bin.display().to_string());
+    let cmd_label = if args.is_empty() {
+        format!("`{bin_label}`")
+    } else {
+        format!("`{bin_label} {}`", args.join(" "))
+    };
     let mut cmd = Command::new(bin);
     cmd.args(args).stdin(Stdio::null()).kill_on_drop(true);
     let out = tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output())
         .await
-        .ok()?
-        .ok()?;
+        .map_err(|_| format!("{cmd_label} timed out after {timeout_secs}s"))?
+        .map_err(|e| format!("{cmd_label} failed to start: {e}"))?;
     if !out.status.success() {
-        return None;
+        let code = out
+            .status
+            .code()
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "signal".into());
+        return Err(format!("{cmd_label} exited {code}"));
     }
-    Some(strip_ansi(&String::from_utf8_lossy(&out.stdout)))
+    Ok(strip_ansi(&String::from_utf8_lossy(&out.stdout)))
 }
 
-async fn query_local_cli_models(key: &str) -> Vec<String> {
+fn resolve_cli_bin(bin: &str) -> Option<PathBuf> {
+    let expanded = custom_registry::expand_tilde(bin);
+    if expanded.components().count() > 1 || expanded.is_absolute() {
+        if expanded.is_file() {
+            return Some(expanded);
+        }
+    }
+    find_in_path(bin.trim())
+}
+
+async fn query_local_cli_models_result(key: &str) -> SourceOutcome {
     match key {
         "ollama" => {
-            if let Ok(models) = tier1_http::Tier1OllamaClient::localhost()
-                .list_models()
-                .await
+            if let Ok(Ok(models)) = tokio::time::timeout(
+                Duration::from_secs(4),
+                tier1_http::Tier1OllamaClient::localhost().list_models(),
+            )
+            .await
                 && !models.is_empty()
             {
-                return models;
+                return SourceOutcome::Ok(models);
             }
-            if let Some(bin) = find_in_path("ollama")
-                && let Some(stdout) = run_cli_with_timeout(&bin, &["list"], 5).await
-            {
-                let parsed: Vec<String> = stdout
-                    .lines()
-                    .skip(1)
-                    .filter_map(|l| l.split_whitespace().next())
-                    .map(str::to_string)
-                    .collect();
-                if !parsed.is_empty() {
-                    return parsed;
+            let Some(bin) = find_in_path("ollama") else {
+                return SourceOutcome::Failed("`ollama` CLI not found on PATH".into());
+            };
+            match run_cli_with_timeout_result(&bin, &["list"], 5).await {
+                Ok(stdout) => {
+                    let parsed: Vec<String> = stdout
+                        .lines()
+                        .skip(1)
+                        .filter_map(|l| l.split_whitespace().next())
+                        .map(str::to_string)
+                        .collect();
+                    if parsed.is_empty() {
+                        SourceOutcome::Failed("`ollama list` returned no models".into())
+                    } else {
+                        SourceOutcome::Ok(parsed)
+                    }
                 }
+                Err(e) => SourceOutcome::Failed(e),
             }
-            Vec::new()
         }
         "opencode" => {
-            if let Some(bin) = find_in_path("opencode")
-                && let Some(stdout) = run_cli_with_timeout(&bin, &["models"], 6).await
-            {
-                return stdout
-                    .lines()
-                    .map(str::trim)
-                    .filter(|l| !l.is_empty() && !l.starts_with('─') && l.contains('/'))
-                    .take(60)
-                    .map(str::to_string)
-                    .collect();
+            let Some(bin) = find_in_path("opencode") else {
+                return SourceOutcome::Failed("`opencode` CLI not found on PATH".into());
+            };
+            match run_cli_with_timeout_result(&bin, &["models"], 6).await {
+                Ok(stdout) => {
+                    let parsed: Vec<String> = stdout
+                        .lines()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty() && !l.starts_with('─') && l.contains('/'))
+                        .map(str::to_string)
+                        .collect();
+                    if parsed.is_empty() {
+                        SourceOutcome::Failed("`opencode models` returned no models".into())
+                    } else {
+                        SourceOutcome::Ok(parsed)
+                    }
+                }
+                Err(e) => SourceOutcome::Failed(e),
             }
-            Vec::new()
         }
         "agy" => {
             let bin = find_in_path("agy").or_else(|| find_in_path("antigravity"));
-            if let Some(bin) = bin
-                && let Some(stdout) = run_cli_with_timeout(&bin, &["models"], 6).await
-            {
-                let parsed = parse_cli_model_lines(&stdout);
-                if !parsed.is_empty() {
-                    return parsed;
+            let Some(bin) = bin else {
+                return SourceOutcome::Failed("`agy` CLI not found on PATH".into());
+            };
+            match run_cli_with_timeout_result(&bin, &["models"], 6).await {
+                Ok(stdout) => {
+                    let parsed = parse_cli_model_lines(&stdout);
+                    if parsed.is_empty() {
+                        SourceOutcome::Failed("`agy models` returned no models".into())
+                    } else {
+                        SourceOutcome::Ok(parsed)
+                    }
                 }
+                Err(e) => SourceOutcome::Failed(e),
             }
-            Vec::new()
         }
         "kiro" => {
             let bin = find_in_path("kiro-cli").or_else(|| find_in_path("kiro"));
-            if let Some(bin) = bin
-                && let Some(stdout) = run_cli_with_timeout(&bin, &["models"], 5).await
-            {
-                let parsed = parse_cli_model_lines(&stdout);
-                if !parsed.is_empty() {
-                    return parsed;
+            let Some(bin) = bin else {
+                return SourceOutcome::Failed("`kiro-cli` CLI not found on PATH".into());
+            };
+            match run_cli_with_timeout_result(&bin, &["models"], 5).await {
+                Ok(stdout) => {
+                    let parsed = parse_cli_model_lines(&stdout);
+                    if parsed.is_empty() {
+                        SourceOutcome::Failed("`kiro-cli models` returned no models".into())
+                    } else {
+                        SourceOutcome::Ok(parsed)
+                    }
                 }
+                Err(e) => SourceOutcome::Failed(e),
             }
-            Vec::new()
         }
-        _ => Vec::new(),
+        other => {
+            // Custom agent CLI live model sync via `models_cmd`.
+            if let Some(cfg) = custom_registry::custom_agent_config(other)
+                && let Some((cmd, args)) = cfg.effective_models_cmd()
+            {
+                let Some(bin) = resolve_cli_bin(&cmd) else {
+                    return SourceOutcome::Failed(format!("`{cmd}` not found on PATH"));
+                };
+                let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                match run_cli_with_timeout_result(&bin, &arg_refs, 6).await {
+                    Ok(stdout) => {
+                        let mut parsed = parse_cli_model_lines(&stdout);
+                        if parsed.is_empty() {
+                            parsed = parse_ndjson_model_lines(&stdout);
+                        }
+                        if parsed.is_empty() {
+                            SourceOutcome::Failed(format!("`{cmd}` models command returned no models"))
+                        } else {
+                            SourceOutcome::Ok(parsed)
+                        }
+                    }
+                    Err(e) => SourceOutcome::Failed(e),
+                }
+            } else {
+                SourceOutcome::Skipped
+            }
+        }
     }
 }
 
-/// T3 Code-style local stdio protocol handshake:
-/// - ACP (`gemini --acp`, `devin acp`): `initialize` -> `session/new` -> parse `availableModels` / `configOptions`
+fn parse_ndjson_model_lines(stdout: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in stdout.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Ok(val) = serde_json::from_str::<Value>(line) {
+            if let Some(id) = val
+                .get("id")
+                .or_else(|| val.get("model"))
+                .or_else(|| val.get("name"))
+                .or_else(|| val.get("slug"))
+                .and_then(|v| v.as_str())
+            {
+                merge_unique(&mut out, vec![id.to_string()]);
+            } else if let Some(models) = val.get("models").and_then(|v| v.as_array()) {
+                for item in models {
+                    let id = item
+                        .get("id")
+                        .or_else(|| item.get("name"))
+                        .and_then(|v| v.as_str())
+                        .or_else(|| item.as_str());
+                    if let Some(id) = id {
+                        merge_unique(&mut out, vec![id.to_string()]);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// T3 Code-style local stdio protocol handshake result:
+/// - ACP (`gemini --acp`, `devin acp`): `initialize` -> `session/new` -> parse `availableModels`
 /// - Codex (`codex app-server`): `initialize` -> `model/list` -> parse `result.data[].id`
-async fn query_local_protocol_models(key: &str) -> Vec<String> {
+async fn query_local_protocol_models_result(key: &str) -> SourceOutcome {
     match key {
         "gemini" => {
-            if let Some(bin) = find_in_path("gemini") {
-                return probe_acp_session_models(&bin, &["--acp"]).await;
+            let Some(bin) = find_in_path("gemini") else {
+                return SourceOutcome::Failed("`gemini` CLI not found on PATH".into());
+            };
+            let models = probe_acp_session_models(&bin, &["--acp"]).await;
+            if models.is_empty() {
+                SourceOutcome::Failed(
+                    "`gemini --acp` returned no models (handshake failed or timed out)".into(),
+                )
+            } else {
+                SourceOutcome::Ok(models)
             }
-            Vec::new()
         }
         "devin" => {
-            if let Some(bin) = find_in_path("devin") {
-                return probe_acp_session_models(&bin, &["acp"]).await;
+            let Some(bin) = find_in_path("devin") else {
+                return SourceOutcome::Failed("`devin` CLI not found on PATH".into());
+            };
+            let models = probe_acp_session_models(&bin, &["acp"]).await;
+            if models.is_empty() {
+                SourceOutcome::Failed(
+                    "`devin acp` returned no models (handshake failed or timed out)".into(),
+                )
+            } else {
+                SourceOutcome::Ok(models)
             }
-            Vec::new()
         }
         "codex" => {
-            if let Some(bin) = find_in_path("codex") {
-                return probe_codex_app_server_models(&bin).await;
+            let Some(bin) = find_in_path("codex") else {
+                return SourceOutcome::Failed("`codex` CLI not found on PATH".into());
+            };
+            let models = probe_codex_app_server_models(&bin).await;
+            if models.is_empty() {
+                SourceOutcome::Failed(
+                    "`codex app-server` returned no models (handshake failed or timed out)".into(),
+                )
+            } else {
+                SourceOutcome::Ok(models)
             }
-            Vec::new()
         }
-        _ => Vec::new(),
+        other => {
+            if let Some(cfg) = custom_registry::custom_agent_config(other)
+                && cfg.output_mode == custom_registry::CustomOutputMode::Acp
+            {
+                let Some(bin) = resolve_cli_bin(&cfg.binary) else {
+                    return SourceOutcome::Failed(format!(
+                        "`{}` CLI not found on PATH",
+                        cfg.binary
+                    ));
+                };
+                let models = probe_acp_session_models(&bin, &[]).await;
+                if models.is_empty() {
+                    SourceOutcome::Failed(format!(
+                        "`{}` ACP handshake returned no models",
+                        cfg.id
+                    ))
+                } else {
+                    SourceOutcome::Ok(models)
+                }
+            } else {
+                SourceOutcome::Skipped
+            }
+        }
     }
 }
 
@@ -801,6 +1591,17 @@ fn read_local_provider_config_models(key: &str) -> Vec<String> {
                 out.push(m.to_string());
             }
         }
+        "ollama" => {
+            if let Ok(raw) = std::fs::read_to_string(home.join(".ollama/history")) {
+                for line in raw.lines().take(5) {
+                    if let Some(id) = line.split_whitespace().next()
+                        && id.contains(':')
+                    {
+                        out.push(id.to_string());
+                    }
+                }
+            }
+        }
         _ => {}
     }
 
@@ -839,7 +1640,7 @@ fn parse_cli_model_lines(stdout: &str) -> Vec<String> {
             }
         }
     }
-    out.truncate(50);
+    out.truncate(500);
     out
 }
 
@@ -995,6 +1796,12 @@ mod tests {
             parse_remote_models_payload("higgsfield", &higgsfield),
             vec!["soul-2.0", "cinema-studio"]
         );
+
+        let deepseek = json!({ "data": [{ "id": "deepseek-chat" }, { "id": "deepseek-reasoner" }] });
+        assert_eq!(
+            parse_remote_models_payload("deepseek", &deepseek),
+            vec!["deepseek-chat", "deepseek-reasoner"]
+        );
     }
 
     #[tokio::test]
@@ -1048,5 +1855,216 @@ mod tests {
         assert_eq!(canonical_provider_key("../../etc/passwd"), "unknown");
         assert!(local_cache_path("../escape").is_none());
         assert!(local_cache_path("openai").is_some());
+    }
+
+    #[test]
+    fn reads_readonly_cli_auth_tokens_for_all_auth_formats() {
+        let home = std::env::temp_dir().join(format!("quel-auth-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(home.join(".config/opencode")).unwrap();
+        std::fs::write(
+            home.join(".config/opencode/auth.json"),
+            r#"{"openai":{"type":"api","key":"sk-opencode-test"},"groq":{"key":"gsk-test"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            read_cli_auth_token_from_home(&home, "openai").as_deref(),
+            Some("sk-opencode-test")
+        );
+        assert_eq!(
+            read_cli_auth_token_from_home(&home, "groq").as_deref(),
+            Some("gsk-test")
+        );
+        std::fs::create_dir_all(home.join(".codex")).unwrap();
+        std::fs::write(
+            home.join(".codex/auth.json"),
+            r#"{"OPENAI_API_KEY":"sk-codex-test"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            read_cli_auth_token_from_home(&home, "codex").as_deref(),
+            Some("sk-codex-test")
+        );
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        std::fs::write(
+            home.join(".claude/.credentials.json"),
+            r#"{"claudeAiOauth":{"accessToken":"claude-oauth-test"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            read_cli_auth_token_from_home(&home, "claude").as_deref(),
+            Some("claude-oauth-test")
+        );
+        std::fs::create_dir_all(home.join(".gemini")).unwrap();
+        std::fs::write(
+            home.join(".gemini/oauth_creds.json"),
+            r#"{"access_token":"ya29-test"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            read_cli_auth_token_from_home(&home, "gemini").as_deref(),
+            Some("ya29-test")
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    async fn spawn_http_once(
+        status_line: &'static str,
+        body: &'static str,
+        delay: Duration,
+    ) -> (u16, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock");
+        let port = listener.local_addr().unwrap().port();
+        let handle = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await;
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                let resp = format!(
+                    "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+        (port, handle)
+    }
+
+    fn custom_openai_cfg(port: u16) -> CustomProviderConfig {
+        CustomProviderConfig {
+            id: format!("mock-provider-{}", uuid::Uuid::new_v4().simple()),
+            name: "Mock Provider".into(),
+            api_format: CustomApiFormat::OpenAiCompat,
+            base_url: format!("http://127.0.0.1:{port}/v1"),
+            api_key_env: None,
+            default_model: None,
+            models: vec![],
+            models_endpoint: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn custom_openai_compat_provider_syncs_from_mocked_v1_models_endpoint() {
+        let body = r#"{"data":[{"id":"mock-fast"},{"id":"mock-pro"}]}"#;
+        let (port, server) = spawn_http_once("HTTP/1.1 200 OK", body, Duration::ZERO).await;
+        let cfg = custom_openai_cfg(port);
+        let store = crate::KeychainSecretStore::session_ram_only();
+        store
+            .set(
+                &cfg.keychain_alias(),
+                zeroize::Zeroizing::new("sk-mock-key".to_string()),
+            )
+            .await
+            .unwrap();
+        let report =
+            sync_custom_provider_report_with_timeout(&cfg, Some(&store), Duration::from_secs(2))
+                .await;
+        let _ = server.await;
+        assert_eq!(report.models, vec!["mock-fast", "mock-pro"]);
+        assert!(report.source_summary.contains("remote=2"), "{}", report.source_summary);
+        assert!(report.warning.is_none(), "warning: {:?}", report.warning);
+        assert_eq!(report.provider, cfg.id);
+    }
+
+    #[tokio::test]
+    async fn parallel_sync_report_surfaces_http_401_and_timeout_warnings() {
+        let (port_401, server_401) = spawn_http_once(
+            "HTTP/1.1 401 Unauthorized",
+            r#"{"error":{"message":"invalid api key"}}"#,
+            Duration::ZERO,
+        )
+        .await;
+        let cfg_401 = custom_openai_cfg(port_401);
+        let store = crate::KeychainSecretStore::session_ram_only();
+        store
+            .set(
+                &cfg_401.keychain_alias(),
+                zeroize::Zeroizing::new("sk-bad-key".to_string()),
+            )
+            .await
+            .unwrap();
+
+        let (port_slow, server_slow) =
+            spawn_http_once("HTTP/1.1 200 OK", r#"{"data":[{"id":"late"}]}"#, Duration::from_millis(400))
+                .await;
+        let cfg_slow = custom_openai_cfg(port_slow);
+
+        let (bad, slow) = tokio::join!(
+            sync_custom_provider_report_with_timeout(&cfg_401, Some(&store), Duration::from_secs(2)),
+            sync_custom_provider_report_with_timeout(&cfg_slow, Some(&store), Duration::from_millis(80)),
+        );
+        let _ = server_401.await;
+        let _ = server_slow.await;
+
+        assert!(
+            bad.warning.as_deref().is_some_and(|w| w.contains("HTTP 401")),
+            "401 warning missing: {:?}",
+            bad.warning
+        );
+        assert!(
+            slow.warning
+                .as_deref()
+                .is_some_and(|w| w.contains("timed out")),
+            "timeout warning missing: {:?}",
+            slow.warning
+        );
+        assert!(bad.source_summary.contains("remote=0"));
+        assert!(slow.source_summary.contains("remote=0"));
+    }
+
+    #[tokio::test]
+    async fn custom_provider_report_has_live_models_plus_warning_for_bad_key() {
+        // A live endpoint returning models and a second custom provider failing 401 both produce
+        // structured ModelSyncReport values during one parallel join.
+        let (port_ok, server_ok) = spawn_http_once(
+            "HTTP/1.1 200 OK",
+            r#"{"data":[{"id":"live-a"},{"id":"live-b"},{"id":"live-c"}]}"#,
+            Duration::ZERO,
+        )
+        .await;
+        let cfg_ok = custom_openai_cfg(port_ok);
+        let report = sync_custom_provider_report_with_timeout(
+            &cfg_ok,
+            None,
+            Duration::from_secs(2),
+        )
+        .await;
+        let _ = server_ok.await;
+        assert_eq!(report.models, vec!["live-a", "live-b", "live-c"]);
+        assert!(report.warning.is_none());
+
+        let (port_bad, server_bad) = spawn_http_once(
+            "HTTP/1.1 401 Unauthorized",
+            "{}",
+            Duration::ZERO,
+        )
+        .await;
+        let cfg_bad = custom_openai_cfg(port_bad);
+        let store = crate::KeychainSecretStore::session_ram_only();
+        store
+            .set(
+                &cfg_bad.keychain_alias(),
+                zeroize::Zeroizing::new("sk-bad".to_string()),
+            )
+            .await
+            .unwrap();
+        let bad = sync_custom_provider_report_with_timeout(
+            &cfg_bad,
+            Some(&store),
+            Duration::from_secs(2),
+        )
+        .await;
+        let _ = server_bad.await;
+        assert!(
+            bad.warning
+                .as_deref()
+                .is_some_and(|w| w.contains("HTTP 401")),
+            "{:?}",
+            bad.warning
+        );
     }
 }

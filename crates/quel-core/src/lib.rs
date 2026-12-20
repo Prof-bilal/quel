@@ -81,7 +81,11 @@ pub use runtime::custom_registry::{
     refresh_custom_registry_cache, render_agent_block, render_provider_block,
     upsert_custom_agent, upsert_custom_provider, validate_http_url, infer_api_format,
 };
-pub use runtime::model_sync::canonical_provider_key;
+pub use runtime::model_sync::{
+    ModelSyncReport, canonical_provider_key, fetch_remote_models_from_endpoint_result,
+    sync_custom_provider_report, sync_models_for_provider_report_live,
+    sync_models_for_provider_report_with_secrets,
+};
 pub use runtime::slm_boost::{boost_prompt_for_model, is_small_model, should_escalate_to_frontier};
 pub use runtime::{
     CliSandbox, NativeHttpProvider, PermissionFlagStyle, PromptDelivery, RUNTIME_DESCRIPTORS,
