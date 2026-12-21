@@ -1,0 +1,117 @@
+{
+  "date": "2026-12-21",
+  "timestamp": "2026-12-21T10:19:40+0500",
+  "host": {
+    "cpu_model": "AMD Ryzen 5 7430U with Radeon Graphics",
+    "cpus": 12,
+    "mem_total_kib": 7500372,
+    "mem_total_gib": 7.15,
+    "mem_available_start_kib": 4261372,
+    "swap_total_kib": 20971516,
+    "kernel": "7.2.15-4-omarchy",
+    "distro": "Omarchy",
+    "os_release": {
+      "NAME": "Omarchy",
+      "PRETTY_NAME": "Omarchy",
+      "ID": "omarchy",
+      "ID_LIKE": "arch",
+      "BUILD_ID": "4.5.0",
+      "VERSION_ID": "4.5.0",
+      "ANSI_COLOR": "38;2;158;206;106",
+      "HOME_URL": "https://omarchy.org/",
+      "DOCUMENTATION_URL": "https://learn.omacom.io/2/the-omarchy-manual",
+      "SUPPORT_URL": "https://discord.gg/tXFUdasqhY",
+      "BUG_REPORT_URL": "https://github.com/omacom/omarchy/issues",
+      "LOGO": "omarchy"
+    },
+    "hostname": "bilal"
+  },
+  "machine": "AMD Ryzen 5 7430U with Radeon Graphics / 12 vCPU / 7.2 GiB RAM / Linux 7.2.15-4-omarchy / Omarchy",
+  "commit": "f0c6b6f8bc24e33fba3bf436612f4a7b9e3211f6",
+  "commit_short": "f0c6b6f",
+  "git_dirty": true,
+  "git_status_lines": 70,
+  "tools": {
+    "quel_commit": "f0c6b6f8bc24e33fba3bf436612f4a7b9e3211f6",
+    "quel_release_path": "/home/abullah/Documents/agent-lean/quel/target/release/quel",
+    "opencode": {
+      "path": "/home/abullah/.local/bin/opencode",
+      "exists": true,
+      "mode": "-rwxr-xr-x",
+      "size": 270481584,
+      "mtime": "2026-12-19T10:10:01"
+    },
+    "opencode_path": "/home/abullah/.local/bin/opencode",
+    "opencode_version": "opencode v2.6.4",
+    "devin": {
+      "path": "/home/abullah/.local/bin/devin",
+      "exists": true,
+      "mode": "-rwxr-xr-x",
+      "size": 263453800,
+      "mtime": "2026-12-20T08:17:24"
+    },
+    "devin_path": "/home/abullah/.local/bin/devin",
+    "devin_version": "devin 3000.17.27 (42de450d5a72)",
+    "devin_auth_ok": true,
+    "devin_auth_status": "Logged in (via Devin).",
+    "devin_doctor_ok": true,
+    "warden": {
+      "path": "/home/abullah/.local/bin/warden",
+      "exists": true,
+      "mode": "-rwxr-xr-x",
+      "size": 10514592,
+      "mtime": "2026-12-20T17:48:53"
+    },
+    "warden_path": "/home/abullah/.local/bin/warden",
+    "warden_version": "warden version v0.2.0-beta.12-25-g651257d",
+    "warden_mtime": "2026-12-20T17:48:53",
+    "warden_doctor_ready": true,
+    "WARDEN_AUDIT_TRACE": null,
+    "WARDEN_TRACE": null,
+    "cgroup": {
+      "v2": true,
+      "fs_type": "cgroup2fs",
+      "controllers": [
+        "cpuset",
+        "cpu",
+        "io",
+        "memory",
+        "hugetlb",
+        "pids",
+        "rdma",
+        "misc",
+        "dmem"
+      ],
+      "memory_controller": true,
+      "pids_controller": true,
+      "proc_self_cgroup": "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-freebuff-4971.scope",
+      "leaf_cgroup": "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/app-freebuff-4971.scope",
+      "memory_max_supported": true,
+      "pids_max_supported": true,
+      "memory_reclaim_present": true,
+      "memory_reclaim_writable": true
+    },
+    "zram_present": false
+  },
+  "run": {
+    "runtimes": [
+      "opencode",
+      "devin"
+    ],
+    "models_by_runtime": {
+      "opencode": "openai/mock-model",
+      "devin": "swe-2-flash-medium"
+    },
+    "prompt": "Inspect this project top-level files and README. Do not modify any files. Then reply with a 100-word summary of what the project does.",
+    "timeout_s": 120,
+    "runs_per_condition": 3,
+    "cooldown_s": 20,
+    "task_retries": 2,
+    "task_retry_delay_s": 5.0,
+    "reclaim_idle_s": 5,
+    "reclaim_linger_s": 35,
+    "model": "openai/mock-model",
+    "opencode_model": "openai/mock-model",
+    "devin_model": "swe-2-flash-medium"
+  }
+}

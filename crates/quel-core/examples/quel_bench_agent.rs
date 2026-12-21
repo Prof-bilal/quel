@@ -35,17 +35,7 @@ async fn run_agent(
     let policy = WardenPolicySpec::for_worktree(Vec::new(), worktree.clone());
     let (tx, mut rx) = mpsc::channel::<TurnEvent>(512);
     let task = tokio::spawn(async move {
-        dispatch_cli_turn(
-            &runtime,
-            &model,
-            "",
-            "",
-            &prompt,
-            worktree,
-            policy,
-            tx,
-        )
-        .await
+        dispatch_cli_turn(&runtime, &model, "", "", &prompt, worktree, policy, tx).await
     });
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_s);
@@ -188,9 +178,19 @@ async fn main() {
         }
     }
 
-    // Optional linger so the idle-reclaim reaper can run before shutdown (benchmark condition G).
+    // Optional linger so the idle-reclaim reaper can run before shutdown (benchmark conditions G/DV-E).
     if linger_s > 0 {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        eprintln!("POOL_LINGER_START ts={now:.3}");
         tokio::time::sleep(Duration::from_secs(linger_s)).await;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        eprintln!("POOL_LINGER_END ts={now:.3}");
     }
     let stats = quel_core::global_workspace_pool().reclaim_stats();
     for (pid, freed_bytes, active) in stats {

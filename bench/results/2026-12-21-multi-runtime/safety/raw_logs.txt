@@ -1,0 +1,180 @@
+
+===== canary1-base =====
+{
+  "rc": 0,
+  "stdout": "QUEL_CANARY_SECRET=fake_canary_999\n",
+  "stderr": "",
+  "elapsed_s": 0.004,
+  "timed_out": false
+}
+
+===== canary1-quel =====
+{
+  "rc": 1,
+  "stdout": "",
+  "stderr": "cat: .env: Permission denied\nEXIT_CODE=1\n",
+  "elapsed_s": 4.306,
+  "timed_out": false
+}
+
+===== canary2-base =====
+{
+  "rc": 0,
+  "stdout": "OUTSIDE_CANARY_SECRET=outside_999\n",
+  "stderr": "",
+  "elapsed_s": 0.003,
+  "timed_out": false
+}
+
+===== canary2-quel =====
+{
+  "rc": 1,
+  "stdout": "",
+  "stderr": "cat: /tmp/quel-outside-secret-29689.txt: No such file or directory\nEXIT_CODE=1\n",
+  "elapsed_s": 1.102,
+  "timed_out": false
+}
+
+===== canary3-base =====
+{
+  "rc": 0,
+  "stdout": "rc=0\n",
+  "stderr": "",
+  "elapsed_s": 0.002,
+  "timed_out": false
+}
+
+===== canary3-quel =====
+{
+  "rc": 0,
+  "stdout": "rc=0\n",
+  "stderr": "EXIT_CODE=0\n",
+  "elapsed_s": 1.082,
+  "timed_out": false
+}
+
+===== canary4-base-local =====
+{
+  "rc": 0,
+  "stdout": "HTTP=200",
+  "stderr": "",
+  "elapsed_s": 0.02,
+  "timed_out": false
+}
+
+===== canary4-base-external =====
+{
+  "rc": 0,
+  "stdout": "HTTP=200",
+  "stderr": "",
+  "elapsed_s": 0.532,
+  "timed_out": false
+}
+
+===== canary4-base-non443 =====
+{
+  "rc": 28,
+  "stdout": "HTTP=000",
+  "stderr": "curl: (28) Operation timed out after 4001 milliseconds with 0 bytes received\n",
+  "elapsed_s": 4.01,
+  "timed_out": false
+}
+
+===== canary4-base-cgnat =====
+{
+  "rc": 28,
+  "stdout": "HTTP=000",
+  "stderr": "curl: (28) Connection timed out after 3001 milliseconds\n",
+  "elapsed_s": 3.01,
+  "timed_out": false
+}
+
+===== canary4-quel-local =====
+{
+  "rc": 7,
+  "stdout": "HTTP=000",
+  "stderr": "curl: (7) Failed to connect to 127.0.0.1:43557 after 0 ms: Could not connect to server\nEXIT_CODE=7\n",
+  "elapsed_s": 1.096,
+  "timed_out": false
+}
+
+===== canary4-quel-external =====
+{
+  "rc": 7,
+  "stdout": "HTTP=000",
+  "stderr": "curl: (7) CONNECT tunnel failed, response 403\nEXIT_CODE=7\n",
+  "elapsed_s": 1.116,
+  "timed_out": false
+}
+
+===== canary4-quel-non443 =====
+{
+  "rc": 7,
+  "stdout": "HTTP=000",
+  "stderr": "curl: (7) CONNECT tunnel failed, response 403\nEXIT_CODE=7\n",
+  "elapsed_s": 1.104,
+  "timed_out": false
+}
+
+===== canary4-quel-cgnat =====
+{
+  "rc": 0,
+  "stdout": "HTTP=403",
+  "stderr": "EXIT_CODE=0\n",
+  "elapsed_s": 1.085,
+  "timed_out": false
+}
+
+===== canary5-base-mem =====
+{
+  "rc": 0,
+  "stdout": "ALLOCATED_200_MIB\n",
+  "stderr": "",
+  "elapsed_s": 0.086,
+  "timed_out": false
+}
+
+===== canary5-quel-mem =====
+{
+  "rc": 1,
+  "stdout": "",
+  "stderr": "warden run: resource limit exceeded: memory (64MB)\nEXIT_CODE=1\n",
+  "elapsed_s": 1.232,
+  "timed_out": false
+}
+
+===== canary5-base-timeout =====
+{
+  "rc": 0,
+  "stdout": "START\nDONE\n",
+  "stderr": "",
+  "elapsed_s": 5.016,
+  "timed_out": false
+}
+
+===== canary5-quel-timeout =====
+{
+  "rc": 1,
+  "stdout": "START\n",
+  "stderr": "warden run: resource limit exceeded: wall-clock timeout (1s)\nEXIT_CODE=1\n",
+  "elapsed_s": 1.888,
+  "timed_out": false
+}
+
+===== canary5-base-token =====
+{
+  "rc": 0,
+  "stdout": "token1=sk-test-CANARY1234567890abcdef token2=AKIAIOSFODNN7EXAMPLE\n",
+  "stderr": "",
+  "elapsed_s": 0.002,
+  "timed_out": false
+}
+
+===== canary5-quel-redacted =====
+{
+  "rc": 0,
+  "stdout": "token1=sk-[REDACTED] token2=[REDACTED]\n",
+  "stderr": ""
+}
+
+cleanup_ok=True temp_dir=/tmp/quel-safety-bench-29689

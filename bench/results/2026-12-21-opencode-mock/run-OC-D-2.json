@@ -1,0 +1,124 @@
+{
+  "arm": "quel",
+  "condition": "OC-D",
+  "agents": 1,
+  "pool_enabled": true,
+  "run_id": "2",
+  "valid": true,
+  "retry_events": [],
+  "task_retry_count": 0,
+  "warden_audit_trace_env": null,
+  "failure_classes": [],
+  "attempt_used": 1,
+  "attempts": [
+    {
+      "attempt": 1,
+      "valid": true,
+      "retryable": false,
+      "failure_classes": [],
+      "tasks_ok": 1,
+      "tasks_total": 1,
+      "log_dir": "/home/abullah/Documents/agent-lean/quel/bench/results/2026-12-21-multi-runtime/logs/opencode-quel-2/attempt-1"
+    }
+  ],
+  "runtime": "opencode",
+  "cli_version": "opencode v2.6.4",
+  "cli_bin": "/home/abullah/.local/bin/opencode",
+  "opencode_version": "opencode v2.6.4",
+  "devin_version": null,
+  "opencode_bin": "/home/abullah/.local/bin/opencode",
+  "devin_bin": null,
+  "started_at": "2026-12-21T14:55:55",
+  "model": "openai/mock-model",
+  "prompt": "Inspect this project top-level files and README. Do not modify any files. Then reply with a 100-word summary of what the project does.",
+  "timeout_s": 90.0,
+  "interval_s": 1.0,
+  "launch_stagger_s": 0.1,
+  "projects": [
+    "/home/abullah/Projects/ModelChecker"
+  ],
+  "summary": {
+    "peak_process_count": 10,
+    "disk_write_mb": 37.02,
+    "swap_delta_mib": 43.6,
+    "zram_delta_mib": 0.0,
+    "total_mem_mb": 515.23,
+    "first_answer_s": 2.365,
+    "samples": 5,
+    "peak_total_pss_mib": 471.63,
+    "peak_total_rss_mib": 507.2,
+    "min_mem_available_mib": 2336.1,
+    "min_mem_available_pct": 31.89,
+    "psi_memory_some_max_avg10": 0.32,
+    "psi_memory_full_max_avg10": 0.18,
+    "psi_memory_some_stall_ms": 44.8,
+    "psi_memory_full_stall_ms": 44.5,
+    "psi_io_some_stall_ms": 184.3,
+    "psi_cpu_some_stall_ms": 57.5,
+    "psi_io_some_max_avg10": 4.28,
+    "disk_sectors_read": 330112,
+    "disk_sectors_written": 75808,
+    "vmstat_delta": {
+      "pswpin": 0,
+      "pswpout": 0,
+      "pgscan_direct": 0,
+      "pgsteal_direct": 0,
+      "pgmajfault": 125
+    },
+    "swap_used_start_mib": 1782.2,
+    "swap_used_end_mib": 1825.8,
+    "cgroup_memory_events_delta": {
+      "sock_throttled": 0,
+      "oom_kill": 0,
+      "low": 0,
+      "oom_group_kill": 0,
+      "max": 0,
+      "high": 0,
+      "oom": 0
+    },
+    "tasks_ok": 1,
+    "tasks_total": 1,
+    "time_to_first_output_s": [
+      2.365
+    ],
+    "time_to_complete_s": [
+      3.081
+    ],
+    "wall_time_s": 3.081,
+    "process_wall_time_s": 3.132,
+    "pool_daemons": 1,
+    "pool_spawn_count": 1,
+    "pool_reclaim": [
+      {
+        "pid": 15165,
+        "freed_bytes": 0,
+        "freed_mib": 0.0,
+        "active_turns": 0
+      }
+    ],
+    "usability_max_lag_ms": 0.1,
+    "usability_p95_lag_ms": 0.1,
+    "usability_note": "smooth",
+    "task_retry_count": 0
+  },
+  "agent_results": [
+    {
+      "index": 1,
+      "project": "/home/abullah/Projects/ModelChecker",
+      "pid": 15145,
+      "exit_code": 0,
+      "ok": true,
+      "timed_out": false,
+      "duration_s": 3.081,
+      "first_output_s": 2.365,
+      "stdout_bytes": 508,
+      "stderr_bytes": 247,
+      "stdout_tail": "This mock project is a small demo repository. It contains top level files and a README that describes its purpose. The mock response verifies the shared opencode serve daemon pool works end to end with streaming deltas, tool events, and clean shutdown. This mock project is a small demo repository. It contains top level files and a README that describes its purpose. The mock response verifies the shared opencode serve daemon pool works end to end with streaming deltas, tool events, and clean shutdown.  \n",
+      "stderr_tail": "SPAWNED_PID[1]=15165\nQUEL_AGENT_RESULT index=1 ok=1 first_output_ms=2365 duration_ms=3081\nPOOL_RECLAIM pid=15165 freed_bytes=0 freed_mib=0.00 active_turns=0\nPOOL_STATS daemons=1 spawn_count=1\n[quel-pool] shutdown runtime=opencode daemon pid=15165\n",
+      "stdout_log": "/home/abullah/Documents/agent-lean/quel/bench/results/2026-12-21-multi-runtime/logs/opencode-quel-2/attempt-1/quel-2-1.stdout.log",
+      "stderr_log": "/home/abullah/Documents/agent-lean/quel/bench/results/2026-12-21-multi-runtime/logs/opencode-quel-2/attempt-1/quel-2-1.stderr.log",
+      "retries": 0,
+      "failure_class": null
+    }
+  ]
+}

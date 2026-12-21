@@ -9,7 +9,10 @@
 //!                         [--memory-mb N] [--timeout-s N] -- <command...>
 //!   quel_safety_probe redact  (reads stdin, prints redacted text)
 
-use quel_core::{WardenPolicySpec, WardenRunner, redact_secrets};
+use quel_core::{
+    SandboxNetworkMode, WardenPolicySpec, WardenRunner, apply_runtime_sandbox_profile,
+    redact_secrets,
+};
 use std::io::{Read, Write};
 use std::path::PathBuf;
 
@@ -17,6 +20,7 @@ async fn exec(args: &[String]) -> i32 {
     let mut worktree: Option<PathBuf> = None;
     let mut run_id = "safety".to_string();
     let mut strict = false;
+    let mut runtime: Option<String> = None;
     let mut memory_mb: u32 = 2048;
     let mut timeout_s: u32 = 20;
     let mut command: Vec<String> = Vec::new();
@@ -34,6 +38,10 @@ async fn exec(args: &[String]) -> i32 {
                 }
             }
             "--strict" => strict = true,
+            "--runtime" => {
+                i += 1;
+                runtime = args.get(i).cloned();
+            }
             "--memory-mb" => {
                 i += 1;
                 if let Some(v) = args.get(i) {
@@ -62,8 +70,16 @@ async fn exec(args: &[String]) -> i32 {
         eprintln!("missing command after --");
         return 2;
     }
-    let mut spec = WardenPolicySpec::for_worktree(command, worktree);
-    if strict {
+    let mut spec = WardenPolicySpec::for_worktree(command.clone(), worktree);
+    if let Some(rt) = runtime.as_deref() {
+        let mode = if strict {
+            SandboxNetworkMode::Strict
+        } else {
+            SandboxNetworkMode::Dev
+        };
+        let bin = std::fs::canonicalize(&command[0]).unwrap_or_else(|_| PathBuf::from(&command[0]));
+        apply_runtime_sandbox_profile(rt, &bin, mode, &mut spec);
+    } else if strict {
         spec.allow_hosts.clear();
     }
     spec.memory_mb = memory_mb;

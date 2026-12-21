@@ -43,6 +43,7 @@ DEFAULT_PROJECTS = [
 ]
 
 DEFAULT_MODEL = "opencode/deepseek-v4.1-flash-free"
+DEFAULT_DEVIN_MODEL = "swe-2-flash-medium"
 
 DEFAULT_PROMPT = (
     "Inspect this project's top-level files and README. Do not modify any files. "
@@ -151,6 +152,13 @@ def read_zram() -> Optional[dict[str, int]]:
         return None
     nums = [int(x) for x in raw.split()[:11] if x.isdigit()]
     return {"raw_nums": nums}
+
+
+def zram_used_mib(zram: Optional[dict[str, int]]) -> float:
+    if not zram or not zram.get("raw_nums"):
+        return 0.0
+    # zram mm_stat field 0 is orig_data_size in bytes.
+    return round(zram["raw_nums"][0] / (1024.0 * 1024.0), 2)
 
 
 def read_swap_used_kib() -> int:
@@ -431,6 +439,7 @@ def snapshot(agents: list[AgentRun]) -> dict[str, Any]:
             total_rss += m["rss_mib"]
             alive += 1
     total_processes = sum(m["pids"] for m in per_agent)
+    zram = read_zram()
     return {
         "t": round(time.time(), 3),
         "agents_alive": alive,
@@ -440,12 +449,13 @@ def snapshot(agents: list[AgentRun]) -> dict[str, Any]:
         "mem_available_mib": round(avail_kib / 1024.0, 1),
         "mem_available_pct": round(avail_kib * 100.0 / total_kib, 2) if total_kib else 0.0,
         "swap_used_mib": round(read_swap_used_kib() / 1024.0, 1),
+        "zram_used_mib": zram_used_mib(zram),
         "psi_memory": mem_some,
         "psi_io": io,
         "psi_cpu": cpu,
         "vmstat": read_vmstat(),
         "disk": read_diskstats(),
-        "zram": read_zram(),
+        "zram": zram,
         "per_agent": per_agent,
     }
 
@@ -477,10 +487,14 @@ def summarize(samples: list[dict[str, Any]], agent_results: list[dict[str, Any]]
     first_outputs = [a["first_output_s"] for a in agent_results if a["first_output_s"] is not None]
     durations = [a["duration_s"] for a in agent_results]
     peak_process_count = max((s.get("total_processes", 0) for s in samples), default=0)
+    swap_delta = round(last["swap_used_mib"] - first["swap_used_mib"], 1)
+    zram_delta = round(last.get("zram_used_mib", 0.0) - first.get("zram_used_mib", 0.0), 2)
     return {
         "peak_process_count": peak_process_count,
         "disk_write_mb": round(sectors_written * 512.0 / (1024.0 * 1024.0), 2),
-        "swap_delta_mib": round(last["swap_used_mib"] - first["swap_used_mib"], 1),
+        "swap_delta_mib": swap_delta,
+        "zram_delta_mib": zram_delta,
+        "total_mem_mb": round(peak_pss + max(swap_delta, 0.0), 2),
         "first_answer_s": round(min(first_outputs), 3) if first_outputs else None,
         "samples": len(samples),
         "peak_total_pss_mib": peak_pss,
@@ -549,34 +563,60 @@ def log_tail(path: str, max_bytes: int = 131072) -> str:
         return ""
 
 
+PROVIDER_QUOTA_PATTERNS = (
+    "free usage limit",
+    "freeusagelimiterror",
+    "quota exceeded",
+    "quota exhausted",
+    "usage limit reached",
+    "usage_limit_reached",
+    "insufficient quota",
+    "out of credits",
+    "credit balance",
+    "billing limit",
+    "resource_exhausted",
+)
+
+PROVIDER_OOM_PATTERNS = (
+    "out of memory",
+    "oom-kill",
+    "oom_kill",
+    "cannot allocate memory",
+    "memory cgroup out of memory",
+)
+
+
 def classify_failure(result: dict[str, Any]) -> Optional[str]:
-    """Return a retryable class for a failed agent, or None if not retryable."""
+    """Return a failure class for a failed agent (quota/OOM/transient), or None."""
     text = (log_tail(result.get("stdout_log", "")) + "\n" + log_tail(result.get("stderr_log", ""))).lower()
     if not text.strip():
         text = ((result.get("stdout_tail") or "") + "\n" + (result.get("stderr_tail") or "")).lower()
     if ("create audit trace" in text or "create trace log" in text) and "file exists" in text:
         return "warden_trace_collision"
-    if "free usage limit" in text or "freeusagelimiterror" in text:
+    if any(p in text for p in PROVIDER_QUOTA_PATTERNS):
         return "provider_quota"
+    if any(p in text for p in PROVIDER_OOM_PATTERNS) or result.get("exit_code") in (-9, 137):
+        return "oom"
     if any(p in text for p in PROVIDER_TRANSIENT_PATTERNS):
         return "provider_transient"
     return None
 
 
-def current_opencode_version(opencode_bin: str) -> str:
+def current_cli_version(binary: str) -> str:
     try:
-        r = subprocess.run([opencode_bin, "--version"], capture_output=True, text=True, timeout=20)
+        r = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=20)
         return (r.stdout or r.stderr).strip()
     except (OSError, subprocess.TimeoutExpired):
         return "unknown"
 
 
-def expected_opencode_version(out_dir: Path) -> Optional[str]:
+def expected_runtime_version(out_dir: Path, runtime: str) -> Optional[str]:
     meta = out_dir / "meta.json"
     if not meta.is_file():
         return None
     try:
-        return json.loads(meta.read_text()).get("tools", {}).get("opencode_version")
+        tools = json.loads(meta.read_text()).get("tools", {})
+        return tools.get(f"{runtime}_version")
     except Exception:  # noqa: BLE001
         return None
 
@@ -643,7 +683,7 @@ def run_attempt(args: argparse.Namespace, attempt: int, projects: list[str],
                 worktrees.append(dest)
         else:
             # Quel pooled arm: all N agents run in ONE shared workspace through one multi-agent
-            # process, so they share ONE Warden-sandboxed `opencode serve` daemon.
+            # process, so they share ONE Warden-sandboxed daemon (opencode serve or devin acp).
             repo = projects[0]
             dest = work_base / f"shared-{Path(repo).name}"
             add_worktree(repo, dest)
@@ -661,10 +701,18 @@ def run_attempt(args: argparse.Namespace, attempt: int, projects: list[str],
         t_start = time.monotonic()
         if args.arm == "base":
             for i, (repo, wt) in enumerate(zip(projects, worktrees), start=1):
-                cmd = [
-                    opencode_bin, "run", "--standalone", "--format", "json",
-                    "-m", args.model, "--", args.prompt,
-                ]
+                if args.runtime == "devin":
+                    cmd = [
+                        opencode_bin, "--model", args.model,
+                        "--respect-workspace-trust", "false",
+                        "--process-model", "in-process",
+                        "-p", "--", args.prompt,
+                    ]
+                else:
+                    cmd = [
+                        opencode_bin, "run", "--standalone", "--format", "json",
+                        "-m", args.model, "--", args.prompt,
+                    ]
                 env = base_env
                 agent_specs.append({"idx": i, "project": repo, "cmd": cmd, "wt": wt, "env": env})
                 agents.append(AgentRun(i, repo, cmd, wt, env, attempt_log_dir,
@@ -676,13 +724,18 @@ def run_attempt(args: argparse.Namespace, attempt: int, projects: list[str],
         else:
             wt = worktrees[0]
             cmd = [
-                args.examples_bin, "--worktree", str(wt), "--model", args.model,
+                args.examples_bin, "--worktree", str(wt),
+                "--runtime", args.runtime,
+                "--model", args.model,
                 "--prompt", args.prompt, "--timeout", str(int(args.timeout)),
                 "--agents", str(len(projects)), "--linger-s", f"{args.linger_s:g}",
             ]
             env = os.environ.copy()
             env.pop("WARDEN_AUDIT_TRACE", None)
             env.pop("WARDEN_TRACE", None)
+            if args.runtime == "devin" and not env.get("QUEL_DEVIN_DAEMON_ARGS"):
+                # Use the same model for the pooled ACP daemon as the base arm.
+                env["QUEL_DEVIN_DAEMON_ARGS"] = f"acp --model {args.model}"
             if args.reclaim_idle_s is not None:
                 # Generic governor threshold for every pooled runtime; legacy opencode var kept
                 # for older builds of the benchmark example.
@@ -766,6 +819,12 @@ def run_attempt(args: argparse.Namespace, attempt: int, projects: list[str],
                     reclaim.append({"pid": int(rm.group(1)), "freed_bytes": int(rm.group(2)),
                                     "freed_mib": float(rm.group(3)), "active_turns": int(rm.group(4))})
             pooled_meta["reclaim"] = reclaim
+            lm_start = re.search(r"POOL_LINGER_START ts=([0-9.]+)", stderr_text)
+            lm_end = re.search(r"POOL_LINGER_END ts=([0-9.]+)", stderr_text)
+            if lm_start:
+                pooled_meta["linger_start_ts"] = float(lm_start.group(1))
+            if lm_end:
+                pooled_meta["linger_end_ts"] = float(lm_end.group(1))
             for idx in range(1, len(projects) + 1):
                 mk = markers.get(idx)
                 if mk is not None:
@@ -863,6 +922,23 @@ def run_attempt(args: argparse.Namespace, attempt: int, projects: list[str],
             summary["pool_daemons"] = pooled_meta.get("daemons")
             summary["pool_spawn_count"] = pooled_meta.get("spawn_count")
             summary["pool_reclaim"] = pooled_meta.get("reclaim", [])
+            # Condition G / DV-E: resident PSS around the long idle-reclaim linger.
+            if pooled_meta.get("linger_start_ts") is not None:
+                alive_samples = [s for s in samples if s.get("agents_alive", 0) > 0]
+                def nearest(ts: float) -> Optional[dict[str, Any]]:
+                    return min(alive_samples, key=lambda s: abs(s.get("t", 0) - ts), default=None)
+                before = nearest(pooled_meta["linger_start_ts"])
+                after = nearest(pooled_meta.get("linger_end_ts", pooled_meta["linger_start_ts"]))
+                if before:
+                    summary["idle_reclaim_before_pss_mib"] = before.get("total_pss_mib")
+                if after:
+                    summary["idle_reclaim_after_pss_mib"] = after.get("total_pss_mib")
+                if before and after:
+                    summary["idle_reclaim_delta_mib"] = round(
+                        after.get("total_pss_mib", 0.0) - before.get("total_pss_mib", 0.0), 2
+                    )
+                summary["idle_reclaim_before_ts"] = pooled_meta["linger_start_ts"]
+                summary["idle_reclaim_after_ts"] = pooled_meta.get("linger_end_ts")
         summary["usability_max_lag_ms"] = usability["max_ms"]
         summary["usability_p95_lag_ms"] = usability["p95_ms"]
         summary["usability_note"] = usability["note"]
@@ -898,24 +974,28 @@ def run_attempt(args: argparse.Namespace, attempt: int, projects: list[str],
 def main() -> int:
     ap = argparse.ArgumentParser(description="Quel RAM benchmark harness")
     ap.add_argument("--arm", choices=["base", "quel"], required=True)
+    ap.add_argument("--runtime", choices=["opencode", "devin"], default="opencode",
+                    help="agent CLI runtime to benchmark")
     ap.add_argument("--run-id", required=True)
-    ap.add_argument("--condition", default="", help="condition label for CSV (e.g. A, B, D)")
+    ap.add_argument("--condition", default="", help="condition label for CSV (e.g. OC-A, DV-A)")
     ap.add_argument("--agents", type=int, default=5, help="number of concurrent agents")
     ap.add_argument("--projects", nargs="+", default=DEFAULT_PROJECTS)
-    ap.add_argument("--model", default=DEFAULT_MODEL)
+    ap.add_argument("--model", default=None,
+                    help="model id (default: opencode free model or devin swe-2-flash-medium)")
     ap.add_argument("--prompt", default=DEFAULT_PROMPT)
     ap.add_argument("--timeout", type=float, default=300.0, help="seconds per run")
     ap.add_argument("--interval", type=float, default=1.0, help="sampling interval seconds")
     ap.add_argument("--out", default="bench/results/2026-12-19")
     ap.add_argument("--opencode-bin", default=shutil.which("opencode") or "opencode")
+    ap.add_argument("--devin-bin", default=shutil.which("devin") or "devin")
     ap.add_argument(
         "--examples-bin",
         default=str(REPO_ROOT / "target" / "release" / "examples" / "quel_bench_agent"),
     )
     ap.add_argument("--work-root", default="/tmp/quel-bench-worktrees")
     ap.add_argument("--keep-worktrees", action="store_true")
-    ap.add_argument("--max-attempts", type=int, default=1,
-                    help="max whole-run attempts for transient provider/warden failures")
+    ap.add_argument("--max-attempts", type=int, default=3,
+                    help="max whole-run attempts for transient provider/warden failures (1 + 2 retries)")
     ap.add_argument("--retry-delay", type=float, default=5.0,
                     help="seconds to wait before a whole-run retry attempt")
     ap.add_argument("--task-retries", type=int, default=2,
@@ -925,12 +1005,35 @@ def main() -> int:
     ap.add_argument("--launch-stagger", type=float, default=0.2,
                     help="delay between agent starts in seconds (5 agents -> <= 1s)")
     ap.add_argument("--reclaim-idle-s", type=int, default=None,
-                    help="set QUEL_IDLE_RECLAIM_S for the quel pooled arm (condition G)")
+                    help="set QUEL_IDLE_RECLAIM_S for the quel pooled arm (idle reclaim conditions)")
     ap.add_argument("--linger-s", type=float, default=0.0,
                     help="keep the quel pooled process alive after turns so idle reaper can run")
     ap.add_argument("--allow-version-mismatch", action="store_true",
-                    help="allow running even if opencode version differs from meta.json")
+                    help="allow running even if CLI version differs from meta.json")
     args = ap.parse_args()
+    if not args.model:
+        args.model = DEFAULT_DEVIN_MODEL if args.runtime == "devin" else DEFAULT_MODEL
+
+    # Fail fast on a broken or unsupported setup before creating worktrees or spending API quota.
+    if os.environ.get("WARDEN_AUDIT_TRACE") or os.environ.get("WARDEN_TRACE"):
+        print("ERROR: WARDEN_AUDIT_TRACE/WARDEN_TRACE must be unset for benchmark runs", file=sys.stderr)
+        return 2
+    cgroup_controllers = read_text("/sys/fs/cgroup/cgroup.controllers").split()
+    if "memory" not in cgroup_controllers:
+        print("ERROR: cgroup v2 memory controller is not available", file=sys.stderr)
+        return 2
+    warden_bin = shutil.which("warden")
+    if not warden_bin:
+        print("ERROR: warden not found on PATH", file=sys.stderr)
+        return 2
+    try:
+        wdoc = subprocess.run([warden_bin, "doctor"], capture_output=True, text=True, timeout=30)
+        if wdoc.returncode != 0 or "Status: READY" not in (wdoc.stdout + wdoc.stderr):
+            print("ERROR: warden doctor is not READY", file=sys.stderr)
+            return 2
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(f"ERROR: warden doctor failed: {exc}", file=sys.stderr)
+        return 2
 
     out_dir = Path(args.out).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -947,25 +1050,36 @@ def main() -> int:
             print(f"ERROR: quel example binary not found: {args.examples_bin}", file=sys.stderr)
             return 2
 
-    # Refuse to mix opencode versions into one results folder.
-    opencode_bin = args.opencode_bin
-    if not shutil.which(opencode_bin) and not Path(opencode_bin).is_file():
-        print(f"ERROR: opencode binary not found: {opencode_bin}", file=sys.stderr)
+    # Refuse to mix CLI versions into one results folder, and fail fast on a broken login.
+    cli_bin = args.devin_bin if args.runtime == "devin" else args.opencode_bin
+    if not shutil.which(cli_bin) and not Path(cli_bin).is_file():
+        print(f"ERROR: {args.runtime} binary not found: {cli_bin}", file=sys.stderr)
         return 2
+    if args.runtime == "devin":
+        try:
+            auth = subprocess.run([cli_bin, "auth", "status"], capture_output=True, text=True, timeout=20)
+            auth_text = auth.stdout + auth.stderr
+            if auth.returncode != 0 or "Logged in" not in auth_text:
+                print(f"ERROR: devin login session is missing/broken: {auth_text.strip()[:240]}", file=sys.stderr)
+                return 2
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            print(f"ERROR: could not verify devin login: {exc}", file=sys.stderr)
+            return 2
     if args.arm == "quel":
-        path_bin = shutil.which("opencode")
+        path_bin = shutil.which(args.runtime)
+        if path_bin and Path(path_bin).resolve() != Path(cli_bin).resolve():
+            print(f"ERROR: --{args.runtime}-bin {cli_bin} differs from PATH {args.runtime} {path_bin}; "
+                  f"refusing to mix CLI binaries", file=sys.stderr)
+            return 3
         if path_bin:
-            if Path(path_bin).resolve() != Path(opencode_bin).resolve():
-                print(f"WARNING: --opencode-bin {opencode_bin} differs from PATH opencode {path_bin}; "
-                      f"Quel arm uses PATH", file=sys.stderr)
-            opencode_bin = path_bin
-    version = current_opencode_version(opencode_bin)
+            cli_bin = path_bin
+    version = current_cli_version(cli_bin)
     if not version or version == "unknown":
-        print(f"ERROR: could not read opencode version for {opencode_bin}", file=sys.stderr)
+        print(f"ERROR: could not read {args.runtime} version for {cli_bin}", file=sys.stderr)
         return 2
-    expected = expected_opencode_version(out_dir)
+    expected = expected_runtime_version(out_dir, args.runtime)
     if expected and version != expected and not args.allow_version_mismatch:
-        print(f"ERROR: opencode version mismatch: current '{version}' != recorded in meta.json '"
+        print(f"ERROR: {args.runtime} version mismatch: current '{version}' != recorded in meta.json '"
               f"{expected}'. Refusing to mix versions. Restore the original environment or pass "
               f"--allow-version-mismatch for a fresh results folder.", file=sys.stderr)
         return 3
@@ -973,8 +1087,8 @@ def main() -> int:
     attempts_meta: list[dict[str, Any]] = []
     last_attempt: Optional[dict[str, Any]] = None
     for attempt in range(1, max(1, args.max_attempts) + 1):
-        log_dir = out_dir / "logs" / f"{args.arm}-{args.run_id}" / f"attempt-{attempt}"
-        rec = run_attempt(args, attempt, projects, log_dir, opencode_bin)
+        log_dir = out_dir / "logs" / f"{args.runtime}-{args.arm}-{args.run_id}" / f"attempt-{attempt}"
+        rec = run_attempt(args, attempt, projects, log_dir, cli_bin)
         last_attempt = rec
         attempts_meta.append({
             "attempt": attempt,
@@ -1013,8 +1127,13 @@ def main() -> int:
         "failure_classes": last_attempt["failure_classes"],
         "attempt_used": last_attempt["attempt"],
         "attempts": attempts_meta,
-        "opencode_version": version,
-        "opencode_bin": opencode_bin,
+        "runtime": args.runtime,
+        "cli_version": version,
+        "cli_bin": cli_bin,
+        "opencode_version": version if args.runtime == "opencode" else None,
+        "devin_version": version if args.runtime == "devin" else None,
+        "opencode_bin": cli_bin if args.runtime == "opencode" else None,
+        "devin_bin": cli_bin if args.runtime == "devin" else None,
         "started_at": last_attempt["started_at"],
         "model": args.model,
         "prompt": args.prompt,
@@ -1032,12 +1151,16 @@ def main() -> int:
     with open(out_dir / f"run-{tag}-{args.run_id}.json", "w") as f:
         json.dump(run_doc, f, indent=2)
 
-    print(f"ARM={args.arm} COND={tag} AGENTS={n_agents} RUN={args.run_id} valid={last_attempt['valid']} "
-          f"attempt={last_attempt['attempt']} samples={len(samples)} "
-          f"opencode='{version}' retries={run_doc['task_retry_count']}")
+    print(f"ARM={args.arm} RUNTIME={args.runtime} COND={tag} AGENTS={n_agents} RUN={args.run_id} "
+          f"valid={last_attempt['valid']} attempt={last_attempt['attempt']} samples={len(samples)} "
+          f"{args.runtime}='{version}' retries={run_doc['task_retry_count']} "
+          f"attempts={len(attempts_meta)}")
     for k in (
         "peak_total_pss_mib",
         "peak_total_rss_mib",
+        "swap_delta_mib",
+        "zram_delta_mib",
+        "total_mem_mb",
         "min_mem_available_mib",
         "psi_memory_some_stall_ms",
         "psi_memory_full_stall_ms",
@@ -1046,12 +1169,15 @@ def main() -> int:
         "peak_process_count",
         "first_answer_s",
         "wall_time_s",
-        "swap_delta_mib",
+        "idle_reclaim_before_pss_mib",
+        "idle_reclaim_after_pss_mib",
+        "idle_reclaim_delta_mib",
         "usability_note",
         "tasks_ok",
         "tasks_total",
     ):
-        print(f"  {k}: {summary.get(k)}")
+        if k in summary or k in ("swap_delta_mib", "zram_delta_mib", "total_mem_mb"):
+            print(f"  {k}: {summary.get(k)}")
     for a in results:
         print(
             f"  agent {a['index']} exit={a['exit_code']} ok={a['ok']} "
