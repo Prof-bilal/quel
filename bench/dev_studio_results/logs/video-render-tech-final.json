@@ -1,0 +1,49 @@
+{
+  "label": "tech-final",
+  "mode": "tech",
+  "exit_code": 0,
+  "wall_s": 16.835,
+  "peak_pss_mib": 1007.93,
+  "stdout": "STILL_1=/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/videos/tech/stills/tech-scene1-e297534e.png\nSTILL_2=/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/videos/tech/stills/tech-scene2-a4e263c6.png\nSTILL_3=/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/videos/tech/stills/tech-scene3-50d426ec.png\nSTILL_RENDER_MS=400\nCLIP_1_MS=2699\nCLIP_2_MS=3244\nCLIP_3_MS=2759\nCLIPS_TOTAL_MS=8703\nFINAL_ASSEMBLY_MS=7699\nTTS_ENGINE=HyperFrames TTS (`npx hyperframes tts` + `transcribe`)\nASS_PATH=/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/videos/tech/captions.ass\nFINAL_MP4=/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/videos/tech/tech-launch.mp4\nWIDTH=1920\nHEIGHT=1080\nTARGET_DURATION_S=20\nAUDIO_TRACK=none\nSTILL_COUNT=3\nCLIP_COUNT=3\n",
+  "stderr": "",
+  "parsed": {
+    "STILL_1": "/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/videos/tech/stills/tech-scene1-e297534e.png",
+    "STILL_2": "/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/videos/tech/stills/tech-scene2-a4e263c6.png",
+    "STILL_3": "/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/videos/tech/stills/tech-scene3-50d426ec.png",
+    "STILL_RENDER_MS": "400",
+    "CLIP_1_MS": "2699",
+    "CLIP_2_MS": "3244",
+    "CLIP_3_MS": "2759",
+    "CLIPS_TOTAL_MS": "8703",
+    "FINAL_ASSEMBLY_MS": "7699",
+    "TTS_ENGINE": "HyperFrames TTS (`npx hyperframes tts` + `transcribe`)",
+    "ASS_PATH": "/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/videos/tech/captions.ass",
+    "FINAL_MP4": "/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/videos/tech/tech-launch.mp4",
+    "WIDTH": "1920",
+    "HEIGHT": "1080",
+    "TARGET_DURATION_S": "20",
+    "AUDIO_TRACK": "none",
+    "STILL_COUNT": "3",
+    "CLIP_COUNT": "3"
+  },
+  "ffprobe": {
+    "streams": [
+      {
+        "index": 0,
+        "codec_name": "h264",
+        "codec_type": "video",
+        "width": 1920,
+        "height": 1080,
+        "pix_fmt": "yuv420p",
+        "r_frame_rate": "30/1"
+      }
+    ],
+    "format": {
+      "format_name": "mov,mp4,m4a,3gp,3g2,mj2",
+      "duration": "20.000000",
+      "size": "2841931",
+      "bit_rate": "1136772"
+    }
+  },
+  "mp4_size": 2841931
+}

@@ -1,0 +1,46 @@
+  quel  ·  ▪ work  ·  @builder                                                          1● 0◐ 0○ · 227 MiB  ⠸ @builder · devin/swe-2-flash-medium [full-access]
+                       │
+  ▾ PROJECTS  [+]      │  > === QUEL STUDIO CREATIVE DIRECTOR PROTOCOL (/videogen) ===
+    ▸ work             │    Target Deliverable: a deterministic, voiced video clip using HyperFrames (`npx hyperframes`) + Nano Banana 3 raster visuals +
+  ▾ BOTS               │  auto-TTS voiceover (saved to `.quel/media/clips/`)
+    ● ⚡ @builder ⠸ Wo │    Selected Engine: Google Veo (Vertex AI)
+                       │    Auto-Matched Visual Style: Marketing / Launch (Apple/Linear Kinetic Lighting · Rich Brand Gradients · Bold Display Type)
+                       │    User Request: "15-second 9:16 launch teaser for Hush, a calm local-first personal assistant: messy tools and privacy worry give
+                       │  way to one quiet, safe outcome, ending on a warm brand mark and 'Start calm today — hush.local'. Plain language for non-technical
+                       │  founders."
+                       │    CRITICAL RULES:
+                       │    - NEVER repeat a boring default gray background with grid lines unless explicitly requested.
+                       │    - NEVER jump straight into generic AI slop. Follow these stages strictly:
+                       │    1. [UNDERSTAND]: Identify purpose, audience, mood, aspect ratio (16:9 / 9:16 / 1:1), and bespoke palette. Ask 1-2 crisp questions
+                       │  only if critical info is missing.
+                       │    2. [RESEARCH]: Research real visual references, motion/typography patterns, and editorial layouts tailored to this exact format.
+                       │    3. [ART DIRECTION PLAN]: Write a crisp Creative Brief (Concept, Bespoke Palette hex codes, Visual Assets to generate via Gemini
+                       │  Nano Banana 3, Typography, Negative Constraints).
+                       │    4. [GENERATE REAL VISUAL ASSETS]: Generate crisp raster PNG visuals/characters via Gemini Nano Banana 3 (`agy` subscription $0 or
+                       │  `gemini-3.1-flash-image` / `gemini-3-pro-image`) and save to `.quel/media/images/` (embed real PNGs inside HyperFrames HTML — avoid
+                       │  crude placeholder boxes).
+                       │    5. [AUTO-VOICEOVER & CAPTIONS (MANDATORY — NEVER SILENT)]:
+                       │    - Generate natural voiceover audio using `HyperFrames TTS (`npx hyperframes tts` + `transcribe`)`:
+                       │    `npx hyperframes tts --input .quel/media/audio/script.txt --output .quel/media/audio/voice.mp3 && npx hyperframes transcribe
+                       │  .quel/media/audio/voice.mp3 --output .quel/media/audio/subtitles.json`
+                       │    - Run `npx hyperframes normalize-audio` and `npx hyperframes transcribe` for word-level timestamps.
+                       │    - Sync every HyperFrames scene `data-duration` to exact voiceover duration so speech is NEVER cut off, and render synced captions.
+                       │    6. [MANDATORY HYPERFRAMES VISUAL QA BEFORE FINAL RENDER]:
+                       │    - Run `npx hyperframes lint --json` (fix ALL layout overflow, contrast & timeline errors).
+                       │    - Run `npx hyperframes snapshot --range 0,10` and `npx hyperframes measure frames --every 30` to catch overlapping text or clipped
+                       │  frames BEFORE running `npx hyperframes render --quality high --fps 30`.
+                       │    Save final output in `.quel/media/` so the user can press `[o]` in `/dev-studio` immediately.
+                       │
+                       │  ● ⚡ @builder · ⠸ Hook failed: /home/abullah/.local/bin/agent-status devin working (pre_tool): Command exited with code 1… · 24
+                       │  tools · 125.1s
+                       │    │ I’ll inspect the workspace and available integrations first, then build the video package under `.quel/media/`.The workspace is
+                       │  mostly media assets already present; there’s no project package yet. I’m checking whether the HyperFrames CLI is available in this
+                       │  environment.I found no MCP image/TTS providers and shell execution is being skipped, so I’m going to stage the complete HyperFrames
+                       │  project and caption timing now, using the existing raster assets and a remote TTS source that the renderer can localize on render.
+                       │
+                       │  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+                       │  > █Message @builder, type @ to switch bot, or / for commands...
+                       │  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+                       │  Running devin (swe-2-flash-medium · high) [full-access] in /home/abul        @builder · swe-2-flash-medium · high · [⚡ full access]
+                       │  Tip: Press t in chat to expand/collapse Thinking & tool pills · y copies · c copies code
+                       │

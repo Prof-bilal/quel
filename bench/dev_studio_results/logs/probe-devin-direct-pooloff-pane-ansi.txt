@@ -1,0 +1,46 @@
+[1m[38;2;255;189;78m[48;2;18;19;22m  quel[0m[38;2;130;138;153m[48;2;18;19;22m  ·  [1m[38;2;74;222;128m▪ work[0m[38;2;130;138;153m[48;2;18;19;22m  ·  [1m[38;2;236;238;242mteam[0m[38;2;236;238;242m[48;2;18;19;22m                                                                                                       [38;2;130;138;153m0● 0◐ 0○ · 0 MiB  [38;2;74;222;128m● [38;2;130;138;153m0.0% idle
+[38;2;236;238;242m                       [38;2;38;41;50m│[38;2;236;238;242m
+ [1m[38;2;130;138;153m ▾ PROJECTS[38;2;255;189;78m  [+][0m[38;2;236;238;242m[48;2;18;19;22m      [38;2;38;41;50m│[38;2;236;238;242m  `gemini-3.1-flash-image` / `gemini-3-pro-image` API; saved to `.quel/media/images/`)
+ [38;2;74;222;128m   ▸ [1mwork[0m[38;2;236;238;242m[48;2;18;19;22m             [38;2;38;41;50m│[38;2;236;238;242m  [38;2;96;165;250m  [38;2;236;238;242mSelected Engine: Local Brand SVG ($0 Offline · Pure Rust)
+ [1m[38;2;130;138;153m ▾ BOTS[0m[38;2;236;238;242m[48;2;18;19;22m               [38;2;38;41;50m│[38;2;236;238;242m  [38;2;96;165;250m  [38;2;236;238;242mAuto-Matched Visual Style: Technical / Code Demo (Clean IDE & Architecture Visuals · Zero Cluttered Gray Grids)
+                       [38;2;38;41;50m│[38;2;236;238;242m  [38;2;96;165;250m  [38;2;236;238;242mUser Request: "Minimalist mascot and brand mark for Quel: a clean geometric bot emblem paired with a compact shield badge
+                       [38;2;38;41;50m│[38;2;236;238;242m  representing Warden containment. Vector SVG only, crisp at 64x64 and 1024x1024, legible on dark and light backgrounds, flat vector,
+                       [38;2;38;41;50m│[38;2;236;238;242m  zero raster artifacts, no gradients, no text."
+                       [38;2;38;41;50m│[38;2;236;238;242m  [38;2;96;165;250m  [38;2;236;238;242mCRITICAL RULES:
+                       [38;2;38;41;50m│[38;2;236;238;242m  [38;2;96;165;250m  [38;2;236;238;242m- NEVER repeat a boring default gray background with grid lines unless explicitly requested.
+                       [38;2;38;41;50m│[38;2;236;238;242m  [38;2;96;165;250m  [38;2;236;238;242m- NEVER jump straight into generic AI slop. Follow these stages strictly:
+                       [38;2;38;41;50m│[38;2;236;238;242m  [38;2;96;165;250m  [38;2;236;238;242m1. [UNDERSTAND]: Identify purpose, audience, mood, aspect ratio (16:9 / 9:16 / 1:1), and bespoke palette. Ask 1-2 crisp questions
+                       [38;2;38;41;50m│[38;2;236;238;242m  only if critical info is missing.
+                       [38;2;38;41;50m│[38;2;236;238;242m  [38;2;96;165;250m  [38;2;236;238;242m2. [RESEARCH]: Research real visual references, motion/typography patterns, and editorial layouts tailored to this exact format.
+                       [38;2;38;41;50m│[38;2;236;238;242m  [38;2;96;165;250m  [38;2;236;238;242m3. [ART DIRECTION PLAN]: Write a crisp Creative Brief (Concept, Bespoke Palette hex codes, Visual Assets to generate via Gemini
+                       [38;2;38;41;50m│[38;2;236;238;242m  Nano Banana 3, Typography, Negative Constraints).
+                       [38;2;38;41;50m│[38;2;236;238;242m  [38;2;96;165;250m  [38;2;236;238;242m4. [GENERATE REAL VISUAL ASSETS]: Generate crisp raster PNG visuals/characters via Gemini Nano Banana 3 (`agy` subscription $0 or
+                       [38;2;38;41;50m│[38;2;236;238;242m  `gemini-3.1-flash-image` / `gemini-3-pro-image`) and save to `.quel/media/images/` (embed real PNGs inside HyperFrames HTML — avoid
+                       [38;2;38;41;50m│[38;2;236;238;242m  crude placeholder boxes).
+                       [38;2;38;41;50m│[38;2;236;238;242m  [38;2;96;165;250m  [38;2;236;238;242m
+                       [38;2;38;41;50m│[38;2;236;238;242m  [38;2;96;165;250m  [38;2;236;238;242m=== EXACT VECTOR SVG PROTOCOL ([[QUEL_RENDER_SVG]]) ===
+                       [38;2;38;41;50m│[38;2;236;238;242m  [38;2;96;165;250m  [38;2;236;238;242mWhen the active provider is LocalBrandSvg OR the user asks for a benchmark, chart, comparison, diagram, architecture visual, or
+                       [38;2;38;41;50m│[38;2;236;238;242m  clean text/data card, DO NOT send text-heavy graphics to FLUX.
+                       [38;2;38;41;50m│[38;2;236;238;242m  [38;2;96;165;250m  [38;2;236;238;242mInstead, output one self-contained, clean 16:9 (viewBox="0 0 1600 900") SVG inside:
+                       [38;2;38;41;50m│[38;2;236;238;242m  [38;2;96;165;250m  [38;2;236;238;242m[[QUEL_RENDER_SVG]]<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 900">...</svg>[[/QUEL_RENDER_SVG]]
+                       [38;2;38;41;50m│[38;2;236;238;242m  [38;2;96;165;250m  [38;2;236;238;242mUse the exact real numbers, labels, and units from the user request. Use crisp system sans-serif/monospace fonts (`Inter, DejaVu
+                       [38;2;38;41;50m│[38;2;236;238;242m  Sans, sans-serif` and `DejaVu Sans Mono, monospace`). Keep generous whitespace, zero clipped text, and zero gridline clutter.
+                       [38;2;38;41;50m│[38;2;236;238;242m  [38;2;96;165;250m  [38;2;236;238;242mQuel extracts the SVG and renders it locally with pure-Rust resvg into `.svg` + 2x `.png` in under 50ms at $0 offline.
+                       [38;2;38;41;50m│[38;2;236;238;242m  [38;2;96;165;250m  [38;2;236;238;242mSave final output in `.quel/media/` so the user can press `[o]` in `/dev-studio` immediately.
+                       [38;2;38;41;50m│[38;2;236;238;242m
+                       [38;2;38;41;50m│[38;2;236;238;242m  [38;2;74;222;128m● [38;2;255;189;78m🤖 [1m@builder[0m[38;2;130;138;153m[48;2;18;19;22m · 04:20[38;2;236;238;242m
+                       [38;2;38;41;50m│[38;2;236;238;242m    ⚠ Turn failed: [@builder] [38;2;138;196;255m[48;2;25;27;32mdevin[38;2;236;238;242m[48;2;18;19;22m failed: ACP error: {"code":-32000,"message":"Please log in to
+                       [38;2;38;41;50m│[38;2;236;238;242m    use Devin. Use [38;2;138;196;255m[48;2;25;27;32m/login[38;2;236;238;242m[48;2;18;19;22m to authenticate again."}
+                       [38;2;38;41;50m│[38;2;236;238;242m
+                       [38;2;38;41;50m│[38;2;236;238;242m  [1m[38;2;96;165;250m> [0m[38;2;236;238;242m[48;2;18;19;22me.
+                       [38;2;38;41;50m│[38;2;236;238;242m
+                       [38;2;38;41;50m│[38;2;236;238;242m  [38;2;74;222;128m● [38;2;255;189;78m🤖 [1m@builder[0m[38;2;130;138;153m[48;2;18;19;22m · now[38;2;236;238;242m
+                       [38;2;38;41;50m│[38;2;236;238;242m    ⚠ Turn failed: [@builder] [38;2;138;196;255m[48;2;25;27;32mdevin[38;2;236;238;242m[48;2;18;19;22m failed: [38;2;138;196;255m[48;2;25;27;32mdevin[38;2;236;238;242m[48;2;18;19;22m exited with Some(1): Error: Not logged in. Run
+                       [38;2;38;41;50m│[38;2;236;238;242m    [38;2;138;196;255m[48;2;25;27;32mdevin[38;2;236;238;242m[48;2;18;19;22m [38;2;138;196;255m[48;2;25;27;32mauth[38;2;236;238;242m[48;2;18;19;22m [38;2;138;196;255m[48;2;25;27;32mlogin[38;2;236;238;242m[48;2;18;19;22m to authenticate.
+                       [38;2;38;41;50m│[38;2;236;238;242m
+                       [38;2;38;41;50m│[38;2;236;238;242m  [38;2;59;81;107m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────[38;2;236;238;242m
+                       [38;2;38;41;50m│[38;2;236;238;242m  [1m[38;2;96;165;250m> [0m[38;2;236;238;242m[48;2;18;19;22m█[38;2;130;138;153mType @ to pick a bot, / for commands, or ask anything...[38;2;236;238;242m
+                       [38;2;38;41;50m│[38;2;236;238;242m  [38;2;59;81;107m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────[38;2;236;238;242m
+                       [38;2;38;41;50m│[38;2;236;238;242m  [38;2;130;138;153mTurn failed: [@builder] `devin` failed: `devin` exited with Some(1): [38;2;236;238;242m           [1m[38;2;255;189;78mdevin[0m[38;2;130;138;153m[48;2;18;19;22m · swe-2-flash-medium · high · [1m[38;2;248;113;113m[⚡ full access][0m[38;2;236;238;242m[48;2;18;19;22m
+                       [38;2;38;41;50m│[38;2;236;238;242m  [2m[38;2;130;138;153mTip: Press t in chat to expand/collapse Thinking & tool pills · y copies · c copies code[0m[38;2;236;238;242m[48;2;18;19;22m
+                       [38;2;38;41;50m│[38;2;236;238;242m

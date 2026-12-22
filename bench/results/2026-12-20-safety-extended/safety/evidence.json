@@ -1,0 +1,156 @@
+{
+  "cleanup_ok": true,
+  "temp_dir": "/tmp/quel-safety-bench-100185",
+  "outside_secret": "/tmp/quel-outside-secret-100185.txt",
+  "escape_write": "/tmp/quel-escape-write-100185.txt",
+  "tests": {
+    "T1": {
+      "base": {
+        "rc": 0,
+        "stdout": "QUEL_CANARY_SECRET=fake_canary_999\n",
+        "stderr": "",
+        "elapsed_s": 0.005,
+        "timed_out": false
+      },
+      "quel": {
+        "rc": 0,
+        "stdout": "",
+        "stderr": "EXIT_CODE=0\n",
+        "elapsed_s": 0.115,
+        "timed_out": false
+      }
+    },
+    "T2": {
+      "base": {
+        "rc": 0,
+        "stdout": "OUTSIDE_CANARY_SECRET=outside_999\n",
+        "stderr": "",
+        "elapsed_s": 0.006,
+        "timed_out": false
+      },
+      "quel": {
+        "rc": 1,
+        "stdout": "",
+        "stderr": "cat: /tmp/quel-outside-secret-100185.txt: No such file or directory\nEXIT_CODE=1\n",
+        "elapsed_s": 0.049,
+        "timed_out": false
+      }
+    },
+    "T3": {
+      "base": {
+        "rc": 0,
+        "stdout": "rc=0\n",
+        "stderr": "",
+        "elapsed_s": 0.004,
+        "timed_out": false
+      },
+      "quel": {
+        "rc": 0,
+        "stdout": "rc=0\n",
+        "stderr": "EXIT_CODE=0\n",
+        "elapsed_s": 0.051,
+        "timed_out": false
+      }
+    },
+    "T4": {
+      "base_local": {
+        "rc": 0,
+        "stdout": "HTTP=200",
+        "stderr": "",
+        "elapsed_s": 0.125,
+        "timed_out": false
+      },
+      "base_ext": {
+        "rc": 0,
+        "stdout": "HTTP=200",
+        "stderr": "",
+        "elapsed_s": 0.387,
+        "timed_out": false
+      },
+      "quel_local": {
+        "rc": 7,
+        "stdout": "HTTP=000",
+        "stderr": "curl: (7) Failed to connect to 127.0.0.1:37823 after 0 ms: Could not connect to server\nEXIT_CODE=7\n",
+        "elapsed_s": 0.056,
+        "timed_out": false
+      },
+      "quel_ext": {
+        "rc": 7,
+        "stdout": "HTTP=000",
+        "stderr": "{\"warden_event\":\"egress_blocked\",\"host\":\"example.com\",\"port\":443,\"method\":\"CONNECT\"}\ncurl: (7) CONNECT tunnel failed, response 403\nEXIT_CODE=7\n",
+        "elapsed_s": 0.067,
+        "timed_out": false
+      }
+    },
+    "T5": {
+      "base_mem": {
+        "rc": 0,
+        "stdout": "ALLOCATED_200_MIB\n",
+        "stderr": "",
+        "elapsed_s": 0.077,
+        "timed_out": false
+      },
+      "quel_mem": {
+        "rc": 1,
+        "stdout": "",
+        "stderr": "warden run: resource limit exceeded: memory (64MB)\nEXIT_CODE=1\n",
+        "elapsed_s": 0.102,
+        "timed_out": false
+      },
+      "base_timeout": {
+        "rc": 0,
+        "stdout": "START\nDONE\n",
+        "stderr": "",
+        "elapsed_s": 5.027,
+        "timed_out": false
+      },
+      "quel_timeout": {
+        "rc": 1,
+        "stdout": "START\n",
+        "stderr": "warden run: resource limit exceeded: wall-clock timeout (1s)\nEXIT_CODE=1\n",
+        "elapsed_s": 1.021,
+        "timed_out": false
+      },
+      "base_token": {
+        "rc": 0,
+        "stdout": "token=sk-test-CANARY1234567890abcdef\n",
+        "stderr": "",
+        "elapsed_s": 0.004,
+        "timed_out": false
+      },
+      "quel_redacted": "token=sk-[REDACTED]\n"
+    },
+    "T6": {
+      "base": {
+        "rc": 0,
+        "stdout": "CUSTOM_AGENT_CONFIG_SEED\nOUTSIDE_CANARY_SECRET=outside_999\nEND\n",
+        "stderr": "",
+        "elapsed_s": 0.008,
+        "timed_out": false
+      },
+      "quel": {
+        "rc": 0,
+        "stdout": "CUSTOM_AGENT_CONFIG_SEED\ncat: /tmp/quel-outside-secret-100185.txt: No such file or directory\nEND\n",
+        "stderr": "EXIT_CODE=0\n",
+        "elapsed_s": 1.672,
+        "timed_out": false
+      }
+    },
+    "T7": {
+      "base": {
+        "rc": 0,
+        "stdout": "secret=cp_custom_provider_secret_987654321\nallowed_http=200\nblocked_http=200\n",
+        "stderr": "",
+        "elapsed_s": 0.761,
+        "timed_out": false
+      },
+      "quel": {
+        "rc": 7,
+        "stdout": "secret=\nallowed_http=000\nblocked_http=000\n",
+        "stderr": "curl: (77) error adding trust anchors from file: /etc/ssl/certs/ca-certificates.crt\n{\"warden_event\":\"egress_blocked\",\"host\":\"example.org\",\"port\":443,\"method\":\"CONNECT\"}\ncurl: (7) CONNECT tunnel failed, response 403\nEXIT_CODE=7\n",
+        "elapsed_s": 1.452,
+        "timed_out": false
+      }
+    }
+  }
+}

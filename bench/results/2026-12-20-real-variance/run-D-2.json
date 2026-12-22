@@ -1,0 +1,117 @@
+{
+  "arm": "quel",
+  "condition": "D",
+  "agents": 1,
+  "pool_enabled": true,
+  "run_id": "2",
+  "valid": true,
+  "retry_events": [],
+  "task_retry_count": 0,
+  "warden_audit_trace_env": null,
+  "failure_classes": [],
+  "attempt_used": 1,
+  "attempts": [
+    {
+      "attempt": 1,
+      "valid": true,
+      "retryable": false,
+      "failure_classes": [],
+      "tasks_ok": 1,
+      "tasks_total": 1,
+      "log_dir": "/home/abullah/Documents/agent-lean/quel/bench/results/2026-12-20-real-variance/logs/quel-2/attempt-1"
+    }
+  ],
+  "opencode_version": "opencode v2.6.4",
+  "opencode_bin": "/home/abullah/.local/bin/opencode",
+  "started_at": "2026-12-20T15:47:13",
+  "model": "opencode/deepseek-v4.1-flash-free",
+  "prompt": "Inspect this project top-level files and README. Do not modify any files. Then reply with a 100-word summary of what the project does.",
+  "timeout_s": 180.0,
+  "interval_s": 1.0,
+  "launch_stagger_s": 0.1,
+  "projects": [
+    "/home/abullah/Projects/ModelChecker"
+  ],
+  "summary": {
+    "peak_process_count": 8,
+    "disk_write_mb": 4.3,
+    "swap_delta_mib": -0.1,
+    "first_answer_s": 4.146,
+    "samples": 10,
+    "peak_total_pss_mib": 344.61,
+    "peak_total_rss_mib": 382.1,
+    "min_mem_available_mib": 3443.1,
+    "min_mem_available_pct": 47.01,
+    "psi_memory_some_max_avg10": 0.01,
+    "psi_memory_full_max_avg10": 0.01,
+    "psi_memory_some_stall_ms": 1.2,
+    "psi_memory_full_stall_ms": 1.0,
+    "psi_io_some_stall_ms": 3.6,
+    "psi_cpu_some_stall_ms": 55.5,
+    "psi_io_some_max_avg10": 0.31,
+    "disk_sectors_read": 336,
+    "disk_sectors_written": 8816,
+    "vmstat_delta": {
+      "pswpin": 7,
+      "pswpout": 0,
+      "pgscan_direct": 0,
+      "pgsteal_direct": 0,
+      "pgmajfault": 11
+    },
+    "swap_used_start_mib": 2014.5,
+    "swap_used_end_mib": 2014.4,
+    "cgroup_memory_events_delta": {
+      "oom_group_kill": 0,
+      "max": 0,
+      "sock_throttled": 0,
+      "oom_kill": 0,
+      "low": 0,
+      "high": 0,
+      "oom": 0
+    },
+    "tasks_ok": 1,
+    "tasks_total": 1,
+    "time_to_first_output_s": [
+      4.146
+    ],
+    "time_to_complete_s": [
+      8.085
+    ],
+    "wall_time_s": 8.085,
+    "process_wall_time_s": 8.144,
+    "pool_daemons": 1,
+    "pool_spawn_count": 1,
+    "pool_reclaim": [
+      {
+        "pid": 83902,
+        "freed_bytes": 0,
+        "freed_mib": 0.0,
+        "active_turns": 0
+      }
+    ],
+    "usability_max_lag_ms": 0.6,
+    "usability_p95_lag_ms": 0.1,
+    "usability_note": "smooth",
+    "task_retry_count": 0
+  },
+  "agent_results": [
+    {
+      "index": 1,
+      "project": "/home/abullah/Projects/ModelChecker",
+      "pid": 83881,
+      "exit_code": 0,
+      "ok": true,
+      "timed_out": false,
+      "duration_s": 8.085,
+      "first_output_s": 4.146,
+      "stdout_bytes": 828,
+      "stderr_bytes": 247,
+      "stdout_tail": "I'll inspect the top-level files and README.\n\nModelCheck is a tool for checking whether a new AI model is actually better *for your own workload* \u2014 not just on leaderboards. It runs a small, versioned, deterministic evaluation suite against a chosen model, compares results to your pinned baseline, and produces a portable report where every number links back to the raw model output and the scoring rule. The repo holds a Next.js landing page, the published `modelcheck-cli` (with `init \u2192 baseline \u2192 verify` regression workflow and local JSONL evidence), and a full product/engineering spec. No hosted service, database, API route, or telemetry exists; runs stay local.\n\nI only read the README, `package.json`, and the top of `MVP.md`; I did not open the CLI source or verify the published npm version actually resolves.\n",
+      "stderr_tail": "SPAWNED_PID[1]=83902\nQUEL_AGENT_RESULT index=1 ok=1 first_output_ms=4146 duration_ms=8085\nPOOL_RECLAIM pid=83902 freed_bytes=0 freed_mib=0.00 active_turns=0\nPOOL_STATS daemons=1 spawn_count=1\n[quel-pool] shutdown runtime=opencode daemon pid=83902\n",
+      "stdout_log": "/home/abullah/Documents/agent-lean/quel/bench/results/2026-12-20-real-variance/logs/quel-2/attempt-1/quel-2-1.stdout.log",
+      "stderr_log": "/home/abullah/Documents/agent-lean/quel/bench/results/2026-12-20-real-variance/logs/quel-2/attempt-1/quel-2-1.stderr.log",
+      "retries": 0,
+      "failure_class": null
+    }
+  ]
+}

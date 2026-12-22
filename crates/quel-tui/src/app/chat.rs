@@ -35,11 +35,9 @@ pub fn has_sequential_cues(text: &str) -> bool {
 }
 
 pub fn find_unknown_mention(text: &str, bots: &[Bot]) -> Option<String> {
-    parse_all_mentions(text).into_iter().find(|mention| {
-        !bots
-            .iter()
-            .any(|b| b.handle.eq_ignore_ascii_case(mention))
-    })
+    parse_all_mentions(text)
+        .into_iter()
+        .find(|mention| !bots.iter().any(|b| b.handle.eq_ignore_ascii_case(mention)))
 }
 
 fn is_supported_reference_image(path: &std::path::Path) -> bool {
@@ -179,16 +177,17 @@ impl App {
         let is_vis = self.thread_matches_active_direct(thread_id);
         let mut out = None;
         if thread_id == "team" {
-            if let Some(target) =
-                find_turn_placeholder_mut(&mut self.state.team_messages, bot_handle, placeholder_idx)
-            {
+            if let Some(target) = find_turn_placeholder_mut(
+                &mut self.state.team_messages,
+                bot_handle,
+                placeholder_idx,
+            ) {
                 f(target);
                 out = Some(target.clone());
             }
         } else {
             if let Some(cache) = self.thread_messages_cache.get_mut(thread_id)
-                && let Some(target) =
-                    find_turn_placeholder_mut(cache, bot_handle, placeholder_idx)
+                && let Some(target) = find_turn_placeholder_mut(cache, bot_handle, placeholder_idx)
             {
                 f(target);
                 out = Some(target.clone());
@@ -254,14 +253,10 @@ impl App {
         }
         self.sequential_bot_queue
             .retain(|(tid, _, _)| tid != thread_id);
-        if self
-            .pending_action_approval
-            .as_ref()
-            .is_some_and(|c| {
-                c.thread_id == thread_id
-                    && !matches!(c.kind, PendingActionKind::WardenEgressBlocked { .. })
-            })
-        {
+        if self.pending_action_approval.as_ref().is_some_and(|c| {
+            c.thread_id == thread_id
+                && !matches!(c.kind, PendingActionKind::WardenEgressBlocked { .. })
+        }) {
             self.pending_action_approval = None;
         }
         if let Some(tx) = &self.dispatch_tx {
@@ -346,14 +341,10 @@ impl App {
         };
         self.sequential_bot_queue
             .retain(|(tid, _, _)| tid != thread_id);
-        if self
-            .pending_action_approval
-            .as_ref()
-            .is_some_and(|c| {
-                c.thread_id == thread_id
-                    && !matches!(c.kind, PendingActionKind::WardenEgressBlocked { .. })
-            })
-        {
+        if self.pending_action_approval.as_ref().is_some_and(|c| {
+            c.thread_id == thread_id
+                && !matches!(c.kind, PendingActionKind::WardenEgressBlocked { .. })
+        }) {
             self.pending_action_approval = None;
         }
         let block = format!("⚠ Turn failed: {}", error.trim());
@@ -416,7 +407,12 @@ impl App {
         self.complete_image_turn_for_turn(turn_id, thread_id, msg);
     }
 
-    pub fn complete_image_turn_for_turn(&mut self, turn_id: u64, thread_id: &str, msg: ChatMessage) {
+    pub fn complete_image_turn_for_turn(
+        &mut self,
+        turn_id: u64,
+        thread_id: &str,
+        msg: ChatMessage,
+    ) {
         let focused = self.thread_matches_active_direct(thread_id);
         self.push_message_to_thread(thread_id, msg);
         if self.thread_runs.remove(&turn_id).is_none()
@@ -428,26 +424,8 @@ impl App {
             self.unread_threads.insert(thread_id.to_string());
         }
         self.auto_follow = true;
-        if let Some((next_tid, next_req)) = self.pending_image_gen_queue.pop_front() {
-            let _ = self.dispatch_engineered_image_gen(&next_tid, next_req);
-        }
         if !self.is_busy() {
             self.emit_osc(Osc7501State::Idle);
-        }
-    }
-
-    fn format_image_gen_summary(req: &QuelImageGenRequest) -> String {
-        let kind = if req.image_type.is_empty() {
-            "image".to_string()
-        } else if req.aspect_ratio.is_empty() {
-            req.image_type.clone()
-        } else {
-            format!("{} ({})", req.image_type, req.aspect_ratio)
-        };
-        if req.rationale.is_empty() {
-            kind
-        } else {
-            format!("{kind} — {}", req.rationale)
         }
     }
 
@@ -515,9 +493,7 @@ impl App {
     ) -> Vec<std::path::PathBuf> {
         let mut from_attachments: Vec<std::path::PathBuf> = Vec::new();
         for att in &self.composer_attachments {
-            if is_supported_reference_image(&att.path)
-                && !from_attachments.contains(&att.path)
-            {
+            if is_supported_reference_image(&att.path) && !from_attachments.contains(&att.path) {
                 from_attachments.push(att.path.clone());
             }
             if from_attachments.len() >= 4 {
@@ -528,9 +504,7 @@ impl App {
             return from_attachments;
         }
         let recent = self.latest_thread_artifacts(thread_id, 20);
-        let latest_is_pasted = recent
-            .first()
-            .is_some_and(|a| a.kind == "pasted_image");
+        let latest_is_pasted = recent.first().is_some_and(|a| a.kind == "pasted_image");
         if !prompt_requests_reference_image(prompt) && !latest_is_pasted {
             return Vec::new();
         }
@@ -593,136 +567,6 @@ impl App {
         Vec::new()
     }
 
-    fn dispatch_engineered_image_gen(&mut self, thread_id: &str, req: QuelImageGenRequest) -> bool {
-        let Some(tx) = self.dispatch_tx.clone() else {
-            return false;
-        };
-        let summary = Self::format_image_gen_summary(&req);
-        let mut reference_images = self.reference_images_for_prompt(thread_id, &req.prompt);
-        if reference_images.is_empty()
-            && req.rationale.to_lowercase().contains("follow-up")
-            && let Some(base) = self
-                .latest_thread_artifacts(thread_id, 5)
-                .into_iter()
-                .map(|a| std::path::PathBuf::from(a.path))
-                .find(|p| is_supported_reference_image(p))
-        {
-            reference_images.push(base);
-        }
-        let requested_arch = ImageStyleArchetype::from_str_loose(&req.image_type)
-            .unwrap_or(ImageStyleArchetype::Auto);
-        let aspect_ratio = if !req.aspect_ratio.trim().is_empty() {
-            Some(req.aspect_ratio.trim().to_string())
-        } else {
-            resolve_image_aspect_ratio(&req.prompt, requested_arch).map(str::to_string)
-        };
-        let prompt = if !reference_images.is_empty()
-            && !req.prompt.contains("REFERENCE IMAGE LOCK")
-        {
-            format!("{REFERENCE_IMAGE_LOCK}\n{}", req.prompt)
-        } else {
-            req.prompt.clone()
-        };
-        self.last_dispatched_image_meta.insert(
-            thread_id.to_string(),
-            (
-                req.prompt.clone(),
-                req.image_type.clone(),
-                self.studio_image_provider.label().to_string(),
-            ),
-        );
-        let (turn_id, cancel) = self.allocate_turn_token();
-        let out_dir = self.active_project_dir().join(".quel/media/images");
-        let cancel_for_run = cancel.clone();
-        let _ = tx.send(BackendDispatch::GenerateImage {
-            turn_id,
-            cancel,
-            thread_id: thread_id.to_string(),
-            prompt,
-            provider: self.studio_image_provider,
-            out_dir,
-            reference_images,
-            aspect_ratio,
-        });
-        self.thread_runs.insert(
-            turn_id,
-            ThreadRunState::new(self.studio_image_provider.label().into(), None, false)
-                .with_target(thread_id, "@studio", None)
-                .bind_turn(turn_id, cancel_for_run),
-        );
-        self.record_tool_started_for_turn(turn_id, thread_id, "generate_image".into(), summary);
-        let label = if req.image_type.is_empty() {
-            "image"
-        } else {
-            req.image_type.as_str()
-        };
-        self.state.status_toast = Some(format!(
-            "Generating {label} via {}...",
-            self.studio_image_provider.label()
-        ));
-        true
-    }
-
-    fn dispatch_local_svg_render(&mut self, thread_id: &str, svg_xml: String) -> bool {
-        let Some(tx) = self.dispatch_tx.clone() else {
-            return false;
-        };
-        let provider = ImageGenProvider::LocalBrandSvg;
-        self.last_dispatched_image_meta.insert(
-            thread_id.to_string(),
-            (
-                svg_xml.clone(),
-                "local-svg".into(),
-                provider.label().to_string(),
-            ),
-        );
-        let (turn_id, cancel) = self.allocate_turn_token();
-        let out_dir = self.active_project_dir().join(".quel/media/images");
-        let cancel_for_run = cancel.clone();
-        let _ = tx.send(BackendDispatch::GenerateImage {
-            turn_id,
-            cancel,
-            thread_id: thread_id.to_string(),
-            prompt: svg_xml,
-            provider,
-            out_dir,
-            reference_images: Vec::new(),
-            aspect_ratio: Some("16:9".into()),
-        });
-        self.thread_runs.insert(
-            turn_id,
-            ThreadRunState::new(provider.label().into(), None, false)
-                .with_target(thread_id, "@studio", None)
-                .bind_turn(turn_id, cancel_for_run),
-        );
-        self.record_tool_started_for_turn(
-            turn_id,
-            thread_id,
-            "generate_image".into(),
-            "exact vector SVG · resvg ($0 offline)".into(),
-        );
-        self.state.status_toast = Some(
-            "Rendering exact vector SVG locally with resvg ($0 offline)...".into(),
-        );
-        true
-    }
-
-    fn is_imagegen_request_in_thread(&self, thread_id: &str) -> bool {
-        let msgs = if thread_id == "team" {
-            self.state.team_messages.as_slice()
-        } else {
-            self.direct_messages_for_thread(thread_id)
-        };
-        msgs.iter()
-            .rev()
-            .find(|m| m.is_user)
-            .is_some_and(|m| {
-                m.body.contains("QUEL STUDIO CREATIVE DIRECTOR PROTOCOL")
-                    || m.body.contains("[[QUEL_RENDER_SVG]]")
-                    || m.body.to_ascii_lowercase().contains("/imagegen")
-            })
-    }
-
     /// Immediately hard-cancel ALL running turns / subprocesses (Ctrl+C while busy, or orphaned tokens),
     /// preserving partial replies with `⏹ Cancelled by user`.
     pub fn cancel_active_turns(&mut self) -> bool {
@@ -743,7 +587,6 @@ impl App {
             tok.cancel();
         }
         self.active_turn_ids.clear();
-        self.pending_image_gen_queue.clear();
 
         if tids.is_empty() {
             // Orphaned tokens (no per-thread run): tag the focused thread's tail so the user sees it stopped.
@@ -847,98 +690,6 @@ impl App {
                 "clipboard",
                 None,
             );
-        }
-
-        // Smart follow-up image edit router: pixel-level tweaks run locally (<100ms, $0);
-        // semantic edits pass prior prompt + image path + edit delta to the active image driver.
-        if attachments.is_empty()
-            && let Some(latest_art) = self.latest_thread_artifacts(&caller_thread_id, 1).into_iter().next()
-        {
-            match classify_follow_up_image_edit(&text, Some(&latest_art)) {
-                Some(FollowUpImageRoute::PixelTweaks(ops)) => {
-                    let src = std::path::PathBuf::from(&latest_art.path);
-                    let stem = src
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("image");
-                    let ext = src.extension().and_then(|s| s.to_str()).unwrap_or("png");
-                    let dst = src.parent().unwrap_or(std::path::Path::new(".")).join(format!(
-                        "{stem}-edit-{}.{ext}",
-                        self.turn_seq.wrapping_add(1)
-                    ));
-                    match apply_pixel_edits_to_file(&src, &dst, &ops) {
-                        Ok(()) => {
-                            let dst_str = dst.to_string_lossy().into_owned();
-                            let child = self.record_thread_artifact(
-                                &caller_thread_id,
-                                &dst_str,
-                                "edited_image",
-                                &text,
-                                &latest_art.style_type,
-                                "local-pixel-edit",
-                                Some(latest_art.id.clone()),
-                            );
-                            let reply = ChatMessage {
-                                sender: caller_bot_handle.trim_start_matches('@').to_string(),
-                                handle: caller_bot_handle.clone(),
-                                timestamp: "now".into(),
-                                body: format!(
-                                    "Applied local pixel adjustment (`{}`) in <100ms ($0).\n\nSaved updated image to `{}` (linked to `{}`).",
-                                    text.trim(),
-                                    child.path,
-                                    latest_art.id
-                                ),
-                                thinking: None,
-                                thinking_expanded: false,
-                                tool_calls: vec![ToolCallRecord {
-                                    name: "pixel_edit".into(),
-                                    summary: dst_str.clone(),
-                                    ok: Some(true),
-                                    duration_ms: Some(12),
-                                }],
-                                duration_ms: Some(12),
-                                ask_card: None,
-                                is_user: false,
-                            };
-                            self.push_message_to_thread(&caller_thread_id, reply);
-                            self.state.status_toast =
-                                Some(format!("✓ Saved pixel-edited image {dst_str}"));
-                            return;
-                        }
-                        Err(err) => {
-                            self.state.status_toast =
-                                Some(format!("Local pixel edit skipped ({err})"));
-                        }
-                    }
-                }
-                Some(FollowUpImageRoute::SemanticEdit {
-                    base_path: _,
-                    prior_prompt,
-                    edit_delta,
-                }) if self.dispatch_tx.is_some() => {
-                    let base_prompt = prior_prompt
-                        .split(". Apply edit")
-                        .next()
-                        .unwrap_or(&prior_prompt)
-                        .trim();
-                    let combined_prompt = if base_prompt.is_empty() {
-                        edit_delta.clone()
-                    } else {
-                        format!("{base_prompt}. Apply edit: {edit_delta}")
-                    };
-                    let _ = self.dispatch_engineered_image_gen(
-                        &caller_thread_id,
-                        QuelImageGenRequest {
-                            image_type: latest_art.style_type.clone(),
-                            aspect_ratio: String::new(),
-                            prompt: combined_prompt,
-                            rationale: format!("Follow-up semantic edit: {edit_delta}"),
-                        },
-                    );
-                    return;
-                }
-                _ => {}
-            }
         }
 
         // Unknown-@handle quick-spawn check
@@ -1175,8 +926,7 @@ impl App {
                     self.active_effort.clone(),
                 )
             };
-            let (runtime, model) =
-                self.route_non_coding_native(bot_opt.as_ref(), runtime, model);
+            let (runtime, model) = self.route_non_coding_native(bot_opt.as_ref(), runtime, model);
 
             // Phase 7: Small-Model Frontier Scaffolding + AgentTube .qlesson injection
             system_prompt = boost_prompt_for_model(
@@ -1712,7 +1462,11 @@ impl App {
             self.thread_runs.insert(
                 turn_id,
                 ThreadRunState::new(runtime_label, req.delegation_origin, req.is_kickoff)
-                    .with_target(req.thread_id.clone(), req.bot_handle.clone(), placeholder_idx)
+                    .with_target(
+                        req.thread_id.clone(),
+                        req.bot_handle.clone(),
+                        placeholder_idx,
+                    )
                     .bind_turn(turn_id, cancel)
                     .with_retry(retry_req, effective_mode),
             );
@@ -1787,7 +1541,13 @@ impl App {
         let lower_name = name.to_lowercase();
         let maybe_action = if matches!(
             lower_name.as_str(),
-            "edit" | "write" | "edit_file" | "write_file" | "patch" | "str_replace" | "notebook_edit"
+            "edit"
+                | "write"
+                | "edit_file"
+                | "write_file"
+                | "patch"
+                | "str_replace"
+                | "notebook_edit"
         ) {
             Some(PendingActionKind::FileEdit {
                 path: summary.clone(),
@@ -1964,38 +1724,17 @@ impl App {
             .to_string();
 
         // Clear any stale tool-approval card belonging to this finished turn before checking new bot actions.
-        if self
-            .pending_action_approval
-            .as_ref()
-            .is_some_and(|c| {
-                c.thread_id == thread_id
-                    && !matches!(c.kind, PendingActionKind::WardenEgressBlocked { .. })
-            })
-        {
+        if self.pending_action_approval.as_ref().is_some_and(|c| {
+            c.thread_id == thread_id
+                && !matches!(c.kind, PendingActionKind::WardenEgressBlocked { .. })
+        }) {
             self.pending_action_approval = None;
         }
 
-        // Extract and strip `[[QUEL_RENDER_SVG]]` blocks first, then imagegen/bot directives.
-        let allow_fenced_svg = self.is_imagegen_request_in_thread(thread_id);
-        let extracted_svgs = extract_quel_render_svg_blocks(&full_text, allow_fenced_svg);
-        let extracted_images = extract_quel_image_gen_blocks(&extracted_svgs.cleaned_text);
-        let extracted_bots = extract_quel_create_bot_actions(&extracted_images.cleaned_text);
-        for _ in &extracted_svgs.svgs {
-            run_tools.push(ToolCallRecord {
-                name: "generate_image".into(),
-                summary: "exact vector SVG · resvg ($0 offline)".into(),
-                ok: Some(true),
-                duration_ms: None,
-            });
-        }
-        for req in &extracted_images.requests {
-            run_tools.push(ToolCallRecord {
-                name: "generate_image".into(),
-                summary: Self::format_image_gen_summary(req),
-                ok: Some(true),
-                duration_ms: None,
-            });
-        }
+        let extracted_bots = extract_quel_create_bot_actions(&full_text);
+        let extracted_images = quel_core::extract_quel_image_gen_blocks(&extracted_bots.cleaned_text);
+        let image_requests = extracted_images.requests;
+        let cleaned_reply_text = extracted_images.cleaned_text;
 
         let mut created_bot_cards: Vec<String> = Vec::new();
         let creator_handle = if !run_bot_handle.is_empty() {
@@ -2087,8 +1826,7 @@ impl App {
         }
 
         // Separate leading short narration lines into collapsible `thinking` only if no explicit thinking arrived
-        let paragraphs: Vec<&str> = extracted_bots
-            .cleaned_text
+        let paragraphs: Vec<&str> = cleaned_reply_text
             .split("\n\n")
             .map(|p| p.trim())
             .filter(|p| !p.is_empty())
@@ -2106,7 +1844,7 @@ impl App {
                 paragraphs[split_at].to_string(),
             )
         } else {
-            (None, extracted_bots.cleaned_text)
+            (None, cleaned_reply_text)
         };
 
         if !created_bot_cards.is_empty() {
@@ -2114,30 +1852,6 @@ impl App {
                 final_body.push_str("\n\n");
             }
             final_body.push_str(&created_bot_cards.join("\n"));
-        }
-
-        if !extracted_images.requests.is_empty() {
-            let mut direction_lines = Vec::new();
-            for req in &extracted_images.requests {
-                let tag = if req.image_type.is_empty() && req.aspect_ratio.is_empty() {
-                    String::new()
-                } else if req.aspect_ratio.is_empty() {
-                    format!(" (`{}`)", req.image_type)
-                } else if req.image_type.is_empty() {
-                    format!(" (`{}`)", req.aspect_ratio)
-                } else {
-                    format!(" (`{}` · `{}`)", req.image_type, req.aspect_ratio)
-                };
-                if req.rationale.is_empty() {
-                    direction_lines.push(format!("**Image Direction**{tag}"));
-                } else {
-                    direction_lines.push(format!("**Image Direction**{tag}: {}", req.rationale));
-                }
-            }
-            if !final_body.is_empty() {
-                final_body.push_str("\n\n");
-            }
-            final_body.push_str(&direction_lines.join("\n"));
         }
 
         let ask_card = captured_ask_card.or_else(|| {
@@ -2225,7 +1939,80 @@ impl App {
             );
         }
 
-        self.refresh_studio_assets();
+        // Execute structured `<quel_image_gen>` directives emitted by Creative Director bots.
+        if !image_requests.is_empty()
+            && let Some(tx) = self.dispatch_tx.clone()
+        {
+            let out_dir = self.active_project_dir().join(".quel/media/images");
+            let mut seen_requests = std::collections::HashSet::new();
+            for req in image_requests.iter().take(2) {
+                let prompt = req.prompt.trim().to_string();
+                if prompt.is_empty() {
+                    continue;
+                }
+                let aspect_ratio = if !req.aspect_ratio.trim().is_empty() {
+                    Some(req.aspect_ratio.trim().to_string())
+                } else {
+                    let low = prompt.to_ascii_lowercase();
+                    ["16:9", "9:16", "4:5", "1:1", "2:1", "3:2"]
+                        .iter()
+                        .find(|tok| low.contains(**tok))
+                        .map(|tok| (*tok).to_string())
+                };
+                let dedupe_key = format!("{prompt}|{}", aspect_ratio.as_deref().unwrap_or(""));
+                if !seen_requests.insert(dedupe_key) {
+                    continue;
+                }
+                let provider = if quel_core::prompt_prefers_vector_template(&prompt) {
+                    ImageGenProvider::LocalBrandSvg
+                } else {
+                    self.studio_image_provider
+                };
+                let reference_images = self.reference_images_for_prompt(thread_id, &prompt);
+                self.record_composer_attachments_as_artifacts(thread_id, &prompt);
+                let (image_turn_id, cancel) = self.allocate_turn_token();
+                let cancel_for_run = cancel.clone();
+                let sent = tx
+                    .send(BackendDispatch::GenerateImage {
+                        turn_id: image_turn_id,
+                        cancel,
+                        thread_id: thread_id.to_string(),
+                        prompt: prompt.clone(),
+                        provider,
+                        out_dir: out_dir.clone(),
+                        reference_images,
+                        aspect_ratio,
+                    })
+                    .is_ok();
+                if !sent {
+                    continue;
+                }
+                self.last_dispatched_image_meta.insert(
+                    thread_id.to_string(),
+                    (
+                        prompt,
+                        if req.image_type.trim().is_empty() {
+                            "generated".to_string()
+                        } else {
+                            req.image_type.trim().to_string()
+                        },
+                        provider.label().to_string(),
+                    ),
+                );
+                self.thread_runs.insert(
+                    image_turn_id,
+                    ThreadRunState::new(format!("imagegen · {}", provider.label()), None, false)
+                        .with_target(thread_id.to_string(), "@studio", None)
+                        .bind_turn(image_turn_id, cancel_for_run),
+                );
+                self.record_tool_started_for_turn(
+                    image_turn_id,
+                    thread_id,
+                    "generate_image".into(),
+                    format!("imagegen · {}", provider.label()),
+                );
+            }
+        }
 
         if let Some(pos) = self
             .sequential_bot_queue
@@ -2233,29 +2020,9 @@ impl App {
             .position(|(tid, _, _)| tid == thread_id)
             && let Some((tid, next_bot, orig_task)) = self.sequential_bot_queue.remove(pos)
         {
-            let chained_prompt = format!(
-                "{orig_task}\n\n[Previous bot output]\n{final_body}"
-            );
+            let chained_prompt = format!("{orig_task}\n\n[Previous bot output]\n{final_body}");
             self.dispatch_bot_in_shared_thread(&tid, &next_bot, &chained_prompt);
             return;
-        }
-
-        if let Some(svg_xml) = extracted_svgs.svgs.into_iter().next() {
-            let _ = self.dispatch_local_svg_render(thread_id, svg_xml);
-            return;
-        }
-
-        if !extracted_images.requests.is_empty() {
-            let mut reqs = extracted_images.requests.into_iter();
-            if let Some(first) = reqs.next()
-                && self.dispatch_engineered_image_gen(thread_id, first)
-            {
-                for rest in reqs {
-                    self.pending_image_gen_queue
-                        .push_back((thread_id.to_string(), rest));
-                }
-                return;
-            }
         }
 
         self.state.status_toast = Some(format!("Completed turn ({model})"));
@@ -2270,8 +2037,7 @@ struct ExtractedSvgBlocks {
     svgs: Vec<String>,
 }
 
-const SVG_RENDER_CONFIRMATION: &str =
-    "Rendering exact vector SVG locally with resvg ($0 offline).";
+const SVG_RENDER_CONFIRMATION: &str = "Rendering exact vector SVG locally with resvg ($0 offline).";
 
 fn extract_svg_from_payload(payload: &str) -> Option<String> {
     let trimmed = payload.trim();

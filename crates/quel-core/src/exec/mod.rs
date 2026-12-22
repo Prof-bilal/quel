@@ -1,5 +1,4 @@
 pub mod box_init;
-pub mod colab;
 pub mod local;
 pub mod offload;
 pub mod ssh_box;
@@ -14,10 +13,22 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::time::Duration;
 
+fn default_mask_secrets() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExecPolicy {
     pub worktree: PathBuf,
     pub read_only_paths: Vec<PathBuf>,
+    #[serde(default)]
+    pub write_paths: Vec<PathBuf>,
+    #[serde(default)]
+    pub mask_paths: Vec<PathBuf>,
+    #[serde(default = "default_mask_secrets")]
+    pub mask_secrets: bool,
+    #[serde(default)]
+    pub run_shell: bool,
     pub allow_hosts: Vec<String>, // empty => total egress block
     pub allow_env: Vec<String>,   // never includes secrets
     pub memory_mb: u32,
@@ -26,6 +37,7 @@ pub struct ExecPolicy {
 
 impl ExecPolicy {
     pub fn for_worktree(worktree: PathBuf) -> Self {
+        let write_paths = vec![worktree.clone()];
         Self {
             worktree,
             read_only_paths: vec![
@@ -36,6 +48,10 @@ impl ExecPolicy {
                 PathBuf::from("/etc/ssl/certs"),
                 PathBuf::from("/etc/ca-certificates"),
             ],
+            write_paths,
+            mask_paths: Vec::new(),
+            mask_secrets: true,
+            run_shell: true,
             allow_hosts: Vec::new(),
             allow_env: vec!["PATH".into(), "HOME".into(), "TERM".into()],
             memory_mb: 1024,
@@ -85,7 +101,6 @@ pub trait ExecutionBackend: Send + Sync {
 }
 
 pub use box_init::{QuelBoxSpec, generate_oracle_cloud_init, generate_ssh_bootstrap_cmd};
-pub use colab::{COLAB_IDLE_STOP_SECS, ColabBurst};
 pub use local::WardenLocal;
 pub use offload::{OffloadPolicy, PlacementDecision, PlacementRequest, route_placement};
 pub use ssh_box::SshQuelBox;

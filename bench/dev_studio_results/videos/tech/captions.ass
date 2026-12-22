@@ -1,0 +1,18 @@
+[Script Info]
+ScriptType: v4.00+
+PlayResX: 1920
+PlayResY: 1080
+WrapStyle: 2
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Karaoke,Inter,52,&H004EBDFF,&H00ECE8E6,&H00181514,&H80141518,1,0,0,0,100,100,0,0,1,4,0,2,72,72,72,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:03.50,Karaoke,,0,0,0,,{\k38}Unpooled {\k38}CLI {\k38}bloat: {\k38}3,300 {\k38}MiB {\k38}RAM {\k38}and {\k38}48 {\k38}processes.
+Dialogue: 0,0:00:03.50,0:00:06.00,Karaoke,,0,0,0,,{\k31}That {\k31}is {\k31}10 {\k31}OpenCode {\k31}agents {\k31}just {\k31}sitting {\k31}idle.
+Dialogue: 0,0:00:06.00,0:00:10.00,Karaoke,,0,0,0,,{\k36}Quel {\k36}pools {\k36}them {\k36}into {\k36}one {\k36}mux: {\k36}609 {\k36}MiB {\k36}RAM, {\k36}10 {\k36}processes.
+Dialogue: 0,0:00:10.00,0:00:14.00,Karaoke,,0,0,0,,{\k50}Same {\k50}8 {\k50}GB {\k50}laptop. {\k50}5.4 {\k50}times {\k50}less {\k50}memory.
+Dialogue: 0,0:00:14.00,0:00:17.00,Karaoke,,0,0,0,,{\k37}Warden {\k37}containment {\k37}blocks {\k37}5 {\k37}of {\k37}5 {\k37}unsafe {\k37}actions.
+Dialogue: 0,0:00:17.00,0:00:20.00,Karaoke,,0,0,0,,{\k33}Base {\k33}runtime {\k33}blocks {\k33}0 {\k33}of {\k33}5. {\k33}Proof, {\k33}not {\k33}promises.

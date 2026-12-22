@@ -242,9 +242,18 @@ impl WardenPolicySpec {
                 out.push_str(&format!("    - {}\n", q(e)));
             }
         }
+        // Heavy syscall tracing (strace) is opt-in in Warden. Quel never
+        // enables it in generated pool/agent policies; safety audits can
+        // still opt in with Warden's --audit-trace flag or
+        // WARDEN_AUDIT_TRACE=1.
+        out.push_str("audit:\n  strace: false\n");
+        // Warden's policy schema has no `run_shell` field. Shell access is
+        // enforced by Quel's tool guard (`guard_tool_call_for_bot`) and the
+        // per-bot `run_shell` flag is kept in memory only, never as a YAML
+        // comment that would silently look like inactive configuration.
         out.push_str(&format!(
-            "# run_shell: {}\nlimits:\n  memory_mb: {}\n  timeout_s: {}\n",
-            self.run_shell, self.memory_mb, self.timeout_s
+            "limits:\n  memory_mb: {}\n  timeout_s: {}\n",
+            self.memory_mb, self.timeout_s
         ));
         out
     }
@@ -436,7 +445,8 @@ pub fn is_valid_egress_host(host: &str) -> bool {
         || h.contains('/')
         || h.contains(':')
         || h.contains('@')
-        || h.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+        || h.bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
     {
         return false;
     }
@@ -585,17 +595,10 @@ impl WardenRunner {
         }
         let _guard = guard;
 
-        let out = match Command::new(&self.warden_bin)
-            .arg("doctor")
-            .output()
-            .await
-        {
+        let out = match Command::new(&self.warden_bin).arg("doctor").output().await {
             Ok(out) => out,
             Err(e) => {
-                let msg = format!(
-                    "failed to invoke `{}`: {e}",
-                    self.warden_bin.display()
-                );
+                let msg = format!("failed to invoke `{}`: {e}", self.warden_bin.display());
                 if let Ok(mut failures) = PREFLIGHT_FAILURES.write() {
                     failures.insert(self.warden_bin.clone(), (Instant::now(), msg.clone()));
                 }
@@ -651,7 +654,7 @@ impl WardenRunner {
     /// `terraform.tfstate`, `.env`/keys inside `vendor/`/`.venv/`/`node_modules/`/`target/`, and
     /// symlinks targeting sensitive files). Cached per visited directory mtime in `secrets.rs`.
     pub fn collect_worktree_secret_masks(worktree: &Path) -> Vec<PathBuf> {
-        super::secrets::scan_worktree_secrets(worktree).extra_masks
+        super::secrets::collect_worktree_secret_masks(worktree)
     }
 
     /// Async wrapper for [`Self::collect_worktree_secret_masks`] running off the Tokio reactor.
@@ -688,8 +691,7 @@ impl WardenRunner {
         let path = self.policy_dir.join(format!("{run_id}.yaml"));
         let yaml = spec.to_yaml();
         let digest = format!("{:x}", Sha256::digest(yaml.as_bytes()));
-        std::fs::write(&path, &yaml)
-            .map_err(|e| WardenError::PolicyError(e.to_string()))?;
+        std::fs::write(&path, &yaml).map_err(|e| WardenError::PolicyError(e.to_string()))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -774,6 +776,7 @@ impl WardenRunner {
             }
         }
         sanitized.mask_secrets = true;
+        let home = dirs::home_dir();
         for wt in &sanitized.write_paths {
             for mask in Self::collect_worktree_secret_masks_async(wt.clone()).await {
                 if !sanitized.mask_paths.contains(&mask) {
@@ -782,11 +785,12 @@ impl WardenRunner {
             }
         }
         for rp in &sanitized.read_paths {
-            if !is_system_read_path(rp) {
-                for mask in Self::collect_worktree_secret_masks_async(rp.clone()).await {
-                    if !sanitized.mask_paths.contains(&mask) {
-                        sanitized.mask_paths.push(mask);
-                    }
+            if is_system_read_path(rp) || is_ambient_home_read_path(rp, home.as_deref()) {
+                continue;
+            }
+            for mask in Self::collect_worktree_secret_masks_async(rp.clone()).await {
+                if !sanitized.mask_paths.contains(&mask) {
+                    sanitized.mask_paths.push(mask);
                 }
             }
         }
@@ -797,7 +801,8 @@ impl WardenRunner {
             narrow_usr_for_deny(&mut sanitized.read_paths);
         }
 
-        let (policy_path, policy_sha256) = self.write_policy_file_with_digest(run_id, &sanitized)?;
+        let (policy_path, policy_sha256) =
+            self.write_policy_file_with_digest(run_id, &sanitized)?;
         struct DropCleanup(PathBuf);
         impl Drop for DropCleanup {
             fn drop(&mut self) {
@@ -875,11 +880,46 @@ impl WardenRunner {
 
         Ok(WardenExecResult {
             exit_code: status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&out_bytes.unwrap_or_default()).into_owned(),
-            stderr: String::from_utf8_lossy(&err_bytes.unwrap_or_default()).into_owned(),
+            stdout: crate::context::redact_secrets(&String::from_utf8_lossy(
+                &out_bytes.unwrap_or_default(),
+            )),
+            stderr: crate::context::redact_secrets(&String::from_utf8_lossy(
+                &err_bytes.unwrap_or_default(),
+            )),
             duration: t0.elapsed(),
         })
     }
+}
+
+fn is_ambient_home_read_path(path: &Path, home: Option<&Path>) -> bool {
+    let Some(home) = home else {
+        return false;
+    };
+    let Ok(rel) = path.strip_prefix(home) else {
+        return false;
+    };
+    let Some(first) = rel.components().next() else {
+        return false;
+    };
+    matches!(
+        first.as_os_str().to_str(),
+        Some(
+            ".local"
+                | ".config"
+                | ".cache"
+                | ".bun"
+                | ".nvm"
+                | ".cargo"
+                | ".npm-global"
+                | ".fnm"
+                | ".volta"
+                | ".asdf"
+                | ".claude"
+                | ".codex"
+                | ".gemini"
+                | ".ollama"
+        )
+    )
 }
 
 fn is_system_read_path(path: &Path) -> bool {
@@ -912,6 +952,58 @@ pub(crate) fn is_sensitive_symlink_target(target: &Path) -> bool {
     })
 }
 
+/// Cached readable `/usr` subdirectories. Scanning `/usr` and `/usr/share` on every turn added
+/// seconds of cold-start latency; the host filesystem layout is stable for the process lifetime.
+static NARROW_USR_PATHS: LazyLock<Vec<PathBuf>> = LazyLock::new(compute_narrow_usr_paths);
+
+fn compute_narrow_usr_paths() -> Vec<PathBuf> {
+    // Use `symlink_metadata` so `/usr/lib64 -> lib` etc. are skipped: bwrap refuses to mount
+    // onto a symlink destination (`Can't mount on symlink destination /usr/lib64`), and the
+    // real target (`/usr/lib`) is already included as its own entry.
+    let is_real_dir = |p: &Path| {
+        std::fs::symlink_metadata(p)
+            .map(|m| m.file_type().is_dir())
+            .unwrap_or(false)
+    };
+    let usr = Path::new("/usr");
+    let mut expanded = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(usr) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p == Path::new("/usr/share") {
+                if let Ok(share_entries) = std::fs::read_dir(&p) {
+                    for se in share_entries.flatten() {
+                        let sp = se.path();
+                        if is_real_dir(&sp) && std::fs::read_dir(&sp).is_ok() {
+                            expanded.push(sp);
+                        }
+                    }
+                }
+            } else if is_real_dir(&p) && std::fs::read_dir(&p).is_ok() {
+                expanded.push(p);
+            }
+        }
+    }
+    if expanded.is_empty() {
+        for fallback in [
+            "/usr/bin",
+            "/usr/lib",
+            "/usr/include",
+            "/usr/libexec",
+            "/usr/local",
+            "/usr/share/ca-certificates",
+            "/usr/share/terminfo",
+            "/usr/share/zoneinfo",
+        ] {
+            let fp = PathBuf::from(fallback);
+            if is_real_dir(&fp) {
+                expanded.push(fp);
+            }
+        }
+    }
+    expanded
+}
+
 /// Replace `/usr` in `read_paths` with readable subdirectories (skipping unreadable dirs like
 /// `/usr/share/ollama` `drwx------ nobody`) so `warden run` with non-empty `filesystem.deny`
 /// never aborts during deny expansion.
@@ -921,45 +1013,11 @@ fn narrow_usr_for_deny(read_paths: &mut Vec<PathBuf>) {
         return;
     };
     read_paths.remove(pos);
-    let mut expanded = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(usr) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p == Path::new("/usr/share") {
-                if let Ok(share_entries) = std::fs::read_dir(&p) {
-                    for se in share_entries.flatten() {
-                        let sp = se.path();
-                        if std::fs::read_dir(&sp).is_ok() {
-                            expanded.push(sp);
-                        }
-                    }
-                }
-            } else if std::fs::read_dir(&p).is_ok() {
-                expanded.push(p);
-            }
-        }
-    }
-    if expanded.is_empty() {
-        for fallback in [
-            "/usr/bin",
-            "/usr/lib",
-            "/usr/lib64",
-            "/usr/include",
-            "/usr/libexec",
-            "/usr/local",
-            "/usr/share/ca-certificates",
-            "/usr/share/terminfo",
-            "/usr/share/zoneinfo",
-        ] {
-            let fp = PathBuf::from(fallback);
-            if fp.exists() {
-                expanded.push(fp);
-            }
-        }
-    }
-    for p in expanded {
-        if !read_paths.contains(&p) {
-            read_paths.push(p);
+    for p in NARROW_USR_PATHS.iter() {
+        if let Some(clean) = canonicalize_mount_path(p)
+            && !read_paths.contains(&clean)
+        {
+            read_paths.push(clean);
         }
     }
 }
@@ -1262,6 +1320,76 @@ mod tests {
         assert!(matches!(err, WardenError::SandboxUnavailable(_)));
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn preflight_failure_recovers_after_invalidation_and_expiry() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("quel-preflight-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fail_flag = dir.join("fail-doctor");
+        let doctor_bin = dir.join("warden");
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = doctor ] && [ -f \"{}\" ]; then\n  echo 'Status: DEGRADED'\n  exit 1\nfi\necho 'Status: READY'\nexit 0\n",
+            fail_flag.display()
+        );
+        std::fs::write(&doctor_bin, script).unwrap();
+        std::fs::set_permissions(&doctor_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let runner = WardenRunner::new(&doctor_bin, &dir);
+        runner.invalidate_preflight_cache();
+
+        // First failure is cached for the short failure TTL.
+        std::fs::write(&fail_flag, "fail").unwrap();
+        let first = runner.preflight().await.unwrap_err();
+        assert!(matches!(first, WardenError::SandboxUnavailable(_)));
+        assert!(PREFLIGHT_FAILURES.read().unwrap().contains_key(&doctor_bin));
+
+        // Even after the binary recovers, the cached failure is returned until it expires or is
+        // explicitly invalidated.
+        let _ = std::fs::remove_file(&fail_flag);
+        assert!(runner.preflight().await.is_err());
+        {
+            let mut failures = PREFLIGHT_FAILURES.write().unwrap();
+            if let Some((ts, _)) = failures.get_mut(&doctor_bin) {
+                *ts = Instant::now() - PREFLIGHT_FAIL_TTL - Duration::from_secs(1);
+            }
+        }
+        runner
+            .preflight()
+            .await
+            .expect("stale failure must expire and recover");
+        assert!(PREFLIGHT_CACHE.read().unwrap().contains_key(&doctor_bin));
+
+        // Success is cached; a later failure needs explicit invalidation or TTL expiry.
+        std::fs::write(&fail_flag, "fail").unwrap();
+        runner.preflight().await.expect("success verdict is cached");
+        runner.invalidate_preflight_cache();
+        assert!(runner.preflight().await.is_err());
+        assert!(PREFLIGHT_FAILURES.read().unwrap().contains_key(&doctor_bin));
+
+        // Expire the success entry directly and confirm a healthy doctor is accepted again.
+        let _ = std::fs::remove_file(&fail_flag);
+        runner.invalidate_preflight_cache();
+        runner
+            .preflight()
+            .await
+            .expect("recovery after invalidation");
+        {
+            let mut cache = PREFLIGHT_CACHE.write().unwrap();
+            if let Some(ts) = cache.get_mut(&doctor_bin) {
+                *ts = Instant::now() - PREFLIGHT_TTL - Duration::from_secs(1);
+            }
+        }
+        std::fs::write(&fail_flag, "fail").unwrap();
+        assert!(
+            runner.preflight().await.is_err(),
+            "stale success entry must expire"
+        );
+
+        runner.invalidate_preflight_cache();
+        PREFLIGHT_LOCKS.lock().unwrap().remove(&doctor_bin);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn strip_ansi_handles_colored_status_ready() {
         let raw = "\x1b[1mStatus:\x1b[0m \x1b[32mREADY\x1b[0m\n";
@@ -1279,7 +1407,10 @@ mod tests {
 
         let canonical_real = std::fs::canonicalize(&real_dir).unwrap();
         // Existing symlink resolves to canonical target
-        assert_eq!(canonicalize_mount_path(&link_dir), Some(canonical_real.clone()));
+        assert_eq!(
+            canonicalize_mount_path(&link_dir),
+            Some(canonical_real.clone())
+        );
         // Non-existent child under symlinked ancestor resolves ancestor + re-appends tail
         assert_eq!(
             canonicalize_mount_path(&link_dir.join("studio/marketing")),
@@ -1315,7 +1446,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("quel-wt-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(dir.join("build/x86_64/airootfs/etc")).unwrap();
         // Build output / rootfs artifacts (e.g. DNSSEC trusted-key.key) are skipped like target/
-        std::fs::write(dir.join("build/x86_64/airootfs/etc/trusted-key.key"), "PUBLIC").unwrap();
+        std::fs::write(
+            dir.join("build/x86_64/airootfs/etc/trusted-key.key"),
+            "PUBLIC",
+        )
+        .unwrap();
         assert!(WardenRunner::scan_worktree_for_secrets(&dir).is_ok());
 
         // Real secrets in the worktree are still blocked
@@ -1327,10 +1462,8 @@ mod tests {
 
     #[test]
     fn default_policy_timeout_is_at_least_one_hour() {
-        let spec = WardenPolicySpec::for_worktree(
-            vec!["opencode".into()],
-            PathBuf::from("/tmp/quel-wt"),
-        );
+        let spec =
+            WardenPolicySpec::for_worktree(vec!["opencode".into()], PathBuf::from("/tmp/quel-wt"));
         assert!(
             spec.timeout_s >= 3600,
             "default WardenPolicySpec timeout_s must be >= 3600 (got {})",
@@ -1356,7 +1489,10 @@ mod tests {
             );
         }
         for host in DEV_NETWORK_ALLOW_HOSTS {
-            assert!(!host.contains("127.0.0.1"), "loopback must never be allowed");
+            assert!(
+                !host.contains("127.0.0.1"),
+                "loopback must never be allowed"
+            );
             assert!(!host.eq_ignore_ascii_case("localhost"));
             assert!(!host.contains("::1"));
             assert_ne!(*host, "*", "bare wildcard is rejected by warden");
@@ -1373,6 +1509,78 @@ mod tests {
         assert!(yaml.contains("allow: []"));
         assert!(!yaml.contains(".ssh"));
         assert!(!yaml.contains("API_KEY"));
+    }
+
+    #[test]
+    fn generated_policy_disables_strace_audit_by_default() {
+        let spec = WardenPolicySpec::for_worktree(
+            vec!["cargo".into(), "test".into()],
+            PathBuf::from("/tmp/quel-wt"),
+        );
+        let yaml = spec.to_yaml();
+        assert!(
+            yaml.contains("audit:\n  strace: false\n"),
+            "generated policy must explicitly disable strace audit:\n{yaml}"
+        );
+        assert!(!yaml.contains("strace: true"));
+    }
+
+    #[test]
+    fn to_yaml_never_emits_commented_run_shell() {
+        let mut spec = WardenPolicySpec::for_worktree(
+            vec!["cargo".into(), "test".into()],
+            PathBuf::from("/tmp/quel-wt"),
+        );
+        assert!(!spec.to_yaml().contains("# run_shell:"));
+        spec.run_shell = false;
+        assert!(!spec.to_yaml().contains("# run_shell:"));
+        assert!(!spec.to_yaml().contains("run_shell:"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_sandboxed_redacts_secrets_in_stdout_and_stderr() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("quel-warden-redact-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let worktree = dir.join("wt");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let script = dir.join("warden");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nif [ \"$1\" = doctor ]; then echo 'Status: READY'; exit 0; fi\necho 'sk-ant-secret123 ghp_secret456 AKIAABCDEFGHIJKLMNOP hf_secret789 Bearer tok_secretxyz token=abc123 password=hunter2 api_key=key456'\necho 'stderr sk-secret000' >&2\nexit 0\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let runner = WardenRunner::new(&script, dir.join("policies"));
+        runner.invalidate_preflight_cache();
+        let policy = WardenPolicySpec::for_worktree(vec!["/bin/echo".into()], worktree.clone());
+        let out = runner.run_sandboxed("redact-test", &policy).await.unwrap();
+        for secret in [
+            "sk-ant-secret123",
+            "ghp_secret456",
+            "AKIAABCDEFGHIJKLMNOP",
+            "hf_secret789",
+            "tok_secretxyz",
+            "abc123",
+            "hunter2",
+            "key456",
+            "sk-secret000",
+        ] {
+            assert!(
+                !out.stdout.contains(secret),
+                "stdout leaked {secret}: {}",
+                out.stdout
+            );
+            assert!(
+                !out.stderr.contains(secret),
+                "stderr leaked {secret}: {}",
+                out.stderr
+            );
+        }
+        assert!(out.stdout.contains("[REDACTED]"));
+        assert!(out.stderr.contains("[REDACTED]"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

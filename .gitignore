@@ -6,7 +6,6 @@ node_modules/
 *.db
 *.db-wal
 *.db-shm
-web/.next/
 .ai/
 .hyperframes/
 YC_STARTUP_BLUEPRINT.md

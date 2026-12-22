@@ -1,0 +1,46 @@
+  quel  ·  ▪ work  ·  @builder                                                                                                   0● 1◐ 0○ · 0 MiB  ● 0.0% idle
+                       │
+  ▾ PROJECTS  [+]      │  stroke="#F8FAFC" stroke-width="10" stroke-linecap="round"/> <circle cx="0" cy="-158" r="14" fill="#22D3EE"/> </g></svg>
+    ▸ work             │
+  ▾ BOTS               │  ● 🤖 @studio · just now
+    ◐ ⚡ @builder      │    ▸ [✓ imagegen /home/abullah/Documents/agent-l… · 93ms] [t to expand]
+                       │    Generated real raster image via `local/resvg-svg ($0 offline)` (59.5 KiB):
+                       │    • Saved to
+                       │      /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/.quel/media/images/loc
+                       │      al-svg-3dd99721.png
+                       │    • Open /dev-studio and press `o` to view it!
+                       │
+                       │    Rendered locally with resvg at 2048×2048 px (2× crisp vector raster, $0 offline). SVG source:
+                       │    /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/.quel/media/images/local
+                       │    -svg-3dd99721.svg
+                       │
+                       │  > /raw-img <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="-336 -246 672 672"><g> <!-- Outer shield
+                       │  badge --> <path d="M0,-330 C120,-290 210,-260 268,-235 L268,60 C268,190 170,290 0,360 C-170,290 -268,190 -268,60 L-268,-235
+                       │  C-210,-260 -120,-290 0,-330 Z" fill="#312E81"/> <path d="M0,-300 C104,-264 182,-236 230,-214 L230,52 C230,170 146,258 0,322
+                       │  C-146,258 -230,170 -230,52 L-230,-214 C-182,-236 -104,-264 0,-300 Z" fill="#4F46E5"/> <!-- Geometric bot head: rounded hexagonal
+                       │  chassis --> <path d="M-118,-88 L-118,-30 C-118,-10 -102,2 -84,2 L-52,2 C-40,2 -32,10 -32,22 L-32,64 C-32,76 -24,84 -12,84 L12,84
+                       │  C24,84 32,76 32,64 L32,22 C32,10 40,2 52,2 L84,2 C102,2 118,-10 118,-30 L118,-88 C118,-104 106,-116 90,-116 L-90,-116 C-106,-116
+                       │  -118,-104 -118,-88 Z" fill="#F8FAFC"/> <!-- Visor: angular eye slit --> <path d="M-64,-58 L-18,-44 L-18,-24 L-64,-38 Z"
+                       │  fill="#4F46E5"/> <path d="M18,-58 L64,-44 L64,-24 L18,-38 Z" fill="#4F46E5"/> <!-- Visor bridge --> <rect x="-16" y="-50" width="32"
+                       │  height="22" rx="6" fill="#4F46E5"/> <!-- Mouth grille --> <rect x="-34" y="20" width="68" height="10" rx="5" fill="#94A3B8"/> <rect
+                       │  x="-22" y="38" width="44" height="10" rx="5" fill="#94A3B8"/> <!-- Antenna --> <line x1="0" y1="-116" x2="0" y2="-146"
+                       │  stroke="#F8FAFC" stroke-width="10" stroke-linecap="round"/> <circle cx="0" cy="-158" r="14" fill="#22D3EE"/> </g></svg>
+                       │
+                       │  ● 🤖 @studio · just now
+                       │    ▸ [✓ imagegen /home/abullah/Documents/agent-l… · 69ms] [t to expand]
+                       │    Generated real raster image via `local/resvg-svg ($0 offline)` (59.5 KiB):
+                       │    • Saved to
+                       │      /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/.quel/media/images/loc
+                       │      al-svg-6238ee96.png
+                       │    • Open /dev-studio and press `o` to view it!
+                       │
+                       │    Rendered locally with resvg at 2048×2048 px (2× crisp vector raster, $0 offline). SVG source:
+                       │    /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/.quel/media/images/local
+                       │    -svg-6238ee96.svg
+                       │
+                       │  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+                       │  > █Message @builder, type @ to switch bot, or / for commands...
+                       │  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+                       │  ✓ local/resvg-svg ($0 offline) saved /home/abullah/Documents/agent-le[quel-pool] idle reclaim runtime=devin pid=46797 freed=64.14 MiB
+                       │  Tip: Shift+Enter / Alt+Enter inserts a newline · Enter sends · /clear resets thread
+                       │

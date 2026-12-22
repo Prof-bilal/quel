@@ -8,7 +8,7 @@
 use super::{
     PermissionFlagStyle, PromptDelivery, RuntimeDescriptor, SandboxNetworkMode, StreamMode,
 };
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 use std::time::SystemTime;
@@ -219,19 +219,16 @@ pub fn parse_custom_providers_toml(raw: &str) -> (Vec<CustomProviderConfig>, Vec
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for (idx, table) in tables.into_iter().enumerate() {
-        match provider_from_table(table, idx + 1, &mut warnings) {
-            Some(cfg) => {
-                if !seen.insert(cfg.id.clone()) {
-                    warnings.push(format!(
-                        "[[provider]] #{}: duplicate id `{}` ignored",
-                        idx + 1,
-                        cfg.id
-                    ));
-                    continue;
-                }
-                out.push(cfg);
+        if let Some(cfg) = provider_from_table(table, idx + 1, &mut warnings) {
+            if !seen.insert(cfg.id.clone()) {
+                warnings.push(format!(
+                    "[[provider]] #{}: duplicate id `{}` ignored",
+                    idx + 1,
+                    cfg.id
+                ));
+                continue;
             }
-            None => {}
+            out.push(cfg);
         }
     }
     (out, warnings)
@@ -243,19 +240,16 @@ pub fn parse_custom_agents_toml(raw: &str) -> (Vec<CustomAgentConfig>, Vec<Strin
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for (idx, table) in tables.into_iter().enumerate() {
-        match agent_from_table(table, idx + 1, &mut warnings) {
-            Some(cfg) => {
-                if !seen.insert(cfg.id.clone()) {
-                    warnings.push(format!(
-                        "[[agent]] #{}: duplicate id `{}` ignored",
-                        idx + 1,
-                        cfg.id
-                    ));
-                    continue;
-                }
-                out.push(cfg);
+        if let Some(cfg) = agent_from_table(table, idx + 1, &mut warnings) {
+            if !seen.insert(cfg.id.clone()) {
+                warnings.push(format!(
+                    "[[agent]] #{}: duplicate id `{}` ignored",
+                    idx + 1,
+                    cfg.id
+                ));
+                continue;
             }
-            None => {}
+            out.push(cfg);
         }
     }
     (out, warnings)
@@ -324,7 +318,11 @@ fn parse_toml_tables(raw: &str, expected: &str, warnings: &mut Vec<String>) -> V
             continue;
         };
         let key = stripped[..eq].trim().to_ascii_lowercase();
-        if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+        if key.is_empty()
+            || !key
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
             warnings.push(format!("line {line_no}: invalid key `{key}`"));
             continue;
         }
@@ -511,7 +509,12 @@ fn parse_quoted(s: &str) -> Result<(String, &str), String> {
     Err("unterminated quoted string".into())
 }
 
-fn take_string(table: &mut RawTable, key: &str, ctx: &str, warnings: &mut Vec<String>) -> Option<String> {
+fn take_string(
+    table: &mut RawTable,
+    key: &str,
+    ctx: &str,
+    warnings: &mut Vec<String>,
+) -> Option<String> {
     match table.remove(key) {
         None => None,
         Some(RawValue::Str(s)) => Some(s),
@@ -522,7 +525,12 @@ fn take_string(table: &mut RawTable, key: &str, ctx: &str, warnings: &mut Vec<St
     }
 }
 
-fn take_array(table: &mut RawTable, key: &str, ctx: &str, warnings: &mut Vec<String>) -> Option<Vec<String>> {
+fn take_array(
+    table: &mut RawTable,
+    key: &str,
+    ctx: &str,
+    warnings: &mut Vec<String>,
+) -> Option<Vec<String>> {
     match table.remove(key) {
         None => None,
         Some(RawValue::Arr(v)) => Some(v),
@@ -545,7 +553,9 @@ fn provider_from_table(
     let id_raw = take_string(&mut table, "id", &ctx, warnings)?;
     let id = normalize_id(&id_raw);
     if !is_safe_id(&id) {
-        warnings.push(format!("{ctx}: invalid id `{id_raw}` (use letters, digits, . _ -)"));
+        warnings.push(format!(
+            "{ctx}: invalid id `{id_raw}` (use letters, digits, . _ -)"
+        ));
         return None;
     }
     let ctx = format!("[[provider]] `{id}`");
@@ -564,7 +574,9 @@ fn provider_from_table(
         .map(|s| s.trim().trim_end_matches('/').to_string())
         .unwrap_or_default();
     if !is_http_url(&base_url) {
-        warnings.push(format!("{ctx}: base_url must be an http:// or https:// URL"));
+        warnings.push(format!(
+            "{ctx}: base_url must be an http:// or https:// URL"
+        ));
         return None;
     }
     let api_key_env = take_string(&mut table, "api_key_env", &ctx, warnings)
@@ -620,7 +632,9 @@ fn agent_from_table(
     let id_raw = take_string(&mut table, "id", &ctx, warnings)?;
     let id = normalize_id(&id_raw);
     if !is_safe_id(&id) {
-        warnings.push(format!("{ctx}: invalid id `{id_raw}` (use letters, digits, . _ -)"));
+        warnings.push(format!(
+            "{ctx}: invalid id `{id_raw}` (use letters, digits, . _ -)"
+        ));
         return None;
     }
     let ctx = format!("[[agent]] `{id}`");
@@ -771,7 +785,8 @@ pub fn expand_agent_launch_args(
     cwd: &Path,
     session_id: Option<&str>,
 ) -> Vec<String> {
-    let use_resume = session_id.is_some_and(|s| !s.trim().is_empty()) && !cfg.resume_args.is_empty();
+    let use_resume =
+        session_id.is_some_and(|s| !s.trim().is_empty()) && !cfg.resume_args.is_empty();
     let template = if use_resume {
         &cfg.resume_args
     } else {
@@ -914,7 +929,8 @@ pub fn agents_example_header() -> &'static str {
 /// Append a new provider block to `providers.toml`, creating a commented example header if the
 /// file does not exist yet.
 pub fn upsert_custom_provider(cfg: &CustomProviderConfig) -> anyhow::Result<PathBuf> {
-    let path = providers_path().ok_or_else(|| anyhow::anyhow!("cannot resolve config directory"))?;
+    let path =
+        providers_path().ok_or_else(|| anyhow::anyhow!("cannot resolve config directory"))?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -925,11 +941,7 @@ pub fn upsert_custom_provider(cfg: &CustomProviderConfig) -> anyhow::Result<Path
     };
     let (parsed, _) = parse_custom_providers_toml(&existing);
     if parsed.iter().any(|p| p.id == cfg.id) {
-        anyhow::bail!(
-            "provider `{}` already exists in {}",
-            cfg.id,
-            path.display()
-        );
+        anyhow::bail!("provider `{}` already exists in {}", cfg.id, path.display());
     }
     let mut content = existing;
     if !content.ends_with('\n') {
@@ -993,7 +1005,6 @@ struct CustomSnapshot {
     agent_configs: Vec<CustomAgentConfig>,
     provider_configs: Vec<CustomProviderConfig>,
     descriptors: Vec<&'static RuntimeDescriptor>,
-    provider_descriptor_ids: Vec<&'static str>,
     agent_descriptor_ids: Vec<&'static str>,
 }
 
@@ -1005,10 +1016,20 @@ static SNAPSHOT: LazyLock<Mutex<CustomSnapshot>> = LazyLock::new(|| {
         agent_configs: Vec::new(),
         provider_configs: Vec::new(),
         descriptors: Vec::new(),
-        provider_descriptor_ids: Vec::new(),
         agent_descriptor_ids: Vec::new(),
     })
 });
+
+static DESCRIPTOR_CACHE: LazyLock<Mutex<HashMap<String, &'static RuntimeDescriptor>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[cfg(test)]
+fn descriptor_cache_len() -> usize {
+    DESCRIPTOR_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .len()
+}
 
 fn leak_str(s: String) -> &'static str {
     Box::leak(s.into_boxed_str())
@@ -1021,6 +1042,17 @@ fn leak_strs(v: Vec<String>) -> &'static [&'static str] {
 
 /// Build a static [`RuntimeDescriptor`] for a custom agent CLI.
 pub fn descriptor_for_agent(cfg: &CustomAgentConfig) -> &'static RuntimeDescriptor {
+    let key = format!("agent:{cfg:?}");
+    let mut cache = DESCRIPTOR_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = cache.get(&key) {
+        return existing;
+    }
+    let desc = build_descriptor_for_agent(cfg);
+    cache.insert(key, desc);
+    desc
+}
+
+fn build_descriptor_for_agent(cfg: &CustomAgentConfig) -> &'static RuntimeDescriptor {
     let id = leak_str(cfg.id.clone());
     let mut aliases = vec![id];
     let name = cfg.name.trim().to_ascii_lowercase();
@@ -1062,6 +1094,17 @@ pub fn descriptor_for_agent(cfg: &CustomAgentConfig) -> &'static RuntimeDescript
 
 /// Build a static [`RuntimeDescriptor`] metadata entry for a custom API provider.
 pub fn descriptor_for_provider(cfg: &CustomProviderConfig) -> &'static RuntimeDescriptor {
+    let key = format!("provider:{cfg:?}");
+    let mut cache = DESCRIPTOR_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = cache.get(&key) {
+        return existing;
+    }
+    let desc = build_descriptor_for_provider(cfg);
+    cache.insert(key, desc);
+    desc
+}
+
+fn build_descriptor_for_provider(cfg: &CustomProviderConfig) -> &'static RuntimeDescriptor {
     let id = leak_str(cfg.id.clone());
     let mut aliases = vec![id];
     let name = cfg.name.trim().to_ascii_lowercase();
@@ -1101,12 +1144,10 @@ fn ensure_snapshot_loaded(snapshot: &mut CustomSnapshot) {
     let agent_configs = registry.agents.clone();
     let provider_configs = registry.providers.clone();
     let mut descriptors = Vec::new();
-    let mut provider_descriptor_ids = Vec::new();
     let mut agent_descriptor_ids = Vec::new();
     for cfg in &provider_configs {
         let d = descriptor_for_provider(cfg);
         descriptors.push(d);
-        provider_descriptor_ids.push(d.id);
     }
     for cfg in &agent_configs {
         let d = descriptor_for_agent(cfg);
@@ -1120,7 +1161,6 @@ fn ensure_snapshot_loaded(snapshot: &mut CustomSnapshot) {
         agent_configs,
         provider_configs,
         descriptors,
-        provider_descriptor_ids,
         agent_descriptor_ids,
     };
 }
@@ -1149,30 +1189,22 @@ pub fn custom_provider_config(id_or_name: &str) -> Option<CustomProviderConfig> 
     let needle = id_or_name.trim().to_ascii_lowercase();
     let mut guard = SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner());
     ensure_snapshot_loaded(&mut guard);
-    guard.provider_configs.iter().find(|p| {
-        p.id.eq_ignore_ascii_case(&needle) || p.name.trim().eq_ignore_ascii_case(&needle)
-    }).cloned()
-}
-
-pub fn custom_provider_config_static_id(id_or_name: &str) -> Option<&'static str> {
-    let needle = id_or_name.trim().to_ascii_lowercase();
-    let mut guard = SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner());
-    ensure_snapshot_loaded(&mut guard);
-    for (cfg, id) in guard.provider_configs.iter().zip(guard.provider_descriptor_ids.iter()) {
-        if cfg.id.eq_ignore_ascii_case(&needle) || cfg.name.trim().eq_ignore_ascii_case(&needle) {
-            return Some(*id);
-        }
-    }
-    None
+    guard
+        .provider_configs
+        .iter()
+        .find(|p| p.id.eq_ignore_ascii_case(&needle) || p.name.trim().eq_ignore_ascii_case(&needle))
+        .cloned()
 }
 
 pub fn custom_agent_config(id_or_name: &str) -> Option<CustomAgentConfig> {
     let needle = id_or_name.trim().to_ascii_lowercase();
     let mut guard = SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner());
     ensure_snapshot_loaded(&mut guard);
-    guard.agent_configs.iter().find(|a| {
-        a.id.eq_ignore_ascii_case(&needle) || a.name.trim().eq_ignore_ascii_case(&needle)
-    }).cloned()
+    guard
+        .agent_configs
+        .iter()
+        .find(|a| a.id.eq_ignore_ascii_case(&needle) || a.name.trim().eq_ignore_ascii_case(&needle))
+        .cloned()
 }
 
 /// Find a cached `RuntimeDescriptor` for a custom provider or custom agent.
@@ -1180,9 +1212,11 @@ pub fn custom_runtime_descriptor(name_or_alias: &str) -> Option<&'static Runtime
     let needle = name_or_alias.trim().to_ascii_lowercase();
     let mut guard = SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner());
     ensure_snapshot_loaded(&mut guard);
-    guard.descriptors.iter().copied().find(|d| {
-        d.id == needle || d.aliases.iter().any(|a| *a == needle)
-    })
+    guard
+        .descriptors
+        .iter()
+        .copied()
+        .find(|d| d.id == needle || d.aliases.iter().any(|a| *a == needle))
 }
 
 pub fn custom_agent_descriptors() -> Vec<&'static RuntimeDescriptor> {
@@ -1190,10 +1224,7 @@ pub fn custom_agent_descriptors() -> Vec<&'static RuntimeDescriptor> {
     ensure_snapshot_loaded(&mut guard);
     let ids = guard.agent_descriptor_ids.clone();
     let descs = guard.descriptors.clone();
-    descs
-        .into_iter()
-        .filter(|d| ids.contains(&d.id))
-        .collect()
+    descs.into_iter().filter(|d| ids.contains(&d.id)).collect()
 }
 
 pub fn custom_agent_configs() -> Vec<CustomAgentConfig> {
@@ -1311,7 +1342,10 @@ config_dirs = ["~/.aider", "~/.config/aider"]
         assert_eq!(a.id, "aider");
         assert_eq!(a.output_mode, CustomOutputMode::Ndjson);
         assert_eq!(a.allow_hosts, vec!["api.openai.com", "*.openrouter.ai"]);
-        assert_eq!(a.effective_models_cmd(), Some(("aider".into(), vec!["--list-models".into()])));
+        assert_eq!(
+            a.effective_models_cmd(),
+            Some(("aider".into(), vec!["--list-models".into()]))
+        );
     }
 
     #[test]
@@ -1347,7 +1381,10 @@ config_dirs = ["~/.aider", "~/.config/aider"]
         );
         assert_eq!(args.len(), 5);
         assert_eq!(args[0], "--message");
-        assert_eq!(args[1], evil_prompt, "prompt must stay one literal argv token");
+        assert_eq!(
+            args[1], evil_prompt,
+            "prompt must stay one literal argv token"
+        );
         assert_eq!(args[2], "--model=gpt-4o; echo hacked");
         assert_eq!(args[3], "--cwd");
         assert_eq!(args[4], "/work/project");
@@ -1372,7 +1409,11 @@ config_dirs = ["~/.aider", "~/.config/aider"]
             resume_args: vec![],
             models_cmd: vec![],
             output_mode: CustomOutputMode::Text,
-            allow_hosts: vec!["API.Example.com".into(), "*.example.org".into(), "bad/host".into()],
+            allow_hosts: vec![
+                "API.Example.com".into(),
+                "*.example.org".into(),
+                "bad/host".into(),
+            ],
             config_dirs: vec![],
         };
         let hosts = custom_agent_allow_hosts(&cfg);
@@ -1405,15 +1446,161 @@ models = ["claude-sonnet-4-6"]
         assert_eq!(providers[0].id, "good");
         assert!(!warnings.is_empty());
 
-        let (agents, warnings) =
-            parse_custom_agents_toml("[[agent]]\nid = \"a\"\nbinary = \"a\"\nargs = [\"unterminated\n");
+        let (agents, warnings) = parse_custom_agents_toml(
+            "[[agent]]\nid = \"a\"\nbinary = \"a\"\nargs = [\"unterminated\n",
+        );
         assert!(agents.is_empty());
         assert!(!warnings.is_empty());
 
-        let (agents2, warnings2) =
-            parse_custom_agents_toml("[[agent]]\nid = \"ok\"\nbinary = \"ok\"\noutput_mode = \"text\"\n");
+        let (agents2, warnings2) = parse_custom_agents_toml(
+            "[[agent]]\nid = \"ok\"\nbinary = \"ok\"\noutput_mode = \"text\"\n",
+        );
         assert_eq!(agents2.len(), 1);
         assert!(warnings2.is_empty(), "warnings: {warnings2:?}");
+    }
+
+    fn readme_toml_example(readme: &str, marker: &str) -> String {
+        let start_marker = format!("<!-- {marker} -->");
+        let start = readme
+            .find(&start_marker)
+            .unwrap_or_else(|| panic!("missing README marker {marker}"))
+            + start_marker.len();
+        let rest = &readme[start..];
+        let fence = rest
+            .find("```toml\n")
+            .unwrap_or_else(|| panic!("missing toml fence after {marker}"))
+            + "```toml\n".len();
+        let body = &rest[fence..];
+        let end = body
+            .find("\n```")
+            .unwrap_or_else(|| panic!("unterminated toml fence after {marker}"));
+        body[..end].trim().to_string()
+    }
+
+    #[test]
+    fn readme_custom_provider_and_agent_examples_load_cleanly() {
+        let readme = include_str!("../../../../README.md");
+        let providers_raw = readme_toml_example(readme, "docs:providers.toml");
+        let agents_raw = readme_toml_example(readme, "docs:agents.toml");
+
+        let tmp =
+            std::env::temp_dir().join(format!("quel-readme-examples-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let providers_file = tmp.join("providers.toml");
+        let agents_file = tmp.join("agents.toml");
+        std::fs::write(&providers_file, &providers_raw).unwrap();
+        std::fs::write(&agents_file, &agents_raw).unwrap();
+
+        let reg = load_custom_registry_from_paths(Some(&providers_file), Some(&agents_file));
+        assert!(
+            reg.warnings.is_empty(),
+            "README examples produced warnings: {:?}",
+            reg.warnings
+        );
+        assert_eq!(reg.providers.len(), 3);
+        assert!(reg.providers.iter().any(|p| {
+            p.id == "groq"
+                && p.api_format == CustomApiFormat::OpenAiCompat
+                && p.api_key_env.as_deref() == Some("GROQ_API_KEY")
+                && p.resolved_models_endpoint() == "https://api.groq.com/openai/v1/models"
+        }));
+        assert!(reg.providers.iter().any(|p| {
+            p.id == "lmstudio"
+                && p.is_local_endpoint()
+                && p.api_key_env.is_none()
+                && p.models == vec!["local-model-1", "local-model-2"]
+        }));
+        assert!(reg.providers.iter().any(|p| {
+            p.id == "anthropic-direct"
+                && p.api_format == CustomApiFormat::Anthropic
+                && p.default_model.as_deref() == Some("claude-sonnet-4-6")
+        }));
+
+        assert_eq!(reg.agents.len(), 1);
+        let aider = &reg.agents[0];
+        assert_eq!(aider.id, "aider");
+        assert_eq!(aider.output_mode, CustomOutputMode::Ndjson);
+        assert_eq!(aider.allow_hosts, vec!["api.openai.com", "*.openrouter.ai"]);
+        assert_eq!(aider.config_dirs, vec!["~/.aider", "~/.config/aider"]);
+        assert_eq!(
+            aider.effective_models_cmd(),
+            Some(("aider".into(), vec!["--list-models".into()]))
+        );
+        let args = expand_agent_launch_args(
+            aider,
+            "hello",
+            "gpt-4o-mini",
+            Path::new("/work/app"),
+            Some("sess-1"),
+        );
+        assert_eq!(args, vec!["--resume", "sess-1", "--message", "hello"]);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn reloading_registry_reuses_descriptors_and_provider_ids_without_growth() {
+        let tmp =
+            std::env::temp_dir().join(format!("quel-registry-reload-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let providers = tmp.join("providers.toml");
+        let agents = tmp.join("agents.toml");
+        std::fs::write(
+            &providers,
+            "[[provider]]\nid = \"groq\"\nname = \"Groq\"\napi_format = \"openai_compat\"\nbase_url = \"https://api.groq.com/openai/v1\"\ndefault_model = \"llama-3.3-70b-versatile\"\nmodels = [\"llama-3.3-70b-versatile\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &agents,
+            "[[agent]]\nid = \"aider\"\nname = \"Aider\"\nbinary = \"aider\"\nargs = [\"{{prompt}}\"]\noutput_mode = \"text\"\n",
+        )
+        .unwrap();
+
+        // SAFETY: this test owns the two env vars for its duration and restores them on drop.
+        unsafe {
+            std::env::set_var(PROVIDERS_TOML_ENV, &providers);
+            std::env::set_var(AGENTS_TOML_ENV, &agents);
+        }
+        struct EnvRestore;
+        impl Drop for EnvRestore {
+            fn drop(&mut self) {
+                unsafe {
+                    std::env::remove_var(PROVIDERS_TOML_ENV);
+                    std::env::remove_var(AGENTS_TOML_ENV);
+                }
+                refresh_custom_registry_cache();
+            }
+        }
+        let _restore = EnvRestore;
+
+        refresh_custom_registry_cache();
+        let first_registry = cached_registry();
+        assert_eq!(first_registry.providers[0].id, "groq");
+        let first_provider_desc = custom_runtime_descriptor("groq").unwrap();
+        let first_agent_desc = custom_runtime_descriptor("aider").unwrap();
+        let cache_entries = descriptor_cache_len();
+
+        for _ in 0..100 {
+            refresh_custom_registry_cache();
+            let registry = cached_registry();
+            assert_eq!(registry.providers[0].id, "groq");
+            assert!(std::ptr::eq(
+                first_provider_desc,
+                custom_runtime_descriptor("groq").unwrap()
+            ));
+            assert!(std::ptr::eq(
+                first_agent_desc,
+                custom_runtime_descriptor("aider").unwrap()
+            ));
+            let native = crate::runtime::native_http_provider_from_runtime("groq").unwrap();
+            assert_eq!(native.custom_id(), Some("groq"));
+        }
+        assert_eq!(
+            descriptor_cache_len(),
+            cache_entries,
+            "reloading the registry must not allocate new leaked descriptors"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

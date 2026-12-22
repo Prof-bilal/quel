@@ -14,8 +14,8 @@ use super::pool::{
 use super::pool::{LaunchFn, WorkspaceDaemonPool};
 use super::*;
 use crate::models::AskQuestionCard;
-use rand::distributions::Alphanumeric;
 use rand::Rng;
+use rand::distributions::Alphanumeric;
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -72,7 +72,7 @@ fn real_launch_daemon(
         let opencode_bin = std::env::var("QUEL_OPENCODE_BIN")
             .ok()
             .map(|p| PathBuf::from(p.trim()))
-            .filter(|p| p.is_file())
+            .filter(|p| is_executable_file(p) && !is_mise_shim_path(p))
             .or_else(|| find_in_path("opencode"))
             .ok_or_else(|| anyhow::anyhow!("`opencode` is not installed on PATH"))?;
         let bridge_bin = find_bridge_bin().ok_or_else(|| {
@@ -87,14 +87,15 @@ fn real_launch_daemon(
         // path. `~/.cache/opencode` is writable inside Warden for opencode turns.
         let socket_dir = dirs::home_dir()
             .map(|h| h.join(".cache/opencode"))
-            .filter(|d| {
-                std::fs::create_dir_all(d).is_ok()
-            })
+            .filter(|d| std::fs::create_dir_all(d).is_ok())
             .unwrap_or_else(|| key.workspace_root.clone());
         let socket_path = socket_dir.join(format!("quel-pool-{run_id}.sock"));
         let _ = std::fs::remove_file(&socket_path);
 
         let mut spec = sandbox.policy.clone();
+        // Read-only turns keep the shared OpenCode state dir read-only; give the pooled daemon an
+        // ephemeral in-memory DB so startup does not write/chmod `~/.local/share/opencode/opencode.db`.
+        let read_only_turn = spec.write_paths.is_empty() && !spec.run_shell;
         spec.mask_secrets = true;
         for mask in WardenRunner::collect_worktree_secret_masks(&key.workspace_root) {
             if !spec.mask_paths.contains(&mask) {
@@ -108,15 +109,13 @@ fn real_launch_daemon(
                 }
             }
         }
-        let real_opencode = std::fs::canonicalize(&opencode_bin)
-            .unwrap_or_else(|_| opencode_bin.clone());
+        let real_opencode =
+            std::fs::canonicalize(&opencode_bin).unwrap_or_else(|_| opencode_bin.clone());
         // Apply the exact same opencode runtime mount/egress/env profile as a normal turn.
-        super::apply_runtime_profile(
-            "opencode",
-            &real_opencode,
-            sandbox.network_mode,
-            &mut spec,
-        );
+        super::apply_runtime_profile("opencode", &real_opencode, sandbox.network_mode, &mut spec);
+        if read_only_turn && !spec.allow_env.iter().any(|e| e == "OPENCODE_DB") {
+            spec.allow_env.push("OPENCODE_DB".to_string());
+        }
         for env_key in [
             "CARGO_BUILD_JOBS",
             "NODE_OPTIONS",
@@ -151,8 +150,10 @@ fn real_launch_daemon(
         ];
         spec.sanitize_mount_paths();
 
-        let (mut cmd, policy_path) =
-            runner.build_run_command_presanitized(&run_id, &mut spec)?;
+        let (mut cmd, policy_path) = runner.build_run_command_presanitized(&run_id, &mut spec)?;
+        if read_only_turn {
+            cmd.env("OPENCODE_DB", ":memory:");
+        }
         cmd.current_dir(&key.workspace_root)
             .env("NO_PROXY", "127.0.0.1,localhost,::1")
             .env("no_proxy", "127.0.0.1,localhost,::1")
@@ -223,7 +224,8 @@ fn real_launch_daemon(
             .build()
             .map_err(|e| anyhow::anyhow!("build unix-socket HTTP client: {e}"))?;
         let base = "http://localhost";
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let health_timeout = Duration::from_secs(30);
+        let deadline = Instant::now() + health_timeout;
         let mut ready = false;
         loop {
             if let Ok(Some(status)) = child.try_wait() {
@@ -266,12 +268,18 @@ fn real_launch_daemon(
                 .unwrap_or_default();
             let sock_exists = socket_path.exists();
             let child_state = format!("{:?}", child.try_wait());
-            let cmdline = format!("bridge={} opencode={} sock={}", real_bridge.display(), real_opencode.display(), socket_path.display());
+            let cmdline = format!(
+                "bridge={} opencode={} sock={}",
+                real_bridge.display(),
+                real_opencode.display(),
+                socket_path.display()
+            );
             quel_mux::kill_process_group(pid);
             let _ = std::fs::remove_file(&policy_path);
             let _ = std::fs::remove_file(&socket_path);
             anyhow::bail!(
-                "`opencode serve` health check timed out after 10s (pid={pid}, socket_exists={sock_exists}, child={child_state}, {cmdline}): {}",
+                "`opencode serve` health check timed out after {}s (pid={pid}, socket_exists={sock_exists}, child={child_state}, {cmdline}): {}",
+                health_timeout.as_secs(),
                 tail.chars().take(700).collect::<String>()
             );
         }
@@ -319,7 +327,10 @@ pub fn find_bridge_bin() -> Option<PathBuf> {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        if matches!(name.as_str(), "quel" | "quel_bench_agent" | "quel-pool-bridge") {
+        if matches!(
+            name.as_str(),
+            "quel" | "quel_bench_agent" | "quel-pool-bridge"
+        ) {
             return Some(cur);
         }
         if let Some(dir) = cur.parent() {
@@ -347,7 +358,7 @@ pub fn find_bridge_bin() -> Option<PathBuf> {
 /// Runs *inside* the Warden sandbox as `quel __opencode_pool_bridge --socket <path> --port <p> -- <cmd...>`.
 pub async fn run_pool_bridge(socket: &Path, port: u16, command: &[String]) -> i32 {
     if command.is_empty() {
-        eprintln!("[pool-bridge] no command given");
+        super::pool::pool_log("[pool-bridge] no command given");
         return 2;
     }
     let mut child = match tokio::process::Command::new(&command[0])
@@ -356,7 +367,7 @@ pub async fn run_pool_bridge(socket: &Path, port: u16, command: &[String]) -> i3
     {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("[pool-bridge] spawn {} failed: {e}", command[0]);
+            super::pool::pool_log(format!("[pool-bridge] spawn {} failed: {e}", command[0]));
             return 1;
         }
     };
@@ -364,7 +375,10 @@ pub async fn run_pool_bridge(socket: &Path, port: u16, command: &[String]) -> i3
     let listener = match tokio::net::UnixListener::bind(socket) {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("[pool-bridge] bind {} failed: {e}", socket.display());
+            super::pool::pool_log(format!(
+                "[pool-bridge] bind {} failed: {e}",
+                socket.display()
+            ));
             let _ = child.kill().await;
             return 1;
         }
@@ -420,7 +434,9 @@ pub async fn maybe_run_pool_bridge() -> Option<i32> {
     match (socket, port) {
         (Some(socket), Some(port)) => Some(run_pool_bridge(&socket, port, &command).await),
         _ => {
-            eprintln!("[pool-bridge] usage: __opencode_pool_bridge --socket <path> --port <port> -- <cmd...>");
+            super::pool::pool_log(
+                "[pool-bridge] usage: __opencode_pool_bridge --socket <path> --port <port> -- <cmd...>",
+            );
             Some(2)
         }
     }
@@ -600,14 +616,15 @@ pub fn map_opencode_event(
             let name = tool_name_from(d);
             let input = d.get("input").cloned().unwrap_or(Value::Null);
             let mut summary = input_summary(&input);
-            let ask_card: Option<AskQuestionCard> = if name.to_ascii_lowercase().contains("question")
-                || name.eq_ignore_ascii_case("ask_user")
-            {
-                let shaped = json!({ "input": input });
-                super::extract_ask_card_from_tool_use(&name, &shaped)
-            } else {
-                None
-            };
+            let ask_card: Option<AskQuestionCard> =
+                if name.to_ascii_lowercase().contains("question")
+                    || name.eq_ignore_ascii_case("ask_user")
+                {
+                    let shaped = json!({ "input": input });
+                    super::extract_ask_card_from_tool_use(&name, &shaped)
+                } else {
+                    None
+                };
             if summary.is_empty()
                 && let Some(card) = &ask_card
             {
@@ -616,10 +633,7 @@ pub fn map_opencode_event(
             if let Some(id) = d.get("id").and_then(|v| v.as_str()) {
                 state.tool_names.insert(id.to_string(), name.clone());
             }
-            events.push(TurnEvent::ToolStarted {
-                name,
-                summary,
-            });
+            events.push(TurnEvent::ToolStarted { name, summary });
             if let Some(card) = ask_card {
                 events.push(TurnEvent::AskQuestion(card));
             }
@@ -661,9 +675,7 @@ pub fn map_opencode_event(
         }
         "session.retry.scheduled" => {
             if let Some(msg) = d.pointer("/error/message").and_then(|v| v.as_str()) {
-                events.push(TurnEvent::Thinking(format!(
-                    "retrying after error: {msg}"
-                )));
+                events.push(TurnEvent::Thinking(format!("retrying after error: {msg}")));
             }
         }
         _ => {}
@@ -733,12 +745,7 @@ async fn create_session(
     Ok(sid)
 }
 
-async fn session_exists(
-    client: &reqwest::Client,
-    base: &str,
-    password: &str,
-    sid: &str,
-) -> bool {
+async fn session_exists(client: &reqwest::Client, base: &str, password: &str, sid: &str) -> bool {
     let resp = client
         .get(format!("{base}/api/session/{sid}"))
         .basic_auth("opencode", Some(password))
@@ -989,15 +996,9 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
 
-    fn fake_launcher(
-        delay_ms: u64,
-        calls: Arc<AtomicUsize>,
-    ) -> LaunchFn {
+    fn fake_launcher(delay_ms: u64, calls: Arc<AtomicUsize>) -> LaunchFn {
         Arc::new(
-            move |key: PoolKey,
-                  _sandbox: CliSandbox,
-                  _runner: WardenRunner,
-                  _run_id: String| {
+            move |key: PoolKey, _sandbox: CliSandbox, _runner: WardenRunner, _run_id: String| {
                 let calls = calls.clone();
                 let key_for_log = key.clone();
                 Box::pin(async move {

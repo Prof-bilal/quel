@@ -16,18 +16,22 @@ use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use quel_core::{
-    CliSandbox, ColabStatus, NativeHttpProvider, QuelStore, SecretStore, TailscalePeer,
+    CliSandbox, NativeHttpProvider, QuelStore, SecretStore, TailscalePeer,
     Tier1OllamaClient, TurnEvent, WardenRunner, discover_tailscale_linux_peers,
     dispatch_cli_turn_with_mode_and_session, native_http_provider_from_runtime,
-    probe_colab_status, stream_native_http_cancellable_with_key,
-    sync_models_for_provider_report_with_secrets,
+    stream_native_http_cancellable_with_key, sync_models_for_provider_report_with_secrets,
 };
 use quel_mux::{CgroupCaps, MemoryPressure, OmarchyStatus, Osc7501State, WorkerPool};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use std::collections::HashMap;
 use std::io;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 /// Core channel messages from quel-core / background agents into the TUI event loop.
 #[derive(Debug)]
@@ -107,11 +111,11 @@ enum CoreEvent {
     },
     ModelsSynced {
         provider: String,
+        request_id: u64,
         models: Vec<String>,
         warning: Option<String>,
         source_summary: String,
     },
-    ColabProbed(ColabStatus),
     TailscaleDiscovered(Vec<TailscalePeer>),
     OpenRouterHeadlessRequired {
         auth_url: String,
@@ -125,10 +129,19 @@ enum CoreEvent {
     NativeKeysDetected(Vec<String>),
     ClipboardImage(std::path::PathBuf),
     ClipboardText(String),
-    StudioAssetsRefreshed(Vec<quel_core::StudioAsset>),
     PoolRssSampled(Vec<(String, f32)>),
-    WatchedDownloadImage(std::path::PathBuf),
     StatusToast(String),
+    AgentLoginUpdate {
+        agent: String,
+        url: Option<String>,
+        code: Option<String>,
+        status: String,
+    },
+    AgentLoginFinished {
+        agent: String,
+        ok: bool,
+        status: String,
+    },
 }
 
 /// Running backend jobs keyed by `turn_id` (storing `(thread_id, AbortHandle)`), so parallel
@@ -163,6 +176,205 @@ impl ActiveJobs {
     }
 }
 
+struct AgentLoginJob {
+    input_tx: mpsc::UnboundedSender<String>,
+    cancel: CancellationToken,
+}
+
+fn clean_login_tail(raw: &str) -> String {
+    let normalized = raw.replace('\r', "\n");
+    let line = normalized
+        .lines()
+        .rev()
+        .map(|l| l.trim())
+        .find(|l| !l.is_empty() && !l.contains('▰') && !l.contains('▱'))
+        .unwrap_or("");
+    let clean: String = line
+        .chars()
+        .filter(|c| !c.is_control() || *c == '\t')
+        .collect();
+    if clean.chars().count() > 180 {
+        clean.chars().take(180).collect::<String>() + "…"
+    } else {
+        clean
+    }
+}
+
+fn spawn_agent_login_reader<R: AsyncRead + Unpin + Send + 'static>(
+    mut reader: R,
+    agent: String,
+    tx: mpsc::UnboundedSender<CoreEvent>,
+    tail: Arc<Mutex<String>>,
+) {
+    tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        let mut text = String::new();
+        let mut last_url: Option<String> = None;
+        let mut last_code: Option<String> = None;
+        loop {
+            match reader.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let chunk = String::from_utf8_lossy(&buf[..n]);
+                    text.push_str(&chunk);
+                    if text.len() > 32_768 {
+                        let mut cut = text.len() - 16_384;
+                        while cut < text.len() && !text.is_char_boundary(cut) {
+                            cut += 1;
+                        }
+                        text.drain(..cut);
+                    }
+                    if let Ok(mut tail_buf) = tail.lock() {
+                        tail_buf.push_str(&chunk);
+                        if tail_buf.len() > 2000 {
+                            let mut cut = tail_buf.len() - 1000;
+                            while cut < tail_buf.len() && !tail_buf.is_char_boundary(cut) {
+                                cut += 1;
+                            }
+                            tail_buf.drain(..cut);
+                        }
+                    }
+                    let parsed = quel_core::parse_agent_login_output(&agent, &text);
+                    if parsed.url != last_url || parsed.code != last_code {
+                        last_url = parsed.url.clone();
+                        last_code = parsed.code.clone();
+                        let status = match (&parsed.url, &parsed.code) {
+                            (Some(_), Some(_)) => "Sign-in URL ready. Use the code in your browser.",
+                            (Some(_), None) => "Sign-in URL ready. Continue in your browser.",
+                            (None, Some(_)) => "Waiting for browser sign-in...",
+                            (None, None) => "Starting login...",
+                        };
+                        let _ = tx.send(CoreEvent::AgentLoginUpdate {
+                            agent: agent.clone(),
+                            url: parsed.url,
+                            code: parsed.code,
+                            status: status.to_string(),
+                        });
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn spawn_agent_login(
+    agent: String,
+    cancel: CancellationToken,
+    tx_out: mpsc::UnboundedSender<CoreEvent>,
+) -> Option<mpsc::UnboundedSender<String>> {
+    let Some(spec) = quel_core::agent_login_spec(&agent) else {
+        let _ = tx_out.send(CoreEvent::AgentLoginFinished {
+            agent,
+            ok: false,
+            status: "In-app login is not available for this agent.".into(),
+        });
+        return None;
+    };
+    let program = quel_core::runtime::find_in_path(spec.program)
+        .unwrap_or_else(|| PathBuf::from(spec.program));
+    let mut cmd = tokio::process::Command::new(&program);
+    cmd.args(spec.args)
+        .env("BROWSER", "true")
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            let _ = tx_out.send(CoreEvent::AgentLoginFinished {
+                agent: spec.agent.to_string(),
+                ok: false,
+                status: format!("Could not start {} login: {err}", spec.label),
+            });
+            return None;
+        }
+    };
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let (input_tx, mut input_rx) = mpsc::unbounded_channel::<String>();
+    let cancel_writer = cancel.clone();
+    if let Some(mut stdin) = stdin {
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = cancel_writer.cancelled() => break,
+                    msg = input_rx.recv() => {
+                        let Some(mut line) = msg else { break };
+                        if !line.ends_with('\n') {
+                            line.push('\n');
+                        }
+                        if stdin.write_all(line.as_bytes()).await.is_err() {
+                            break;
+                        }
+                        let _ = stdin.flush().await;
+                    }
+                }
+            }
+        });
+    }
+    let tail = Arc::new(Mutex::new(String::new()));
+    let agent_name = spec.agent.to_string();
+    if let Some(out) = stdout {
+        spawn_agent_login_reader(out, agent_name.clone(), tx_out.clone(), tail.clone());
+    }
+    if let Some(err) = stderr {
+        spawn_agent_login_reader(err, agent_name, tx_out.clone(), tail.clone());
+    }
+    let label = spec.label.to_string();
+    let cancel_wait = cancel.clone();
+    tokio::spawn(async move {
+        let status = tokio::select! {
+            _ = cancel_wait.cancelled() => {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                None
+            }
+            res = child.wait() => Some(res),
+        };
+        cancel.cancel();
+        match status {
+            None => {
+                let _ = tx_out.send(CoreEvent::AgentLoginFinished {
+                    agent: spec.agent.to_string(),
+                    ok: false,
+                    status: "Login cancelled.".into(),
+                });
+            }
+            Some(Ok(st)) if st.success() => {
+                let _ = tx_out.send(CoreEvent::AgentLoginFinished {
+                    agent: spec.agent.to_string(),
+                    ok: true,
+                    status: format!("✓ {label} is logged in. You can close this window and retry."),
+                });
+            }
+            Some(Ok(st)) => {
+                let detail = clean_login_tail(&tail.lock().map(|g| g.clone()).unwrap_or_default());
+                let status = if detail.is_empty() {
+                    format!("{label} login failed (exit {:?}).", st.code())
+                } else {
+                    format!("{label} login failed: {detail}")
+                };
+                let _ = tx_out.send(CoreEvent::AgentLoginFinished {
+                    agent: spec.agent.to_string(),
+                    ok: false,
+                    status,
+                });
+            }
+            Some(Err(err)) => {
+                let _ = tx_out.send(CoreEvent::AgentLoginFinished {
+                    agent: spec.agent.to_string(),
+                    ok: false,
+                    status: format!("{label} login failed: {err}"),
+                });
+            }
+        }
+    });
+    Some(input_tx)
+}
+
 /// `BackendDispatch::CancelTurn`: abort the thread's job and confirm with `CoreEvent::TurnCancelled`.
 fn handle_cancel_turn(
     jobs: &mut ActiveJobs,
@@ -176,10 +388,12 @@ fn handle_cancel_turn(
 fn send_models_report(
     tx: &mpsc::UnboundedSender<CoreEvent>,
     provider: String,
+    request_id: u64,
     report: quel_core::ModelSyncReport,
 ) {
     let _ = tx.send(CoreEvent::ModelsSynced {
         provider,
+        request_id,
         models: report.models,
         warning: report.warning,
         source_summary: report.source_summary,
@@ -216,20 +430,24 @@ fn all_syncable_provider_ids(extra: Option<&str>) -> Vec<String> {
 fn spawn_provider_syncs(
     tx_out: &mpsc::UnboundedSender<CoreEvent>,
     ks: &std::sync::Arc<quel_core::KeychainSecretStore>,
-    providers: Vec<String>,
+    requests: Vec<(String, u64)>,
 ) {
-    for provider in providers {
+    for (provider, request_id) in requests {
         let ks = ks.clone();
         let tx = tx_out.clone();
         tokio::spawn(async move {
-            let report = sync_models_for_provider_report_with_secrets(
-                &provider,
-                Some(ks.as_ref()),
-            )
-            .await;
-            send_models_report(&tx, provider, report);
+            let report =
+                sync_models_for_provider_report_with_secrets(&provider, Some(ks.as_ref())).await;
+            send_models_report(&tx, provider, request_id, report);
         });
     }
+}
+
+fn all_syncable_sync_requests(extra: Option<&str>) -> Vec<(String, u64)> {
+    all_syncable_provider_ids(extra)
+        .into_iter()
+        .map(|provider| (provider, app::next_model_sync_request_id()))
+        .collect()
 }
 
 /// Run the idle sweep; for workers that just went Cold fire the (Linux cgroup/zram) reclaim hook
@@ -246,6 +464,34 @@ fn run_pool_sweep(app: &mut App, core_tx: &mpsc::UnboundedSender<CoreEvent>) {
     }
 }
 
+fn pollinations_dimensions(aspect: Option<&str>) -> (u32, u32) {
+    match aspect.map(str::trim) {
+        Some("1:1") => (1024, 1024),
+        Some("4:5") | Some("portrait") => (896, 1120),
+        Some("9:16") | Some("vertical") => (720, 1280),
+        Some("2:1") => (1280, 640),
+        Some("3:2") => (1200, 800),
+        _ => (1280, 720),
+    }
+}
+
+fn print_cli_help() {
+    println!(
+        "Quel — multi-bot terminal coding studio\n\n\
+Usage: quel [OPTIONS]\n\n\
+Options:\n  \
+  --demo                 Start with demo workspace data\n  \
+  --allow-unsandboxed    Allow turns without Warden sandboxing\n  \
+  --render-check         Headless TUI render check\n  \
+  --run-job <id>         Run one scheduled job and exit\n  \
+  status --json          Print Omarchy/Waybar status JSON\n  \
+  box cloud-init         Print Oracle Cloud init script\n  \
+  -h, --help             Show this help\n  \
+  -V, --version          Show version\n\n\
+Inside the TUI: /dev-studio changes the image model and browses images, /imggen <prompt> generates images, /rawimage renders raw SVG prompt text."
+    );
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     // Hidden mode: in-sandbox Unix-socket bridge for the shared `opencode serve` daemon pool.
@@ -253,6 +499,15 @@ async fn main() -> Result<()> {
         std::process::exit(code);
     }
     let args: Vec<String> = std::env::args().collect();
+
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        print_cli_help();
+        return Ok(());
+    }
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("quel {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
 
     // Fast headless smoke verification
     if args.iter().any(|a| a == "--render-check") {
@@ -343,14 +598,6 @@ async fn main() -> Result<()> {
 
     // Kick off initial async live model sync + OS Keychain cloud key status probe!
     if !demo_mode {
-        let (assets_tx, mut assets_rx) = mpsc::unbounded_channel();
-        app.studio_assets_tx = Some(assets_tx);
-        let assets_core_tx = core_tx.clone();
-        tokio::spawn(async move {
-            while let Some(assets) = assets_rx.recv().await {
-                let _ = assets_core_tx.send(CoreEvent::StudioAssetsRefreshed(assets));
-            }
-        });
         app.sync_all_detected_providers();
         if let Some(tx) = &app.dispatch_tx {
             let _ = tx.send(BackendDispatch::ProbeCloudKeyStatuses);
@@ -363,7 +610,7 @@ async fn main() -> Result<()> {
         let ollama = Tier1OllamaClient::localhost();
         let secret_store = std::sync::Arc::new(quel_core::KeychainSecretStore::new());
         let mut active_jobs = ActiveJobs::default();
-        let mut downloads_watch_cancel: Option<tokio_util::sync::CancellationToken> = None;
+        let mut agent_login_jobs: HashMap<String, AgentLoginJob> = HashMap::new();
         while let Some(cmd) = dispatch_rx.recv().await {
             match cmd {
                 BackendDispatch::CancelTurn { thread_id } => {
@@ -386,22 +633,10 @@ async fn main() -> Result<()> {
                         }
                     });
                 }
-                BackendDispatch::SetWatchDownloads {
-                    enabled,
-                    dirs,
-                    attach_dir,
+                BackendDispatch::SyncModels {
+                    provider,
+                    request_id,
                 } => {
-                    if let Some(prev) = downloads_watch_cancel.take() {
-                        prev.cancel();
-                    }
-                    if enabled {
-                        let cancel = tokio_util::sync::CancellationToken::new();
-                        downloads_watch_cancel = Some(cancel.clone());
-                        let tx_out = worker_core_tx.clone();
-                        spawn_downloads_fs_watcher(dirs, attach_dir, cancel, tx_out);
-                    }
-                }
-                BackendDispatch::SyncModels { provider } => {
                     let ks = secret_store.clone();
                     let tx_out = worker_core_tx.clone();
                     tokio::spawn(async move {
@@ -410,20 +645,13 @@ async fn main() -> Result<()> {
                             Some(ks.as_ref()),
                         )
                         .await;
-                        send_models_report(&tx_out, provider, report);
+                        send_models_report(&tx_out, provider, request_id, report);
                     });
                 }
-                BackendDispatch::SyncAllModels { providers } => {
+                BackendDispatch::SyncAllModels { requests } => {
                     let ks = secret_store.clone();
                     let tx_out = worker_core_tx.clone();
-                    spawn_provider_syncs(&tx_out, &ks, providers);
-                }
-                BackendDispatch::ProbeColab => {
-                    let tx_out = worker_core_tx.clone();
-                    tokio::spawn(async move {
-                        let status = probe_colab_status().await;
-                        let _ = tx_out.send(CoreEvent::ColabProbed(status));
-                    });
+                    spawn_provider_syncs(&tx_out, &ks, requests);
                 }
                 BackendDispatch::DiscoverTailscale => {
                     let tx_out = worker_core_tx.clone();
@@ -447,8 +675,8 @@ async fn main() -> Result<()> {
                                 let _ = tx_out.send(CoreEvent::NativeKeysDetected(native_keys));
                                 if let Some(sync_key) = provider_key_for_secret_alias(&alias) {
                                     // Immediately refresh ALL configured/installed providers in parallel.
-                                    let ids = all_syncable_provider_ids(Some(&sync_key));
-                                    spawn_provider_syncs(&tx_out, &ks, ids);
+                                    let requests = all_syncable_sync_requests(Some(&sync_key));
+                                    spawn_provider_syncs(&tx_out, &ks, requests);
                                 }
                             }
                             Err(e) => {
@@ -470,8 +698,8 @@ async fn main() -> Result<()> {
                                 let _ = tx_out.send(CoreEvent::StatusToast(format!(
                                     "✓ OpenRouter connected ({key_prefix}...) & saved to OS keychain"
                                 )));
-                                let ids = all_syncable_provider_ids(Some("openrouter"));
-                                spawn_provider_syncs(&tx_out, &ks, ids);
+                                let requests = all_syncable_sync_requests(Some("openrouter"));
+                                spawn_provider_syncs(&tx_out, &ks, requests);
                             }
                             Ok(quel_core::OpenRouterAuthOutcome::HeadlessFallback {
                                 auth_url,
@@ -513,8 +741,8 @@ async fn main() -> Result<()> {
                                 let _ = tx_out.send(CoreEvent::StatusToast(format!(
                                     "✓ OpenRouter connected ({prefix}...) & saved to OS keychain"
                                 )));
-                                let ids = all_syncable_provider_ids(Some("openrouter"));
-                                spawn_provider_syncs(&tx_out, &ks, ids);
+                                let requests = all_syncable_sync_requests(Some("openrouter"));
+                                spawn_provider_syncs(&tx_out, &ks, requests);
                             }
                             Err(e) => {
                                 let _ = tx_out.send(CoreEvent::StatusToast(format!(
@@ -547,11 +775,11 @@ async fn main() -> Result<()> {
                                 let _ = tx_out.send(CoreEvent::CloudKeyStatuses(connected));
                                 let _ = tx_out.send(CoreEvent::StatusToast(format!("✓ {msg}")));
                                 if let Some(sync_key) = provider_key_for_cloud_provider(provider) {
-                                    let ids = all_syncable_provider_ids(Some(sync_key));
-                                    spawn_provider_syncs(&tx_out, &ks, ids);
+                                    let requests = all_syncable_sync_requests(Some(sync_key));
+                                    spawn_provider_syncs(&tx_out, &ks, requests);
                                 } else {
-                                    let ids = all_syncable_provider_ids(None);
-                                    spawn_provider_syncs(&tx_out, &ks, ids);
+                                    let requests = all_syncable_sync_requests(None);
+                                    spawn_provider_syncs(&tx_out, &ks, requests);
                                 }
                             }
                             Err(e) => {
@@ -561,6 +789,26 @@ async fn main() -> Result<()> {
                             }
                         }
                     });
+                }
+                BackendDispatch::StartAgentLogin { agent, cancel } => {
+                    if let Some(old) = agent_login_jobs.remove(&agent) {
+                        old.cancel.cancel();
+                    }
+                    if let Some(input_tx) =
+                        spawn_agent_login(agent.clone(), cancel.clone(), worker_core_tx.clone())
+                    {
+                        agent_login_jobs.insert(agent, AgentLoginJob { input_tx, cancel });
+                    }
+                }
+                BackendDispatch::SubmitAgentLogin { agent, input } => {
+                    if let Some(job) = agent_login_jobs.get(&agent) {
+                        let _ = job.input_tx.send(input);
+                    }
+                }
+                BackendDispatch::CancelAgentLogin { agent } => {
+                    if let Some(job) = agent_login_jobs.remove(&agent) {
+                        job.cancel.cancel();
+                    }
                 }
                 BackendDispatch::ProbeCloudKeyStatuses => {
                     let ks = secret_store.clone();
@@ -596,23 +844,6 @@ async fn main() -> Result<()> {
                         }
                     });
                 }
-                BackendDispatch::BootstrapColabCli { cancel } => {
-                    let tx_out = worker_core_tx.clone();
-                    tokio::spawn(async move {
-                        match quel_core::bootstrap_install_colab_cli(cancel).await {
-                            Ok(msg) => {
-                                let _ = tx_out.send(CoreEvent::StatusToast(format!(
-                                    "✓ {msg} — press [7] again for `colab login`"
-                                )));
-                            }
-                            Err(e) => {
-                                let _ = tx_out.send(CoreEvent::StatusToast(format!(
-                                    "Colab bootstrap failed: {e}"
-                                )));
-                            }
-                        }
-                    });
-                }
                 BackendDispatch::GenerateImage {
                     turn_id,
                     cancel,
@@ -628,242 +859,93 @@ async fn main() -> Result<()> {
                     let job_thread_id = thread_id.clone();
                     let job = tokio::spawn(async move {
                         use quel_core::SecretStore;
-                        let mut provider = provider;
-                        let mut auto_upgrade_note: Option<String> = None;
-                        if !reference_images.is_empty() {
-                            let selected_supports_refs = matches!(
-                                provider,
-                                quel_core::ImageGenProvider::NanoBananaFlash
-                                    | quel_core::ImageGenProvider::NanoBananaLite
-                                    | quel_core::ImageGenProvider::NanoBananaPro
-                                    | quel_core::ImageGenProvider::CloudflareFluxFree
-                            );
-                            if !selected_supports_refs {
-                                let gemini_key = ks
-                                    .get("gemini_api_key")
-                                    .await
-                                    .ok()
-                                    .flatten()
-                                    .map(|s| s.to_string())
-                                    .or_else(quel_core::resolve_gemini_api_key)
-                                    .filter(|s| !s.trim().is_empty());
-                                if gemini_key.is_some() {
-                                    provider = quel_core::ImageGenProvider::NanoBananaFlash;
-                                    auto_upgrade_note = Some(
-                                        "Auto-upgraded to Gemini Nano Banana to preserve your reference image"
-                                            .into(),
-                                    );
-                                } else {
-                                    let cf_token = ks
-                                        .get("cloudflare_api_token")
-                                        .await
-                                        .ok()
-                                        .flatten()
-                                        .map(|s| s.to_string())
-                                        .or_else(|| std::env::var("CLOUDFLARE_API_TOKEN").ok())
-                                        .or_else(|| std::env::var("CF_API_TOKEN").ok())
-                                        .filter(|s| !s.trim().is_empty());
-                                    let cf_account = ks
-                                        .get("cloudflare_account_id")
-                                        .await
-                                        .ok()
-                                        .flatten()
-                                        .map(|s| s.to_string())
-                                        .or_else(|| std::env::var("CLOUDFLARE_ACCOUNT_ID").ok())
-                                        .or_else(|| std::env::var("CF_ACCOUNT_ID").ok())
-                                        .filter(|s| !s.trim().is_empty());
-                                    if cf_token.is_some() && cf_account.is_some() {
-                                        provider =
-                                            quel_core::ImageGenProvider::CloudflareFluxFree;
-                                        auto_upgrade_note = Some(
-                                            "Auto-upgraded to Cloudflare FLUX.2 to preserve your reference image"
-                                                .into(),
-                                        );
-                                    } else {
-                                        let msg = "Reference image compositing needs a multimodal image provider. Set GEMINI_API_KEY for Gemini Nano Banana, or configure Cloudflare credentials for FLUX.2-dev (Workers AI FLUX.2-klein-4B). Refusing to generate a generic image without your attached photo."
-                                            .to_string();
-                                        let _ = tx_out.send(CoreEvent::ImageError {
-                                            turn_id,
-                                            thread_id,
-                                            message: msg,
-                                        });
-                                        return;
-                                    }
-                                }
-                            }
+                        if cancel.is_cancelled() {
+                            return;
                         }
-                        let gen_fut = async {
+                        let local = |prompt: &str, out_dir: &std::path::Path| {
+                            quel_core::generate_local_brand_svg_image_with_aspect(
+                                prompt,
+                                out_dir,
+                                aspect_ratio.as_deref(),
+                            )
+                        };
+                        let prefers_vector = quel_core::prompt_prefers_vector_template(&prompt);
+                        let mut fallback_reason: Option<String> = None;
+                        let mut route_note: Option<String> = None;
+                        let result = if provider == quel_core::ImageGenProvider::LocalBrandSvg {
+                            local(&prompt, &out_dir)
+                        } else if prefers_vector {
+                            route_note = Some(format!(
+                                "Prompt requests a text/data/social template, so Quel routed it to the local vector engine instead of `{}` (exact text, deterministic layout, $0).",
+                                provider.label()
+                            ));
+                            local(&prompt, &out_dir)
+                        } else {
                             match provider {
                                 quel_core::ImageGenProvider::PollinationsFluxFree => {
-                                    quel_core::generate_pollinations_flux_image(
-                                        &prompt, 1280, 720, &out_dir,
-                                    )
-                                    .await
-                                }
-                                quel_core::ImageGenProvider::HuggingFaceFluxFree => {
-                                    let token = ks
-                                        .get("hf_token")
-                                        .await
-                                        .ok()
-                                        .flatten()
-                                        .map(|s| s.to_string())
-                                        .or_else(|| std::env::var("HF_TOKEN").ok())
-                                        .or_else(|| std::env::var("HUGGINGFACE_TOKEN").ok())
-                                        .filter(|s| !s.trim().is_empty());
-                                    if let Some(tok) = token {
-                                        quel_core::generate_huggingface_flux_image_with_token(
-                                            &prompt, &tok, &out_dir,
-                                        )
-                                        .await
-                                    } else {
-                                        let _ = tx_out.send(CoreEvent::ProviderKeyRequired {
-                                            provider: quel_core::CloudProviderId::HuggingFace,
-                                        });
-                                        Err(anyhow::anyhow!(
-                                            "Hugging Face token needed — opened masked prompt bar (https://huggingface.co/settings/tokens/new?preset=inference&displayName=quel-dev-studio)"
-                                        ))
+                                    let (pw, ph) = pollinations_dimensions(aspect_ratio.as_deref());
+                                    match quel_core::generate_pollinations_flux_image(&prompt, pw, ph, &out_dir).await {
+                                        Ok(r) => Ok(r),
+                                        Err(err) => {
+                                            fallback_reason = Some(format!("HTTP provider `{}` failed: {err}", provider.label()));
+                                            local(&prompt, &out_dir)
+                                        }
                                     }
                                 }
                                 quel_core::ImageGenProvider::CloudflareFluxFree => {
-                                    if !reference_images.is_empty() {
-                                        generate_cloudflare_flux2_with_refs(
-                                            ks.as_ref(),
-                                            &prompt,
-                                            &reference_images,
-                                            &out_dir,
-                                            aspect_ratio.as_deref(),
-                                            &cancel,
-                                        )
-                                        .await
-                                    } else {
-                                    let token = ks
-                                        .get("cloudflare_api_token")
-                                        .await
-                                        .ok()
-                                        .flatten()
-                                        .map(|s| s.to_string())
+                                    let token = ks.get("cloudflare_api_token").await.ok().flatten()
+                                        .map(|v| v.to_string())
+                                        .or_else(|| std::env::var("CLOUDFLARE_API_TOKEN").ok())
                                         .or_else(|| std::env::var("CF_API_TOKEN").ok())
-                                        .filter(|s| !s.trim().is_empty());
-                                    let account = ks
-                                        .get("cloudflare_account_id")
-                                        .await
-                                        .ok()
-                                        .flatten()
-                                        .map(|s| s.to_string())
+                                        .unwrap_or_default();
+                                    let account = ks.get("cloudflare_account_id").await.ok().flatten()
+                                        .map(|v| v.to_string())
+                                        .or_else(|| std::env::var("CLOUDFLARE_ACCOUNT_ID").ok())
                                         .or_else(|| std::env::var("CF_ACCOUNT_ID").ok())
-                                        .filter(|s| !s.trim().is_empty());
-                                    if let (Some(acct), Some(tok)) = (account, token) {
-                                        quel_core::generate_cloudflare_flux_image_with_creds(
-                                            &prompt, &acct, &tok, &out_dir,
-                                        )
-                                        .await
+                                        .unwrap_or_default();
+                                    if token.trim().is_empty() || account.trim().is_empty() {
+                                        fallback_reason = Some(format!("HTTP provider `{}` has no Cloudflare credentials", provider.label()));
+                                        local(&prompt, &out_dir)
                                     } else {
-                                        let _ = tx_out.send(CoreEvent::ProviderKeyRequired {
-                                            provider:
-                                                quel_core::CloudProviderId::CloudflareWorkersAi,
-                                        });
-                                        Err(anyhow::anyhow!(
-                                            "Cloudflare API Token + Account ID needed — opened masked prompt bar (https://dash.cloudflare.com/profile/api-tokens)"
-                                        ))
-                                    }
-                                    }
-                                }
-                                quel_core::ImageGenProvider::NanoBananaFlash
-                                | quel_core::ImageGenProvider::NanoBananaLite
-                                | quel_core::ImageGenProvider::NanoBananaPro => {
-                                    let api_key = ks
-                                        .get("gemini_api_key")
-                                        .await
-                                        .ok()
-                                        .flatten()
-                                        .map(|s| s.to_string())
-                                        .or_else(quel_core::resolve_gemini_api_key)
-                                        .filter(|s| !s.trim().is_empty());
-                                    if let Some(key) = api_key {
-                                        let model = match provider {
-                                            quel_core::ImageGenProvider::NanoBananaLite => {
-                                                quel_core::NanoBananaModel::FlashLiteImage
+                                        match quel_core::generate_cloudflare_flux_image_with_creds(&prompt, &account, &token, &out_dir).await {
+                                            Ok(r) => Ok(r),
+                                            Err(err) => {
+                                                fallback_reason = Some(format!("HTTP provider `{}` failed: {err}", provider.label()));
+                                                local(&prompt, &out_dir)
                                             }
-                                            quel_core::ImageGenProvider::NanoBananaPro => {
-                                                quel_core::NanoBananaModel::ProImage
-                                            }
-                                            _ => quel_core::NanoBananaModel::FlashImage,
-                                        };
-                                        quel_core::generate_nano_banana_image(
-                                            &prompt,
-                                            model,
-                                            &key,
-                                            &out_dir,
-                                            &reference_images,
-                                            aspect_ratio.as_deref(),
-                                        )
-                                        .await
-                                    } else {
-                                        let _ = tx_out.send(CoreEvent::ProviderKeyRequired {
-                                            provider: quel_core::CloudProviderId::GoogleAiStudio,
-                                        });
-                                        Err(anyhow::anyhow!(
-                                            "Google AI Studio / Nano Banana API key needed — opened masked prompt bar (https://aistudio.google.com/api-keys)"
-                                        ))
+                                        }
                                     }
                                 }
-                                quel_core::ImageGenProvider::AgnesImage21Flash
-                                | quel_core::ImageGenProvider::AgnesImage20Flash => {
-                                    let api_key = ks
-                                        .get("agnes_api_key")
-                                        .await
-                                        .ok()
-                                        .flatten()
-                                        .map(|s| s.to_string())
-                                        .or_else(|| std::env::var("AGNES_API_KEY").ok())
-                                        .filter(|s| !s.trim().is_empty());
-                                    if let Some(key) = api_key {
-                                        let model_id = match provider {
-                                            quel_core::ImageGenProvider::AgnesImage20Flash => {
-                                                "agnes-image-2.0-flash"
-                                            }
-                                            _ => "agnes-image-2.1-flash",
-                                        };
-                                        quel_core::generate_agnes_image_with_key(
-                                            &prompt, model_id, &key, &out_dir,
-                                        )
-                                        .await
-                                    } else {
-                                        let _ = tx_out.send(CoreEvent::ProviderKeyRequired {
-                                            provider: quel_core::CloudProviderId::AgnesAi,
-                                        });
-                                        Err(anyhow::anyhow!(
-                                            "Agnes AI API key needed — opened masked prompt bar (https://platform.agnes-ai.com/)"
-                                        ))
-                                    }
-                                }
-                                quel_core::ImageGenProvider::LocalBrandSvg => {
-                                    quel_core::generate_local_brand_svg_image(&prompt, &out_dir)
-                                }
-                                other => Err(anyhow::anyhow!(
-                                    "{} runs via chat bot / MCP rather than direct Rust API",
-                                    other.label()
-                                )),
+                                quel_core::ImageGenProvider::LocalBrandSvg => local(&prompt, &out_dir),
                             }
                         };
-
-                        let result = tokio::select! {
-                            biased;
-                            _ = cancel.cancelled() => {
-                                let _ = tx_out.send(CoreEvent::TurnCancelled { thread_id });
-                                return;
-                            }
-                            res = gen_fut => res,
-                        };
-
+                        if cancel.is_cancelled() {
+                            return;
+                        }
                         match result {
-                            Ok(mut res) => {
-                                if let Some(note) = auto_upgrade_note {
-                                    let base = res.caption.take().unwrap_or_default();
-                                    res.caption = Some(if base.trim().is_empty() {
-                                        note
-                                    } else {
-                                        format!("{base}\n{note}")
+                            Ok(res) => {
+                                let mut res = res;
+                                let mut notes: Vec<String> = Vec::new();
+                                if let Some(note) = route_note {
+                                    notes.push(note);
+                                }
+                                if let Some(reason) = fallback_reason {
+                                    notes.push(format!("{reason}; rendered local SVG fallback."));
+                                } else if provider != quel_core::ImageGenProvider::LocalBrandSvg
+                                    && res.model.starts_with("local/")
+                                {
+                                    notes.push(format!("HTTP provider `{}` failed; rendered local SVG fallback.", provider.label()));
+                                }
+                                if !reference_images.is_empty() {
+                                    notes.push(format!(
+                                        "{} reference image(s) were not sent because the selected provider does not support image conditioning.",
+                                        reference_images.len()
+                                    ));
+                                }
+                                if !notes.is_empty() {
+                                    res.caption = Some(match res.caption.take() {
+                                        Some(base) if !base.trim().is_empty() => format!("{base}\n{}", notes.join("\n")),
+                                        _ => notes.join("\n"),
                                     });
                                 }
                                 let _ = tx_out.send(CoreEvent::ImageGenerated {
@@ -1010,7 +1092,7 @@ async fn main() -> Result<()> {
                             } else {
                                 model.clone()
                             };
-                            let key_alias: Option<String> = match provider {
+                            let key_alias: Option<String> = match &provider {
                                 NativeHttpProvider::OpenAi => Some("openai_api_key".into()),
                                 NativeHttpProvider::Anthropic => Some("anthropic_api_key".into()),
                                 NativeHttpProvider::Gemini => Some("gemini_api_key".into()),
@@ -1031,7 +1113,7 @@ async fn main() -> Result<()> {
                                 None => None,
                             };
                             match stream_native_http_cancellable_with_key(
-                                provider,
+                                provider.clone(),
                                 &chosen,
                                 &system_prompt,
                                 &user_prompt,
@@ -1061,9 +1143,9 @@ async fn main() -> Result<()> {
                                                 .await
                                             {
                                                 Ok(_) => None,
-                                                Err(retry_err) => Some(format!(
-                                                    "Ollama error: {retry_err}"
-                                                )),
+                                                Err(retry_err) => {
+                                                    Some(format!("Ollama error: {retry_err}"))
+                                                }
                                             }
                                         }
                                         _ => {
@@ -1102,7 +1184,15 @@ async fn main() -> Result<()> {
                             {
                                 Ok(_) => None,
                                 Err(err) => {
-                                    Some(format!("[{bot_handle}] `{runtime}` failed: {err}"))
+                                    let mut msg = format!("[{bot_handle}] `{runtime}` failed: {err}");
+                                    if quel_core::agent_login_spec(&runtime).is_some()
+                                        && quel_core::is_agent_login_error(&msg)
+                                    {
+                                        msg.push_str(&format!(
+                                            "\nRun `/{runtime} login` in Quel to sign in in your browser."
+                                        ));
+                                    }
+                                    Some(msg)
                                 }
                             }
                         };
@@ -1181,7 +1271,6 @@ async fn main() -> Result<()> {
                             run_pool_sweep(&mut app, &core_tx);
                         }
                         app.sync_pty_focus();
-                        app.evict_studio_preview_if_needed();
                         terminal.draw(|f| ui::render(f, &app))?;
                     }
                     Event::Paste(text) => {
@@ -1286,7 +1375,7 @@ async fn main() -> Result<()> {
                                 handle: "@studio".into(),
                                 timestamp: "just now".into(),
                                 body: format!(
-                                    "Generated real raster image via **`{model}`** ({kb:.1} KiB):\n- Saved to `{path}`\n- Open `/dev-studio` and press **`o`** to view it!{cap}"
+                                    "Generated real raster image via **`{model}`** ({kb:.1} KiB):\n- Saved to `{path}`\n- File: `{path}`{cap}"
                                 ),
                                 thinking: None,
                                 thinking_expanded: false,
@@ -1303,8 +1392,8 @@ async fn main() -> Result<()> {
                             // Only the focused thread's visible list is touched; always persisted per thread.
                             app.complete_image_turn_for_turn(turn_id, &thread_id, msg);
                             app.record_generated_thread_artifact(&thread_id, &path, &model);
-                            app.register_generated_studio_asset(&path, &model, bytes);
-                            app.state.status_toast = Some(format!("✓ {model} saved {path} — open /dev-studio & press [o]"));
+                            app.refresh_studio_images();
+                            app.state.status_toast = Some(format!("✓ {model} saved {path}"));
                         }
                         CoreEvent::ImageError { turn_id, thread_id, message } => {
                             if !app.is_turn_active(turn_id) {
@@ -1320,7 +1409,7 @@ async fn main() -> Result<()> {
                                 handle: "@studio".into(),
                                 timestamp: "just now".into(),
                                 body: format!(
-                                    "Image generation failed:\n- `{message}`\n- Tip: Open `/dev-studio` and press **`i`** to switch image models (or wait a few seconds if Pollinations rate-limited you)."
+                                    "Image generation failed:\n- `{message}`\n- Tip: try again, or run `/imggen --local` for an offline SVG render."
                                 ),
                                 thinking: None,
                                 thinking_expanded: false,
@@ -1370,19 +1459,18 @@ async fn main() -> Result<()> {
                         }
                         CoreEvent::ModelsSynced {
                             provider,
+                            request_id,
                             models,
                             warning,
                             source_summary,
                         } => {
-                            app.update_synced_models_report(
+                            app.apply_synced_models_report(
                                 provider,
+                                request_id,
                                 models,
                                 warning,
                                 source_summary,
                             );
-                        }
-                        CoreEvent::ColabProbed(status) => {
-                            app.connect.colab_status = status;
                         }
                         CoreEvent::TailscaleDiscovered(peers) => {
                             let n = peers.len();
@@ -1439,17 +1527,17 @@ async fn main() -> Result<()> {
                         CoreEvent::ClipboardText(text) => {
                             app.handle_paste(&text);
                         }
-                        CoreEvent::StudioAssetsRefreshed(assets) => {
-                            app.apply_studio_assets(assets);
-                        }
                         CoreEvent::PoolRssSampled(samples) => {
                             app.apply_pool_rss_samples(&samples);
                         }
-                        CoreEvent::WatchedDownloadImage(path) => {
-                            app.notify_watched_download_image(path);
-                        }
                         CoreEvent::StatusToast(msg) => {
                             app.state.status_toast = Some(msg);
+                        }
+                        CoreEvent::AgentLoginUpdate { agent, url, code, status } => {
+                            app.apply_agent_login_update(&agent, url, code, status);
+                        }
+                        CoreEvent::AgentLoginFinished { agent, ok, status } => {
+                            app.apply_agent_login_finished(&agent, ok, &status);
                         }
                         CoreEvent::WardenEgressBlocked {
                             turn_id,
@@ -1548,81 +1636,6 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-async fn generate_cloudflare_flux2_with_refs(
-    ks: &dyn quel_core::SecretStore,
-    prompt: &str,
-    reference_images: &[std::path::PathBuf],
-    out_dir: &std::path::Path,
-    aspect_ratio: Option<&str>,
-    cancel: &tokio_util::sync::CancellationToken,
-) -> Result<quel_core::NanoBananaResult> {
-    use quel_core::MediaBackend;
-
-    let token = ks
-        .get("cloudflare_api_token")
-        .await
-        .ok()
-        .flatten()
-        .map(|s| s.to_string())
-        .or_else(|| std::env::var("CLOUDFLARE_API_TOKEN").ok())
-        .or_else(|| std::env::var("CF_API_TOKEN").ok())
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "Cloudflare API token not configured for FLUX.2 reference-image generation"
-            )
-        })?;
-    let account = ks
-        .get("cloudflare_account_id")
-        .await
-        .ok()
-        .flatten()
-        .map(|s| s.to_string())
-        .or_else(|| std::env::var("CLOUDFLARE_ACCOUNT_ID").ok())
-        .or_else(|| std::env::var("CF_ACCOUNT_ID").ok())
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "Cloudflare Account ID not configured for FLUX.2 reference-image generation"
-            )
-        })?;
-
-    std::fs::create_dir_all(out_dir)?;
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let output_path = out_dir.join(format!("cf-flux2-{stamp}.jpg"));
-    let mut req = quel_core::MediaRequest::image(prompt.to_string(), output_path);
-    req.kind = quel_core::MediaKind::CharacterConsistentImage;
-    req.model = Some("@cf/black-forest-labs/flux-2-klein-4b".into());
-    req.reference_images = reference_images.to_vec();
-    let (width, height) = quel_core::dimensions_for_aspect_ratio(aspect_ratio);
-    req.width = width;
-    req.height = height;
-
-    let backend = quel_core::CloudflareStudioBackend {
-        account_id: Some(account),
-        api_token: Some(token),
-    };
-    let out = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => anyhow::bail!("Cloudflare reference-image generation cancelled"),
-        res = backend.generate(&req) => res.map_err(|e| anyhow::anyhow!(e.to_string()))?,
-    };
-    let bytes_written = std::fs::metadata(&out.path)
-        .map(|m| m.len() as usize)
-        .unwrap_or(0);
-    Ok(quel_core::NanoBananaResult {
-        path: out.path,
-        model: "@cf/black-forest-labs/flux-2-klein-4b".into(),
-        caption: Some(
-            "Generated via Cloudflare FLUX.2 (FLUX.2-klein-4B) using reference image(s)".into(),
-        ),
-        bytes_written,
-    })
-}
-
 async fn probe_native_keychain_keys(ks: &dyn quel_core::SecretStore) -> Vec<String> {
     let mut keys = Vec::new();
     for (provider, alias) in [
@@ -1647,12 +1660,6 @@ async fn probe_connected_cloud_providers(
 ) -> Vec<quel_core::CloudProviderId> {
     let mut connected = Vec::new();
     for spec in quel_core::CLOUD_PROVIDER_SPECS {
-        if spec.id == quel_core::CloudProviderId::GoogleColabGpu {
-            if quel_core::ColabBootstrapPlan::detect().has_colab {
-                connected.push(spec.id);
-            }
-            continue;
-        }
         let has_key = ks
             .get(spec.keychain_alias)
             .await
@@ -1708,12 +1715,10 @@ fn run_headless_render_check() -> Result<()> {
         "/plugins",
         "/skills",
         "/workflows",
-        "/market-yourself",
-        "/dev-studio",
+        "/imggen --local demo",
         "/lab",
         "/providers",
         "/settings",
-        "/connect colab",
         "/connect vps",
         "/connect mcp",
         "/create-skill demo-skill",
@@ -1767,94 +1772,6 @@ fn provider_key_for_secret_alias(alias: &str) -> Option<String> {
     }
 }
 
-/// Event-driven background filesystem watcher for `/watch-downloads`: uses Linux `inotify`
-/// (`IN_CLOSE_WRITE | IN_MOVED_TO`) on a blocking worker thread so the TUI loop stays at strictly
-/// 0.0% idle CPU with zero polling timers.
-fn spawn_downloads_fs_watcher(
-    dirs: Vec<std::path::PathBuf>,
-    attach_dir: std::path::PathBuf,
-    cancel: tokio_util::sync::CancellationToken,
-    tx_out: mpsc::UnboundedSender<CoreEvent>,
-) {
-    tokio::task::spawn_blocking(move || {
-        let mut seen = std::collections::HashSet::new();
-        for dir in &dirs {
-            if let Ok(entries) = std::fs::read_dir(dir) {
-                for e in entries.flatten() {
-                    let p = e.path();
-                    if p.is_file() {
-                        seen.insert(p);
-                    }
-                }
-            }
-        }
-
-        #[cfg(target_os = "linux")]
-        {
-            use std::ffi::CString;
-            use std::os::unix::ffi::OsStrExt;
-
-            let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
-            if fd < 0 {
-                return;
-            }
-            struct FdGuard(libc::c_int);
-            impl Drop for FdGuard {
-                fn drop(&mut self) {
-                    unsafe {
-                        libc::close(self.0);
-                    }
-                }
-            }
-            let _guard = FdGuard(fd);
-
-            for dir in &dirs {
-                if let Ok(c_path) = CString::new(dir.as_os_str().as_bytes()) {
-                    let _ = unsafe {
-                        libc::inotify_add_watch(
-                            fd,
-                            c_path.as_ptr(),
-                            libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO,
-                        )
-                    };
-                }
-            }
-
-            let mut buf = [0u8; 4096];
-            while !cancel.is_cancelled() {
-                let mut pfd = libc::pollfd {
-                    fd,
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                let ready = unsafe { libc::poll(&mut pfd, 1, 500) };
-                if ready <= 0 || cancel.is_cancelled() {
-                    continue;
-                }
-                // Drain queued inotify events
-                loop {
-                    let n = unsafe {
-                        libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len())
-                    };
-                    if n <= 0 {
-                        break;
-                    }
-                }
-                let imported =
-                    quel_core::scan_watch_folders_for_new_images(&dirs, &attach_dir, &mut seen);
-                if let Some(last) = imported.into_iter().last() {
-                    let _ = tx_out.send(CoreEvent::WatchedDownloadImage(last));
-                }
-            }
-        }
-
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = (attach_dir, cancel, tx_out, seen);
-        }
-    });
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1883,7 +1800,10 @@ mod tests {
         let parallel_b = tokio::spawn(std::future::pending::<()>());
         jobs.track(3, "team".into(), parallel_b.abort_handle());
         tokio::task::yield_now().await;
-        assert!(!parallel_a.is_finished(), "turn 2 must not be aborted by turn 3 in same thread");
+        assert!(
+            !parallel_a.is_finished(),
+            "turn 2 must not be aborted by turn 3 in same thread"
+        );
         assert!(!parallel_b.is_finished(), "turn 3 must stay alive");
 
         // Cancelling the thread aborts all turns belonging to that thread

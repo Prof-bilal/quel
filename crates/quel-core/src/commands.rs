@@ -148,8 +148,8 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
     SlashCommand {
         name: "/connect",
         aliases: &["/box", "/remote"],
-        args_hint: "[colab|vps|mcp]",
-        description: "1-click Connect Wizard for BYO Colab GPU, VPS Quel Box & MCPs",
+        args_hint: "[vps|mcp]",
+        description: "Connect a VPS Quel Box or MCP server (including quel-studio MCP hint)",
         category: "System",
         destructive: false,
     },
@@ -162,66 +162,26 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         destructive: false,
     },
     SlashCommand {
-        name: "/market-yourself",
-        aliases: &["/growth"],
-        args_hint: "",
-        description: "Trend Radar, taste.rs rules & $0 Buffer/IG/YT drip queue",
-        category: "Growth",
+        name: "/imggen",
+        aliases: &["/img"],
+        args_hint: "<prompt|launch_pack.json>",
+        description: "Generate an image locally or via Cloudflare/Pollinations; pass a JSON launch pack to dispatch quel-studio",
+        category: "Media",
+        destructive: false,
+    },
+    SlashCommand {
+        name: "/rawimage",
+        aliases: &[],
+        args_hint: "<prompt>",
+        description: "Generate an image from a raw prompt via Cloudflare/Pollinations with local SVG fallback",
+        category: "Media",
         destructive: false,
     },
     SlashCommand {
         name: "/dev-studio",
         aliases: &["/studio"],
         args_hint: "",
-        description: "Media gallery & inline previews for generated images & videos",
-        category: "Media",
-        destructive: false,
-    },
-    SlashCommand {
-        name: "/image",
-        aliases: &[],
-        args_hint: "[--type <archetype>] <prompt>",
-        description: "Prompt-directed image generation (auto|technical|informative|diagram|editorial|ui-mockup|photo)",
-        category: "Media",
-        destructive: false,
-    },
-    SlashCommand {
-        name: "/watch-downloads",
-        aliases: &["/watch"],
-        args_hint: "<on|off>",
-        description: "Auto-import manually saved images from ~/Downloads & .quel/inbox (Ctrl+I to attach)",
-        category: "Media",
-        destructive: false,
-    },
-    SlashCommand {
-        name: "/imagegen",
-        aliases: &["/img"],
-        args_hint: "<prompt>",
-        description: "Research-first Art Director image generation in any chat (1-on-1 or /team)",
-        category: "Media",
-        destructive: false,
-    },
-    SlashCommand {
-        name: "/raw-img",
-        aliases: &[],
-        args_hint: "<prompt>",
-        description: "Direct raw-prompt image generation bypassing the Creative Director bot",
-        category: "Media",
-        destructive: false,
-    },
-    SlashCommand {
-        name: "/videogen",
-        aliases: &["/vid"],
-        args_hint: "<prompt>",
-        description: "Research-first Director video clip generation (Veo/Kling/Wan) in any chat",
-        category: "Media",
-        destructive: false,
-    },
-    SlashCommand {
-        name: "/videocreator",
-        aliases: &["/reel"],
-        args_hint: "<prompt>",
-        description: "End-to-end research -> script -> storyboard -> Remotion/FFmpeg reel in any chat",
+        description: "Image Studio: change image generation model and browse/open generated images",
         category: "Media",
         destructive: false,
     },
@@ -231,6 +191,14 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         args_hint: "",
         description: "ModelCheck A/B arena, cost router & quel-rea explorer",
         category: "Lab",
+        destructive: false,
+    },
+    SlashCommand {
+        name: "/login",
+        aliases: &[],
+        args_hint: "<agent>",
+        description: "Open browser/code login modal for an agent (or use /<agent> login, e.g. /kiro login)",
+        category: "Runtime",
         destructive: false,
     },
     SlashCommand {
@@ -389,6 +357,13 @@ mod tests {
         let sub = filter_commands("/bot");
         assert!(sub[0].name.contains("bot"));
         assert!(command_match_rank(sub[0], "/bot").unwrap() <= 4);
+    }
+
+    #[test]
+    fn dev_studio_command_and_alias_resolve() {
+        let cmd = find_command_exact("/dev-studio").expect("/dev-studio must exist");
+        assert_eq!(cmd.name, "/dev-studio");
+        assert_eq!(find_command_exact("/studio").unwrap().name, "/dev-studio");
     }
 
     #[test]

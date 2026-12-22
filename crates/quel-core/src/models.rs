@@ -70,13 +70,12 @@ pub enum Screen {
     Plugins,
     Skills,
     Workflows,
-    MarketYourself,
-    DevStudio,
     Lab,
     Providers,
     Settings,
     Connect,
     Lessons,
+    DevStudio,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -609,46 +608,6 @@ pub struct TasteRule {
 }
 
 #[derive(Debug, Clone)]
-pub struct PublishSlot {
-    pub channel: String,
-    pub time: String,
-    pub title: String,
-    pub status: String,
-}
-
-#[derive(Debug, Clone)]
-pub struct StudioAsset {
-    pub id: String,
-    pub title: String,
-    pub kind: String,
-    pub resolution: String,
-    pub protocol: String,
-    pub preview_art: Vec<String>,
-    pub metadata: String,
-    pub path: Option<std::path::PathBuf>,
-}
-
-impl StudioAsset {
-    /// Return the real filesystem path for this asset (never `"Saved to ..."`).
-    pub fn resolved_path(&self) -> Option<String> {
-        if let Some(p) = &self.path {
-            return Some(p.to_string_lossy().into_owned());
-        }
-        let trimmed = self.metadata.trim();
-        if let Some(rest) = trimmed.strip_prefix("Saved to ") {
-            let clean = rest.trim();
-            if !clean.is_empty() {
-                return Some(clean.to_string());
-            }
-        }
-        if trimmed.contains('/') || trimmed.ends_with(".png") || trimmed.ends_with(".svg") || trimmed.ends_with(".mp4") {
-            return Some(trimmed.to_string());
-        }
-        None
-    }
-}
-
-#[derive(Debug, Clone)]
 pub struct ArenaMatch {
     pub prompt: String,
     pub model_a: String,
@@ -888,9 +847,7 @@ impl CreateBotWizard {
             instructions,
             powers: self.powers.clone(),
             avatar: if self.avatar.trim().is_empty() {
-                self.role()
-                    .default_avatar_for_bot(&self.handle)
-                    .to_string()
+                self.role().default_avatar_for_bot(&self.handle).to_string()
             } else {
                 self.avatar.trim().to_string()
             },
@@ -988,7 +945,6 @@ impl ScheduleWizard {
 /// Interactive `/connect` screen state (BYO Colab, VPS/Quel Box, MCP Marketplace).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectTab {
-    Colab,
     VpsQuelBox,
     McpMarketplace,
 }
@@ -996,9 +952,6 @@ pub enum ConnectTab {
 #[derive(Debug, Clone)]
 pub struct ConnectState {
     pub tab: ConnectTab,
-    pub colab_gpu_idx: usize, // 0: T4, 1: L4, 2: A100, 3: CPU
-    pub colab_oneshot: bool,
-    pub colab_status: crate::exec::colab::ColabStatus,
     pub vps_mode: usize, // 0: Auto-Discover Tailnet, 1: Fresh cloud-init, 2: Existing user@ip
     pub vps_user_host: String,
     pub vps_hostname: String,
@@ -1046,10 +999,7 @@ impl McpConnectModal {
 impl Default for ConnectState {
     fn default() -> Self {
         Self {
-            tab: ConnectTab::Colab,
-            colab_gpu_idx: 0,
-            colab_oneshot: false,
-            colab_status: crate::exec::colab::ColabStatus::default(),
+            tab: ConnectTab::VpsQuelBox,
             vps_mode: 0,
             vps_user_host: "ubuntu@quel-box".into(),
             vps_hostname: "quel-box".into(),
@@ -1161,9 +1111,6 @@ pub struct QuelState {
     pub workflows: Vec<WorkflowLoop>,
     pub trend_hits: Vec<TrendHit>,
     pub taste_rules: Vec<TasteRule>,
-    pub publish_slots: Vec<PublishSlot>,
-    pub studio_assets: Vec<StudioAsset>,
-    pub selected_studio_asset: usize,
     pub arena_matches: Vec<ArenaMatch>,
     pub rea_nodes: Vec<ReaNode>,
     pub osc_log: Vec<String>,
@@ -1206,9 +1153,6 @@ impl QuelState {
             workflows: Vec::new(),
             trend_hits: Vec::new(),
             taste_rules: Vec::new(),
-            publish_slots: Vec::new(),
-            studio_assets: Vec::new(),
-            selected_studio_asset: 0,
             arena_matches: Vec::new(),
             rea_nodes: Vec::new(),
             osc_log: vec!["OSC 7501: {\"idle\":null}".into()],

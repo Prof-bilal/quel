@@ -1,0 +1,124 @@
+{
+  "arm": "quel",
+  "condition": "OC-D",
+  "agents": 1,
+  "pool_enabled": true,
+  "run_id": "4",
+  "valid": true,
+  "retry_events": [],
+  "task_retry_count": 0,
+  "warden_audit_trace_env": null,
+  "failure_classes": [],
+  "attempt_used": 1,
+  "attempts": [
+    {
+      "attempt": 1,
+      "valid": true,
+      "retryable": false,
+      "failure_classes": [],
+      "tasks_ok": 1,
+      "tasks_total": 1,
+      "log_dir": "/home/abullah/Documents/agent-lean/quel/bench/results/2026-12-21-multi-runtime/logs/opencode-quel-4/attempt-1"
+    }
+  ],
+  "runtime": "opencode",
+  "cli_version": "opencode v2.6.4",
+  "cli_bin": "/home/abullah/.local/bin/opencode",
+  "opencode_version": "opencode v2.6.4",
+  "devin_version": null,
+  "opencode_bin": "/home/abullah/.local/bin/opencode",
+  "devin_bin": null,
+  "started_at": "2026-12-22T08:43:55",
+  "model": "opencode/deepseek-v4.1-flash-free",
+  "prompt": "Inspect this project top-level files and README. Do not modify any files. Then reply with a 100-word summary of what the project does.",
+  "timeout_s": 120.0,
+  "interval_s": 1.0,
+  "launch_stagger_s": 0.1,
+  "projects": [
+    "/home/abullah/Projects/ModelChecker"
+  ],
+  "summary": {
+    "peak_process_count": 9,
+    "disk_write_mb": 43.81,
+    "swap_delta_mib": 160.4,
+    "zram_delta_mib": 0.0,
+    "total_mem_mb": 672.19,
+    "first_answer_s": 9.711,
+    "samples": 12,
+    "peak_total_pss_mib": 511.79,
+    "peak_total_rss_mib": 538.2,
+    "min_mem_available_mib": 2553.2,
+    "min_mem_available_pct": 34.86,
+    "psi_memory_some_max_avg10": 1.88,
+    "psi_memory_full_max_avg10": 1.88,
+    "psi_memory_some_stall_ms": 172.1,
+    "psi_memory_full_stall_ms": 170.5,
+    "psi_io_some_stall_ms": 72.2,
+    "psi_cpu_some_stall_ms": 116.8,
+    "psi_io_some_max_avg10": 0.73,
+    "disk_sectors_read": 153632,
+    "disk_sectors_written": 89728,
+    "vmstat_delta": {
+      "pswpin": 0,
+      "pswpout": 128,
+      "pgscan_direct": 0,
+      "pgsteal_direct": 0,
+      "pgmajfault": 978
+    },
+    "swap_used_start_mib": 679.4,
+    "swap_used_end_mib": 839.8,
+    "cgroup_memory_events_delta": {
+      "high": 0,
+      "low": 0,
+      "oom_group_kill": 0,
+      "oom_kill": 0,
+      "oom": 0,
+      "sock_throttled": 0,
+      "max": 0
+    },
+    "tasks_ok": 1,
+    "tasks_total": 1,
+    "time_to_first_output_s": [
+      9.711
+    ],
+    "time_to_complete_s": [
+      10.4
+    ],
+    "wall_time_s": 10.4,
+    "process_wall_time_s": 10.528,
+    "pool_daemons": 1,
+    "pool_spawn_count": 1,
+    "pool_reclaim": [
+      {
+        "pid": 15570,
+        "freed_bytes": 0,
+        "freed_mib": 0.0,
+        "active_turns": 0
+      }
+    ],
+    "usability_max_lag_ms": 0.1,
+    "usability_p95_lag_ms": 0.1,
+    "usability_note": "smooth",
+    "task_retry_count": 0
+  },
+  "agent_results": [
+    {
+      "index": 1,
+      "project": "/home/abullah/Projects/ModelChecker",
+      "pid": 15550,
+      "exit_code": 0,
+      "ok": true,
+      "timed_out": false,
+      "duration_s": 10.4,
+      "first_output_s": 9.711,
+      "stdout_bytes": 671,
+      "stderr_bytes": 248,
+      "stdout_tail": "ModelCheck is a local CLI tool that measures how a model change affects a capability you ship. It runs small, versioned, deterministic evaluations for structured output and tool calling, compares candidate models against a baseline, and generates portable reports linking every number to raw outputs and scoring rules. It also supports project regression workflows using YAML config, JSONL cases, lockfiles, and CI verdicts. The repository includes the published `modelcheck-cli@0.2.0` and a Next.js landing page, but no API, database, hosted service, or telemetry.\n\nSkipped: deeper CLI source inspection. Risk: top-level docs may not fully match current implementation.\n",
+      "stderr_tail": "SPAWNED_PID[1]=15570\nQUEL_AGENT_RESULT index=1 ok=1 first_output_ms=9711 duration_ms=10400\nPOOL_RECLAIM pid=15570 freed_bytes=0 freed_mib=0.00 active_turns=0\nPOOL_STATS daemons=1 spawn_count=1\n[quel-pool] shutdown runtime=opencode daemon pid=15570\n",
+      "stdout_log": "/home/abullah/Documents/agent-lean/quel/bench/results/2026-12-21-multi-runtime/logs/opencode-quel-4/attempt-1/quel-4-1.stdout.log",
+      "stderr_log": "/home/abullah/Documents/agent-lean/quel/bench/results/2026-12-21-multi-runtime/logs/opencode-quel-4/attempt-1/quel-4-1.stderr.log",
+      "retries": 0,
+      "failure_class": null
+    }
+  ]
+}

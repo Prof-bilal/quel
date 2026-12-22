@@ -1,0 +1,55 @@
+{
+  "label": "pollinations-raw-immediate-warm",
+  "command": "/rawimage Isometric studio visual of a tiny brass-and-slate autonomous bot sitting calmly inside a translucent glass shield cube on a matte dark desk, soft warm rim light, minimalist premium editorial product photo, visually communicating lightweight, safe and always under control, no code, no text, no jargon.",
+  "status": "done",
+  "elapsed_s": 0.924,
+  "baseline_pss_mib": 9.43,
+  "peak_pss_mib": 40.08,
+  "post_settle_pss_mib": 11.67,
+  "pss_samples": 31,
+  "new_messages": [
+    {
+      "id": "01a29e90-b869-7273-adc8-030df11570fb",
+      "thread": "direct:@builder",
+      "handle": "@you",
+      "is_user": true,
+      "body": "/rawimage Isometric studio visual of a tiny brass-and-slate autonomous bot sitting calmly inside a translucent glass shield cube on a matte dark desk, soft warm rim light, minimalist premium editorial product photo, visually communicating lightweight, safe and always under control, no code, no text, no jargon.",
+      "created_at": 1797956614
+    },
+    {
+      "id": "01a29e90-bad0-7791-8b0b-14bab0af489e",
+      "thread": "direct:@builder",
+      "handle": "@studio",
+      "is_user": false,
+      "body": "Generated real raster image via **`local/resvg-svg ($0 offline)`** (88.2 KiB):\n- Saved to `/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22/.quel/media/images/isometric-studio-visual-of-a-tiny-brass-and-slat-5aeb8c7b.png`\n- File: `/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22/.quel/media/images/isometric-studio-visual-of-a-tiny-brass-and-slat-5aeb8c7b.png`\n\nTemplate: `editorial_card` \u00b7 1600\u00d7900 px \u00b7 Review: needs attention \u00b7 template `editorial_card` \u00b7 1600\u00d7900 px \u00b7 prompt coverage 100% \u00b7 attempts 2 \u00b7 notes: out of safe bounds: Isometric studio visual of a tiny b\u2026\nRendered locally with resvg ($0 offline). SVG source: `/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22/.quel/media/images/isometric-studio-visual-of-a-tiny-brass-and-slat-5aeb8c7b.svg`\nHTTP provider `Pollinations FLUX ($0 \u00b7 No API Key!)` failed: Pollinations FLUX error (402 Payment Required): {\"status\":402,\"success\":false,\"error\":{\"code\":\"FREE_LIMIT\",\"message\":\"Free limit reached: 1 image every 45 seconds per network. Retry after 37s, or get unlimite; rendered local SVG fallback.",
+      "created_at": 1797956614
+    }
+  ],
+  "new_artifacts": [
+    {
+      "id": "art-1797956614-4",
+      "thread": "direct:@builder",
+      "path": "/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22/.quel/media/images/isometric-studio-visual-of-a-tiny-brass-and-slat-5aeb8c7b.png",
+      "kind": "generated_image",
+      "prompt": "Isometric studio visual of a tiny brass-and-slate autonomous bot sitting calmly inside a translucent glass shield cube on a matte dark desk, soft warm rim light, minimalist premium editorial product photo, visually communicating lightweight, safe and always under control, no code, no text, no jargon.",
+      "style_type": "rawimage",
+      "provider": "Pollinations FLUX ($0 \u00b7 No API Key!)",
+      "created_at": 1797956614
+    }
+  ],
+  "new_files": [
+    {
+      "path": "/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22/.quel/media/images/isometric-studio-visual-of-a-tiny-brass-and-slat-5aeb8c7b.svg",
+      "mtime_ns": 1797956614861017709,
+      "size": 1890
+    },
+    {
+      "path": "/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22/.quel/media/images/isometric-studio-visual-of-a-tiny-brass-and-slat-5aeb8c7b.png",
+      "mtime_ns": 1797956614861017709,
+      "size": 90277
+    }
+  ],
+  "pane_tail": "                       \u2502\n  \u25be PROJECTS  [+]      \u2502  \u25cf \ud83e\udd16 @studio \u00b7 just now\n    \u25b8 retest-images-20 \u2502    \u25b8 [\u2713 imagegen /home/abullah/Documents/agent-l\u2026 \u00b7 7.5s] [t to expand]\n  \u25be BOTS               \u2502    Generated real raster image via `pollinations/flux` (38.8 KiB):\n    \u25d0 \u26a1 @builder      \u2502    \u2022 Saved to\n                       \u2502      /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-\n                       \u2502      22/.quel/media/images/isometric-studio-visual-of-a-tiny-br-137815.jpg\n                       \u2502    \u2022 File:\n                       \u2502      /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-\n                       \u2502      22/.quel/media/images/isometric-studio-visual-of-a-tiny-br-137815.jpg\n                       \u2502\n                       \u2502    Generated 1024\u00d7576 JPG via pollinations/flux. File name and extension match the real image\n                       \u2502    bytes.\n                       \u2502\n                       \u2502  > /rawimage Isometric studio visual of a tiny brass-and-slate autonomous bot sitting calmly inside a translucent glass shield cube\n                       \u2502  on a matte dark desk, soft warm rim light, minimalist premium editorial product photo, visually communicating lightweight, safe and\n                       \u2502  always under control, no code, no text, no jargon.\n                       \u2502\n                       \u2502  \u25cf \ud83e\udd16 @studio \u00b7 just now\n                       \u2502    \u25b8 [\u2713 imagegen /home/abullah/Documents/agent-l\u2026 \u00b7 613ms] [t to expand]\n                       \u2502    Generated real raster image via `local/resvg-svg ($0 offline)` (88.2 KiB):\n                       \u2502    \u2022 Saved to\n                       \u2502      /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-\n                       \u2502      22/.quel/media/images/isometric-studio-visual-of-a-tiny-brass-and-slat-5aeb8c7b.png\n                       \u2502    \u2022 File:\n                       \u2502      /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-\n                       \u2502      22/.quel/media/images/isometric-studio-visual-of-a-tiny-brass-and-slat-5aeb8c7b.png\n                       \u2502\n                       \u2502    Template: editorial_card \u00b7 1600\u00d7900 px \u00b7 Review: needs attention \u00b7 template editorial_card \u00b7\n                       \u2502    1600\u00d7900 px \u00b7 prompt coverage 100% \u00b7 attempts 2 \u00b7 notes: out of safe bounds: Isometric studio\n                       \u2502    visual of a tiny b\u2026\n                       \u2502    Rendered locally with resvg ($0 offline). SVG source:\n                       \u2502    /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22\n                       \u2502    /.quel/media/images/isometric-studio-visual-of-a-tiny-brass-and-slat-5aeb8c7b.svg\n                       \u2502    HTTP provider Pollinations FLUX ($0 \u00b7 No API Key!) failed: Pollinations FLUX error (402\n                       \u2502    Payment Required): {\"status\":402,\"success\":false,\"error\":{\"code\":\"FREE_LIMIT\",\"message\":\"Free\n                       \u2502    limit reached: 1 image every 45 seconds per network. Retry after 37s, or get unlimite;\n                       \u2502    rendered local SVG fallback.\n                       \u2502\n                       \u2502  \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n                       \u2502  > \u2588Message @builder, type @ to switch bot, or / for commands...\n                       \u2502  \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n                       \u2502  \u2713 local/resvg-svg ($0 offline) saved /home/abullah/Documents/agent-le        @builder \u00b7 swe-2-flash-medium \u00b7 high \u00b7 [\u26a1 full access]\n                       \u2502  Tip: Shift+Tab switches permission mode \u00b7 Ctrl+V pastes screenshots \u00b7 @bot joins mid-chat \u00b7 /thread new to branch\n                       \u2502\n",
+  "baseline_detail": "9652 217397:quel:9652",
+  "post_detail": "11946 217397:quel:11946"
+}

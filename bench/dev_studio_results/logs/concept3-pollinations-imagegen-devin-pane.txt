@@ -1,0 +1,46 @@
+  quel  ·  ▪ work  ·  @builder                                                                                                   0● 1◐ 0○ · 0 MiB  ● 0.0% idle
+                       │
+  ▾ PROJECTS  [+]      │    1. [UNDERSTAND]: Identify purpose, audience, mood, aspect ratio (16:9 / 9:16 / 1:1), and bespoke palette. Ask 1-2 crisp questions
+    ▸ work             │  only if critical info is missing.
+  ▾ BOTS               │    2. [RESEARCH]: Research real visual references, motion/typography patterns, and editorial layouts tailored to this exact format.
+    ◐ ⚡ @builder      │    3. [ART DIRECTION PLAN]: Write a crisp Creative Brief (Concept, Bespoke Palette hex codes, Visual Assets to generate via Gemini
+                       │  Nano Banana 3, Typography, Negative Constraints).
+                       │    4. [GENERATE REAL VISUAL ASSETS]: Generate crisp raster PNG visuals/characters via Gemini Nano Banana 3 (`agy` subscription $0 or
+                       │  `gemini-3.1-flash-image` / `gemini-3-pro-image`) and save to `.quel/media/images/` (embed real PNGs inside HyperFrames HTML — avoid
+                       │  crude placeholder boxes).
+                       │    Save final output in `.quel/media/` so the user can press `[o]` in `/dev-studio` immediately.
+                       │
+                       │  ● ⚡ @builder · now
+                       │    ▸ Thought (7.6s) · [✓ devin-pool Finished `devin` (swe-2-flash-m… · 6.1s] [✓ generate_image x_launch_card (16:9) — Isometri…] [t
+                       │  to expand]
+                       │    The workspace already has two generated attempts of this prompt. I'll re-engineer the prompt
+                       │    with tighter art direction to improve quality — bespoke palette, lighting, and stronger
+                       │    composition control.
+                       │
+                       │    Creative Brief
+                       │    • Concept: Isometric premium product shot — a small autonomous bot, calmed by a containment
+                       │      shield, on a dark editorial desk.
+                       │    • Palette: warm brass #C89B5A, slate #3A4148, glass tint #BFE3E0, desk #16181C, warm rim
+                       │      #FFB86B.
+                       │    • Lighting: soft top key + amber rim from upper right; deep ambient falloff for premium
+                       │      contrast.
+                       │    • Constraints: no text, no UI, no humans, no logos, no watermark.
+                       │
+                       │    Image Direction (x_launch_card · 16:9): Isometric editorial product photography style — calm,
+                       │    safe, premium containment visual for a launch asset.
+                       │
+                       │  ● 🤖 @studio · just now
+                       │    ▸ [✗ imagegen Pollinations FLUX ($0 · No API… · 207ms] [t to expand]
+                       │    Image generation failed:
+                       │    • Pollinations FLUX ($0 · No API Key!) error: Pollinations FLUX error (402 Payment Required):
+                       │      {"status":402,"success":false,"error":{"code":"FREE_LIMIT","message":"Free limit reached: 1
+                       │      image every 45 seconds per network. Retry after 15s, or get unlimite
+                       │    • Tip: Open /dev-studio and press `i` to switch image models (or wait a few seconds if
+                       │      Pollinations rate-limited you).
+                       │
+                       │  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+                       │  > █Message @builder, type @ to switch bot, or / for commands...
+                       │  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+                       │  Pollinations FLUX ($0 · No API Key!) error: Pollinations FLUX error (        @builder · swe-2-flash-medium · high · [⚡ full access]
+                       │  Tip: Press t in chat to expand/collapse Thinking & tool pills · y copies · c copies code
+                       │

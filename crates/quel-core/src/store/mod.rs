@@ -186,7 +186,12 @@ impl QuelStore {
              ON CONFLICT(thread_id, bot_handle) DO UPDATE SET
                 session_id = excluded.session_id,
                 updated_at = excluded.updated_at",
-            params![thread_id, bot_handle, session_id.trim(), Utc::now().timestamp()],
+            params![
+                thread_id,
+                bot_handle,
+                session_id.trim(),
+                Utc::now().timestamp()
+            ],
         )?;
         Ok(())
     }
@@ -206,7 +211,10 @@ impl QuelStore {
             "SELECT thread_id, bot_handle, session_id FROM cli_session_ids ORDER BY updated_at ASC",
         )?;
         let rows = stmt.query_map([], |row| {
-            Ok(((row.get::<_, String>(0)?, row.get::<_, String>(1)?), row.get(2)?))
+            Ok((
+                (row.get::<_, String>(0)?, row.get::<_, String>(1)?),
+                row.get(2)?,
+            ))
         })?;
         let mut ids = HashMap::new();
         for row in rows {
@@ -909,10 +917,7 @@ mod tests {
         store
             .append_message("direct:@builder", "direct", &legacy_msg, None)
             .unwrap();
-        assert_eq!(
-            store.list_messages("direct:@builder", 10).unwrap().len(),
-            1
-        );
+        assert_eq!(store.list_messages("direct:@builder", 10).unwrap().len(), 1);
 
         let t1 = store
             .ensure_default_workspace_thread("/tmp/proj", "@builder")
@@ -924,7 +929,11 @@ mod tests {
             .unwrap();
         assert_eq!(t2.title, "Fix bwrap");
 
-        assert!(store.rename_workspace_thread(&t2.id, "Fix bwrap mounts").unwrap());
+        assert!(
+            store
+                .rename_workspace_thread(&t2.id, "Fix bwrap mounts")
+                .unwrap()
+        );
         let listed = store.list_workspace_threads("/tmp/proj").unwrap();
         assert_eq!(listed.len(), 2);
         assert_eq!(listed[0].id, t1.id);
@@ -983,7 +992,13 @@ mod tests {
         }
 
         let version: i64 = store
-            .with_conn(|c| Ok(c.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r.get(0))?))
+            .with_conn(|c| {
+                Ok(
+                    c.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
+                        r.get(0)
+                    })?,
+                )
+            })
             .unwrap();
         assert_eq!(version, 3);
 
@@ -1022,7 +1037,10 @@ mod tests {
                 created_at: 1,
             })
             .unwrap();
-        assert_eq!(store.list_latest_thread_artifacts(&th.id, 5).unwrap().len(), 1);
+        assert_eq!(
+            store.list_latest_thread_artifacts(&th.id, 5).unwrap().len(),
+            1
+        );
 
         store
             .with_conn(|c| {
@@ -1031,7 +1049,10 @@ mod tests {
             })
             .unwrap();
         assert!(
-            store.list_latest_thread_artifacts(&th.id, 5).unwrap().is_empty(),
+            store
+                .list_latest_thread_artifacts(&th.id, 5)
+                .unwrap()
+                .is_empty(),
             "deleting thread must cascade-delete thread_artifacts"
         );
 
@@ -1039,7 +1060,13 @@ mod tests {
         drop(store);
         let reopened = QuelStore::open(&db_path).unwrap();
         let v2: i64 = reopened
-            .with_conn(|c| Ok(c.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r.get(0))?))
+            .with_conn(|c| {
+                Ok(
+                    c.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
+                        r.get(0)
+                    })?,
+                )
+            })
             .unwrap();
         assert_eq!(v2, 3);
         let _ = std::fs::remove_dir_all(&tmp_dir);

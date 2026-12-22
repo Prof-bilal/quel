@@ -276,17 +276,14 @@ impl App {
                 6 => match key.code {
                     KeyCode::Up | KeyCode::Left => {
                         w.avatar_cursor = w.avatar_cursor.saturating_sub(1);
-                        if let Some((glyph, _)) =
-                            quel_core::AVATAR_PRESETS.get(w.avatar_cursor)
-                        {
+                        if let Some((glyph, _)) = quel_core::AVATAR_PRESETS.get(w.avatar_cursor) {
                             w.avatar = (*glyph).to_string();
                         }
                     }
                     KeyCode::Down | KeyCode::Right => {
                         if w.avatar_cursor + 1 < quel_core::AVATAR_PRESETS.len() {
                             w.avatar_cursor += 1;
-                            if let Some((glyph, _)) =
-                                quel_core::AVATAR_PRESETS.get(w.avatar_cursor)
+                            if let Some((glyph, _)) = quel_core::AVATAR_PRESETS.get(w.avatar_cursor)
                             {
                                 w.avatar = (*glyph).to_string();
                             }

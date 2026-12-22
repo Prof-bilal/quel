@@ -25,6 +25,22 @@ const MODAL_SLASH_COMMANDS: &[&str] = &[
     "/config",
 ];
 
+fn extract_aspect_ratio_token(prompt: &str) -> Option<String> {
+    let low = prompt.to_ascii_lowercase();
+    for token in ["16:9", "9:16", "4:5", "1:1", "2:1", "3:2", "3:1"] {
+        if low.contains(token) {
+            return Some(token.to_string());
+        }
+    }
+    if low.contains("portrait") || low.contains("vertical") {
+        return Some("4:5".to_string());
+    }
+    if low.contains("square") {
+        return Some("1:1".to_string());
+    }
+    None
+}
+
 impl App {
     pub fn active_popup_options(&self) -> Vec<PopupOption> {
         let active_line = self
@@ -117,10 +133,8 @@ impl App {
             ComposerPopupKind::Model => {
                 let (list, is_live) = self.all_models_for_active_provider();
                 let query = self.model_popup_query().unwrap_or_default();
-                let tokens: Vec<String> = query
-                    .split_whitespace()
-                    .map(|t| t.to_lowercase())
-                    .collect();
+                let tokens: Vec<String> =
+                    query.split_whitespace().map(|t| t.to_lowercase()).collect();
                 list.into_iter()
                     .filter(|m| {
                         if tokens.is_empty() {
@@ -194,10 +208,7 @@ impl App {
         let (all, _) = self.all_models_for_active_provider();
         let total = all.len();
         let query = self.model_popup_query().unwrap_or_default();
-        let tokens: Vec<String> = query
-            .split_whitespace()
-            .map(|t| t.to_lowercase())
-            .collect();
+        let tokens: Vec<String> = query.split_whitespace().map(|t| t.to_lowercase()).collect();
         if tokens.is_empty() {
             return (total, total);
         }
@@ -250,20 +261,18 @@ impl App {
                 _ => {
                     // Bot @selection: if standalone on single line (non-shared), switch active bot + sync brain;
                     // otherwise keep `@bot ` inline in the prompt (start, middle, or end of any line)
-                    let is_shared = self.active_thread_idx > 0
-                        || matches!(self.state.screen, Screen::TeamChat);
+                    let is_shared =
+                        self.active_thread_idx > 0 || matches!(self.state.screen, Screen::TeamChat);
                     let is_single_line = self.composer_lines.len() <= 1;
                     if let Some(line) = self.composer_lines.get_mut(self.composer_row) {
                         if truncate_after_last_whitespace(line) {
                             line.push_str(&format!("{value} "));
-                            self.state.status_toast =
-                                Some(format!("Mentioned {value} in prompt"));
+                            self.state.status_toast = Some(format!("Mentioned {value} in prompt"));
                             return;
                         } else if !is_single_line || is_shared {
                             line.clear();
                             line.push_str(&format!("{value} "));
-                            self.state.status_toast =
-                                Some(format!("Mentioned {value} in prompt"));
+                            self.state.status_toast = Some(format!("Mentioned {value} in prompt"));
                             return;
                         } else {
                             // Standalone `@bot` switch -> clear input and sync brain
@@ -328,15 +337,17 @@ impl App {
         }
     }
 
-    pub fn request_model_sync(&self, provider: &str) {
+    pub fn request_model_sync(&mut self, provider: &str) {
+        let request_id = next_model_sync_request_id();
         if let Some(tx) = &self.dispatch_tx {
             let _ = tx.send(BackendDispatch::SyncModels {
                 provider: canonical_provider_key(provider),
+                request_id,
             });
         }
     }
 
-    pub fn sync_all_detected_providers(&self) {
+    pub fn sync_all_detected_providers(&mut self) {
         let mut providers = Vec::new();
         for p in &self.state.providers {
             let key = canonical_provider_key(&p.name);
@@ -348,9 +359,33 @@ impl App {
         if !providers.contains(&active_key) {
             providers.push(active_key);
         }
+        let requests: Vec<(String, u64)> = providers
+            .into_iter()
+            .map(|provider| (provider, next_model_sync_request_id()))
+            .collect();
         if let Some(tx) = &self.dispatch_tx {
-            let _ = tx.send(BackendDispatch::SyncAllModels { providers });
+            let _ = tx.send(BackendDispatch::SyncAllModels { requests });
         }
+    }
+
+    /// Apply a model-sync report only if it is at least as new as the last applied report
+    /// for this provider. Older slow replies must not overwrite newer fast replies.
+    pub fn apply_synced_models_report(
+        &mut self,
+        provider: String,
+        request_id: u64,
+        models: Vec<String>,
+        warning: Option<String>,
+        source_summary: String,
+    ) -> bool {
+        let key = canonical_provider_key(&provider);
+        let latest = self.model_sync_last_applied.entry(key).or_insert(0);
+        if request_id < *latest {
+            return false;
+        }
+        *latest = request_id;
+        self.update_synced_models_report(provider, models, warning, source_summary);
+        true
     }
 
     /// Apply a structured model-sync report: live models, warning, and source counts.
@@ -379,7 +414,8 @@ impl App {
             }
         }
         if !source_summary.trim().is_empty() {
-            self.model_sync_summaries.insert(key.clone(), source_summary);
+            self.model_sync_summaries
+                .insert(key.clone(), source_summary);
         }
         self.update_synced_models(provider, models);
     }
@@ -459,11 +495,104 @@ impl App {
         }
     }
 
+
+    fn dispatch_local_or_http_image(&mut self, raw_args: &str, label: &str) {
+        let mut prompt = raw_args.trim();
+        let mut provider = self.studio_image_provider;
+        if let Some(rest) = prompt.strip_prefix("--local ") {
+            prompt = rest.trim();
+            provider = ImageGenProvider::LocalBrandSvg;
+        }
+        if prompt.is_empty() {
+            self.state.status_toast = Some("Image prompt is empty".into());
+            return;
+        }
+        if !matches!(self.state.screen, Screen::DirectChat { .. } | Screen::TeamChat) {
+            if let Some(bh) = self.resolved_active_bot() {
+                self.load_direct_history(&bh);
+                self.state.screen = Screen::DirectChat { bot_handle: bh };
+            } else {
+                self.state.screen = Screen::TeamChat;
+            }
+        }
+        self.active_modal = None;
+        let tid = match &self.state.screen {
+            Screen::DirectChat { bot_handle } => self.active_thread_key_for_bot(bot_handle),
+            _ => "team".into(),
+        };
+        let reference_images = self.reference_images_for_prompt(&tid, prompt);
+        self.record_composer_attachments_as_artifacts(&tid, prompt);
+        let aspect_ratio = extract_aspect_ratio_token(prompt);
+        let user_msg = ChatMessage {
+            sender: "You".into(),
+            handle: "@you".into(),
+            timestamp: "just now".into(),
+            body: format!("/{label} {raw_args}"),
+            thinking: None,
+            thinking_expanded: false,
+            tool_calls: Vec::new(),
+            duration_ms: None,
+            ask_card: None,
+            is_user: true,
+        };
+        self.push_message_to_thread(&tid, user_msg);
+        self.auto_follow = true;
+        if let Some(tx) = self.dispatch_tx.clone() {
+            let (turn_id, cancel) = self.allocate_turn_token();
+            let out_dir = self.active_project_dir().join(".quel/media/images");
+            let cancel_for_run = cancel.clone();
+            let sent = tx
+                .send(BackendDispatch::GenerateImage {
+                    turn_id,
+                    cancel,
+                    thread_id: tid.clone(),
+                    prompt: prompt.to_string(),
+                    provider,
+                    out_dir,
+                    reference_images,
+                    aspect_ratio,
+                })
+                .is_ok();
+            if !sent {
+                self.state.status_toast = Some("Image backend is not available".into());
+                return;
+            }
+            self.last_dispatched_image_meta.insert(
+                tid.clone(),
+                (prompt.to_string(), label.to_string(), provider.label().to_string()),
+            );
+            self.thread_runs.insert(
+                turn_id,
+                ThreadRunState::new(provider.label().into(), None, false)
+                    .with_target(tid.clone(), "@studio", None)
+                    .bind_turn(turn_id, cancel_for_run),
+            );
+            self.record_tool_started_for_turn(
+                turn_id,
+                &tid,
+                "generate_image".into(),
+                format!("{label} · {}", provider.label()),
+            );
+            self.state.status_toast = Some(format!(
+                "Generating {label} image via {}...",
+                provider.label()
+            ));
+        } else {
+            self.state.status_toast = Some(format!(
+                "Directed {label} prompt ready (connect live mode to render)"
+            ));
+        }
+    }
+
     /// Execute a slash command. Returns `true` when the command pre-filled the composer
     /// with a template that the caller must preserve instead of clearing.
     pub fn execute_slash_command(&mut self, raw: &str) -> bool {
         let trimmed = raw.trim();
-        let cmd = trimmed.split_whitespace().next().unwrap_or("").to_lowercase();
+        let cmd = trimmed
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_lowercase();
         if quel_core::find_command_exact(&cmd).is_some_and(|c| c.destructive) {
             self.pending_destructive_command = Some(trimmed.to_string());
             self.state.status_toast = Some(format!("Confirm destructive command `{cmd}`? [y/N]"));
@@ -488,6 +617,24 @@ impl App {
         self.list_cursor = 0;
         let mut keep_composer = false;
 
+        // `/kiro login`, `/grok login`, ... or `/login <agent>`.
+        let login_candidate = if cmd == "/login" {
+            Some(
+                arg.map(str::to_string)
+                    .unwrap_or_else(|| self.active_provider.clone()),
+            )
+        } else if arg.is_some_and(|a| a.eq_ignore_ascii_case("login"))
+            && quel_core::find_command_exact(&cmd).is_none()
+        {
+            Some(cmd.trim_start_matches('/').to_string())
+        } else {
+            None
+        };
+        if let Some(name) = login_candidate {
+            self.start_agent_login(&name);
+            return false;
+        }
+
         match cmd.as_str() {
             "/create-bot" | "/new" | "/bot" => {
                 self.open_wizard(arg);
@@ -498,8 +645,9 @@ impl App {
                 let rest: Vec<&str> = parts.collect();
                 let task = rest.join(" ").trim().to_string();
                 if role_arg.is_empty() {
-                    self.state.status_toast =
-                        Some("Usage: /spawn <role> <task> (e.g. /spawn reviewer audit src/)".into());
+                    self.state.status_toast = Some(
+                        "Usage: /spawn <role> <task> (e.g. /spawn reviewer audit src/)".into(),
+                    );
                 } else {
                     let bot = self.quick_spawn_specialist_bot(role_arg, None);
                     let handle = bot.handle.clone();
@@ -669,24 +817,22 @@ impl App {
             }
             "/connect" | "/box" | "/remote" => {
                 self.connect.mcp_search_active = false;
+                let mut studio_hint = None;
                 match arg.map(|s| s.to_lowercase()).as_deref() {
-                    Some("higgsfield") => {
-                        self.start_cloud_provider_auth(CloudProviderId::Higgsfield);
-                        return false;
-                    }
                     Some("vps") | Some("box") => self.connect.tab = ConnectTab::VpsQuelBox,
-                    Some("mcp") | Some("market") => self.connect.tab = ConnectTab::McpMarketplace,
-                    Some("colab") | Some("gpu") => self.connect.tab = ConnectTab::Colab,
+                    Some("mcp") | Some("market") => {
+                        self.connect.tab = ConnectTab::McpMarketplace;
+                        studio_hint = Some(quel_core::companion::mcp_connect_hint());
+                    }
                     _ => {}
                 }
                 self.open_modal(Screen::Connect);
                 if let Some(tx) = &self.dispatch_tx {
-                    let _ = tx.send(BackendDispatch::ProbeColab);
                     let _ = tx.send(BackendDispatch::DiscoverTailscale);
                 }
-                self.state.status_toast = Some(
-                    "Unified /connect Wizard · [1] Colab · [2] VPS · [3] MCP Marketplace".into(),
-                );
+                self.state.status_toast = Some(studio_hint.unwrap_or_else(|| {
+                    "Unified /connect Wizard · [1] VPS · [2] MCP Marketplace (use `/connect mcp` for quel-studio hint)".into()
+                }));
             }
             "/lessons" | "/agent-tube" | "/qlesson" => {
                 self.open_modal(Screen::Lessons);
@@ -697,296 +843,71 @@ impl App {
                 self.state.status_toast =
                     Some("Autonomous Objective Loops · Space to pause/resume".into());
             }
-            "/market-yourself" | "/growth" => {
-                self.state.screen = Screen::MarketYourself;
-                self.focus = FocusPane::Main;
-                self.state.status_toast =
-                    Some("Market Yourself · Trend Radar + taste.rs + Buffer $0".into());
-            }
             "/dev-studio" | "/studio" => {
-                self.refresh_studio_assets();
+                self.refresh_studio_images();
                 self.open_modal(Screen::DevStudio);
-                if let Some(tx) = &self.dispatch_tx {
-                    let _ = tx.send(BackendDispatch::ProbeCloudKeyStatuses);
-                }
                 self.state.status_toast = Some(format!(
-                    "Dev Studio ({} assets) · [1]Brief [2]Bible [3]Storyboard [4]Render [5]Publish",
-                    self.state.studio_assets.len()
+                    "Dev Studio · Image model: {} · [i] change model · [o] open media · [d] images folder",
+                    self.studio_image_provider.label()
                 ));
             }
-            "/watch-downloads" | "/watch" => {
-                let enable = match arg.map(|s| s.to_lowercase()).as_deref() {
-                    Some("on") | Some("start") | Some("true") => true,
-                    Some("off") | Some("stop") | Some("false") => false,
-                    _ => !self.watch_downloads_enabled,
-                };
-                self.set_watch_downloads(enable);
-            }
-            "/image" => {
-                let mut idea_parts: Vec<&str> = Vec::new();
-                if let Some(first) = arg {
-                    idea_parts.push(first);
-                }
-                idea_parts.extend(parts);
-                let raw_args = idea_parts.join(" ");
-                let (req_arch, raw_idea) = parse_image_command_args(&raw_args);
-                if raw_idea.trim().is_empty() {
+            "/imggen" => {
+                let rest: Vec<&str> = parts.collect();
+                let raw_args = arg
+                    .map(|a| if rest.is_empty() { a.to_string() } else { format!("{a} {}", rest.join(" ")) })
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                if raw_args.is_empty() {
                     self.focus = FocusPane::Composer;
-                    self.composer_lines = vec!["/image --type auto ".into()];
+                    self.composer_lines = vec!["/imggen ".into()];
                     self.composer_row = 0;
                     self.slash_popup_open = false;
                     keep_composer = true;
                     self.state.status_toast = Some(
-                        "Usage: /image [--type auto|technical|informative|diagram|editorial|ui-mockup|photo] <prompt>".into(),
+                        "Usage: /imggen <prompt> or /imggen <launch_pack.json>".into(),
                     );
+                } else if raw_args.ends_with(".json")
+                    && let Some((_file, launch_path)) = raw_args
+                        .split_whitespace()
+                        .find(|tok| tok.ends_with(".json"))
+                        .map(|p| (p, std::path::PathBuf::from(p)))
+                {
+                    let out = self.active_project_dir().join(".quel/media/studio");
+                    match quel_core::companion::run_launch_pack(&launch_path, &out) {
+                        Ok(stdout) => {
+                            self.state.status_toast = Some(format!(
+                                "quel-studio finished: {}",
+                                stdout.lines().last().unwrap_or("ok")
+                            ));
+                        }
+                        Err(err) => {
+                            self.state.status_toast = Some(format!("quel-studio: {err}"));
+                        }
+                    }
                 } else {
-                    if !matches!(
-                        self.state.screen,
-                        Screen::DirectChat { .. } | Screen::TeamChat
-                    ) {
-                        if let Some(bh) = self.resolved_active_bot() {
-                            self.load_direct_history(&bh);
-                            self.state.screen = Screen::DirectChat { bot_handle: bh };
-                        } else {
-                            self.state.screen = Screen::TeamChat;
-                        }
-                    }
-                    self.active_modal = None;
-                    let tid = match &self.state.screen {
-                        Screen::DirectChat { bot_handle } => {
-                            self.active_thread_key_for_bot(bot_handle)
-                        }
-                        _ => "team".into(),
-                    };
-                    let reference_images = self.reference_images_for_prompt(&tid, &raw_idea);
-                    let image_provider = if is_svg_vector_request(&raw_idea) {
-                        ImageGenProvider::LocalBrandSvg
-                    } else {
-                        self.studio_image_provider
-                    };
-                    let (resolved_arch, directed_prompt) = direct_image_prompt_with_refs(
-                        &raw_idea,
-                        req_arch,
-                        !reference_images.is_empty(),
-                    );
-                    let aspect_ratio =
-                        resolve_image_aspect_ratio(&raw_idea, req_arch).map(str::to_string);
-                    self.record_composer_attachments_as_artifacts(&tid, &raw_idea);
-                    let user_msg = ChatMessage {
-                        sender: "You".into(),
-                        handle: "@you".into(),
-                        timestamp: "just now".into(),
-                        body: format!("/image --type {} {raw_idea}", resolved_arch.label()),
-                        thinking: None,
-                        thinking_expanded: false,
-                        tool_calls: Vec::new(),
-                        duration_ms: None,
-                        ask_card: None,
-                        is_user: true,
-                    };
-                    self.push_message_to_thread(&tid, user_msg);
-                    self.auto_follow = true;
-                    if let Some(tx) = self.dispatch_tx.clone() {
-                        self.last_dispatched_image_meta.insert(
-                            tid.clone(),
-                            (
-                                directed_prompt.clone(),
-                                resolved_arch.label().to_string(),
-                                image_provider.label().to_string(),
-                            ),
-                        );
-                        let (turn_id, cancel) = self.allocate_turn_token();
-                        let out_dir = self.active_project_dir().join(".quel/media/images");
-                        let cancel_for_run = cancel.clone();
-                        let _ = tx.send(BackendDispatch::GenerateImage {
-                            turn_id,
-                            cancel,
-                            thread_id: tid.clone(),
-                            prompt: directed_prompt,
-                            provider: image_provider,
-                            out_dir,
-                            reference_images,
-                            aspect_ratio,
-                        });
-                        self.thread_runs.insert(
-                            turn_id,
-                            ThreadRunState::new(image_provider.label().into(), None, false)
-                                .with_target(tid.clone(), "@studio", None)
-                                .bind_turn(turn_id, cancel_for_run),
-                        );
-                        self.record_tool_started_for_turn(
-                            turn_id,
-                            &tid,
-                            "generate_image".into(),
-                            format!(
-                                "{} · {}",
-                                resolved_arch.label(),
-                                image_provider.label()
-                            ),
-                        );
-                        self.state.status_toast = Some(format!(
-                            "Generating {} image via {}...",
-                            resolved_arch.label(),
-                            image_provider.label()
-                        ));
-                    } else {
-                        self.state.status_toast = Some(format!(
-                            "Directed [{}] prompt ready (connect live mode to render)",
-                            resolved_arch.label()
-                        ));
-                    }
+                    self.dispatch_local_or_http_image(&raw_args, "imggen");
                 }
             }
-            "/raw-img" => {
-                let mut idea_parts: Vec<&str> = Vec::new();
-                if let Some(first) = arg {
-                    idea_parts.push(first);
-                }
-                idea_parts.extend(parts);
-                let idea = idea_parts.join(" ").trim().to_string();
-
-                if idea.is_empty() {
+            "/rawimage" => {
+                let rest: Vec<&str> = parts.collect();
+                let raw_args = arg
+                    .map(|a| if rest.is_empty() { a.to_string() } else { format!("{a} {}", rest.join(" ")) })
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                if raw_args.is_empty() {
                     self.focus = FocusPane::Composer;
-                    self.composer_lines = vec!["/raw-img ".into()];
+                    self.composer_lines = vec!["/rawimage ".into()];
                     self.composer_row = 0;
                     self.slash_popup_open = false;
                     keep_composer = true;
-                    self.state.status_toast = Some(
-                        "Type a raw image prompt after `/raw-img ` and press Enter to bypass Creative Director.".into(),
-                    );
+                    self.state.status_toast = Some("Usage: /rawimage <prompt>".into());
                 } else {
-                    if !matches!(
-                        self.state.screen,
-                        Screen::DirectChat { .. } | Screen::TeamChat
-                    ) {
-                        if let Some(bh) = self.resolved_active_bot() {
-                            self.load_direct_history(&bh);
-                            self.state.screen = Screen::DirectChat { bot_handle: bh };
-                        } else {
-                            self.state.screen = Screen::TeamChat;
-                        }
-                    }
-                    self.active_modal = None;
-                    let tid = match &self.state.screen {
-                        Screen::DirectChat { bot_handle } => {
-                            self.active_thread_key_for_bot(bot_handle)
-                        }
-                        _ => "team".into(),
-                    };
-                    let reference_images = self.reference_images_for_prompt(&tid, &idea);
-                    self.record_composer_attachments_as_artifacts(&tid, &idea);
-                    let aspect_ratio =
-                        resolve_image_aspect_ratio(&idea, ImageStyleArchetype::Auto)
-                            .map(str::to_string);
-                    let dispatch_prompt = if !reference_images.is_empty()
-                        && !idea.contains("REFERENCE IMAGE LOCK")
-                    {
-                        format!("{REFERENCE_IMAGE_LOCK}\n{idea}")
-                    } else {
-                        idea.clone()
-                    };
-                    let user_msg = ChatMessage {
-                        sender: "You".into(),
-                        handle: "@you".into(),
-                        timestamp: "just now".into(),
-                        body: format!("/raw-img {idea}"),
-                        thinking: None,
-                        thinking_expanded: false,
-                        tool_calls: Vec::new(),
-                        duration_ms: None,
-                        ask_card: None,
-                        is_user: true,
-                    };
-                    self.push_message_to_thread(&tid, user_msg);
-                    self.auto_follow = true;
-                    if let Some(tx) = self.dispatch_tx.clone() {
-                        let (turn_id, cancel) = self.allocate_turn_token();
-                        let out_dir = self.active_project_dir().join(".quel/media/images");
-                        let cancel_for_run = cancel.clone();
-                        let _ = tx.send(BackendDispatch::GenerateImage {
-                            turn_id,
-                            cancel,
-                            thread_id: tid.clone(),
-                            prompt: dispatch_prompt,
-                            provider: self.studio_image_provider,
-                            out_dir,
-                            reference_images,
-                            aspect_ratio,
-                        });
-                        self.thread_runs.insert(
-                            turn_id,
-                            ThreadRunState::new(
-                                self.studio_image_provider.label().into(),
-                                None,
-                                false,
-                            )
-                            .with_target(tid.clone(), "@studio", None)
-                            .bind_turn(turn_id, cancel_for_run),
-                        );
-                        self.record_tool_started_for_turn(
-                            turn_id,
-                            &tid,
-                            "generate_image".into(),
-                            format!("raw-img · {}", self.studio_image_provider.label()),
-                        );
-                        self.state.status_toast = Some(format!(
-                            "Generating raw raster image via {}...",
-                            self.studio_image_provider.label()
-                        ));
-                    } else {
-                        self.state.status_toast =
-                            Some("Connect live mode to run `/raw-img` image generation.".into());
-                    }
+                    self.dispatch_local_or_http_image(&raw_args, "rawimage");
                 }
             }
-            "/imagegen" | "/img" | "/videogen" | "/vid" | "/videocreator" | "/reel" => {
-                let kind = match cmd.as_str() {
-                    "/videogen" | "/vid" => CreativePowerKind::VideoGen,
-                    "/videocreator" | "/reel" => CreativePowerKind::VideoCreator,
-                    _ => CreativePowerKind::ImageGen,
-                };
-                let mut idea_parts: Vec<&str> = Vec::new();
-                if let Some(first) = arg {
-                    idea_parts.push(first);
-                }
-                idea_parts.extend(parts);
-                let idea = idea_parts.join(" ").trim().to_string();
 
-                if idea.is_empty() {
-                    // Pre-fill chat bar so user can type their prompt right away!
-                    self.focus = FocusPane::Composer;
-                    self.composer_lines = vec![format!("{} ", kind.command())];
-                    self.composer_row = 0;
-                    self.slash_popup_open = false;
-                    keep_composer = true;
-                    self.state.status_toast = Some(format!(
-                        "Describe what you want after `{}` and press Enter — your bot will research, plan art direction & generate!",
-                        kind.command()
-                    ));
-                } else {
-                    let provider_label = match kind {
-                        CreativePowerKind::ImageGen => self.studio_image_provider.label(),
-                        CreativePowerKind::VideoGen => self.studio_video_provider.label(),
-                        CreativePowerKind::VideoCreator => self.studio_video_provider.label(),
-                    };
-                    let director_prompt =
-                        build_creative_director_prompt(kind, &idea, provider_label);
-                    // Works in 1-on-1 DirectChat, TeamChat, or switches to active bot / TeamChat
-                    if !matches!(
-                        self.state.screen,
-                        Screen::DirectChat { .. } | Screen::TeamChat
-                    ) {
-                        if let Some(bh) = self.resolved_active_bot() {
-                            self.load_direct_history(&bh);
-                            self.state.screen = Screen::DirectChat { bot_handle: bh };
-                        } else {
-                            self.state.screen = Screen::TeamChat;
-                        }
-                    }
-                    self.focus = FocusPane::Composer;
-                    self.send_chat_message(director_prompt);
-                }
-            }
             "/lab" | "/arena" => {
                 self.state.screen = Screen::Lab;
                 self.focus = FocusPane::Main;
@@ -1067,6 +988,108 @@ impl App {
             }
         }
         keep_composer
+    }
+
+    /// Open the in-Quel browser/device login modal for an agent.
+    pub fn start_agent_login(&mut self, raw_name: &str) {
+        let name = raw_name.trim().trim_start_matches('/').trim_start_matches('@');
+        let Some(spec) = quel_core::agent_login_spec(name) else {
+            self.state.status_toast = Some(format!(
+                "In-app login is not available for `{name}`. Supported: {}",
+                quel_core::supported_agent_login_names()
+            ));
+            return;
+        };
+        if let Some(tx) = &self.dispatch_tx {
+            if let Some(old) = self.agent_login_prompt.take()
+                && !old.done
+            {
+                let _ = tx.send(BackendDispatch::CancelAgentLogin { agent: old.agent });
+            }
+            let cancel = CancellationToken::new();
+            let _ = tx.send(BackendDispatch::StartAgentLogin {
+                agent: spec.agent.to_string(),
+                cancel,
+            });
+            self.toast_expires_at = None;
+            self.state.status_toast = Some(format!("Opening {} login in browser...", spec.label));
+            self.agent_login_prompt = Some(AgentLoginPrompt {
+                agent: spec.agent.to_string(),
+                label: spec.label.to_string(),
+                auth_url: None,
+                user_code: None,
+                input: String::new(),
+                input_hint: spec.input_hint.to_string(),
+                paste_code: spec.paste_code,
+                status_line: format!("Starting {} login and waiting for the sign-in URL...", spec.label),
+                opened_browser: false,
+                done: false,
+                ok: false,
+            });
+        } else {
+            self.state.status_toast = Some(format!(
+                "{} login needs live mode (not demo).",
+                spec.label
+            ));
+        }
+    }
+
+    pub fn apply_agent_login_update(
+        &mut self,
+        agent: &str,
+        url: Option<String>,
+        code: Option<String>,
+        status: String,
+    ) {
+        let Some(prompt) = self.agent_login_prompt.as_mut() else {
+            return;
+        };
+        if prompt.agent != agent || prompt.done {
+            return;
+        }
+        let mut opened_now = false;
+        if let Some(new_url) = url
+            && prompt.auth_url.as_deref() != Some(new_url.as_str())
+        {
+            prompt.auth_url = Some(new_url.clone());
+            prompt.opened_browser = quel_core::open_agent_login_url(&new_url).is_ok();
+            opened_now = true;
+        }
+        if let Some(new_code) = code
+            && !new_code.trim().is_empty()
+        {
+            prompt.user_code = Some(new_code);
+        }
+        if opened_now {
+            let action = if prompt.paste_code {
+                "Browser opened. Finish there, then paste the code below and press Enter."
+            } else if let Some(code) = &prompt.user_code {
+                prompt.status_line = format!(
+                    "Browser opened. Enter code {code} in the browser to finish."
+                );
+                self.state.status_toast = Some(prompt.status_line.clone());
+                return;
+            } else {
+                "Browser opened. Finish sign-in in your browser."
+            };
+            prompt.status_line = action.to_string();
+        } else if !status.trim().is_empty() {
+            prompt.status_line = status;
+        }
+        self.state.status_toast = Some(prompt.status_line.clone());
+    }
+
+    pub fn apply_agent_login_finished(&mut self, agent: &str, ok: bool, status: &str) {
+        let Some(prompt) = self.agent_login_prompt.as_mut() else {
+            return;
+        };
+        if prompt.agent != agent {
+            return;
+        }
+        prompt.done = true;
+        prompt.ok = ok;
+        prompt.status_line = status.to_string();
+        self.state.status_toast = Some(status.to_string());
     }
 
     fn clear_active_chat_messages(&mut self) {

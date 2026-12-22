@@ -1,0 +1,50 @@
+{
+  "label": "concept2-cloudflare-ui-mockup-v2",
+  "command": "/image --type ui-mockup Clean terminal dashboard interface mockup for a local AI coding studio: dark charcoal UI with a left sidebar of ten compact bot indicators, a central terminal log panel, green status pills and a security shield badge in the header. Crisp legible lettering, minimal labels, no code clutter.",
+  "status": "done",
+  "elapsed_s": 1.717,
+  "baseline_pss_mib": 15.89,
+  "peak_pss_mib": 16.72,
+  "post_settle_pss_mib": 16.72,
+  "pss_samples": 43,
+  "new_messages": [
+    {
+      "id": "01a29c05-5c9b-760f-b4cf-e055f747cf95",
+      "thread": "direct:@builder",
+      "handle": "@you",
+      "is_user": true,
+      "body": "/image --type ui-mockup Clean terminal dashboard interface mockup for a local AI coding studio: dark charcoal UI with a left sidebar of ten compact bot indicators, a central terminal log panel, green status pills and a security shield badge in the header. Crisp legible lettering, minimal labels, no code clutter.",
+      "created_at": 1797913926
+    },
+    {
+      "id": "01a29c05-62a8-7605-bbd9-7a307b8c7386",
+      "thread": "direct:@builder",
+      "handle": "@studio",
+      "is_user": false,
+      "body": "Generated real raster image via **`cloudflare/flux-1-schnell ($0 free)`** (426.6 KiB):\n- Saved to `/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/.quel/media/images/clean-terminal-dashboard-interface-m-c82eff.png`\n- Open `/dev-studio` and press **`o`** to view it!\n\nGenerated via Cloudflare Workers AI FLUX.1-schnell",
+      "created_at": 1797913928
+    }
+  ],
+  "new_artifacts": [
+    {
+      "id": "art-1797913928-10",
+      "thread": "direct:@builder",
+      "path": "/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/.quel/media/images/clean-terminal-dashboard-interface-m-c82eff.png",
+      "kind": "generated_image",
+      "prompt": "Clean terminal dashboard interface mockup for a local AI coding studio: dark charcoal UI with a left sidebar of ten compact bot indicators, a central terminal log panel, green status pills and a security shield badge in the header. Crisp legible lettering, minimal labels, no code clutter.. Style archetype: ui-mockup. Composition: Flat crisp product UI mockup framed cleanly on a calm studio backdrop with sharp 1px hairlines. Color palette: Graphite #121316 & #191B20 surfaces, #ECEEF2 text, #60A5FA & #FFBD4E active states. Typography rules: Authentic UI micro-typography, aligned columns, realistic data density, zero lorem ipsum. Negative constraints: no generic glowing purple/cyan AI brain clich\u00e9s, no garbled watermark text, no cluttered busy background, no plastic 3D stock look.",
+      "style_type": "ui-mockup",
+      "provider": "Cloudflare Workers AI FLUX ($0 Free)",
+      "created_at": 1797913928
+    }
+  ],
+  "new_files": [
+    {
+      "path": "/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/.quel/media/images/clean-terminal-dashboard-interface-m-c82eff.png",
+      "mtime_ns": 1797913928359836459,
+      "size": 436797
+    }
+  ],
+  "pane_tail": "  quel  \u00b7  \u25aa work  \u00b7  @builder                                                                                                   0\u25cf 1\u25d0 0\u25cb \u00b7 0 MiB  \u25cf 0.0% idle\n                       \u2502\n  \u25be PROJECTS  [+]      \u2502    \u2022 Saved to\n    \u25b8 work             \u2502      /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/.quel/media/images/cle\n  \u25be BOTS               \u2502      an-terminal-dashboard-interface-mockup-for-a--9297629a.png\n    \u25d0 \u26a1 @builder      \u2502    \u2022 Open /dev-studio and press `o` to view it!\n                       \u2502\n                       \u2502    Rendered locally with resvg at 2560\u00d71440 px (2\u00d7 crisp vector raster, $0 offline). SVG source:\n                       \u2502    /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/.quel/media/images/clean\n                       \u2502    -terminal-dashboard-interface-mockup-for-a--9297629a.svg\n                       \u2502\n                       \u2502  > /image --type diagram System architecture diagram of 10 bot actors in one pooled process inside a Warden bwrap wall blocking\n                       \u2502  ~/.ssh and egress\n                       \u2502\n                       \u2502  \u25cf \ud83e\udd16 @studio \u00b7 just now\n                       \u2502    \u25b8 [\u2713 imagegen /home/abullah/Documents/agent-l\u2026 \u00b7 77ms] [t to expand]\n                       \u2502    Generated real raster image via `local/resvg-svg ($0 offline)` (91.3 KiB):\n                       \u2502    \u2022 Saved to\n                       \u2502      /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/.quel/media/images/sys\n                       \u2502      tem-architecture-diagram-of-10-bot-actors-in--895a28f1.png\n                       \u2502    \u2022 Open /dev-studio and press `o` to view it!\n                       \u2502\n                       \u2502    Rendered locally with resvg at 2560\u00d71440 px (2\u00d7 crisp vector raster, $0 offline). SVG source:\n                       \u2502    /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/.quel/media/images/syste\n                       \u2502    m-architecture-diagram-of-10-bot-actors-in--895a28f1.svg\n                       \u2502\n                       \u2502  > /image --type ui-mockup Clean terminal dashboard interface mockup for a local AI coding studio: dark charcoal UI with a left\n                       \u2502  sidebar of ten compact bot indicators, a central terminal log panel, green status pills and a security shield badge in the header.\n                       \u2502  Crisp legible lettering, minimal labels, no code clutter.\n                       \u2502\n                       \u2502  \u25cf \ud83e\udd16 @studio \u00b7 just now\n                       \u2502    \u25b8 [\u2713 imagegen /home/abullah/Documents/agent-l\u2026 \u00b7 1.5s] [t to expand]\n                       \u2502    Generated real raster image via `cloudflare/flux-1-schnell ($0 free)` (426.6 KiB):\n                       \u2502    \u2022 Saved to\n                       \u2502      /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/.quel/media/images/cle\n                       \u2502      an-terminal-dashboard-interface-m-c82eff.png\n                       \u2502    \u2022 Open /dev-studio and press `o` to view it!\n                       \u2502\n                       \u2502    Generated via Cloudflare Workers AI FLUX.1-schnell\n                       \u2502\n                       \u2502  \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n                       \u2502  > \u2588Message @builder, type @ to switch bot, or / for commands...\n                       \u2502  \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n                       \u2502  \u2713 cloudflare/flux-1-schnell ($0 free) saved /home/abullah/Documents/a        @builder \u00b7 swe-2-flash-medium \u00b7 high \u00b7 [\u26a1 full access]\n                       \u2502  Tip: Shift+Tab switches permission mode \u00b7 Ctrl+V pastes screenshots \u00b7 @bot joins mid-chat \u00b7 /thread new to branch\n                       \u2502\n",
+  "baseline_detail": "16269 50628:quel:16269",
+  "post_detail": "17125 50628:quel:17125"
+}

@@ -1,0 +1,75 @@
+{
+  "date": "2026-12-22",
+  "git_sha": "3ba8720613564ae9cce6af6f8e40344aba115c55",
+  "note": "Git SHA above is the workspace HEAD; worktree was dirty. Use these exact strings for future HuggingFace/Nano Banana parity runs.",
+  "images": {
+    "concept1_localbrandsvg_mascot": {
+      "audience": "shared-dev-marketing",
+      "command_template": "/imagegen {prompt}",
+      "alt_command_template": "/raw-img {raw_svg_1x1} (direct local SVG export; raw SVG file is images/concept1_mascot_1x1.svg)",
+      "provider": "local_svg",
+      "expected_model": "local/resvg-svg ($0 offline)",
+      "prompt": "Minimalist mascot and brand mark for Quel: a clean geometric bot emblem paired with a compact shield badge representing Warden containment. Vector SVG only, crisp at 64x64 and 1024x1024, legible on dark and light backgrounds, flat vector, zero raster artifacts, no gradients, no text.",
+      "raw_svg_1x1_note": "Derived by cropping/recentering the devin-authored 1600x900 SVG into viewBox='-336 -246 672 672' with the same paths and colors; no redesign."
+    },
+    "concept2_cloudflare_diagram": {
+      "audience": "dev-technical",
+      "command_template": "/image --type diagram {prompt}",
+      "provider": "cloudflare_flux",
+      "expected_model": "@cf/black-forest-labs/flux-1-schnell",
+      "prompt": "Cutaway dark-mode technical illustration of ten small glowing bot actors multiplexed inside a single pooled process chamber, wrapped by a thick translucent Warden bwrap sandbox wall that blocks a key icon and outbound network arrows. Clean visual hierarchy, minimal labels, sharp isometric cutaway, dark UI palette.",
+      "warning": "Do not include the words diagram/architecture/graph in the prompt when testing Cloudflare; /image silently overrides to LocalBrandSvg on those substrings."
+    },
+    "concept2_cloudflare_ui_mockup": {
+      "audience": "dev-technical",
+      "command_template": "/image --type ui-mockup {prompt}",
+      "provider": "cloudflare_flux",
+      "expected_model": "@cf/black-forest-labs/flux-1-schnell",
+      "prompt": "Clean terminal dashboard interface mockup for a local AI coding studio: dark charcoal UI with a left sidebar of ten compact bot indicators, a central terminal log panel, green status pills and a security shield badge in the header. Crisp legible lettering, minimal labels, no code clutter.",
+      "warning": "Do not include the word typography when testing Cloudflare; substring 'graph' triggers a silent LocalBrandSvg redirect."
+    },
+    "concept3_pollinations_hero_raw": {
+      "audience": "marketer-nontechnical",
+      "command_template": "/raw-img {prompt}",
+      "provider": "pollinations",
+      "expected_model": "pollinations/flux (model=flux, width=1280, height=720, seed=random, nologo=true)",
+      "prompt": "Isometric studio visual of a tiny brass-and-slate autonomous bot sitting calmly inside a translucent glass shield cube on a matte dark desk, soft warm rim light, minimalist premium editorial product photo, visually communicating lightweight, safe and always under control, no code, no text, no jargon.",
+      "rate_limit_note": "Free tier allows 1 image per 45 s per network; immediate second call returns HTTP 402 FREE_LIMIT."
+    },
+    "concept3_pollinations_hero_imagegen": {
+      "audience": "marketer-nontechnical",
+      "command_template": "/imagegen {prompt}",
+      "provider": "pollinations",
+      "expected_model": "pollinations/flux via devin creative-director directive",
+      "prompt": "Isometric studio visual of a tiny brass-and-slate autonomous bot sitting calmly inside a translucent glass shield cube on a matte dark desk, soft warm rim light, minimalist premium editorial product photo, visually communicating lightweight, safe and always under control, no code, no text, no jargon."
+    },
+    "deferred_parity": {
+      "providers": ["HuggingFaceFluxFree", "NanoBananaFlash", "NanoBananaLite", "NanoBananaPro", "FluxKontext"],
+      "commands": [
+        "/image --type diagram {concept2_cloudflare_diagram.prompt}",
+        "/image --type ui-mockup {concept2_cloudflare_ui_mockup.prompt}",
+        "/raw-img {concept3_pollinations_hero_raw.prompt}",
+        "/image --type editorial {concept3_pollinations_hero_raw.prompt}",
+        "/imagegen {concept1_localbrandsvg_mascot.prompt}"
+      ],
+      "note": "Use identical prompts and same 7.2 GiB host; record actual HTTP status, backend/model, dimensions, bytes, wall time, peak/post PSS, preview mode, and cost. HuggingFace/NanoBanana were not run because secrets were absent; FluxKontext had no fal/FluxKontext key."
+    }
+  },
+  "videos": {
+    "technical_dev_storyboard": {
+      "command_template": "/videocreator {prompt}",
+      "target": "20s, 16:9, dev-technical; Quel + Warden",
+      "prompt": "Create a 20-second 16:9 launch video for developers about Quel + Warden. Scene 1 (6s, Problem): unpooled CLI memory bloat — OpenCode 10 agents at ~3,300 MiB and 48 processes. Scene 2 (8s, Solution): Quel pooled mux — ~609 MiB and 10 processes on the same 8 GB laptop. Scene 3 (6s, Proof): Warden containment — 5/5 unsafe actions blocked vs 0/5 base. Crisp technical captions, dark terminal aesthetic, no fake numbers."
+    },
+    "marketer_storyboard": {
+      "command_template": "/videocreator {prompt}",
+      "target": "15s, 9:16, non-technical-marketing; Hush everyday assistant",
+      "prompt": "Create a 15-second 9:16 launch video for a non-technical founder's audience about a calm local-first personal assistant app called Hush. Scene 1 (4s hook): feeling scattered by messy tools, privacy worries and a slow laptop, in plain everyday language. Scene 2 (7s benefit): one clear outcome — a calm desktop companion that keeps your notes private and helps you finish the day lighter, using a warm hero visual of a small bot in a glass shield cube with bold kinetic headline overlays. Scene 3 (4s CTA): clean end card with the shield bot brand mark and text 'Start calm today — hush.local'. No technical jargon, no RAM, syscalls, processes, CLI or sandbox words."
+    },
+    "external_clip_probe": {
+      "command_template": "/videogen {prompt}",
+      "provider_selected": "google_veo",
+      "prompt": "15-second 9:16 launch teaser for Hush, a calm local-first personal assistant: messy tools and privacy worry give way to one quiet, safe outcome, ending on a warm brand mark and 'Start calm today — hush.local'. Plain language for non-technical founders."
+    }
+  }
+}

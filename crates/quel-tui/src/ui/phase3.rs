@@ -446,7 +446,10 @@ pub fn render_providers(frame: &mut Frame, app: &App, area: Rect, focused: bool)
         Line::from(""),
     ];
     lines.push(Line::from(vec![
-        Span::styled("  [a] ", theme::emerald_style().add_modifier(Modifier::BOLD)),
+        Span::styled(
+            "  [a] ",
+            theme::emerald_style().add_modifier(Modifier::BOLD),
+        ),
         Span::styled(
             "Add Custom Provider / CLI (Groq, DeepSeek, LM Studio, aider, goose, ...)",
             Style::default().fg(theme::PRIMARY),
@@ -496,7 +499,9 @@ pub fn render_providers(frame: &mut Frame, app: &App, area: Rect, focused: bool)
         if let Some(err) = &form.error {
             lines.push(Line::from(Span::styled(
                 format!("    ⚠ {err}"),
-                Style::default().fg(theme::AMBER).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(theme::AMBER)
+                    .add_modifier(Modifier::BOLD),
             )));
         }
         lines.push(Line::from(Span::styled(

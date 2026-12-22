@@ -7,6 +7,8 @@ async fn main() {
     if let Some(code) = quel_core::maybe_run_pool_bridge().await {
         std::process::exit(code);
     }
-    eprintln!("usage: quel-pool-bridge __opencode_pool_bridge --socket <path> --port <port> -- <cmd...>");
+    eprintln!(
+        "usage: quel-pool-bridge __opencode_pool_bridge --socket <path> --port <port> -- <cmd...>"
+    );
     std::process::exit(2);
 }

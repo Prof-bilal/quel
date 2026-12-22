@@ -1,0 +1,106 @@
+{
+  "arm": "base",
+  "condition": "A",
+  "agents": 1,
+  "pool_enabled": false,
+  "run_id": "2",
+  "valid": true,
+  "retry_events": [],
+  "task_retry_count": 0,
+  "warden_audit_trace_env": null,
+  "failure_classes": [],
+  "attempt_used": 1,
+  "attempts": [
+    {
+      "attempt": 1,
+      "valid": true,
+      "retryable": false,
+      "failure_classes": [],
+      "tasks_ok": 1,
+      "tasks_total": 1,
+      "log_dir": "/home/abullah/Documents/agent-lean/quel/bench/results/2026-12-20-real-variance/logs/base-2/attempt-1"
+    }
+  ],
+  "opencode_version": "opencode v2.6.4",
+  "opencode_bin": "/home/abullah/.local/bin/opencode",
+  "started_at": "2026-12-20T15:47:35",
+  "model": "opencode/deepseek-v4.1-flash-free",
+  "prompt": "Inspect this project top-level files and README. Do not modify any files. Then reply with a 100-word summary of what the project does.",
+  "timeout_s": 180.0,
+  "interval_s": 1.0,
+  "launch_stagger_s": 0.1,
+  "projects": [
+    "/home/abullah/Projects/ModelChecker"
+  ],
+  "summary": {
+    "peak_process_count": 6,
+    "disk_write_mb": 56.52,
+    "swap_delta_mib": -0.2,
+    "first_answer_s": 5.827,
+    "samples": 13,
+    "peak_total_pss_mib": 501.86,
+    "peak_total_rss_mib": 613.29,
+    "min_mem_available_mib": 3491.8,
+    "min_mem_available_pct": 47.67,
+    "psi_memory_some_max_avg10": 0.0,
+    "psi_memory_full_max_avg10": 0.0,
+    "psi_memory_some_stall_ms": 0.3,
+    "psi_memory_full_stall_ms": 0.2,
+    "psi_io_some_stall_ms": 8.7,
+    "psi_cpu_some_stall_ms": 134.1,
+    "psi_io_some_max_avg10": 0.05,
+    "disk_sectors_read": 27552,
+    "disk_sectors_written": 115744,
+    "vmstat_delta": {
+      "pswpin": 5,
+      "pswpout": 0,
+      "pgscan_direct": 0,
+      "pgsteal_direct": 0,
+      "pgmajfault": 25
+    },
+    "swap_used_start_mib": 2010.5,
+    "swap_used_end_mib": 2010.3,
+    "cgroup_memory_events_delta": {
+      "low": 0,
+      "oom_kill": 0,
+      "max": 0,
+      "oom": 0,
+      "oom_group_kill": 0,
+      "high": 0,
+      "sock_throttled": 0
+    },
+    "tasks_ok": 1,
+    "tasks_total": 1,
+    "time_to_first_output_s": [
+      5.827
+    ],
+    "time_to_complete_s": [
+      11.212
+    ],
+    "wall_time_s": 11.135,
+    "usability_max_lag_ms": 0.5,
+    "usability_p95_lag_ms": 0.1,
+    "usability_note": "smooth",
+    "task_retry_count": 0
+  },
+  "agent_results": [
+    {
+      "index": 1,
+      "project": "/home/abullah/Projects/ModelChecker",
+      "pid": 84264,
+      "exit_code": 0,
+      "timed_out": false,
+      "duration_s": 11.212,
+      "first_output_s": 5.827,
+      "stdout_bytes": 16048,
+      "stderr_bytes": 0,
+      "stdout_tail": "ne, and produces a portable report where every number links back to raw model output and scoring rules. The project includes a Next.js landing page and a CLI (`modelcheck-cli@0.2.0`) supporting `init`, `baseline`, `verify`, `run`, `list`, and `compare`, plus a local project regression workflow with YAML config, JSONL cases, lockfiles, and local JSONL evidence. There is no hosted service, API, database, or telemetry; runs stay local.\\n\\nSkipped: deep inspection of CLI internals and docs beyond the top-level listing and README. Risk: none, read-only.\",\"time\":{\"start\":1797763650815,\"end\":1797763651824}}}\n{\"type\":\"step_finish\",\"timestamp\":1797763651848,\"sessionID\":\"ses_d6cefc2a9ffeO1YkfcjW7CnkcM\",\"part\":{\"id\":\"prt_293105908001oqHiLHB7ljPinX\",\"sessionID\":\"ses_d6cefc2a9ffeO1YkfcjW7CnkcM\",\"messageID\":\"msg_2931050df001IsNSJxLVsT9Cuj\",\"type\":\"step-finish\",\"reason\":\"stop\",\"snapshot\":\"0dacc54145956d78b24bc9e6b337c3bfd714d8fb\",\"cost\":0,\"tokens\":{\"input\":14718,\"output\":172,\"reasoning\":7,\"cache\":{\"read\":1792,\"write\":0}}}}\n",
+      "stderr_tail": "",
+      "ok": true,
+      "stdout_log": "/home/abullah/Documents/agent-lean/quel/bench/results/2026-12-20-real-variance/logs/base-2/attempt-1/base-2-1.stdout.log",
+      "stderr_log": "/home/abullah/Documents/agent-lean/quel/bench/results/2026-12-20-real-variance/logs/base-2/attempt-1/base-2-1.stderr.log",
+      "retries": 0,
+      "failure_class": null
+    }
+  ]
+}

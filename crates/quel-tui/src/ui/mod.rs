@@ -14,7 +14,9 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListItem, Padding, Paragraph, Wrap};
+use ratatui::widgets::{
+    Block, BorderType, Borders, Clear, List, ListItem, Padding, Paragraph, Wrap,
+};
 
 pub fn render(frame: &mut Frame, app: &App) {
     let area = frame.area();
@@ -110,6 +112,9 @@ pub fn render(frame: &mut Frame, app: &App) {
     if let Some(prompt) = &app.provider_auth_prompt {
         render_provider_auth_modal(frame, prompt, area);
     }
+    if let Some(prompt) = &app.agent_login_prompt {
+        render_agent_login_modal(frame, prompt, area);
+    }
     if let Some(cmd) = &app.pending_destructive_command {
         render_destructive_confirm_modal(frame, cmd, area);
     }
@@ -191,13 +196,12 @@ fn render_top_bar(frame: &mut Frame, app: &App, area: Rect) {
         Screen::Plugins => "mcp",
         Screen::Skills => "skills",
         Screen::Workflows => "workflows",
-        Screen::MarketYourself => "growth",
-        Screen::DevStudio => "studio",
         Screen::Lab => "lab",
         Screen::Providers => "providers",
         Screen::Settings => "settings",
         Screen::Connect => "connect",
         Screen::Lessons => "lessons",
+        Screen::DevStudio => "dev-studio",
     };
 
     let cols = Layout::default()
@@ -337,18 +341,11 @@ fn render_sidebar(frame: &mut Frame, app: &App, area: Rect) {
                         Style::default().fg(theme::PRIMARY)
                     };
                     let bot_obj = app.state.bots.iter().find(|b| b.handle == *handle);
-                    let avatar = bot_obj
-                        .map(|b| b.resolved_avatar())
-                        .unwrap_or("🤖");
-                    let avatar_color = bot_obj
-                        .map(bot_avatar_color)
-                        .unwrap_or(theme::PRIMARY);
+                    let avatar = bot_obj.map(|b| b.resolved_avatar()).unwrap_or("🤖");
+                    let avatar_color = bot_obj.map(bot_avatar_color).unwrap_or(theme::PRIMARY);
                     let mut spans = vec![
                         Span::styled(format!("   {dot} "), Style::default().fg(pool_color(*pool))),
-                        Span::styled(
-                            format!("{avatar} "),
-                            Style::default().fg(avatar_color),
-                        ),
+                        Span::styled(format!("{avatar} "), Style::default().fg(avatar_color)),
                         Span::styled(handle.clone(), handle_style),
                     ];
                     let rss = bot_obj.map_or(0.0, |b| b.rss_mib);
@@ -450,7 +447,6 @@ fn render_screen(frame: &mut Frame, app: &App, screen: &Screen, area: Rect, focu
         Screen::Providers => phase3::render_providers(frame, app, area, focused),
         Screen::Settings => phase3::render_settings(frame, app, area, focused),
         Screen::Workflows => phase4::render_workflows(frame, app, area, focused),
-        Screen::MarketYourself => phase4::render_market_yourself(frame, app, area, focused),
         Screen::DevStudio => phase4::render_dev_studio(frame, app, area, focused),
         Screen::Lab => phase4::render_lab(frame, app, area, focused),
         Screen::Connect => connect::render_connect_screen(frame, app, area, focused),
@@ -464,9 +460,9 @@ fn modal_screen_title(screen: &Screen) -> &'static str {
         Screen::Plugins => "Plugins",
         Screen::Providers => "Providers",
         Screen::Settings => "Settings",
-        Screen::DevStudio => "Dev Studio",
         Screen::Vault => "Vault",
         Screen::Workflows => "Workflows",
+        Screen::DevStudio => "Dev Studio",
         Screen::Connect => "Connect",
         Screen::Board => "Board",
         Screen::Lessons => "Lessons",
@@ -502,8 +498,8 @@ fn render_modal_screen(frame: &mut Frame, app: &App, screen: &Screen, area: Rect
 }
 
 fn render_command_palette(frame: &mut Frame, app: &App, area: Rect) {
-    let width = area.width.saturating_sub(4).min(68).max(1).min(area.width);
-    let height = area.height.saturating_sub(4).min(14).max(1).min(area.height);
+    let width = area.width.saturating_sub(4).clamp(1, 68).min(area.width);
+    let height = area.height.saturating_sub(4).clamp(1, 14).min(area.height);
     let x = area.x + area.width.saturating_sub(width) / 2;
     let y = area.y + area.height.saturating_sub(height) / 2;
     let modal = Rect::new(x, y, width, height);
@@ -531,12 +527,7 @@ fn render_command_palette(frame: &mut Frame, app: &App, area: Rect) {
         let start = app
             .command_palette_selected
             .saturating_sub(max_rows.saturating_sub(1));
-        for (idx, item) in items
-            .iter()
-            .enumerate()
-            .skip(start)
-            .take(max_rows.max(1))
-        {
+        for (idx, item) in items.iter().enumerate().skip(start).take(max_rows.max(1)) {
             let sel = idx == app.command_palette_selected;
             let marker = if sel { "▸ " } else { "  " };
             let style = if sel {
@@ -580,10 +571,7 @@ pub fn wrap_composer_lines(text: &str, inner_width: u16) -> Vec<String> {
                     let remainder = current[sp_idx..].trim_start().to_string();
                     out.push(prefix);
                     current = remainder;
-                    current_w = current
-                        .chars()
-                        .map(|c| c.width().unwrap_or(1))
-                        .sum();
+                    current_w = current.chars().map(|c| c.width().unwrap_or(1)).sum();
                     last_space_byte = current.rfind(char::is_whitespace);
                 } else {
                     out.push(std::mem::take(&mut current));
@@ -793,7 +781,8 @@ fn render_composer(frame: &mut Frame, app: &App, area: Rect) {
     right_spans.push(Span::styled(" · ", theme::muted_style()));
     right_spans.push(Span::styled(&app.active_effort, theme::muted_style()));
     right_spans.push(Span::styled(" · ", theme::muted_style()));
-    let perm_style = match app.permission_mode {
+    let effective_perm = app.effective_permission_mode();
+    let perm_style = match effective_perm {
         quel_core::PermissionMode::Plan => theme::muted_style(),
         quel_core::PermissionMode::Manual => theme::amber_bold(),
         quel_core::PermissionMode::AutoAcceptEdits => {
@@ -802,7 +791,7 @@ fn render_composer(frame: &mut Frame, app: &App, area: Rect) {
         quel_core::PermissionMode::FullAccess => theme::coral_style().add_modifier(Modifier::BOLD),
     };
     right_spans.push(Span::styled(
-        format!("[{}]", app.permission_mode.badge_label()),
+        format!("[{}]", effective_perm.badge_label()),
         perm_style,
     ));
     if app.allow_unsandboxed {
@@ -863,6 +852,12 @@ fn render_slash_popup(frame: &mut Frame, app: &App, composer_area: Rect) {
         )))]
     } else {
         let start = app.slash_selected.saturating_sub(9);
+        let value_width = options
+            .iter()
+            .map(|o| o.value.chars().count())
+            .max()
+            .unwrap_or(0)
+            .clamp(22, 38);
         options
             .iter()
             .enumerate()
@@ -876,9 +871,16 @@ fn render_slash_popup(frame: &mut Frame, app: &App, composer_area: Rect) {
                     Style::default().fg(theme::PRIMARY)
                 };
                 let marker = if sel { "▸ " } else { "  " };
+                let value = if opt.value.chars().count() > value_width {
+                    let mut short: String = opt.value.chars().take(value_width - 1).collect();
+                    short.push('…');
+                    short
+                } else {
+                    opt.value.clone()
+                };
                 ListItem::new(Line::from(vec![
                     Span::styled(marker, val_style),
-                    Span::styled(format!("{:<22}", opt.value), val_style),
+                    Span::styled(format!("{value:<value_width$} "), val_style),
                     Span::styled(opt.hint.clone(), theme::muted_style()),
                 ]))
             })
@@ -937,6 +939,98 @@ fn render_help_modal(frame: &mut Frame, area: Rect) {
     frame.render_widget(
         Paragraph::new(lines)
             .block(theme::modal_block("Help (?)"))
+            .wrap(Wrap { trim: false }),
+        modal,
+    );
+}
+
+/// Floating in-Quel browser/device login modal for agent CLIs (`/kiro login`, `/claude login`, ...).
+fn render_agent_login_modal(
+    frame: &mut Frame,
+    prompt: &crate::app::AgentLoginPrompt,
+    area: Rect,
+) {
+    let modal_h = 15;
+    let modal_w = area.width.saturating_sub(8).clamp(56, 94);
+    let x = area.x + area.width.saturating_sub(modal_w) / 2;
+    let y = area.y + area.height.saturating_sub(modal_h) / 2;
+    let modal = Rect::new(x, y, modal_w, modal_h.min(area.height));
+
+    frame.render_widget(Clear, modal);
+
+    let masked = "•".repeat(prompt.input.chars().count());
+    let cursor = if prompt.done { "" } else { "█" };
+    let mut lines = vec![
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("  Status: ", theme::muted_style()),
+            Span::styled(
+                prompt.status_line.clone(),
+                if prompt.done && prompt.ok {
+                    theme::emerald_style().add_modifier(Modifier::BOLD)
+                } else if prompt.done {
+                    Style::default().fg(theme::CORAL).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(theme::PRIMARY)
+                },
+            ),
+        ]),
+    ];
+    if let Some(code) = &prompt.user_code {
+        lines.push(Line::from(vec![
+            Span::styled("  Code:   ", theme::muted_style()),
+            Span::styled(
+                code.clone(),
+                theme::amber_bold().add_modifier(Modifier::UNDERLINED),
+            ),
+            Span::styled("  (enter this in the browser)", theme::muted_style()),
+        ]));
+    }
+    if let Some(url) = &prompt.auth_url {
+        lines.push(Line::from(vec![
+            Span::styled("  URL:    ", theme::muted_style()),
+            Span::styled(
+                url.clone(),
+                Style::default().fg(theme::AMBER),
+            ),
+        ]));
+    }
+    lines.push(Line::from(""));
+    if !prompt.done {
+        lines.push(Line::from(vec![
+            Span::styled("  ▸ ", theme::amber_bold()),
+            Span::styled(
+                if prompt.paste_code { "Code / Token: " } else { "Code (optional): " },
+                Style::default().fg(theme::PRIMARY).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                if masked.is_empty() {
+                    format!("({}){cursor}", prompt.input_hint)
+                } else {
+                    format!("{masked}{cursor}")
+                },
+                if masked.is_empty() {
+                    theme::muted_style()
+                } else {
+                    theme::emerald_style().add_modifier(Modifier::BOLD)
+                },
+            ),
+        ]));
+    } else {
+        lines.push(Line::from(Span::styled(
+            "  Press Esc or Enter to close.",
+            theme::muted_style(),
+        )));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "  [Enter] Submit Code / Close · [Ctrl+O] Re-open Browser · [Esc] Cancel Login",
+        theme::muted_style(),
+    )));
+
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(theme::modal_block(&format!("Agent Login · {}", prompt.label)))
             .wrap(Wrap { trim: false }),
         modal,
     );
@@ -1172,11 +1266,7 @@ fn render_playground_stage(
         tab_cols[1],
     );
 
-    let border_style = Style::default().fg(if focused {
-        theme::AMBER
-    } else {
-        theme::BORDER
-    });
+    let border_style = Style::default().fg(if focused { theme::AMBER } else { theme::BORDER });
     if let Some(sess) = app.pty_manager.get(session_id) {
         let title = format!(
             " {} ({}) · {} ",
@@ -1197,7 +1287,11 @@ fn render_playground_stage(
             "  No active playground session. Press Alt+N or run `/pty shell` / `/pty freebuff`.",
         )
         .style(theme::muted_style())
-        .block(Block::default().borders(Borders::ALL).border_style(border_style));
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(border_style),
+        );
         frame.render_widget(empty, chunks[1]);
     }
 }
@@ -1255,7 +1349,10 @@ fn render_quick_spawn_modal(frame: &mut Frame, handle: &str, area: Rect) {
             Span::styled("  Create & run ", Style::default().fg(theme::PRIMARY)),
             Span::styled(handle, theme::amber_bold()),
             Span::styled("? ", Style::default().fg(theme::PRIMARY)),
-            Span::styled("[Enter / Esc]", theme::emerald_style().add_modifier(Modifier::BOLD)),
+            Span::styled(
+                "[Enter / Esc]",
+                theme::emerald_style().add_modifier(Modifier::BOLD),
+            ),
         ]),
         Line::from(Span::styled(
             "  Auto-creates specialist bot with tailored rules & runs in this thread.",
@@ -1286,7 +1383,10 @@ fn render_destructive_confirm_modal(frame: &mut Frame, cmd: &str, area: Rect) {
         Line::from(vec![
             Span::styled("  Proceed? ", Style::default().fg(theme::PRIMARY)),
             Span::styled("[y/N]", theme::amber_bold()),
-            Span::styled("  (y: Confirm · n / Esc / Enter: Cancel)", theme::muted_style()),
+            Span::styled(
+                "  (y: Confirm · n / Esc / Enter: Cancel)",
+                theme::muted_style(),
+            ),
         ]),
     ];
     let p = Paragraph::new(lines)

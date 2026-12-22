@@ -1,0 +1,18 @@
+[Script Info]
+ScriptType: v4.00+
+PlayResX: 1080
+PlayResY: 1920
+WrapStyle: 2
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Karaoke,Inter,64,&H004EBDFF,&H00ECE8E6,&H00181514,&H80141518,1,0,0,0,100,100,0,0,1,4,0,2,64,120,420,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:02.00,Karaoke,,0,0,0,,{\k33}Tools {\k33}feel {\k33}like {\k33}a {\k33}second {\k33}job.
+Dialogue: 0,0:00:02.00,0:00:04.00,Karaoke,,0,0,0,,{\k66}Messy. {\k66}Private. {\k66}Slow.
+Dialogue: 0,0:00:04.00,0:00:07.50,Karaoke,,0,0,0,,{\k58}One {\k58}calm {\k58}place {\k58}for {\k58}your {\k58}notes.
+Dialogue: 0,0:00:07.50,0:00:11.00,Karaoke,,0,0,0,,{\k87}Finish {\k87}the {\k87}day {\k87}lighter.
+Dialogue: 0,0:00:11.00,0:00:13.00,Karaoke,,0,0,0,,{\k66}Calm {\k66}starts {\k66}here.
+Dialogue: 0,0:00:13.00,0:00:15.00,Karaoke,,0,0,0,,{\k66}hush {\k66}dot {\k66}local

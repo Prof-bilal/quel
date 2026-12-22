@@ -1,6 +1,4 @@
-use crate::runtime::custom_registry::{
-    self, CustomApiFormat, CustomProviderConfig,
-};
+use crate::runtime::custom_registry::{self, CustomApiFormat, CustomProviderConfig};
 use crate::runtime::{find_in_path, models_for_provider, tier1_http};
 use crate::traits::SecretStore;
 use serde_json::{Value, json};
@@ -13,6 +11,7 @@ use tokio::process::Command;
 const REMOTE_SYNC_TIMEOUT: Duration = Duration::from_secs(6);
 const LOCAL_CLI_SYNC_TIMEOUT: Duration = Duration::from_secs(6);
 const LOCAL_PROTO_SYNC_TIMEOUT: Duration = Duration::from_secs(7);
+const PROTOCOL_STEP_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Structured model discovery result for one provider. The TUI shows `warning` in `/providers`
 /// so failed credentials, timeouts, or missing CLIs are never silent.
@@ -83,8 +82,7 @@ pub fn canonical_provider_key(provider: &str) -> String {
 
 /// Hybrid Remote + Local Provider Model Discovery (compatibility wrapper returning model IDs).
 pub async fn sync_models_for_provider_live(provider: &str) -> Vec<String> {
-    sync_models_for_provider_with_secrets(provider, None)
-        .await
+    sync_models_for_provider_with_secrets(provider, None).await
 }
 
 pub async fn sync_models_for_provider_with_secrets(
@@ -118,15 +116,9 @@ async fn sync_builtin_provider_report(
     key: &str,
     secrets: Option<&dyn SecretStore>,
 ) -> ModelSyncReport {
-    let local_fut = async {
-        SourceOutcome::Ok(read_local_provider_config_models(key))
-    };
+    let local_fut = async { SourceOutcome::Ok(read_local_provider_config_models(key)) };
     let cli_fut = async {
-        match tokio::time::timeout(
-            LOCAL_CLI_SYNC_TIMEOUT,
-            query_local_cli_models_result(key),
-        )
-        .await
+        match tokio::time::timeout(LOCAL_CLI_SYNC_TIMEOUT, query_local_cli_models_result(key)).await
         {
             Ok(outcome) => outcome,
             Err(_) => SourceOutcome::Failed(format!(
@@ -170,6 +162,12 @@ async fn sync_builtin_provider_report(
         .into_iter()
         .map(str::to_string)
         .collect();
+    let mut live_models = Vec::new();
+    merge_unique(&mut live_models, local_models.clone());
+    merge_unique(&mut live_models, cli_models.clone());
+    merge_unique(&mut live_models, proto_models.clone());
+    merge_unique(&mut live_models, remote_models.clone());
+    let live_succeeded = !live_models.is_empty();
 
     let models = merge_provider_model_sources(
         local_models.clone(),
@@ -195,8 +193,8 @@ async fn sync_builtin_provider_report(
         }
     }
     let warning = warnings_to_option(warnings);
-    if !models.is_empty() {
-        save_local_provider_cache(key, &models);
+    if live_succeeded {
+        save_local_provider_cache(key, &live_models);
     }
     ModelSyncReport {
         provider: key.to_string(),
@@ -302,7 +300,14 @@ fn token_from_entry(entry: &Value) -> Option<String> {
             return Some(t.to_string());
         }
     }
-    for field in ["key", "api_key", "apiKey", "token", "access", "access_token"] {
+    for field in [
+        "key",
+        "api_key",
+        "apiKey",
+        "token",
+        "access",
+        "access_token",
+    ] {
         if let Some(s) = entry.get(field).and_then(|v| v.as_str()) {
             let t = s.trim();
             if !t.is_empty() {
@@ -324,34 +329,34 @@ fn read_cli_auth_token_from_home(home: &Path, key: &str) -> Option<String> {
     let aliases = provider_auth_aliases(key);
 
     // 2. Codex CLI auth (`~/.codex/auth.json`).
-    if key == "openai" || key == "codex" {
-        for rel in [".codex/auth.json"] {
-            if let Ok(raw) = std::fs::read_to_string(home.join(rel))
-                && let Ok(val) = serde_json::from_str::<Value>(&raw)
-            {
-                if let Some(token) = val
-                    .get("OPENAI_API_KEY")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    return Some(token.to_string());
-                }
-                if let Some(token) = val
-                    .pointer("/tokens/access_token")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    return Some(token.to_string());
-                }
-            }
+    if (key == "openai" || key == "codex")
+        && let Ok(raw) = std::fs::read_to_string(home.join(".codex/auth.json"))
+        && let Ok(val) = serde_json::from_str::<Value>(&raw)
+    {
+        if let Some(token) = val
+            .get("OPENAI_API_KEY")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(token.to_string());
+        }
+        if let Some(token) = val
+            .pointer("/tokens/access_token")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(token.to_string());
         }
     }
 
     // 3. Claude CLI auth (`~/.claude/.credentials.json`).
     if key == "anthropic" || key == "claude" {
-        for rel in [".claude/.credentials.json", ".config/claude/.credentials.json"] {
+        for rel in [
+            ".claude/.credentials.json",
+            ".config/claude/.credentials.json",
+        ] {
             if let Ok(raw) = std::fs::read_to_string(home.join(rel))
                 && let Ok(val) = serde_json::from_str::<Value>(&raw)
             {
@@ -375,7 +380,10 @@ fn read_cli_auth_token_from_home(home: &Path, key: &str) -> Option<String> {
 
     // 4. Gemini CLI auth (`~/.gemini/oauth_creds.json`, `~/.gemini/settings.json`).
     if key == "gemini" || key == "agy" {
-        for rel in [".gemini/oauth_creds.json", ".config/gemini/oauth_creds.json"] {
+        for rel in [
+            ".gemini/oauth_creds.json",
+            ".config/gemini/oauth_creds.json",
+        ] {
             if let Ok(raw) = std::fs::read_to_string(home.join(rel))
                 && let Ok(val) = serde_json::from_str::<Value>(&raw)
                 && let Some(token) = val
@@ -406,7 +414,10 @@ fn read_cli_auth_token_from_home(home: &Path, key: &str) -> Option<String> {
     }
 
     // 5. OpenCode / shared auth.json files (api key or oauth access token per provider).
-    for rel in [".config/opencode/auth.json", ".local/share/opencode/auth.json"] {
+    for rel in [
+        ".config/opencode/auth.json",
+        ".local/share/opencode/auth.json",
+    ] {
         if let Ok(raw) = std::fs::read_to_string(home.join(rel))
             && let Ok(val) = serde_json::from_str::<Value>(&raw)
             && let Some(obj) = val.as_object()
@@ -444,22 +455,12 @@ async fn query_remote_api_models_result(
             else {
                 return SourceOutcome::SkippedReason(need_key.into());
             };
-            remote_outcome(
-                "openrouter",
-                "https://openrouter.ai",
-                Some(&token),
-                None,
-            )
-            .await
+            remote_outcome("openrouter", "https://openrouter.ai", Some(&token), None).await
         }
         "openai" | "codex" => {
-            let Some(token) = resolve_provider_credential(
-                key,
-                secrets,
-                "openai_api_key",
-                &["OPENAI_API_KEY"],
-            )
-            .await
+            let Some(token) =
+                resolve_provider_credential(key, secrets, "openai_api_key", &["OPENAI_API_KEY"])
+                    .await
             else {
                 return SourceOutcome::SkippedReason(need_key.into());
             };
@@ -498,13 +499,8 @@ async fn query_remote_api_models_result(
             .await
         }
         "groq" => {
-            let Some(token) = resolve_provider_credential(
-                key,
-                secrets,
-                "groq_api_key",
-                &["GROQ_API_KEY"],
-            )
-            .await
+            let Some(token) =
+                resolve_provider_credential(key, secrets, "groq_api_key", &["GROQ_API_KEY"]).await
             else {
                 return SourceOutcome::SkippedReason(need_key.into());
             };
@@ -623,22 +619,27 @@ async fn send_json_request(
     let status = resp.status();
     if !status.is_success() {
         let reason = status.canonical_reason().unwrap_or("");
-        let hint = if status.as_u16() == 401 || status.as_u16() == 403 {
-            " (check API key)"
-        } else {
-            ""
+        let hint = match status.as_u16() {
+            401 | 403 => " (check API key)",
+            429 => " (rate limited)",
+            _ => "",
         };
         return Err(if reason.is_empty() {
             format!("HTTP {}{}", status.as_u16(), hint)
         } else {
-            format!("HTTP {} {} {}", status.as_u16(), reason, hint)
-                .trim()
-                .to_string()
+            format!("HTTP {} {}{}", status.as_u16(), reason, hint)
         });
     }
     resp.json::<Value>()
         .await
         .map_err(|_| "returned invalid JSON".to_string())
+}
+
+fn redact_secret(text: &str, secret: Option<&str>) -> String {
+    match secret.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(secret) => text.replace(secret, "[redacted]"),
+        None => text.to_string(),
+    }
 }
 
 fn fmt_timeout(d: Duration) -> String {
@@ -960,10 +961,7 @@ pub async fn sync_custom_provider_report_with_timeout(
             }
             Ok(Ok(models)) => SourceOutcome::Ok(models),
             Ok(Err(e)) => SourceOutcome::Failed(e),
-            Err(_) => SourceOutcome::Failed(format!(
-                "timed out after {}",
-                fmt_timeout(timeout)
-            )),
+            Err(_) => SourceOutcome::Failed(format!("timed out after {}", fmt_timeout(timeout))),
         }
     };
 
@@ -983,19 +981,21 @@ pub async fn sync_custom_provider_report_with_timeout(
     }
     let mut warning = remote
         .problem()
-        .map(|p| format!("remote API: {p}"));
+        .map(|p| format!("remote API: {}", redact_secret(&p, token.as_deref())));
     if models.is_empty() && warning.is_none() {
         warning = Some("remote API returned no models and no static models are configured".into());
     }
+    let endpoint = redact_secret(&cfg.resolved_models_endpoint(), token.as_deref());
     let source_summary = format!(
         "remote={} static={} cached={} endpoint={}",
         remote.models().len(),
         static_models.len(),
         cached.len(),
-        cfg.resolved_models_endpoint()
+        endpoint
     );
-    if !models.is_empty() {
-        save_local_provider_cache(&cfg.id, &models);
+    let live_remote_models = remote.models().to_vec();
+    if !live_remote_models.is_empty() {
+        save_local_provider_cache(&cfg.id, &live_remote_models);
     }
     ModelSyncReport {
         provider: cfg.id.clone(),
@@ -1021,7 +1021,9 @@ async fn fetch_custom_models_result(
             r
         }
         CustomApiFormat::Anthropic => {
-            let mut r = client.get(&endpoint).header("anthropic-version", "2023-06-01");
+            let mut r = client
+                .get(&endpoint)
+                .header("anthropic-version", "2023-06-01");
             if let Some(t) = token {
                 if t.starts_with("sk-ant-oat") {
                     r = r
@@ -1063,17 +1065,47 @@ fn strip_ansi(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
     while let Some(c) = chars.next() {
-        if c == '\x1b' {
-            if chars.peek() == Some(&'[') {
+        if c != '\x1b' {
+            out.push(c);
+            continue;
+        }
+        match chars.peek().copied() {
+            Some('[') => {
+                // CSI: parameter/intermediate bytes 0x20..=0x3F, final byte 0x40..=0x7E.
                 chars.next();
                 for nc in chars.by_ref() {
-                    if nc.is_ascii_alphabetic() {
+                    if ('@'..='~').contains(&nc) {
                         break;
                     }
                 }
             }
-        } else {
-            out.push(c);
+            Some(']') => {
+                // OSC: terminated by BEL or ST (ESC \\ or C1 ST).
+                chars.next();
+                while let Some(nc) = chars.next() {
+                    if nc == '\x07' || nc == '\u{009c}' {
+                        break;
+                    }
+                    if nc == '\x1b' && chars.peek() == Some(&'\\') {
+                        chars.next();
+                        break;
+                    }
+                }
+            }
+            Some('P') | Some('X') | Some('^') | Some('_') => {
+                // DCS/SOS/PM/APC string control sequences, terminated by ST.
+                chars.next();
+                while let Some(nc) = chars.next() {
+                    if nc == '\x07' || nc == '\u{009c}' {
+                        break;
+                    }
+                    if nc == '\x1b' && chars.peek() == Some(&'\\') {
+                        chars.next();
+                        break;
+                    }
+                }
+            }
+            _ => {}
         }
     }
     out
@@ -1112,10 +1144,8 @@ async fn run_cli_with_timeout_result(
 
 fn resolve_cli_bin(bin: &str) -> Option<PathBuf> {
     let expanded = custom_registry::expand_tilde(bin);
-    if expanded.components().count() > 1 || expanded.is_absolute() {
-        if expanded.is_file() {
-            return Some(expanded);
-        }
+    if (expanded.components().count() > 1 || expanded.is_absolute()) && expanded.is_file() {
+        return Some(expanded);
     }
     find_in_path(bin.trim())
 }
@@ -1158,12 +1188,7 @@ async fn query_local_cli_models_result(key: &str) -> SourceOutcome {
             };
             match run_cli_with_timeout_result(&bin, &["models"], 6).await {
                 Ok(stdout) => {
-                    let parsed: Vec<String> = stdout
-                        .lines()
-                        .map(str::trim)
-                        .filter(|l| !l.is_empty() && !l.starts_with('─') && l.contains('/'))
-                        .map(str::to_string)
-                        .collect();
+                    let parsed = parse_opencode_model_lines(&stdout);
                     if parsed.is_empty() {
                         SourceOutcome::Failed("`opencode models` returned no models".into())
                     } else {
@@ -1223,7 +1248,9 @@ async fn query_local_cli_models_result(key: &str) -> SourceOutcome {
                             parsed = parse_ndjson_model_lines(&stdout);
                         }
                         if parsed.is_empty() {
-                            SourceOutcome::Failed(format!("`{cmd}` models command returned no models"))
+                            SourceOutcome::Failed(format!(
+                                "`{cmd}` models command returned no models"
+                            ))
                         } else {
                             SourceOutcome::Ok(parsed)
                         }
@@ -1235,6 +1262,49 @@ async fn query_local_cli_models_result(key: &str) -> SourceOutcome {
             }
         }
     }
+}
+
+fn parse_opencode_model_lines(stdout: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in stdout.lines() {
+        let line = raw
+            .trim()
+            .trim_start_matches(['•', '-', '*', '▸', '●', ' '])
+            .trim();
+        if line.is_empty()
+            || line.starts_with('─')
+            || line.starts_with('=')
+            || line.starts_with('┌')
+            || line.starts_with('│')
+            || line.starts_with('└')
+        {
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+        if lower.starts_with("available")
+            || lower.starts_with("usage:")
+            || lower == "provider"
+            || lower == "providers"
+            || lower == "name"
+            || lower == "model"
+            || lower == "models"
+        {
+            continue;
+        }
+        let token = line.split_whitespace().next().unwrap_or("");
+        let clean = token.trim_matches(['`', ',', '"', '\'']);
+        if clean.is_empty()
+            || !clean.chars().all(|c| {
+                c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':' | '@' | '+')
+            })
+        {
+            continue;
+        }
+        if !out.iter().any(|x| x == clean) {
+            out.push(clean.to_string());
+        }
+    }
+    out
 }
 
 fn parse_ndjson_model_lines(stdout: &str) -> Vec<String> {
@@ -1270,9 +1340,44 @@ fn parse_ndjson_model_lines(stdout: &str) -> Vec<String> {
     out
 }
 
+async fn send_jsonrpc_message(stdin: &mut tokio::process::ChildStdin, message: &Value) -> bool {
+    let mut line = message.to_string();
+    line.push('\n');
+    if stdin.write_all(line.as_bytes()).await.is_err() {
+        return false;
+    }
+    stdin.flush().await.is_ok()
+}
+
+async fn await_jsonrpc_response(
+    reader: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+    id: i64,
+    timeout: Duration,
+    found: &mut Vec<String>,
+    extractor: Option<fn(&Value) -> Vec<String>>,
+) -> bool {
+    let wait = async {
+        while let Ok(Some(line)) = reader.next_line().await {
+            if let Ok(val) = serde_json::from_str::<Value>(&line) {
+                if let Some(extract) = extractor {
+                    let extracted = extract(&val);
+                    if !extracted.is_empty() {
+                        merge_unique(found, extracted);
+                    }
+                }
+                if val.get("id").and_then(Value::as_i64) == Some(id) {
+                    return val.get("error").is_none();
+                }
+            }
+        }
+        false
+    };
+    matches!(tokio::time::timeout(timeout, wait).await, Ok(true))
+}
+
 /// T3 Code-style local stdio protocol handshake result:
-/// - ACP (`gemini --acp`, `devin acp`): `initialize` -> `session/new` -> parse `availableModels`
-/// - Codex (`codex app-server`): `initialize` -> `model/list` -> parse `result.data[].id`
+/// - ACP (`gemini --acp`, `devin acp`): `initialize` response -> `session/new` response -> parse models
+/// - Codex (`codex app-server`): `initialize` response -> `initialized` -> `model/list` -> parse IDs
 async fn query_local_protocol_models_result(key: &str) -> SourceOutcome {
     match key {
         "gemini" => {
@@ -1326,10 +1431,7 @@ async fn query_local_protocol_models_result(key: &str) -> SourceOutcome {
                 };
                 let models = probe_acp_session_models(&bin, &[]).await;
                 if models.is_empty() {
-                    SourceOutcome::Failed(format!(
-                        "`{}` ACP handshake returned no models",
-                        cfg.id
-                    ))
+                    SourceOutcome::Failed(format!("`{}` ACP handshake returned no models", cfg.id))
                 } else {
                     SourceOutcome::Ok(models)
                 }
@@ -1340,7 +1442,7 @@ async fn query_local_protocol_models_result(key: &str) -> SourceOutcome {
     }
 }
 
-/// Perform a short-lived ACP `initialize` + `session/new` handshake on a locally installed CLI
+/// Perform a short-lived ACP `initialize` -> `session/new` handshake on a locally installed CLI
 /// and extract `models.availableModels` or `configOptions` (matching T3 Code's ACP driver).
 async fn probe_acp_session_models(bin: &PathBuf, args: &[&str]) -> Vec<String> {
     let Ok(mut child) = Command::new(bin)
@@ -1355,6 +1457,7 @@ async fn probe_acp_session_models(bin: &PathBuf, args: &[&str]) -> Vec<String> {
     };
 
     let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        let _ = child.kill().await;
         return Vec::new();
     };
 
@@ -1377,32 +1480,41 @@ async fn probe_acp_session_models(bin: &PathBuf, args: &[&str]) -> Vec<String> {
         "params": { "cwd": cwd, "mcpServers": [] }
     });
 
-    let _ = stdin
-        .write_all(format!("{init_req}\n{sess_req}\n").as_bytes())
-        .await;
-    let _ = stdin.flush().await;
-
     let mut reader = BufReader::new(stdout).lines();
     let mut found = Vec::new();
-    let probe = async {
-        while let Ok(Some(line)) = reader.next_line().await {
-            if let Ok(val) = serde_json::from_str::<Value>(&line) {
-                let extracted = extract_models_from_acp_payload(&val);
-                if !extracted.is_empty() {
-                    merge_unique(&mut found, extracted);
-                }
-                if val.get("id").and_then(|v| v.as_i64()) == Some(2) {
-                    break;
-                }
-            }
-        }
-    };
-    let _ = tokio::time::timeout(Duration::from_secs(5), probe).await;
+    if !send_jsonrpc_message(&mut stdin, &init_req).await {
+        let _ = child.kill().await;
+        return found;
+    }
+    if !await_jsonrpc_response(
+        &mut reader,
+        1,
+        PROTOCOL_STEP_TIMEOUT,
+        &mut found,
+        Some(extract_models_from_acp_payload),
+    )
+    .await
+    {
+        let _ = child.kill().await;
+        return found;
+    }
+    if !send_jsonrpc_message(&mut stdin, &sess_req).await {
+        let _ = child.kill().await;
+        return found;
+    }
+    let _ = await_jsonrpc_response(
+        &mut reader,
+        2,
+        PROTOCOL_STEP_TIMEOUT,
+        &mut found,
+        Some(extract_models_from_acp_payload),
+    )
+    .await;
     let _ = child.kill().await;
     found
 }
 
-/// Probe `codex app-server` over local stdio JSON-RPC (`initialize` -> `model/list`).
+/// Probe `codex app-server` over local stdio JSON-RPC (`initialize` -> `initialized` -> `model/list`).
 async fn probe_codex_app_server_models(bin: &PathBuf) -> Vec<String> {
     let Ok(mut child) = Command::new(bin)
         .args(["app-server"])
@@ -1416,6 +1528,7 @@ async fn probe_codex_app_server_models(bin: &PathBuf) -> Vec<String> {
     };
 
     let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        let _ = child.kill().await;
         return Vec::new();
     };
 
@@ -1425,6 +1538,11 @@ async fn probe_codex_app_server_models(bin: &PathBuf) -> Vec<String> {
         "method": "initialize",
         "params": { "clientInfo": { "name": "quel", "version": "0.1.0" } }
     });
+    let initialized = json!({
+        "jsonrpc": "2.0",
+        "method": "initialized",
+        "params": {}
+    });
     let list_req = json!({
         "jsonrpc": "2.0",
         "id": 2,
@@ -1432,23 +1550,40 @@ async fn probe_codex_app_server_models(bin: &PathBuf) -> Vec<String> {
         "params": {}
     });
 
-    let _ = stdin
-        .write_all(format!("{init_req}\n{list_req}\n").as_bytes())
-        .await;
-    let _ = stdin.flush().await;
-
     let mut reader = BufReader::new(stdout).lines();
+    let mut ignored = Vec::new();
+    if !send_jsonrpc_message(&mut stdin, &init_req).await {
+        let _ = child.kill().await;
+        return Vec::new();
+    }
+    if !await_jsonrpc_response(&mut reader, 1, PROTOCOL_STEP_TIMEOUT, &mut ignored, None).await {
+        let _ = child.kill().await;
+        return Vec::new();
+    }
+    if !send_jsonrpc_message(&mut stdin, &initialized).await {
+        let _ = child.kill().await;
+        return Vec::new();
+    }
+    if !send_jsonrpc_message(&mut stdin, &list_req).await {
+        let _ = child.kill().await;
+        return Vec::new();
+    }
+
     let mut found = Vec::new();
     let probe = async {
         while let Ok(Some(line)) = reader.next_line().await {
             if let Ok(val) = serde_json::from_str::<Value>(&line)
                 && val.get("id").and_then(|v| v.as_i64()) == Some(2)
             {
+                if val.get("error").is_some() {
+                    break;
+                }
                 if let Some(arr) = val
                     .get("result")
                     .and_then(|r| r.get("data").or_else(|| r.get("models")))
                     .and_then(|d| d.as_array())
                 {
+                    let mut ids = Vec::new();
                     for item in arr {
                         if let Some(id) = item
                             .get("id")
@@ -1456,15 +1591,16 @@ async fn probe_codex_app_server_models(bin: &PathBuf) -> Vec<String> {
                             .or_else(|| item.get("slug"))
                             .and_then(|v| v.as_str())
                         {
-                            found.push(id.to_string());
+                            ids.push(id.to_string());
                         }
                     }
+                    merge_unique(&mut found, ids);
                 }
                 break;
             }
         }
     };
-    let _ = tokio::time::timeout(Duration::from_secs(4), probe).await;
+    let _ = tokio::time::timeout(PROTOCOL_STEP_TIMEOUT, probe).await;
     let _ = child.kill().await;
     found
 }
@@ -1525,19 +1661,10 @@ fn read_local_provider_config_models(key: &str) -> Vec<String> {
 
     match key {
         "codex" => {
-            // 1. `~/.codex/config.toml` -> active `model = "..."`
+            // 1. `~/.codex/config.toml` -> active `model = "..."` (exact key only; never
+            // `model_provider` or `model_reasoning_effort`).
             if let Ok(raw) = std::fs::read_to_string(home.join(".codex/config.toml")) {
-                for line in raw.lines() {
-                    let t = line.trim();
-                    if let Some(rest) = t.strip_prefix("model")
-                        && let Some((_, val)) = rest.split_once('=')
-                    {
-                        let m = val.trim().trim_matches('"').trim_matches('\'');
-                        if !m.is_empty() {
-                            out.push(m.to_string());
-                        }
-                    }
-                }
+                out.extend(parse_codex_config_models(&raw));
             }
             // 2. `~/.codex/models_cache.json` -> Codex CLI's real synced local model cache!
             if let Ok(raw) = std::fs::read_to_string(home.join(".codex/models_cache.json"))
@@ -1610,6 +1737,28 @@ fn read_local_provider_config_models(key: &str) -> Vec<String> {
     dedup
 }
 
+fn parse_codex_config_models(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = t.split_once('=') else {
+            continue;
+        };
+        if key.trim() != "model" {
+            continue;
+        }
+        let value = value.split('#').next().unwrap_or("");
+        let m = value.trim().trim_matches('"').trim_matches('\'');
+        if !m.is_empty() {
+            out.push(m.to_string());
+        }
+    }
+    out
+}
+
 fn parse_cli_model_lines(stdout: &str) -> Vec<String> {
     let mut out = Vec::new();
     for raw in stdout.lines() {
@@ -1640,7 +1789,6 @@ fn parse_cli_model_lines(stdout: &str) -> Vec<String> {
             }
         }
     }
-    out.truncate(500);
     out
 }
 
@@ -1684,6 +1832,34 @@ mod tests {
         assert_eq!(canonical_provider_key("kiro-cli"), "kiro");
         assert_eq!(canonical_provider_key("antigravity"), "agy");
         assert_eq!(canonical_provider_key("ollama/native"), "ollama");
+    }
+
+    #[test]
+    fn codex_config_only_reads_exact_model_key() {
+        let raw = "\
+model = \"gpt-5-codex\"\n\
+model_provider = \"openai\"\n\
+model_reasoning_effort = \"high\"\n\
+# model = \"commented-out\"\n";
+        assert_eq!(parse_codex_config_models(raw), vec!["gpt-5-codex"]);
+    }
+
+    #[test]
+    fn opencode_models_allow_non_slash_ids_and_no_take_cap() {
+        let mut stdout = String::from("Available models:\nnon-slash-model\n");
+        for i in 0..80 {
+            stdout.push_str(&format!("provider/model-{i}\n"));
+        }
+        let parsed = parse_opencode_model_lines(&stdout);
+        assert_eq!(parsed.len(), 81);
+        assert!(parsed.contains(&"non-slash-model".to_string()));
+        assert!(parsed.contains(&"provider/model-79".to_string()));
+    }
+
+    #[test]
+    fn strip_ansi_handles_csi_final_bytes_and_osc_sequences() {
+        let raw = "\x1b[38;5;208mhello\x1b[0m \x1b]0;window title\x07world\x1b]8;;https://x\x1b\\ a\x1b[2~b\x1b[1;2@c";
+        assert_eq!(strip_ansi(raw), "hello world abc");
     }
 
     #[test]
@@ -1797,7 +1973,8 @@ mod tests {
             vec!["soul-2.0", "cinema-studio"]
         );
 
-        let deepseek = json!({ "data": [{ "id": "deepseek-chat" }, { "id": "deepseek-reasoner" }] });
+        let deepseek =
+            json!({ "data": [{ "id": "deepseek-chat" }, { "id": "deepseek-reasoner" }] });
         assert_eq!(
             parse_remote_models_payload("deepseek", &deepseek),
             vec!["deepseek-chat", "deepseek-reasoner"]
@@ -1947,6 +2124,299 @@ mod tests {
         }
     }
 
+    fn custom_cfg_for(port: u16, format: CustomApiFormat) -> CustomProviderConfig {
+        let suffix = match format {
+            CustomApiFormat::OpenAiCompat | CustomApiFormat::Anthropic => "v1",
+            CustomApiFormat::Gemini => "v1beta",
+        };
+        CustomProviderConfig {
+            id: format!("mock-provider-{}", uuid::Uuid::new_v4().simple()),
+            name: "Mock Provider".into(),
+            api_format: format,
+            base_url: format!("http://127.0.0.1:{port}/{suffix}"),
+            api_key_env: None,
+            default_model: None,
+            models: vec![],
+            models_endpoint: None,
+        }
+    }
+
+    async fn spawn_http_capture_once(
+        status_line: &'static str,
+        body: &'static str,
+    ) -> (
+        u16,
+        tokio::sync::oneshot::Receiver<String>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock");
+        let port = listener.local_addr().unwrap().port();
+        let (req_tx, req_rx) = tokio::sync::oneshot::channel();
+        let handle = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut read = Vec::new();
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = stream.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    read.extend_from_slice(&buf[..n]);
+                    if read.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let _ = req_tx.send(String::from_utf8_lossy(&read).into_owned());
+                let resp = format!(
+                    "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+        (port, req_rx, handle)
+    }
+
+    #[tokio::test]
+    async fn custom_provider_formats_send_expected_auth_headers_and_parse_models() {
+        let store = crate::KeychainSecretStore::session_ram_only();
+
+        // OpenAI-compatible: Bearer token, /v1/models, data[].id parsing.
+        let (port, req_rx, server) = spawn_http_capture_once(
+            "HTTP/1.1 200 OK",
+            r#"{"data":[{"id":"oa-fast"},{"id":"oa-pro"}]}"#,
+        )
+        .await;
+        let cfg = custom_cfg_for(port, CustomApiFormat::OpenAiCompat);
+        let secret = "sk-openai-compat-secret";
+        store
+            .set(
+                &cfg.keychain_alias(),
+                zeroize::Zeroizing::new(secret.into()),
+            )
+            .await
+            .unwrap();
+        let report =
+            sync_custom_provider_report_with_timeout(&cfg, Some(&store), Duration::from_secs(2))
+                .await;
+        let request = req_rx.await.unwrap().to_ascii_lowercase();
+        let _ = server.await;
+        assert_eq!(report.models, vec!["oa-fast", "oa-pro"]);
+        assert!(report.warning.is_none(), "{:?}", report.warning);
+        assert!(request.starts_with("get /v1/models http/1.1"), "{request}");
+        assert!(
+            request.contains(&format!("authorization: bearer {secret}")),
+            "{request}"
+        );
+
+        // Anthropic API key: x-api-key + anthropic-version.
+        let (port, req_rx, server) =
+            spawn_http_capture_once("HTTP/1.1 200 OK", r#"{"data":[{"id":"claude-api-model"}]}"#)
+                .await;
+        let cfg = custom_cfg_for(port, CustomApiFormat::Anthropic);
+        let secret = "sk-ant-api-secret";
+        store
+            .set(
+                &cfg.keychain_alias(),
+                zeroize::Zeroizing::new(secret.into()),
+            )
+            .await
+            .unwrap();
+        let report =
+            sync_custom_provider_report_with_timeout(&cfg, Some(&store), Duration::from_secs(2))
+                .await;
+        let request = req_rx.await.unwrap().to_ascii_lowercase();
+        let _ = server.await;
+        assert_eq!(report.models, vec!["claude-api-model"]);
+        assert!(report.warning.is_none(), "{:?}", report.warning);
+        assert!(request.starts_with("get /v1/models http/1.1"), "{request}");
+        assert!(
+            request.contains(&format!("x-api-key: {secret}")),
+            "{request}"
+        );
+        assert!(
+            request.contains("anthropic-version: 2023-06-01"),
+            "{request}"
+        );
+        assert!(!request.contains("authorization:"), "{request}");
+
+        // Anthropic OAuth token: Bearer + anthropic-beta, no x-api-key.
+        let (port, req_rx, server) = spawn_http_capture_once(
+            "HTTP/1.1 200 OK",
+            r#"{"data":[{"id":"claude-oauth-model"}]}"#,
+        )
+        .await;
+        let cfg = custom_cfg_for(port, CustomApiFormat::Anthropic);
+        let secret = "sk-ant-oat-secret";
+        store
+            .set(
+                &cfg.keychain_alias(),
+                zeroize::Zeroizing::new(secret.into()),
+            )
+            .await
+            .unwrap();
+        let report =
+            sync_custom_provider_report_with_timeout(&cfg, Some(&store), Duration::from_secs(2))
+                .await;
+        let request = req_rx.await.unwrap().to_ascii_lowercase();
+        let _ = server.await;
+        assert_eq!(report.models, vec!["claude-oauth-model"]);
+        assert!(report.warning.is_none(), "{:?}", report.warning);
+        assert!(
+            request.contains(&format!("authorization: bearer {secret}")),
+            "{request}"
+        );
+        assert!(
+            request.contains("anthropic-beta: oauth-2025-04-20"),
+            "{request}"
+        );
+        assert!(!request.contains("x-api-key:"), "{request}");
+
+        // Gemini Google API key: x-goog-api-key, models[].name parsing strips `models/`.
+        let (port, req_rx, server) = spawn_http_capture_once(
+            "HTTP/1.1 200 OK",
+            r#"{"models":[{"name":"models/gemini-mock"}]}"#,
+        )
+        .await;
+        let cfg = custom_cfg_for(port, CustomApiFormat::Gemini);
+        let secret = "AIza-gemini-test-secret";
+        store
+            .set(
+                &cfg.keychain_alias(),
+                zeroize::Zeroizing::new(secret.into()),
+            )
+            .await
+            .unwrap();
+        let report =
+            sync_custom_provider_report_with_timeout(&cfg, Some(&store), Duration::from_secs(2))
+                .await;
+        let request = req_rx.await.unwrap().to_ascii_lowercase();
+        let _ = server.await;
+        assert_eq!(report.models, vec!["gemini-mock"]);
+        assert!(report.warning.is_none(), "{:?}", report.warning);
+        assert!(
+            request.starts_with("get /v1beta/models http/1.1"),
+            "{request}"
+        );
+        assert!(
+            request.contains(&format!("x-goog-api-key: {}", secret.to_ascii_lowercase())),
+            "{request}"
+        );
+        assert!(!request.contains("authorization:"), "{request}");
+
+        // Gemini OAuth token: Bearer auth instead of x-goog-api-key.
+        let (port, req_rx, server) = spawn_http_capture_once(
+            "HTTP/1.1 200 OK",
+            r#"{"models":[{"name":"models/gemini-oauth"}]}"#,
+        )
+        .await;
+        let cfg = custom_cfg_for(port, CustomApiFormat::Gemini);
+        let secret = "oauth-gemini-secret";
+        store
+            .set(
+                &cfg.keychain_alias(),
+                zeroize::Zeroizing::new(secret.into()),
+            )
+            .await
+            .unwrap();
+        let report =
+            sync_custom_provider_report_with_timeout(&cfg, Some(&store), Duration::from_secs(2))
+                .await;
+        let request = req_rx.await.unwrap().to_ascii_lowercase();
+        let _ = server.await;
+        assert_eq!(report.models, vec!["gemini-oauth"]);
+        assert!(report.warning.is_none(), "{:?}", report.warning);
+        assert!(
+            request.contains(&format!("authorization: bearer {secret}")),
+            "{request}"
+        );
+        assert!(!request.contains("x-goog-api-key:"), "{request}");
+
+        // Explicit models_endpoint override is used as-is.
+        let (port, req_rx, server) = spawn_http_capture_once(
+            "HTTP/1.1 200 OK",
+            r#"{"data":[{"id":"custom-endpoint-model"}]}"#,
+        )
+        .await;
+        let mut cfg = custom_cfg_for(port, CustomApiFormat::OpenAiCompat);
+        cfg.models_endpoint = Some(format!("http://127.0.0.1:{port}/custom/models"));
+        let report =
+            sync_custom_provider_report_with_timeout(&cfg, None, Duration::from_secs(2)).await;
+        let request = req_rx.await.unwrap().to_ascii_lowercase();
+        let _ = server.await;
+        assert_eq!(report.models, vec!["custom-endpoint-model"]);
+        assert!(report.source_summary.contains("/custom/models"));
+        assert!(
+            request.starts_with("get /custom/models http/1.1"),
+            "{request}"
+        );
+    }
+
+    #[tokio::test]
+    async fn custom_provider_sync_warns_missing_key_and_redacts_secrets() {
+        let missing = CustomProviderConfig {
+            id: format!("mock-missing-{}", uuid::Uuid::new_v4().simple()),
+            name: "Missing Key Provider".into(),
+            api_format: CustomApiFormat::OpenAiCompat,
+            base_url: "https://example.invalid/v1".into(),
+            api_key_env: Some("QUEL_TEST_MISSING_PROVIDER_KEY".into()),
+            default_model: Some("static-model".into()),
+            models: vec![],
+            models_endpoint: None,
+        };
+        let report =
+            sync_custom_provider_report_with_timeout(&missing, None, Duration::from_millis(100))
+                .await;
+        let warning = report.warning.as_deref().unwrap_or("");
+        assert!(warning.contains("no API key found"), "{warning}");
+        assert!(warning.contains(&missing.keychain_alias()), "{warning}");
+        assert!(report.models.contains(&"static-model".to_string()));
+
+        let (port, req_rx, server) = spawn_http_capture_once(
+            "HTTP/1.1 401 Unauthorized",
+            r#"{"error":{"message":"bad key sk-redact-me"}}"#,
+        )
+        .await;
+        let secret = "sk-redact-me";
+        let cfg = custom_cfg_for(port, CustomApiFormat::OpenAiCompat);
+        let store = crate::KeychainSecretStore::session_ram_only();
+        store
+            .set(
+                &cfg.keychain_alias(),
+                zeroize::Zeroizing::new(secret.into()),
+            )
+            .await
+            .unwrap();
+        let report =
+            sync_custom_provider_report_with_timeout(&cfg, Some(&store), Duration::from_secs(2))
+                .await;
+        let request = req_rx.await.unwrap();
+        let _ = server.await;
+        let warning = report.warning.as_deref().unwrap_or("");
+        assert!(warning.contains("HTTP 401"), "{warning}");
+        assert!(
+            !warning.contains(secret),
+            "secret leaked in warning: {warning}"
+        );
+        assert!(
+            !report.source_summary.contains(secret),
+            "secret leaked in summary: {}",
+            report.source_summary
+        );
+        assert!(
+            !warning.contains("bad key"),
+            "response body must not be included: {warning}"
+        );
+        assert!(!request.is_empty());
+        assert_eq!(
+            redact_secret(&format!("request failed for {secret}"), Some(secret)),
+            "request failed for [redacted]"
+        );
+    }
+
     #[tokio::test]
     async fn custom_openai_compat_provider_syncs_from_mocked_v1_models_endpoint() {
         let body = r#"{"data":[{"id":"mock-fast"},{"id":"mock-pro"}]}"#;
@@ -1965,7 +2435,11 @@ mod tests {
                 .await;
         let _ = server.await;
         assert_eq!(report.models, vec!["mock-fast", "mock-pro"]);
-        assert!(report.source_summary.contains("remote=2"), "{}", report.source_summary);
+        assert!(
+            report.source_summary.contains("remote=2"),
+            "{}",
+            report.source_summary
+        );
         assert!(report.warning.is_none(), "warning: {:?}", report.warning);
         assert_eq!(report.provider, cfg.id);
     }
@@ -1988,20 +2462,33 @@ mod tests {
             .await
             .unwrap();
 
-        let (port_slow, server_slow) =
-            spawn_http_once("HTTP/1.1 200 OK", r#"{"data":[{"id":"late"}]}"#, Duration::from_millis(400))
-                .await;
+        let (port_slow, server_slow) = spawn_http_once(
+            "HTTP/1.1 200 OK",
+            r#"{"data":[{"id":"late"}]}"#,
+            Duration::from_millis(400),
+        )
+        .await;
         let cfg_slow = custom_openai_cfg(port_slow);
 
         let (bad, slow) = tokio::join!(
-            sync_custom_provider_report_with_timeout(&cfg_401, Some(&store), Duration::from_secs(2)),
-            sync_custom_provider_report_with_timeout(&cfg_slow, Some(&store), Duration::from_millis(80)),
+            sync_custom_provider_report_with_timeout(
+                &cfg_401,
+                Some(&store),
+                Duration::from_secs(2)
+            ),
+            sync_custom_provider_report_with_timeout(
+                &cfg_slow,
+                Some(&store),
+                Duration::from_millis(80)
+            ),
         );
         let _ = server_401.await;
         let _ = server_slow.await;
 
         assert!(
-            bad.warning.as_deref().is_some_and(|w| w.contains("HTTP 401")),
+            bad.warning
+                .as_deref()
+                .is_some_and(|w| w.contains("HTTP 401")),
             "401 warning missing: {:?}",
             bad.warning
         );
@@ -2027,22 +2514,14 @@ mod tests {
         )
         .await;
         let cfg_ok = custom_openai_cfg(port_ok);
-        let report = sync_custom_provider_report_with_timeout(
-            &cfg_ok,
-            None,
-            Duration::from_secs(2),
-        )
-        .await;
+        let report =
+            sync_custom_provider_report_with_timeout(&cfg_ok, None, Duration::from_secs(2)).await;
         let _ = server_ok.await;
         assert_eq!(report.models, vec!["live-a", "live-b", "live-c"]);
         assert!(report.warning.is_none());
 
-        let (port_bad, server_bad) = spawn_http_once(
-            "HTTP/1.1 401 Unauthorized",
-            "{}",
-            Duration::ZERO,
-        )
-        .await;
+        let (port_bad, server_bad) =
+            spawn_http_once("HTTP/1.1 401 Unauthorized", "{}", Duration::ZERO).await;
         let cfg_bad = custom_openai_cfg(port_bad);
         let store = crate::KeychainSecretStore::session_ram_only();
         store

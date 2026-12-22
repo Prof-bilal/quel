@@ -1,0 +1,46 @@
+  quel  ·  ▪ work  ·  @builder                                                                                                   0● 1◐ 0○ · 0 MiB  ● 0.0% idle
+                       │
+  ▾ PROJECTS  [+]      │    complete HyperFrames project and caption timing now, using the existing raster assets and a
+    ▸ work             │    remote TTS source that the renderer can localize on render.File writes are unsupported in this
+  ▾ BOTS   ╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────Dev Studio [Esc to close] ╮
+    ◐ ⚡ @b│  [1]Brief   [2]Bible   [3]Storyboard   [4]Render (16)   [5]Publish                                                [16:9]  ● Key Ready │
+           │───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────│
+           │                                                  │                                                                                    │
+           │  ASSETS  [a: All]                                │   PREVIEW  isometric-studio-product-photograph-5b8cdd.jpg                          │
+           │                                                  │                                                                                    │
+           │ ▸ ▪ isometric-studio-product-pho Image           │   Type:  JPG (33.9 KiB) · Image                                                    │
+           │   ▪ watch-test-mascot.png        Image           │   Path:                                                                            │
+           │   ▪ isometric-studio-product-pho Image           │ /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/.quel/media  │
+           │   ▪ isometric-studio-visual-of-a Image           │ /i▄▄▄▄▄▄▄▄▄▄▄▄▀▀▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄t-photograph-5b8cdd.jpg                             │
+           │   ▪ isometric-studio-visual-of-a Image           │   ▄▄▄▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀ ▀▀▀▀  ▀▀▄                                                    │
+           │   ▪ clean-terminal-dashboard-int Image           │   ▀▀▀▀▀▀▀▄▀▀▀▀▀▀▀▀ ▀▀▀▀▀▀▀▀▀▀▀                                                     │
+           │   ◆ system-architecture-diagram- Image           │   ▀▀▀▀▀▀▀▀▀▀▀▄▀▀▄▄▄▀▀▀▀▀▀▀▀▀▀▀▀                                                    │
+           │   ▪ system-architecture-diagram- Image           │   ▀▄▄▄▄▄▄▀▀▀▀▀▀▀▄▄▀▀▀▀▀▀▀▀▄▄▄▄▄                                                    │
+           │   ◆ clean-terminal-dashboard-int Image           │   ▀▀▀▀▀▀▀▀▀ ▀▄▀▀▀▀▀▀▀▀▀▄▄▄▄▄▀▀▀                                                    │
+           │   ▪ clean-terminal-dashboard-int Image           │   ▀▀▀▀▀▀▀▄▄▄▄▄▄▄▄▄▄▄▄▄▀▀▀▀▀▀▀▀▀                                                    │
+           │   ▪ cutaway-dark-mode-technical- Image           │   ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▄▄▄▄▄                                                    │
+           │   ▪ cutaway-dark-mode-technical- Image           │                                                                                    │
+           │   ◆ local-svg-6238ee96.svg       Image           │                                                                                    │
+           │   ▪ local-svg-6238ee96.png       Image           │                                                                                    │
+           │   ◆ local-svg-40d3a45c.svg       Image           │   ENGINE                                                                           │
+           │   ▪ local-svg-40d3a45c.png       Image           │     Image [i]: Cloudflare Workers AI FLUX ($0 Free) (~$0.000)  ● Key Ready         │
+           │                                                  │     Video [v]: Google Veo (Vertex AI) (~$0.35/5s)                                  │
+           │                                                  │                                                                                    │
+           │                                                  │   ACTIONS  [g] Gen  [r] Shot  [R] Build  [a] 16:9/9:16  [d] Drip  [o] Open         │
+           │                                                  │                                                                                    │
+           │                                                  │                                                                                    │
+           │                                                  │                                                                                    │
+           │                                                  │                                                                                    │
+           │                                                  │                                                                                    │
+           │                                                  │                                                                                    │
+           │                                                  │                                                                                    │
+           │                                                  │                                                                                    │
+           │                                                  │                                                                                    │
+           │                                                  │                                                                                    │
+           │                                                  │                                                                                    │
+           │                                                  │                                                                                    │──────────
+           ╰───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+                       │  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+                       │  Dev Studio (16 assets) · [1]Brief [2]Bible [3]Storyboard [4]Render [5        @builder · swe-2-flash-medium · high · [⚡ full access]
+                       │  Tip: Press t in chat to expand/collapse Thinking & tool pills · y copies · c copies code
+                       │

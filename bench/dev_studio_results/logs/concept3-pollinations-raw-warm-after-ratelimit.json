@@ -1,0 +1,50 @@
+{
+  "label": "concept3-pollinations-raw-warm-after-ratelimit",
+  "command": "/raw-img Isometric studio visual of a tiny brass-and-slate autonomous bot sitting calmly inside a translucent glass shield cube on a matte dark desk, soft warm rim light, minimalist premium editorial product photo, visually communicating lightweight, safe and always under control, no code, no text, no jargon.",
+  "status": "done",
+  "elapsed_s": 5.739,
+  "baseline_pss_mib": 13.79,
+  "peak_pss_mib": 13.79,
+  "post_settle_pss_mib": 13.79,
+  "pss_samples": 87,
+  "new_messages": [
+    {
+      "id": "01a29c07-b11c-7528-a0c4-0c0d1594ff0a",
+      "thread": "direct:@builder",
+      "handle": "@you",
+      "is_user": true,
+      "body": "/raw-img Isometric studio visual of a tiny brass-and-slate autonomous bot sitting calmly inside a translucent glass shield cube on a matte dark desk, soft warm rim light, minimalist premium editorial product photo, visually communicating lightweight, safe and always under control, no code, no text, no jargon.",
+      "created_at": 1797914079
+    },
+    {
+      "id": "01a29c07-c6d3-72a1-ac81-72b3d74cece9",
+      "thread": "direct:@builder",
+      "handle": "@studio",
+      "is_user": false,
+      "body": "Generated real raster image via **`pollinations/flux ($0 no-key)`** (37.6 KiB):\n- Saved to `/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/.quel/media/images/isometric-studio-visual-of-a-tiny-br-60bfac.jpg`\n- Open `/dev-studio` and press **`o`** to view it!\n\nGenerated via Pollinations.ai FLUX ($0, zero API key)",
+      "created_at": 1797914085
+    }
+  ],
+  "new_artifacts": [
+    {
+      "id": "art-1797914085-5",
+      "thread": "direct:@builder",
+      "path": "/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/.quel/media/images/isometric-studio-visual-of-a-tiny-br-60bfac.jpg",
+      "kind": "generated_image",
+      "prompt": "",
+      "style_type": "generated",
+      "provider": "pollinations/flux ($0 no-key)",
+      "created_at": 1797914085
+    }
+  ],
+  "new_files": [
+    {
+      "path": "/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/.quel/media/images/isometric-studio-visual-of-a-tiny-br-60bfac.jpg",
+      "mtime_ns": 1797914085074220650,
+      "size": 38527
+    }
+  ],
+  "pane_tail": "  quel  \u00b7  \u25aa work  \u00b7  @builder                                                                                                   0\u25cf 1\u25d0 0\u25cb \u00b7 0 MiB  \u25cf 0.0% idle\n                       \u2502\n  \u25be PROJECTS  [+]      \u2502\n    \u25b8 work             \u2502  \u25cf \ud83e\udd16 @studio \u00b7 just now\n  \u25be BOTS               \u2502    \u25b8 [\u2713 imagegen /home/abullah/Documents/agent-l\u2026 \u00b7 6.9s] [t to expand]\n    \u25d0 \u26a1 @builder      \u2502    Generated real raster image via `pollinations/flux ($0 no-key)` (38.5 KiB):\n                       \u2502    \u2022 Saved to\n                       \u2502      /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/.quel/media/images/iso\n                       \u2502      metric-studio-visual-of-a-tiny-br-4d8da7.jpg\n                       \u2502    \u2022 Open /dev-studio and press `o` to view it!\n                       \u2502\n                       \u2502    Generated via Pollinations.ai FLUX ($0, zero API key)\n                       \u2502\n                       \u2502  > /raw-img Isometric studio visual of a tiny brass-and-slate autonomous bot sitting calmly inside a translucent glass shield cube on\n                       \u2502  a matte dark desk, soft warm rim light, minimalist premium editorial product photo, visually communicating lightweight, safe and\n                       \u2502  always under control, no code, no text, no jargon.\n                       \u2502\n                       \u2502  \u25cf \ud83e\udd16 @studio \u00b7 just now\n                       \u2502    \u25b8 [\u2717 imagegen Pollinations FLUX ($0 \u00b7 No API\u2026 \u00b7 295ms] [t to expand]\n                       \u2502    Image generation failed:\n                       \u2502    \u2022 Pollinations FLUX ($0 \u00b7 No API Key!) error: Pollinations FLUX error (402 Payment Required):\n                       \u2502      {\"status\":402,\"success\":false,\"error\":{\"code\":\"FREE_LIMIT\",\"message\":\"Free limit reached: 1\n                       \u2502      image every 45 seconds per network. Retry after 37s, or get unlimite\n                       \u2502    \u2022 Tip: Open /dev-studio and press `i` to switch image models (or wait a few seconds if\n                       \u2502      Pollinations rate-limited you).\n                       \u2502\n                       \u2502  > /raw-img Isometric studio visual of a tiny brass-and-slate autonomous bot sitting calmly inside a translucent glass shield cube on\n                       \u2502  a matte dark desk, soft warm rim light, minimalist premium editorial product photo, visually communicating lightweight, safe and\n                       \u2502  always under control, no code, no text, no jargon.\n                       \u2502\n                       \u2502  \u25cf \ud83e\udd16 @studio \u00b7 just now\n                       \u2502    \u25b8 [\u2713 imagegen /home/abullah/Documents/agent-l\u2026 \u00b7 5.6s] [t to expand]\n                       \u2502    Generated real raster image via `pollinations/flux ($0 no-key)` (37.6 KiB):\n                       \u2502    \u2022 Saved to\n                       \u2502      /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/.quel/media/images/iso\n                       \u2502      metric-studio-visual-of-a-tiny-br-60bfac.jpg\n                       \u2502    \u2022 Open /dev-studio and press `o` to view it!\n                       \u2502\n                       \u2502    Generated via Pollinations.ai FLUX ($0, zero API key)\n                       \u2502\n                       \u2502  \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n                       \u2502  > \u2588Message @builder, type @ to switch bot, or / for commands...\n                       \u2502  \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n                       \u2502  \u2713 pollinations/flux ($0 no-key) saved /home/abullah/Documents/agent-l        @builder \u00b7 swe-2-flash-medium \u00b7 high \u00b7 [\u26a1 full access]\n                       \u2502  Tip: Shift+Tab switches permission mode \u00b7 Ctrl+V pastes screenshots \u00b7 @bot joins mid-chat \u00b7 /thread new to branch\n                       \u2502\n",
+  "baseline_detail": "14118 52687:quel:14118",
+  "post_detail": "14118 52687:quel:14118"
+}

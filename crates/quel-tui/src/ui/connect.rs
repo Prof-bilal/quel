@@ -3,7 +3,7 @@ use crate::theme;
 use crate::ui::centered_rect;
 use quel_core::{
     CURATED_MCP_CATALOG, ConnectTab, CreateSkillWizard, McpConnectModal, QuelBoxSpec,
-    ScheduleWizard, check_mcp_bloat_warning, colab_install_command, filter_mcp_catalog,
+    ScheduleWizard, check_mcp_bloat_warning, filter_mcp_catalog,
     generate_oracle_cloud_init, parse_natural_schedule,
 };
 use ratatui::Frame;
@@ -11,8 +11,6 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph, Wrap};
-
-const COLAB_GPUS: &[&str] = &["T4 (Free/Pro)", "L4 (Pro)", "A100 (Pro+)", "CPU"];
 
 /// Phase 6: Unified `/connect` screen (BYO Colab, VPS/Quel Box, Curated MCP Marketplace).
 pub fn render_connect_screen(frame: &mut Frame, app: &App, area: Rect, focused: bool) {
@@ -39,17 +37,12 @@ pub fn render_connect_screen(frame: &mut Frame, app: &App, area: Rect, focused: 
     let tabs = Line::from(vec![
         Span::raw("  "),
         Span::styled(
-            " [1] BYO Google Colab ",
-            tab_style(c.tab == ConnectTab::Colab),
-        ),
-        Span::raw("  "),
-        Span::styled(
-            " [2] VPS / Quel Box (Tailscale) ",
+            " [1] VPS / Quel Box (Tailscale) ",
             tab_style(c.tab == ConnectTab::VpsQuelBox),
         ),
         Span::raw("  "),
         Span::styled(
-            " [3] MCP Marketplace ",
+            " [2] MCP Marketplace ",
             tab_style(c.tab == ConnectTab::McpMarketplace),
         ),
     ]);
@@ -59,7 +52,6 @@ pub fn render_connect_screen(frame: &mut Frame, app: &App, area: Rect, focused: 
     );
 
     match c.tab {
-        ConnectTab::Colab => render_colab_tab(frame, app, chunks[1]),
         ConnectTab::VpsQuelBox => render_vps_tab(frame, app, chunks[1]),
         ConnectTab::McpMarketplace => render_mcp_marketplace_tab(frame, app, chunks[1]),
     }
@@ -111,82 +103,6 @@ pub fn render_connect_screen(frame: &mut Frame, app: &App, area: Rect, focused: 
             ))
             .wrap(Wrap { trim: false }),
         chunks[2],
-    );
-}
-
-fn render_colab_tab(frame: &mut Frame, app: &App, area: Rect) {
-    let c = &app.connect;
-    let (inst_bin, inst_args) = colab_install_command();
-    let inst_cmd = format!("{inst_bin} {}", inst_args.join(" "));
-    let gpu = COLAB_GPUS[c.colab_gpu_idx % COLAB_GPUS.len()];
-    let mode = if c.colab_oneshot {
-        "One-Shot (`colab run` · zero-leak auto-teardown)"
-    } else {
-        "Persistent Burst (`colab new` + `colab ssh` · 5-min auto-stop)"
-    };
-
-    let lines = vec![
-        Line::from(vec![
-            Span::styled("  1. CLI Status:   ", theme::muted_style()),
-            if c.colab_status.installed {
-                Span::styled(
-                    "✓ google-colab-cli installed",
-                    theme::emerald_style().add_modifier(Modifier::BOLD),
-                )
-            } else {
-                Span::styled(
-                    format!("○ Not installed  ([i] Install: `{inst_cmd}`)"),
-                    theme::amber_bold(),
-                )
-            },
-        ]),
-        Line::from(vec![
-            Span::styled("  2. OAuth2 Auth:  ", theme::muted_style()),
-            if c.colab_status.authenticated {
-                Span::styled(
-                    format!("✓ {}", c.colab_status.usage_summary),
-                    theme::emerald_style(),
-                )
-            } else {
-                Span::styled(
-                    "○ Not signed in  ([l] Run `colab login` in browser · 100% ToS-safe BYO)",
-                    theme::amber_bold(),
-                )
-            },
-        ]),
-        Line::from(vec![
-            Span::styled("  3. Default GPU:  ", theme::muted_style()),
-            Span::styled(gpu, theme::amber_bold()),
-            Span::styled("  [g: cycle GPU]", theme::muted_style()),
-        ]),
-        Line::from(vec![
-            Span::styled("  4. Burst Mode:   ", theme::muted_style()),
-            Span::styled(mode, Style::default().fg(theme::PRIMARY)),
-            Span::styled("  [m: toggle]", theme::muted_style()),
-        ]),
-        Line::from(""),
-        Line::from(vec![
-            Span::styled("  Actions: ", theme::muted_style()),
-            Span::styled(
-                "[r] Probe Colab  ",
-                theme::emerald_style().add_modifier(Modifier::BOLD),
-            ),
-            Span::styled("[i] Install CLI  ", theme::amber_bold()),
-            Span::styled("[l] Browser Login (`colab login`)  ", theme::amber_bold()),
-            Span::styled(
-                "[b] Set Backend = Colab",
-                Style::default().fg(theme::PRIMARY),
-            ),
-        ]),
-    ];
-    frame.render_widget(
-        Paragraph::new(lines)
-            .block(theme::panel_block(
-                "BYO Google Colab GPU Burst (/connect colab)",
-                false,
-            ))
-            .wrap(Wrap { trim: false }),
-        area,
     );
 }
 

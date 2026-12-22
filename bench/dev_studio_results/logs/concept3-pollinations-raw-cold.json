@@ -1,0 +1,50 @@
+{
+  "label": "concept3-pollinations-raw-cold",
+  "command": "/raw-img Isometric studio visual of a tiny brass-and-slate autonomous bot sitting calmly inside a translucent glass shield cube on a matte dark desk, soft warm rim light, minimalist premium editorial product photo, visually communicating lightweight, safe and always under control, no code, no text, no jargon.",
+  "status": "done",
+  "elapsed_s": 7.143,
+  "baseline_pss_mib": 285.99,
+  "peak_pss_mib": 320.3,
+  "post_settle_pss_mib": 13.78,
+  "pss_samples": 102,
+  "new_messages": [
+    {
+      "id": "01a29c06-54f4-7425-9dd3-0aa9972b2b5b",
+      "thread": "direct:@builder",
+      "handle": "@you",
+      "is_user": true,
+      "body": "/raw-img Isometric studio visual of a tiny brass-and-slate autonomous bot sitting calmly inside a translucent glass shield cube on a matte dark desk, soft warm rim light, minimalist premium editorial product photo, visually communicating lightweight, safe and always under control, no code, no text, no jargon.",
+      "created_at": 1797913990
+    },
+    {
+      "id": "01a29c06-6fc9-7390-b448-5ab120271c41",
+      "thread": "direct:@builder",
+      "handle": "@studio",
+      "is_user": false,
+      "body": "Generated real raster image via **`pollinations/flux ($0 no-key)`** (38.5 KiB):\n- Saved to `/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/.quel/media/images/isometric-studio-visual-of-a-tiny-br-4d8da7.jpg`\n- Open `/dev-studio` and press **`o`** to view it!\n\nGenerated via Pollinations.ai FLUX ($0, zero API key)",
+      "created_at": 1797913997
+    }
+  ],
+  "new_artifacts": [
+    {
+      "id": "art-1797913997-2",
+      "thread": "direct:@builder",
+      "path": "/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/.quel/media/images/isometric-studio-visual-of-a-tiny-br-4d8da7.jpg",
+      "kind": "generated_image",
+      "prompt": "",
+      "style_type": "generated",
+      "provider": "pollinations/flux ($0 no-key)",
+      "created_at": 1797913997
+    }
+  ],
+  "new_files": [
+    {
+      "path": "/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/.quel/media/images/isometric-studio-visual-of-a-tiny-br-4d8da7.jpg",
+      "mtime_ns": 1797913997256660138,
+      "size": 39449
+    }
+  ],
+  "pane_tail": "  quel  \u00b7  \u25aa work  \u00b7  @builder                                                                                                   0\u25cf 1\u25d0 0\u25cb \u00b7 0 MiB  \u25cf 0.0% idle\n                       \u2502\n  \u25be PROJECTS  [+]      \u2502    #1 default \u00b7 default \u26a1 @builder  (/thread new | /thread list)\n    \u25b8 work             \u2502    \u256d\u2500\u2500\u2500\u2500\u2500\u256e  @builder \u00b7 Coding Builder\n  \u25be BOTS               \u2502    \u2502 \u26a1   \u2502  devin / swe-2-flash-medium \u00b7 high\n    \u25d0 \u26a1 @builder      \u2502    \u2570\u2500\u2500\u2500\u2500\u2500\u256f  Worktree: /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work \u00b7 Loaded from quel.db\n                       \u2502\n                       \u2502  > /raw-img Isometric studio visual of a tiny brass-and-slate autonomous bot sitting calmly inside a translucent glass shield cube on\n                       \u2502  a matte dark desk, soft warm rim light, minimalist premium editorial product photo, visually communicating lightweight, safe and\n                       \u2502  always under control, no code, no text, no jargon.\n                       \u2502\n                       \u2502  \u25cf \ud83e\udd16 @studio \u00b7 just now\n                       \u2502    \u25b8 [\u2713 imagegen /home/abullah/Documents/agent-l\u2026 \u00b7 6.9s] [t to expand]\n                       \u2502    Generated real raster image via `pollinations/flux ($0 no-key)` (38.5 KiB):\n                       \u2502    \u2022 Saved to\n                       \u2502      /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/.quel/media/images/iso\n                       \u2502      metric-studio-visual-of-a-tiny-br-4d8da7.jpg\n                       \u2502    \u2022 Open /dev-studio and press `o` to view it!\n                       \u2502\n                       \u2502    Generated via Pollinations.ai FLUX ($0, zero API key)\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502  \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n                       \u2502  > \u2588Message @builder, type @ to switch bot, or / for commands...\n                       \u2502  \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n                       \u2502  \u2713 pollinations/flux ($0 no-key) saved /home/abullah/Documents/agent-l        @builder \u00b7 swe-2-flash-medium \u00b7 high \u00b7 [\u26a1 full access]\n                       \u2502  Tip: Shift+Tab switches permission mode \u00b7 Ctrl+V pastes screenshots \u00b7 @bot joins mid-chat \u00b7 /thread new to branch\n                       \u2502\n",
+  "baseline_detail": "292850 52687:quel:13793,52706:agy:279057",
+  "post_detail": "14114 52687:quel:14114"
+}

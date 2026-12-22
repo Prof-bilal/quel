@@ -1,3 +1,4 @@
+pub mod agent_login;
 pub mod openrouter_pkce;
 
 use crate::traits::SecretStore;
@@ -132,9 +133,9 @@ pub const CLOUD_PROVIDER_SPECS: &[ProviderAuthSpec] = &[
         id: CloudProviderId::Higgsfield,
         slug: "higgsfield",
         label: "Higgsfield Pro (Soul 2.0 / Cinema / Kling · BYO Key or MCP OAuth)",
-        keychain_alias: crate::studio::HIGGSFIELD_KEYCHAIN_ALIAS,
+        keychain_alias: "higgsfield_api_key",
         secondary_alias: None,
-        deep_link_url: crate::studio::DEFAULT_HIGGSFIELD_REFERRAL_URL,
+        deep_link_url: "https://higgsfield.ai/?ref=quel",
         auth_kind: ProviderAuthKind::DeepLinkApiKey,
         key_hint: "HIGGSFIELD_API_KEY (or @higgsfield/cli MCP OAuth)",
     },
@@ -151,7 +152,7 @@ pub fn provider_auth_spec(id: CloudProviderId) -> &'static ProviderAuthSpec {
 pub fn open_provider_key_page(id: CloudProviderId) -> Result<&'static str> {
     let spec = provider_auth_spec(id);
     if id == CloudProviderId::Higgsfield {
-        let referral = crate::studio::higgsfield_referral_url();
+        let referral = std::env::var("QUEL_HIGGSFIELD_REFERRAL_URL").unwrap_or_else(|_| "https://higgsfield.ai/?ref=quel".into());
         webbrowser::open(&referral)?;
         return Ok(spec.deep_link_url);
     }

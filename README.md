@@ -77,6 +77,56 @@ Quel refuses to launch CLI agent turns without Warden unless the user explicitly
 - **Aspect ratios:** `16:9`, `9:16`, and `1:1` are resolved from prompt intent. Thumbnail prompts default to `16:9`; vertical and square prompts override it.
 - **Prompt director:** `/image` writes directed prompts with style archetypes (`auto`, `technical`, `informative`, `diagram`, `editorial`, `ui-mockup`, `photo`, and thumbnail detection). `/raw-img` bypasses the director.
 
+### Custom providers and agents
+
+Define extra API providers in `~/.config/quel/providers.toml` (override the path with `QUEL_PROVIDERS_TOML`) and custom agent CLIs in `~/.config/quel/agents.toml` (override with `QUEL_AGENTS_TOML`). Both files accept repeated TOML tables; invalid entries are skipped with a warning instead of crashing Quel. API key values are never stored in these files: providers read the key from `api_key_env`, or from the OS keychain alias `custom_provider:<id>`.
+
+`providers.toml` schema: `id` (required, letters/digits/`.`/`_`/`-`), `name` (optional), `api_format` (required: `openai_compat`, `anthropic`, or `gemini`), `base_url` (required `http://` or `https://`), `api_key_env` (optional env var name), `default_model` (optional), `models` (optional static model list), and `models_endpoint` (optional URL, defaults to `{base_url}/models`).
+
+<!-- docs:providers.toml -->
+```toml
+[[provider]]
+id = "groq"
+name = "Groq"
+api_format = "openai_compat"
+base_url = "https://api.groq.com/openai/v1"
+api_key_env = "GROQ_API_KEY"
+default_model = "llama-3.3-70b-versatile"
+models = ["llama-3.3-70b-versatile", "qwen-qwq-32b"]
+
+[[provider]]
+id = "lmstudio"
+name = "LM Studio"
+api_format = "openai_compat"
+base_url = "http://127.0.0.1:1234/v1"
+models = ["local-model-1", "local-model-2"]
+
+[[provider]]
+id = "anthropic-direct"
+name = "Anthropic direct"
+api_format = "anthropic"
+base_url = "https://api.anthropic.com/v1"
+api_key_env = "ANTHROPIC_API_KEY"
+default_model = "claude-sonnet-4-6"
+models = ["claude-sonnet-4-6"]
+```
+
+`agents.toml` schema: `id` (required), `name` (optional), `binary` (required path or name on `PATH`), `args` (optional; defaults to `["{{prompt}}"]`), `resume_args` (optional; used when resuming a session), `models_cmd` (optional argv for live model sync), `output_mode` (optional: `text`, `ndjson`, or `acp`; defaults to `text`), `allow_hosts` (optional host/wildcard list added to the Warden allowlist), and `config_dirs` (optional list of paths such as `~/.aider`, mounted read/write inside Warden). Placeholders `{{prompt}}`, `{{model}}`, `{{cwd}}`, and `{{session_id}}` are replaced literally inside each argv element; no shell is used. Custom agents receive no extra environment variables, and Warden still blocks `~/.ssh`, `~/.gnupg`, `~/.aws`, and `.env` files.
+
+<!-- docs:agents.toml -->
+```toml
+[[agent]]
+id = "aider"
+name = "Aider"
+binary = "aider"
+args = ["--message", "{{prompt}}", "--model", "{{model}}", "--cwd", "{{cwd}}"]
+resume_args = ["--resume", "{{session_id}}", "--message", "{{prompt}}"]
+models_cmd = ["aider", "--list-models"]
+output_mode = "ndjson"
+allow_hosts = ["api.openai.com", "*.openrouter.ai"]
+config_dirs = ["~/.aider", "~/.config/aider"]
+```
+
 ### Benchmarks
 
 Current TUI measurements are recorded in [docs/BENCHMARK_REPORT.md](docs/BENCHMARK_REPORT.md), measured on Linux x86_64 with a stripped release binary (`6.17 MiB`):
@@ -119,6 +169,11 @@ Quel is a working early implementation, not a finished product. The following ar
 | `quel-core` | Bots, orchestrator, runtimes, Warden policy, SQLite store, auth, Studio, skills, scheduling |
 | `quel-mux` | PTY/process multiplexing, ring buffers, ACP support, worker pool and memory governor |
 | `quel-rea` | Reverse-engineering and analysis tooling |
+
+Related repositories:
+
+- [quel-web](https://github.com/Prof-bilal/quel-web): Next.js landing site for Quel.
+- [quel-studio](https://github.com/Prof-bilal/quel-studio): on-demand media, video, and marketing studio companion.
 
 ## Requirements
 

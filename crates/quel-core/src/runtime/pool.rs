@@ -14,8 +14,8 @@
 
 use super::memory_governor::{AgentKind, global_memory_governor};
 use super::*;
-use rand::distributions::Alphanumeric;
 use rand::Rng;
+use rand::distributions::Alphanumeric;
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
@@ -32,12 +32,55 @@ use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc, oneshot};
 pub const IDLE_TTL_ENV: &str = "QUEL_IDLE_TTL_S";
 pub const LEGACY_IDLE_TTL_ENV: &str = "QUEL_OPENCODE_IDLE_TTL_S";
 pub const DEFAULT_IDLE_TTL_S: u64 = 600;
+pub const MAX_DAEMONS_ENV: &str = "QUEL_POOL_MAX_DAEMONS";
+pub const DEFAULT_MAX_DAEMONS: usize = 8;
 
 fn env_secs(name: &str) -> Option<u64> {
     std::env::var(name)
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|v| *v > 0)
+}
+
+fn env_max_daemons() -> usize {
+    env_secs(MAX_DAEMONS_ENV)
+        .map(|v| v as usize)
+        .unwrap_or(DEFAULT_MAX_DAEMONS)
+        .max(1)
+}
+
+/// Append a pool/daemon lifecycle message to Quel's log file. Never write to stdout/stderr:
+/// the TUI owns the alternate screen and raw prints corrupt its borders.
+pub(crate) fn pool_log(message: impl AsRef<str>) {
+    let line = message.as_ref();
+    #[cfg(not(test))]
+    {
+        use std::io::Write;
+        let base = std::env::var_os("XDG_STATE_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| dirs::home_dir().map(|h| h.join(".local/state")))
+            .unwrap_or_else(|| std::env::temp_dir().join("quel-state"));
+        let dir = base.join("quel").join("logs");
+        if std::fs::create_dir_all(&dir).is_ok() {
+            let path = dir.join("pool.log");
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+            {
+                let _ = writeln!(
+                    file,
+                    "{} {line}",
+                    chrono::Local::now().format("%Y-%m-%dT%H:%M:%S%.3f%:z")
+                );
+            }
+        }
+    }
+    #[cfg(test)]
+    {
+        let _ = line;
+    }
 }
 
 pub(crate) fn env_flag_disabled(name: &str) -> Option<bool> {
@@ -62,7 +105,13 @@ fn env_runtime_key(runtime_id: &str) -> String {
     runtime_id
         .trim()
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_uppercase()
+            } else {
+                '_'
+            }
+        })
         .collect()
 }
 
@@ -191,12 +240,14 @@ impl PoolKey {
 }
 
 pub type LaunchFuture = Pin<Box<dyn Future<Output = anyhow::Result<Arc<PooledDaemon>>> + Send>>;
-pub type LaunchFn = Arc<dyn Fn(PoolKey, CliSandbox, WardenRunner, String) -> LaunchFuture + Send + Sync>;
+pub type LaunchFn =
+    Arc<dyn Fn(PoolKey, CliSandbox, WardenRunner, String) -> LaunchFuture + Send + Sync>;
 
 struct PoolInner {
     entries: StdMutex<HashMap<PoolKey, Arc<DaemonSlot>>>,
     spawn_count: AtomicUsize,
     reaper_started: AtomicBool,
+    max_entries: usize,
     launchers: StdMutex<HashMap<String, LaunchFn>>,
     default_launcher: LaunchFn,
 }
@@ -232,15 +283,24 @@ impl WorkspaceDaemonPool {
     /// Construct a pool with a custom launcher (used by tests and callers that fully control
     /// daemon startup for a protocol).
     pub(crate) fn with_launcher(launcher: LaunchFn) -> Self {
+        Self::with_launcher_and_max(launcher, env_max_daemons())
+    }
+
+    fn with_launcher_and_max(launcher: LaunchFn, max_entries: usize) -> Self {
         Self {
             inner: Arc::new(PoolInner {
                 entries: StdMutex::new(HashMap::new()),
                 spawn_count: AtomicUsize::new(0),
                 reaper_started: AtomicBool::new(false),
+                max_entries: max_entries.max(1),
                 launchers: StdMutex::new(HashMap::new()),
                 default_launcher: launcher,
             }),
         }
+    }
+
+    pub fn max_daemons(&self) -> usize {
+        self.inner.max_entries
     }
 
     /// Register a protocol/runtime launcher for a future or custom CLI. The launcher receives
@@ -267,11 +327,7 @@ impl WorkspaceDaemonPool {
     }
 
     pub fn active_daemon_count(&self) -> usize {
-        self.inner
-            .entries
-            .lock()
-            .map(|m| m.len())
-            .unwrap_or(0)
+        self.inner.entries.lock().map(|m| m.len()).unwrap_or(0)
     }
 
     pub fn pids(&self) -> Vec<u32> {
@@ -357,6 +413,7 @@ impl WorkspaceDaemonPool {
         *guard = Some(daemon.clone());
         drop(guard);
 
+        self.trim_to_limit(Some(key));
         self.ensure_reaper();
         Ok(daemon)
     }
@@ -381,6 +438,7 @@ impl WorkspaceDaemonPool {
             .unwrap_or(DEFAULT_IDLE_TTL_S);
         loop {
             tokio::time::sleep(Duration::from_millis(500)).await;
+            self.trim_to_limit(None);
             let snapshot: Vec<(PoolKey, Arc<DaemonSlot>)> = match self.inner.entries.lock() {
                 Ok(m) => m.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
                 Err(_) => continue,
@@ -410,47 +468,109 @@ impl WorkspaceDaemonPool {
                     daemon.reclaim_attempted.store(true, Ordering::SeqCst);
                     daemon.reclaim_freed_bytes.store(bytes, Ordering::SeqCst);
                     if bytes > 0 {
-                        eprintln!(
+                        pool_log(format!(
                             "[quel-pool] idle reclaim runtime={} pid={} freed={:.2} MiB",
                             key.runtime_id,
                             daemon.pid,
                             bytes as f64 / (1024.0 * 1024.0)
-                        );
+                        ));
                     }
                 }
                 if idle_ms >= ttl_s.saturating_mul(1000) {
-                    eprintln!(
+                    pool_log(format!(
                         "[quel-pool] idle TTL reached ({}s) runtime={} pid={}; shutting down daemon",
                         ttl_s, key.runtime_id, daemon.pid
-                    );
+                    ));
                     self.remove_entry(&key, &daemon);
                 }
             }
         }
     }
 
-    fn remove_entry(&self, key: &PoolKey, daemon: &Arc<PooledDaemon>) {
-        if let Ok(mut map) = self.inner.entries.lock() {
-            let should_remove = match map.get(key) {
+    /// Remove idle entries until the pool is within its entry limit. Active turns are kept;
+    /// the reaper trims any temporary excess after those turns finish.
+    fn trim_to_limit(&self, keep_key: Option<&PoolKey>) {
+        let max = self.inner.max_entries.max(1);
+        loop {
+            let mut candidates: Vec<(u64, u64, PoolKey, Arc<PooledDaemon>)> = Vec::new();
+            {
+                let Ok(map) = self.inner.entries.lock() else {
+                    return;
+                };
+                if map.len() <= max {
+                    return;
+                }
+                for (key, slot) in map.iter() {
+                    if keep_key.is_some_and(|keep| keep == key) {
+                        continue;
+                    }
+                    let Ok(guard) = slot.startup.try_lock() else {
+                        continue;
+                    };
+                    let Some(daemon) = guard.as_ref() else {
+                        continue;
+                    };
+                    if daemon.active_turns() != 0 {
+                        continue;
+                    }
+                    candidates.push((
+                        daemon.last_activity_ms(),
+                        daemon.created_seq,
+                        key.clone(),
+                        daemon.clone(),
+                    ));
+                }
+            }
+            if candidates.is_empty() {
+                return;
+            }
+            candidates.sort_by_key(|(at, seq, _, _)| (*at, *seq));
+            let (_, _, key, daemon) = candidates.remove(0);
+            pool_log(format!(
+                "[quel-pool] entry limit ({} daemons) reaching; evicting idle runtime={} pid={}",
+                max, key.runtime_id, daemon.pid
+            ));
+            if !self.remove_entry(&key, &daemon) {
+                // The selected daemon became busy or was already removed; re-scan the pool.
+                let len = self.active_daemon_count();
+                if len <= max {
+                    return;
+                }
+            }
+        }
+    }
+
+    fn remove_entry(&self, key: &PoolKey, daemon: &Arc<PooledDaemon>) -> bool {
+        if daemon.active_turns() != 0 {
+            return false;
+        }
+        let should_remove = if let Ok(mut map) = self.inner.entries.lock() {
+            let remove = match map.get(key) {
                 Some(slot) => match slot.startup.try_lock() {
                     Ok(mut guard) => {
-                        let same = guard
-                            .as_ref()
-                            .is_some_and(|d| Arc::ptr_eq(d, daemon));
-                        if same {
+                        let same = guard.as_ref().is_some_and(|d| Arc::ptr_eq(d, daemon));
+                        if same && daemon.active_turns() == 0 {
                             *guard = None;
+                            true
+                        } else {
+                            false
                         }
-                        same
                     }
                     Err(_) => false,
                 },
                 None => true,
             };
-            if should_remove {
+            if remove {
                 map.remove(key);
             }
+            remove
+        } else {
+            false
+        };
+        if should_remove {
+            daemon.shutdown();
         }
-        daemon.shutdown();
+        should_remove
     }
 
     /// Shut down every pooled daemon cleanly. Call on TUI/CLI exit.
@@ -468,16 +588,18 @@ impl WorkspaceDaemonPool {
                 if let Some(mut child) = daemon.take_child() {
                     let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
                 }
-                eprintln!(
+                pool_log(format!(
                     "[quel-pool] shutdown runtime={} daemon pid={pid}",
                     runtime_id
-                );
+                ));
             }
         }
     }
 }
 
 /// A shared pooled daemon (HTTP/SSE opencode server, ACP process, or OpenAI-compatible server).
+static NEXT_DAEMON_SEQ: AtomicU64 = AtomicU64::new(1);
+
 pub struct PooledDaemon {
     pub pid: u32,
     pub port: u16,
@@ -489,6 +611,7 @@ pub struct PooledDaemon {
     alive: Arc<AtomicBool>,
     active_turns: AtomicUsize,
     last_activity_ms: AtomicU64,
+    created_seq: u64,
     reclaim_attempted: AtomicBool,
     reclaim_freed_bytes: AtomicU64,
     events_tx: broadcast::Sender<Value>,
@@ -524,6 +647,7 @@ impl PooledDaemon {
             alive: Arc::new(AtomicBool::new(true)),
             active_turns: AtomicUsize::new(0),
             last_activity_ms: AtomicU64::new(now_ms()),
+            created_seq: NEXT_DAEMON_SEQ.fetch_add(1, Ordering::SeqCst),
             reclaim_attempted: AtomicBool::new(false),
             reclaim_freed_bytes: AtomicU64::new(0),
             events_tx,
@@ -551,6 +675,12 @@ impl PooledDaemon {
             format!("http://127.0.0.1:{}", self.port)
         } else {
             "http://localhost".to_string()
+        }
+    }
+
+    pub(crate) fn set_policy_path(&self, path: PathBuf) {
+        if let Ok(mut guard) = self.policy_path.lock() {
+            *guard = Some(path);
         }
     }
 
@@ -659,6 +789,7 @@ impl PooledDaemon {
             alive: Arc::new(AtomicBool::new(true)),
             active_turns: AtomicUsize::new(0),
             last_activity_ms: AtomicU64::new(now_ms()),
+            created_seq: NEXT_DAEMON_SEQ.fetch_add(1, Ordering::SeqCst),
             reclaim_attempted: AtomicBool::new(false),
             reclaim_freed_bytes: AtomicU64::new(0),
             events_tx,
@@ -717,14 +848,17 @@ fn env_args(runtime_id: &str) -> Option<Vec<String>> {
 
 fn env_bin(runtime_id: &str) -> Option<PathBuf> {
     let upper = env_runtime_key(runtime_id);
-    [format!("QUEL_{upper}_DAEMON_BIN"), "QUEL_DAEMON_BIN".to_string()]
-        .into_iter()
-        .find_map(|key| {
-            std::env::var(key)
-                .ok()
-                .map(|p| PathBuf::from(p.trim()))
-                .filter(|p| p.is_file())
-        })
+    [
+        format!("QUEL_{upper}_DAEMON_BIN"),
+        "QUEL_DAEMON_BIN".to_string(),
+    ]
+    .into_iter()
+    .find_map(|key| {
+        std::env::var(key)
+            .ok()
+            .map(|p| PathBuf::from(p.trim()))
+            .filter(|p| is_executable_file(p) && !is_mise_shim_path(p))
+    })
 }
 
 fn resolve_runtime_binary(runtime_id: &str) -> Option<PathBuf> {
@@ -750,6 +884,57 @@ fn random_password() -> String {
         .collect()
 }
 
+/// Short, private directory for the in-sandbox Unix bridge socket. Unix socket paths must stay
+/// under `SUN_LEN` (~108 bytes), so never place them under the (possibly long) workspace path.
+fn generic_pool_socket_dir() -> anyhow::Result<PathBuf> {
+    let base = dirs::runtime_dir()
+        .or_else(|| dirs::cache_dir().map(|d| d.join("quel")))
+        .unwrap_or_else(std::env::temp_dir);
+    let dir = base.join("quel-pool");
+    std::fs::create_dir_all(&dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(std::fs::canonicalize(&dir).unwrap_or(dir))
+}
+
+/// Devin's configured hooks call `~/.local/bin/agent-status`, which writes JSON under
+/// `$XDG_STATE_HOME/agent-status`. Mount that dedicated directory read-write so pre/post-tool
+/// hooks succeed inside Warden instead of failing with a read-only filesystem exit 1.
+fn add_devin_hook_state_mount(spec: &mut WardenPolicySpec, state_root: &Path) {
+    let agent_status_dir = state_root.join("agent-status");
+    let _ = std::fs::create_dir_all(&agent_status_dir);
+    if let Some(clean) = canonicalize_mount_path(&agent_status_dir) {
+        spec.read_paths.retain(|p| p != &clean);
+        if !spec.write_paths.contains(&clean) {
+            spec.write_paths.push(clean);
+        }
+    }
+}
+
+/// `apply_runtime_profile` mounts runtime state under `$HOME/.local/share`, `$HOME/.config`,
+/// `$HOME/.cache`, and `$HOME/.local/state`. Point the sandboxed child at those same paths even
+/// when the host process launched with custom XDG_* overrides; otherwise runtimes look in an
+/// unmounted XDG path and lose credentials/config (e.g. Devin reports "Please log in").
+fn apply_home_xdg_env(cmd: &mut tokio::process::Command) {
+    let Some(home) = dirs::home_dir() else {
+        return;
+    };
+    for (key, rel) in [
+        ("XDG_CONFIG_HOME", ".config"),
+        ("XDG_DATA_HOME", ".local/share"),
+        ("XDG_CACHE_HOME", ".cache"),
+        ("XDG_STATE_HOME", ".local/state"),
+    ] {
+        let dir = home.join(rel);
+        if dir.is_dir() {
+            cmd.env(key, dir);
+        }
+    }
+}
+
 /// Launch an ACP JSON-RPC or OpenAI-compatible HTTP daemon inside the same Warden sandbox
 /// policy/profile used by the CLI. This shares startup coalescing, idle reclaim, idle TTL
 /// shutdown and `shutdown_all()` with the OpenCode protocol.
@@ -760,26 +945,40 @@ fn launch_generic_protocol_daemon(
     run_id: String,
     protocol: DaemonProtocol,
 ) -> std::pin::Pin<Box<dyn Future<Output = anyhow::Result<Arc<PooledDaemon>>> + Send>> {
+    launch_generic_protocol_daemon_with_args(key, sandbox, runner, run_id, protocol, None)
+}
+
+fn launch_generic_protocol_daemon_with_args(
+    key: PoolKey,
+    sandbox: CliSandbox,
+    runner: WardenRunner,
+    run_id: String,
+    protocol: DaemonProtocol,
+    args_override: Option<Vec<String>>,
+) -> std::pin::Pin<Box<dyn Future<Output = anyhow::Result<Arc<PooledDaemon>>> + Send>> {
     Box::pin(async move {
         runner
             .preflight()
             .await
             .map_err(|e| anyhow::anyhow!("warden preflight failed: {e}"))?;
-        let bin = resolve_runtime_binary(&key.runtime_id).ok_or_else(|| {
-            anyhow::anyhow!("`{}` is not installed on PATH", key.runtime_id)
-        })?;
+        let bin = resolve_runtime_binary(&key.runtime_id)
+            .ok_or_else(|| anyhow::anyhow!("`{}` is not installed on PATH", key.runtime_id))?;
         let port = if protocol == DaemonProtocol::OpenAiCompatHttp {
             pick_free_port()?
         } else {
             0
         };
-        let mut args = env_args(&key.runtime_id).unwrap_or_else(|| match protocol {
-            DaemonProtocol::AcpJsonRpc => match quel_mux::resolve_cli_transport(&key.runtime_id) {
-                quel_mux::TransportKind::NativeAcp { args, .. } => args,
-                quel_mux::TransportKind::PtyFallback { .. } => vec!["--acp".to_string()],
-            },
-            DaemonProtocol::OpenAiCompatHttp => Vec::new(),
-            DaemonProtocol::OpenCodeHttpSse => unreachable!(),
+        let mut args = args_override.unwrap_or_else(|| {
+            env_args(&key.runtime_id).unwrap_or_else(|| match protocol {
+                DaemonProtocol::AcpJsonRpc => {
+                    match quel_mux::resolve_cli_transport(&key.runtime_id) {
+                        quel_mux::TransportKind::NativeAcp { args, .. } => args,
+                        quel_mux::TransportKind::PtyFallback { .. } => vec!["--acp".to_string()],
+                    }
+                }
+                DaemonProtocol::OpenAiCompatHttp => Vec::new(),
+                DaemonProtocol::OpenCodeHttpSse => unreachable!(),
+            })
         });
         if protocol == DaemonProtocol::OpenAiCompatHttp && args.is_empty() {
             anyhow::bail!(
@@ -806,13 +1005,29 @@ fn launch_generic_protocol_daemon(
                 }
             }
         }
+        let read_only_devin = key.runtime_id == "devin"
+            && spec.write_paths.is_empty()
+            && !spec.run_shell;
         let real_bin = std::fs::canonicalize(&bin).unwrap_or_else(|_| bin.clone());
-        super::apply_runtime_profile(
-            &key.runtime_id,
-            &real_bin,
-            sandbox.network_mode,
-            &mut spec,
-        );
+        super::apply_runtime_profile(&key.runtime_id, &real_bin, sandbox.network_mode, &mut spec);
+        if key.runtime_id == "devin" {
+            let state_root = dirs::home_dir()
+                .map(|h| h.join(".local/state"))
+                .unwrap_or_else(|| key.workspace_root.join(".quel/state"));
+            add_devin_hook_state_mount(&mut spec, &state_root);
+        }
+        let devin_sessions_dir = if read_only_devin {
+            dirs::home_dir().map(|home| {
+                let dir = home.join(".local/state/devin/sessions");
+                let _ = std::fs::create_dir_all(&dir);
+                dir
+            })
+        } else {
+            None
+        };
+        if read_only_devin && !spec.allow_env.iter().any(|e| e == "DEVIN_SESSIONS_DIR") {
+            spec.allow_env.push("DEVIN_SESSIONS_DIR".to_string());
+        }
         for env_key in ["CARGO_BUILD_JOBS", "NODE_OPTIONS"] {
             if !spec.allow_env.iter().any(|e| e == env_key) {
                 spec.allow_env.push(env_key.to_string());
@@ -831,11 +1046,18 @@ fn launch_generic_protocol_daemon(
             {
                 spec.read_paths.push(clean);
             }
-            let socket_dir = dirs::home_dir()
-                .map(|h| h.join(".cache/opencode"))
-                .filter(|d| std::fs::create_dir_all(d).is_ok())
-                .unwrap_or_else(|| key.workspace_root.clone());
-            let socket_path = socket_dir.join(format!("quel-pool-{run_id}.sock"));
+            // Keep the bridge socket in a short private directory and mount only that
+            // directory into Warden; custom runtimes do not get OpenCode's cache mount.
+            let socket_dir = generic_pool_socket_dir()?;
+            if let Some(clean) = canonicalize_mount_path(&socket_dir) {
+                if !spec.read_paths.contains(&clean) {
+                    spec.read_paths.push(clean.clone());
+                }
+                if !spec.write_paths.contains(&clean) {
+                    spec.write_paths.push(clean);
+                }
+            }
+            let socket_path = socket_dir.join(format!("q-pool-{run_id}.sock"));
             let _ = std::fs::remove_file(&socket_path);
             spec.command = vec![
                 real_bridge.to_string_lossy().into_owned(),
@@ -858,14 +1080,17 @@ fn launch_generic_protocol_daemon(
             None
         };
         spec.sanitize_mount_paths();
-        let (mut cmd, policy_path) =
-            runner.build_run_command_presanitized(&run_id, &mut spec)?;
+        let (mut cmd, policy_path) = runner.build_run_command_presanitized(&run_id, &mut spec)?;
         cmd.current_dir(&key.workspace_root)
             .env("NO_PROXY", "127.0.0.1,localhost,::1")
             .env("no_proxy", "127.0.0.1,localhost,::1")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        apply_home_xdg_env(&mut cmd);
+        if let Some(dir) = &devin_sessions_dir {
+            cmd.env("DEVIN_SESSIONS_DIR", dir);
+        }
         if protocol == DaemonProtocol::AcpJsonRpc {
             // Keep stdin open via the child handle so the ACP process stays alive while idle.
             cmd.stdin(Stdio::piped());
@@ -895,7 +1120,21 @@ fn launch_generic_protocol_daemon(
             anyhow::anyhow!("spawn `{}` daemon failed: {e}", key.runtime_id)
         })?;
         let pid = child.id().unwrap_or(0);
-        let _ = std::fs::remove_file(&policy_path);
+        let logs: Arc<StdMutex<VecDeque<String>>> =
+            Arc::new(StdMutex::new(VecDeque::with_capacity(32)));
+        fn push_log(logs: &Arc<StdMutex<VecDeque<String>>>, tag: &str, line: String) {
+            if let Ok(mut g) = logs.lock() {
+                if g.len() >= 32 {
+                    g.pop_front();
+                }
+                g.push_back(format!("{tag}: {line}"));
+            }
+        }
+        fn logs_tail(logs: &Arc<StdMutex<VecDeque<String>>>) -> String {
+            logs.lock()
+                .map(|g| g.iter().cloned().collect::<Vec<_>>().join(" | "))
+                .unwrap_or_default()
+        }
         // ACP speaks JSON-RPC over the child's stdin/stdout, so keep those streams for the
         // protocol bridge instead of draining stdout into the log tail.
         let mut acp_stdio: Option<(ChildStdin, ChildStdout)> = None;
@@ -904,26 +1143,20 @@ fn launch_generic_protocol_daemon(
         {
             acp_stdio = Some((stdin, stdout));
         } else if let Some(stdout) = child.stdout.take() {
+            let logs = logs.clone();
             tokio::spawn(async move {
                 let mut lines = BufReader::new(stdout).lines();
-                let mut tail = VecDeque::with_capacity(16);
                 while let Ok(Some(line)) = lines.next_line().await {
-                    if tail.len() >= 16 {
-                        tail.pop_front();
-                    }
-                    tail.push_back(line);
+                    push_log(&logs, "out", line);
                 }
             });
         }
         if let Some(stderr) = child.stderr.take() {
+            let logs = logs.clone();
             tokio::spawn(async move {
                 let mut lines = BufReader::new(stderr).lines();
-                let mut tail = VecDeque::with_capacity(16);
                 while let Ok(Some(line)) = lines.next_line().await {
-                    if tail.len() >= 16 {
-                        tail.pop_front();
-                    }
-                    tail.push_back(line);
+                    push_log(&logs, "err", line);
                 }
             });
         }
@@ -946,24 +1179,31 @@ fn launch_generic_protocol_daemon(
             // Health: process must stay alive after the startup grace window.
             tokio::time::sleep(Duration::from_millis(200)).await;
             if let Ok(Some(status)) = child.try_wait() {
+                let _ = std::fs::remove_file(&policy_path);
+                let tail = logs_tail(&logs);
                 anyhow::bail!(
-                    "`{}` ACP daemon exited early ({status})",
-                    key.runtime_id
+                    "`{}` ACP daemon exited early ({status}): {}",
+                    key.runtime_id,
+                    tail.chars().take(500).collect::<String>()
                 );
             }
         } else {
             // OpenAI-compatible HTTP server: wait for `/v1/models` through the Unix bridge.
             let base = "http://localhost";
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let health_timeout = Duration::from_secs(30);
+            let deadline = Instant::now() + health_timeout;
             let mut ready = false;
             loop {
                 if let Ok(Some(status)) = child.try_wait() {
                     if let Some(s) = &socket_path {
                         let _ = std::fs::remove_file(s);
                     }
+                    let _ = std::fs::remove_file(&policy_path);
+                    let tail = logs_tail(&logs);
                     anyhow::bail!(
-                        "`{}` HTTP daemon exited early ({status})",
-                        key.runtime_id
+                        "`{}` HTTP daemon exited early ({status}): {}",
+                        key.runtime_id,
+                        tail.chars().take(500).collect::<String>()
                     );
                 }
                 if let Ok(resp) = http
@@ -986,9 +1226,13 @@ fn launch_generic_protocol_daemon(
                 if let Some(s) = &socket_path {
                     let _ = std::fs::remove_file(s);
                 }
+                let _ = std::fs::remove_file(&policy_path);
+                let tail = logs_tail(&logs);
                 anyhow::bail!(
-                    "`{}` HTTP daemon health check timed out after 10s (pid={pid})",
-                    key.runtime_id
+                    "`{}` HTTP daemon health check timed out after {}s (pid={pid}): {}",
+                    key.runtime_id,
+                    health_timeout.as_secs(),
+                    tail.chars().take(500).collect::<String>()
                 );
             }
         }
@@ -1009,10 +1253,10 @@ fn launch_generic_protocol_daemon(
             let bridge = AcpBridge::new(stdin, stdout, events_tx, daemon.alive_flag());
             daemon.set_acp_bridge(Arc::new(bridge));
         }
+        daemon.set_policy_path(policy_path);
         Ok(daemon)
     })
 }
-
 
 /// Shared ACP JSON-RPC client attached to a pooled ACP daemon process.
 ///
@@ -1246,10 +1490,7 @@ fn acp_update_to_events(update: &Value, state: &mut HashMap<String, String>) -> 
             events.push(TurnEvent::ToolStarted { name, summary });
         }
         "tool_call_update" => {
-            let status = update
-                .get("status")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
+            let status = update.get("status").and_then(|v| v.as_str()).unwrap_or("");
             if matches!(status, "completed" | "failed") {
                 let id = update
                     .get("toolCallId")
@@ -1347,7 +1588,12 @@ pub async fn dispatch_acp_pooled_with_pool(
             .await;
         return Ok(PoolDispatchOutcome::Done(String::new()));
     }
-    let key = PoolKey::for_runtime(runtime, &canonical_cwd, sandbox.network_mode, &sandbox.policy);
+    let key = PoolKey::for_runtime(
+        runtime,
+        &canonical_cwd,
+        sandbox.network_mode,
+        &sandbox.policy,
+    );
     let daemon = match pool.get_or_start(&key, sandbox, runner).await {
         Ok(d) => d,
         Err(err) => return Ok(PoolDispatchOutcome::Unavailable(err.to_string())),
@@ -1369,7 +1615,6 @@ pub async fn dispatch_acp_pooled_with_pool(
         }
     };
 
-    let mut events = daemon.subscribe_events();
     let cwd_str = key.workspace_root.to_string_lossy().to_string();
     let mut resumed = false;
     let mut sid = String::new();
@@ -1387,10 +1632,8 @@ pub async fn dispatch_acp_pooled_with_pool(
                     sid = existing.to_string();
                     resumed = true;
                 }
-                Err(err) => {
-                    return Ok(PoolDispatchOutcome::Unavailable(format!(
-                        "ACP session/resume failed: {err}"
-                    )));
+                Err(_) => {
+                    // Stale/unresumable session: create a fresh ACP session below.
                 }
             }
         } else if caps.supports_load_session {
@@ -1405,10 +1648,8 @@ pub async fn dispatch_acp_pooled_with_pool(
                     sid = existing.to_string();
                     resumed = true;
                 }
-                Err(err) => {
-                    return Ok(PoolDispatchOutcome::Unavailable(format!(
-                        "ACP session/load failed: {err}"
-                    )));
+                Err(_) => {
+                    // Stale/unresumable session: create a fresh ACP session below.
                 }
             }
         }
@@ -1459,6 +1700,10 @@ pub async fn dispatch_acp_pooled_with_pool(
         })
         .await;
 
+    // Subscribe only after session/new or session/load/resume has completed. ACP session/load
+    // replays prior conversation history as session/update notifications; subscribing earlier
+    // buffers that replay and injects it into this turn's text (Turn N+1 replays Turn N).
+    let mut events = daemon.subscribe_events();
     let (prompt_id, mut prompt_rx) = match bridge.start_request(
         "session/prompt",
         json!({
@@ -1570,7 +1815,12 @@ pub async fn dispatch_openai_compat_pooled_with_pool(
             .await;
         return Ok(PoolDispatchOutcome::Done(String::new()));
     }
-    let key = PoolKey::for_runtime(runtime, &canonical_cwd, sandbox.network_mode, &sandbox.policy);
+    let key = PoolKey::for_runtime(
+        runtime,
+        &canonical_cwd,
+        sandbox.network_mode,
+        &sandbox.policy,
+    );
     let daemon = match pool.get_or_start(&key, sandbox, runner).await {
         Ok(d) => d,
         Err(err) => return Ok(PoolDispatchOutcome::Unavailable(err.to_string())),
@@ -1732,7 +1982,11 @@ pub async fn dispatch_openai_compat_pooled_with_pool(
                 full_text.push_str(&full);
                 let _ = tx.send(TurnEvent::Delta(full)).await;
             }
-            if let Some(err) = val.get("error").and_then(|v| v.get("message")).and_then(|v| v.as_str()) {
+            if let Some(err) = val
+                .get("error")
+                .and_then(|v| v.get("message"))
+                .and_then(|v| v.as_str())
+            {
                 anyhow::bail!("OpenAI-compatible daemon error: {err}");
             }
         } else if !text.trim().is_empty() {
@@ -1765,10 +2019,7 @@ mod tests {
 
     fn fake_launcher(calls: Arc<AtomicUsize>) -> LaunchFn {
         Arc::new(
-            move |key: PoolKey,
-                  _sandbox: CliSandbox,
-                  _runner: WardenRunner,
-                  _run_id: String| {
+            move |key: PoolKey, _sandbox: CliSandbox, _runner: WardenRunner, _run_id: String| {
                 let calls = calls.clone();
                 Box::pin(async move {
                     let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1781,10 +2032,8 @@ mod tests {
     }
 
     fn tmp_ws(tag: &str) -> PathBuf {
-        let p = std::env::temp_dir().join(format!(
-            "quel-ws-pool-test-{tag}-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let p =
+            std::env::temp_dir().join(format!("quel-ws-pool-test-{tag}-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&p).unwrap();
         p
     }
@@ -1804,8 +2053,7 @@ mod tests {
         let k_oc_dev = PoolKey::for_runtime("opencode", &ws_a, SandboxNetworkMode::Dev, &policy);
         let k_oc_strict =
             PoolKey::for_runtime("opencode", &ws_a, SandboxNetworkMode::Strict, &policy);
-        let k_gemini_dev =
-            PoolKey::for_runtime("gemini", &ws_a, SandboxNetworkMode::Dev, &policy);
+        let k_gemini_dev = PoolKey::for_runtime("gemini", &ws_a, SandboxNetworkMode::Dev, &policy);
         let k_oc_ws_b = PoolKey::for_runtime("opencode", &ws_b, SandboxNetworkMode::Dev, &policy);
         let k_oc_policy2 =
             PoolKey::for_runtime("opencode", &ws_a, SandboxNetworkMode::Dev, &other_policy);
@@ -1823,16 +2071,15 @@ mod tests {
             &k_oc_ws_b,
             &k_oc_policy2,
         ] {
-            pids.push(
-                pool.get_or_start(key, &sb, &runner)
-                    .await
-                    .unwrap()
-                    .pid,
-            );
+            pids.push(pool.get_or_start(key, &sb, &runner).await.unwrap().pid);
         }
         pids.sort_unstable();
         pids.dedup();
-        assert_eq!(pids.len(), 5, "every isolation dimension must get its own daemon");
+        assert_eq!(
+            pids.len(),
+            5,
+            "every isolation dimension must get its own daemon"
+        );
         assert_eq!(pool.spawn_count(), 5);
         assert_eq!(calls.load(Ordering::SeqCst), 5);
         assert_eq!(pool.active_daemon_count(), 5);
@@ -1852,10 +2099,7 @@ mod tests {
 
     fn acp_fake_launcher(calls: Arc<AtomicUsize>) -> LaunchFn {
         Arc::new(
-            move |key: PoolKey,
-                  _sandbox: CliSandbox,
-                  _runner: WardenRunner,
-                  _run_id: String| {
+            move |key: PoolKey, _sandbox: CliSandbox, _runner: WardenRunner, _run_id: String| {
                 let calls = calls.clone();
                 Box::pin(async move {
                     calls.fetch_add(1, Ordering::SeqCst);
@@ -1864,10 +2108,14 @@ while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
   case "$line" in
     *'"method":"initialize"'*)
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{}}}}\n' "$id"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{}}}}\n' "$id"
       ;;
     *'"method":"session/new"'*)
       printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"ses_pool"}}\n' "$id"
+      ;;
+    *'"method":"session/load"'*)
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_pool","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"stale replayed turn one"}}}}\n'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
       ;;
     *'"method":"session/prompt"'*)
       printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_pool","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hello from acp pool"}}}}\n'
@@ -1910,8 +2158,7 @@ done
                         Some(child),
                         None,
                     );
-                    let bridge =
-                        AcpBridge::new(stdin, stdout, events_tx, daemon.alive_flag());
+                    let bridge = AcpBridge::new(stdin, stdout, events_tx, daemon.alive_flag());
                     daemon.set_acp_bridge(Arc::new(bridge));
                     Ok(daemon)
                 })
@@ -1964,10 +2211,7 @@ done
 
     fn openai_fake_launcher(port: u16, calls: Arc<AtomicUsize>) -> LaunchFn {
         Arc::new(
-            move |key: PoolKey,
-                  _sandbox: CliSandbox,
-                  _runner: WardenRunner,
-                  _run_id: String| {
+            move |key: PoolKey, _sandbox: CliSandbox, _runner: WardenRunner, _run_id: String| {
                 let calls = calls.clone();
                 Box::pin(async move {
                     calls.fetch_add(1, Ordering::SeqCst);
@@ -1987,6 +2231,82 @@ done
                 })
             },
         )
+    }
+
+    #[tokio::test]
+    async fn pool_entry_limit_evicts_oldest_idle_daemons_and_keeps_active_turns() {
+        let ws = tmp_ws("limit");
+        let policy = WardenPolicySpec::for_worktree(Vec::new(), ws.clone());
+        let sb = CliSandbox::new(ws.clone(), policy.clone());
+        let runner = WardenRunner::new("/nonexistent/warden", ws.join("pol"));
+        let pool = WorkspaceDaemonPool::with_launcher_and_max(
+            fake_launcher(Arc::new(AtomicUsize::new(0))),
+            2,
+        );
+        assert_eq!(pool.max_daemons(), 2);
+        let keys: Vec<PoolKey> = (0..5)
+            .map(|i| {
+                PoolKey::for_runtime(&format!("limit-{i}"), &ws, SandboxNetworkMode::Dev, &policy)
+            })
+            .collect();
+
+        let d0 = pool.get_or_start(&keys[0], &sb, &runner).await.unwrap();
+        let d1 = pool.get_or_start(&keys[1], &sb, &runner).await.unwrap();
+        assert!(d0.is_alive() && d1.is_alive());
+        assert_eq!(pool.active_daemon_count(), 2);
+
+        let d2 = pool.get_or_start(&keys[2], &sb, &runner).await.unwrap();
+        assert!(!d0.is_alive(), "oldest idle daemon must be shut down");
+        assert!(d1.is_alive() && d2.is_alive());
+        assert_eq!(pool.active_daemon_count(), 2);
+        assert_eq!(pool.spawn_count(), 3);
+
+        let d3 = pool.get_or_start(&keys[3], &sb, &runner).await.unwrap();
+        assert!(
+            !d1.is_alive(),
+            "second oldest idle daemon must be shut down"
+        );
+        assert!(d2.is_alive() && d3.is_alive());
+        assert_eq!(pool.active_daemon_count(), 2);
+        assert_eq!(pool.spawn_count(), 4);
+
+        // An active turn must not be evicted; the next oldest idle daemon is removed instead.
+        let turn_guard = d2.begin_turn();
+        let d4 = pool.get_or_start(&keys[4], &sb, &runner).await.unwrap();
+        assert!(
+            d2.is_alive(),
+            "active daemon must stay alive while at the limit"
+        );
+        assert!(!d3.is_alive(), "next oldest idle daemon must be evicted");
+        assert!(d4.is_alive());
+        assert_eq!(pool.active_daemon_count(), 2);
+        drop(turn_guard);
+
+        // If every existing daemon is busy, allow temporary excess and trim it once idle.
+        let pool2 = WorkspaceDaemonPool::with_launcher_and_max(
+            fake_launcher(Arc::new(AtomicUsize::new(0))),
+            1,
+        );
+        let a = pool2.get_or_start(&keys[0], &sb, &runner).await.unwrap();
+        let guard_a = a.begin_turn();
+        let b = pool2.get_or_start(&keys[1], &sb, &runner).await.unwrap();
+        assert!(a.is_alive() && b.is_alive());
+        assert_eq!(
+            pool2.active_daemon_count(),
+            2,
+            "busy daemons may temporarily exceed the limit"
+        );
+        drop(guard_a);
+        pool2.trim_to_limit(None);
+        assert!(!a.is_alive(), "idle excess daemon must be trimmed");
+        assert!(b.is_alive());
+        assert_eq!(pool2.active_daemon_count(), 1);
+
+        pool.shutdown_all().await;
+        pool2.shutdown_all().await;
+        assert_eq!(pool.active_daemon_count(), 0);
+        assert_eq!(pool2.active_daemon_count(), 0);
+        let _ = std::fs::remove_dir_all(&ws);
     }
 
     #[tokio::test]
@@ -2022,7 +2342,11 @@ done
                 }
             }
         }
-        assert_eq!(pool.spawn_count(), 1, "second turn must reuse the pooled ACP daemon");
+        assert_eq!(
+            pool.spawn_count(),
+            1,
+            "second turn must reuse the pooled ACP daemon"
+        );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(pool.active_daemon_count(), 1);
 
@@ -2041,13 +2365,95 @@ done
     }
 
     #[tokio::test]
+    async fn acp_resume_load_replay_does_not_bleed_into_next_turn() {
+        let ws = tmp_ws("acp-replay");
+        let (sb, runner) = test_sandbox(&ws);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let pool = WorkspaceDaemonPool::with_launcher(acp_fake_launcher(calls.clone()));
+        let mut resume: Option<String> = None;
+        for turn in 0..2 {
+            let (tx, mut rx) = mpsc::channel(64);
+            let out = dispatch_acp_pooled_with_pool(
+                &pool,
+                &runner,
+                "devin",
+                "test-model",
+                "low",
+                "be brief",
+                &format!("turn {turn}"),
+                &sb,
+                resume.as_deref(),
+                tx,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+            match out {
+                PoolDispatchOutcome::Done(text) => {
+                    assert_eq!(text, "hello from acp pool");
+                    assert!(
+                        !text.contains("stale replayed turn one"),
+                        "session/load replay bled into turn {turn}: {text}"
+                    );
+                }
+                PoolDispatchOutcome::Unavailable(reason) => {
+                    panic!("ACP pool unexpectedly unavailable: {reason}");
+                }
+            }
+            let mut deltas = String::new();
+            while let Ok(ev) = rx.try_recv() {
+                if let TurnEvent::Delta(d) = ev {
+                    deltas.push_str(&d);
+                }
+            }
+            assert_eq!(deltas, "hello from acp pool");
+            resume = Some("ses_pool".to_string());
+        }
+        assert_eq!(pool.spawn_count(), 1);
+        pool.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn acp_message_chunks_map_to_answer_deltas_and_thoughts_to_thinking() {
+        let mut tools = HashMap::new();
+        let message = json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": "## Heading\n**bold**" }
+        });
+        let thought = json!({
+            "sessionUpdate": "agent_thought_chunk",
+            "content": { "type": "text", "text": "checking files" }
+        });
+        let msg_events = acp_update_to_events(&message, &mut tools);
+        assert!(matches!(msg_events.as_slice(), [TurnEvent::Delta(text)] if text == "## Heading\n**bold**"));
+        let thought_events = acp_update_to_events(&thought, &mut tools);
+        assert!(matches!(thought_events.as_slice(), [TurnEvent::Thinking(text)] if text == "checking files"));
+    }
+
+    #[test]
+    fn devin_policy_mounts_agent_status_state_dir_writable() {
+        let ws = tmp_ws("devin-hook");
+        let state_root = ws.join("state");
+        let mut spec = WardenPolicySpec::for_worktree(Vec::new(), ws.clone());
+        add_devin_hook_state_mount(&mut spec, &state_root);
+        let expected = std::fs::canonicalize(state_root.join("agent-status")).unwrap();
+        assert!(
+            spec.write_paths.contains(&expected),
+            "agent-status state dir must be writable: {:?}",
+            spec.write_paths
+        );
+        assert!(!spec.read_paths.contains(&expected));
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
     async fn openai_compat_dispatch_reuses_one_pooled_daemon_across_turns() {
         let ws = tmp_ws("openai-reuse");
         let (sb, runner) = test_sandbox(&ws);
         let (port, requests) = spawn_fake_openai_server().await;
         let calls = Arc::new(AtomicUsize::new(0));
-        let pool =
-            WorkspaceDaemonPool::with_launcher(openai_fake_launcher(port, calls.clone()));
+        let pool = WorkspaceDaemonPool::with_launcher(openai_fake_launcher(port, calls.clone()));
 
         for turn in 0..2 {
             let (tx, _rx) = mpsc::channel(64);
@@ -2073,7 +2479,11 @@ done
                 }
             }
         }
-        assert_eq!(pool.spawn_count(), 1, "second turn must reuse the pooled HTTP daemon");
+        assert_eq!(
+            pool.spawn_count(),
+            1,
+            "second turn must reuse the pooled HTTP daemon"
+        );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(pool.active_daemon_count(), 1);
         assert_eq!(requests.load(Ordering::SeqCst), 2);
@@ -2087,11 +2497,13 @@ done
         let ws = tmp_ws("opencode-contract");
         let policy = WardenPolicySpec::for_worktree(Vec::new(), ws.clone());
         let legacy_key = PoolKey::new(&ws, SandboxNetworkMode::Dev, &policy);
-        let generic_key =
-            PoolKey::for_runtime("opencode", &ws, SandboxNetworkMode::Dev, &policy);
+        let generic_key = PoolKey::for_runtime("opencode", &ws, SandboxNetworkMode::Dev, &policy);
         assert_eq!(legacy_key, generic_key);
         assert_eq!(generic_key.runtime_id, "opencode");
-        assert_eq!(generic_key.protocol(), Some(DaemonProtocol::OpenCodeHttpSse));
+        assert_eq!(
+            generic_key.protocol(),
+            Some(DaemonProtocol::OpenCodeHttpSse)
+        );
 
         let acp_key = PoolKey::for_runtime("gemini", &ws, SandboxNetworkMode::Dev, &policy);
         assert_ne!(generic_key, acp_key);
@@ -2118,5 +2530,312 @@ done
             Some(DaemonProtocol::OpenAiCompatHttp)
         );
         assert_eq!(DaemonProtocol::parse("unknown"), None);
+    }
+
+    struct TestBinOverrideGuard {
+        keys: Vec<String>,
+    }
+
+    impl TestBinOverrideGuard {
+        fn insert(key: String, path: PathBuf) -> Self {
+            super::super::TEST_BIN_OVERRIDES
+                .write()
+                .unwrap()
+                .insert(key.clone(), path);
+            Self { keys: vec![key] }
+        }
+    }
+
+    impl Drop for TestBinOverrideGuard {
+        fn drop(&mut self) {
+            let mut map = super::super::TEST_BIN_OVERRIDES.write().unwrap();
+            for key in &self.keys {
+                map.remove(key);
+            }
+        }
+    }
+
+    fn write_python_script(ws: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let python = super::super::find_in_path("python3").expect("python3 must be installed");
+        let script = ws.join(name);
+        std::fs::write(&script, format!("#!{}\n{body}", python.display())).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        script
+    }
+
+    async fn wait_for_process_exit(pid: u32) {
+        for _ in 0..40 {
+            if !Path::new(&format!("/proc/{pid}")).exists() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("daemon process {pid} is still running after shutdown_all");
+    }
+
+    /// Real Warden end-to-end check for the ACP pool path: starts a JSON-RPC ACP daemon
+    /// inside Warden, runs two turns through the pooled bridge, and verifies shutdown cleanup.
+    #[tokio::test]
+    async fn real_warden_acp_pool_starts_serves_turns_and_shuts_down() {
+        let runner = WardenRunner::default_runner();
+        if runner.preflight().await.is_err() {
+            eprintln!("skipping real Warden ACP test: Warden not ready");
+            return;
+        }
+        if super::super::find_in_path("python3").is_none() {
+            eprintln!("skipping real Warden ACP test: python3 not installed");
+            return;
+        }
+
+        let ws = tmp_ws("real-warden-acp");
+        let policy = WardenPolicySpec::for_worktree(Vec::new(), ws.clone());
+        let sb = CliSandbox::new(ws.clone(), policy.clone());
+        let acp_script = r#"
+import json
+import sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    try:
+        msg = json.loads(line)
+    except Exception:
+        continue
+    method = msg.get("method")
+    mid = msg.get("id")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": {"sessionCapabilities": {}}}})
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "ses_real_acp"}})
+    elif method == "session/prompt":
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "ses_real_acp", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "hello from real warden acp"}}}})
+        send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+    elif mid is not None:
+        send({"jsonrpc": "2.0", "id": mid, "result": {}})
+"#;
+        let script = write_python_script(&ws, "fake_acp_daemon.py", acp_script);
+        let runtime = format!(
+            "warden-acp-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        );
+        let _override_guard = TestBinOverrideGuard::insert(runtime.clone(), script);
+        let pool = WorkspaceDaemonPool::with_launcher(Arc::new(|key, sandbox, runner, run_id| {
+            launch_generic_protocol_daemon_with_args(
+                key,
+                sandbox,
+                runner,
+                run_id,
+                DaemonProtocol::AcpJsonRpc,
+                Some(vec!["--acp".to_string()]),
+            )
+        }));
+
+        for turn in 0..2 {
+            let (tx, mut rx) = mpsc::channel(64);
+            let out = dispatch_acp_pooled_with_pool(
+                &pool,
+                &runner,
+                &runtime,
+                "test-model",
+                "low",
+                "be brief",
+                &format!("hello {turn}"),
+                &sb,
+                None,
+                tx,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+            match out {
+                PoolDispatchOutcome::Done(text) => {
+                    assert_eq!(text, "hello from real warden acp");
+                }
+                PoolDispatchOutcome::Unavailable(reason) => {
+                    panic!("real Warden ACP pool unexpectedly unavailable: {reason}");
+                }
+            }
+            let mut saw_done = false;
+            while let Ok(ev) = rx.try_recv() {
+                if matches!(ev, TurnEvent::Finished { .. }) {
+                    saw_done = true;
+                }
+            }
+            assert!(saw_done, "ACP turn must emit a Finished event");
+        }
+
+        assert_eq!(
+            pool.spawn_count(),
+            1,
+            "second turn must reuse the real ACP daemon"
+        );
+        let key = PoolKey::for_runtime(&runtime, &ws, SandboxNetworkMode::Dev, &policy);
+        let daemon = pool.get_or_start(&key, &sb, &runner).await.unwrap();
+        let pid = daemon.pid;
+        assert!(pid > 0);
+        assert!(daemon.is_alive());
+        pool.shutdown_all().await;
+        wait_for_process_exit(pid).await;
+        assert!(!daemon.is_alive());
+        assert_eq!(pool.active_daemon_count(), 0);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// Real Warden end-to-end check for the OpenAI-compatible HTTP pool path: starts a local
+    /// `/v1/*` server behind the in-sandbox Unix bridge, runs two turns, and verifies cleanup.
+    #[tokio::test]
+    async fn real_warden_openai_compat_pool_starts_serves_turns_and_shuts_down() {
+        let runner = WardenRunner::default_runner();
+        if runner.preflight().await.is_err() {
+            eprintln!("skipping real Warden OpenAI-compatible test: Warden not ready");
+            return;
+        }
+        if super::super::find_in_path("python3").is_none() {
+            eprintln!("skipping real Warden OpenAI-compatible test: python3 not installed");
+            return;
+        }
+        if super::super::opencode_pool::find_bridge_bin().is_none() {
+            eprintln!("skipping real Warden OpenAI-compatible test: quel-pool-bridge not built");
+            return;
+        }
+
+        let ws = tmp_ws("real-warden-openai");
+        let policy = WardenPolicySpec::for_worktree(Vec::new(), ws.clone());
+        let sb = CliSandbox::new(ws.clone(), policy.clone());
+        let http_script = r#"
+import json
+import sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+def arg_value(flag, default=None):
+    if flag in sys.argv:
+        i = sys.argv.index(flag)
+        if i + 1 < len(sys.argv):
+            return sys.argv[i + 1]
+    return default
+
+port = int(arg_value("--port", "0"))
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        if self.path == "/v1/models":
+            body = json.dumps({"data": [{"id": "real-model"}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        self.rfile.read(length)
+        if self.path == "/v1/chat/completions":
+            chunks = [
+                {"choices": [{"delta": {"content": "hello "}}]},
+                {"choices": [{"delta": {"content": "from real warden http"}}]},
+            ]
+            body = "".join("data: " + json.dumps(c) + "\n\n" for c in chunks) + "data: [DONE]\n\n"
+            data = body.encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            self.wfile.flush()
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
+"#;
+        let script = write_python_script(&ws, "fake_openai_daemon.py", http_script);
+        let runtime = format!(
+            "warden-openai-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        );
+        let _override_guard = TestBinOverrideGuard::insert(runtime.clone(), script);
+        let pool = WorkspaceDaemonPool::with_launcher(Arc::new(|key, sandbox, runner, run_id| {
+            launch_generic_protocol_daemon_with_args(
+                key,
+                sandbox,
+                runner,
+                run_id,
+                DaemonProtocol::OpenAiCompatHttp,
+                Some(vec!["--port".to_string(), "{port}".to_string()]),
+            )
+        }));
+
+        for turn in 0..2 {
+            let (tx, mut rx) = mpsc::channel(64);
+            let out = dispatch_openai_compat_pooled_with_pool(
+                &pool,
+                &runner,
+                &runtime,
+                "real-model",
+                "be brief",
+                &format!("hello {turn}"),
+                &sb,
+                tx,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+            match out {
+                PoolDispatchOutcome::Done(text) => {
+                    assert_eq!(text, "hello from real warden http");
+                }
+                PoolDispatchOutcome::Unavailable(reason) => {
+                    panic!("real Warden OpenAI-compatible pool unexpectedly unavailable: {reason}");
+                }
+            }
+            let mut saw_done = false;
+            while let Ok(ev) = rx.try_recv() {
+                if matches!(ev, TurnEvent::Finished { .. }) {
+                    saw_done = true;
+                }
+            }
+            assert!(saw_done, "HTTP turn must emit a Finished event");
+        }
+
+        assert_eq!(
+            pool.spawn_count(),
+            1,
+            "second turn must reuse the real OpenAI-compatible daemon"
+        );
+        let key = PoolKey::for_runtime(&runtime, &ws, SandboxNetworkMode::Dev, &policy);
+        let daemon = pool.get_or_start(&key, &sb, &runner).await.unwrap();
+        let pid = daemon.pid;
+        assert!(pid > 0);
+        assert!(daemon.is_alive());
+        assert!(
+            !daemon.socket_path.as_os_str().is_empty(),
+            "OpenAI-compatible daemon must use the in-sandbox Unix bridge socket"
+        );
+        assert!(
+            daemon.socket_path.exists(),
+            "bridge socket must exist before shutdown"
+        );
+        let socket_path = daemon.socket_path.clone();
+        pool.shutdown_all().await;
+        wait_for_process_exit(pid).await;
+        assert!(!daemon.is_alive());
+        assert!(
+            !socket_path.exists(),
+            "bridge socket must be removed on shutdown"
+        );
+        assert_eq!(pool.active_daemon_count(), 0);
+        let _ = std::fs::remove_dir_all(&ws);
     }
 }

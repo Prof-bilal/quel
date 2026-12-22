@@ -205,7 +205,7 @@ fn env_key(names: &[&str], override_key: Option<&str>) -> Result<String> {
         .ok_or_else(|| anyhow::anyhow!("missing API key (set {})", names.join(" or ")))
 }
 
-fn extract_sse_delta(provider: NativeHttpProvider, val: &serde_json::Value) -> Option<String> {
+fn extract_sse_delta(provider: &NativeHttpProvider, val: &serde_json::Value) -> Option<String> {
     let text = match provider {
         NativeHttpProvider::OpenAi | NativeHttpProvider::OpenRouter => val
             .pointer("/choices/0/delta/content")
@@ -286,9 +286,9 @@ pub async fn stream_native_http_cancellable_with_key(
         return Ok(String::new());
     }
     let http = crate::http::shared_http_client();
-    let mut req = match provider {
+    let mut req = match &provider {
         NativeHttpProvider::OpenAi | NativeHttpProvider::OpenRouter => {
-            let (key, url) = if provider == NativeHttpProvider::OpenAi {
+            let (key, url) = if matches!(&provider, NativeHttpProvider::OpenAi) {
                 (
                     env_key(&["OPENAI_API_KEY"], override_key)?,
                     "https://api.openai.com/v1/chat/completions",
@@ -299,16 +299,14 @@ pub async fn stream_native_http_cancellable_with_key(
                     "https://openrouter.ai/api/v1/chat/completions",
                 )
             };
-            http.post(url)
-                .bearer_auth(key)
-                .json(&json!({
-                    "model": model,
-                    "stream": true,
-                    "messages": [
-                        { "role": "system", "content": system_prompt },
-                        { "role": "user", "content": user_prompt }
-                    ]
-                }))
+            http.post(url).bearer_auth(key).json(&json!({
+                "model": model,
+                "stream": true,
+                "messages": [
+                    { "role": "system", "content": system_prompt },
+                    { "role": "user", "content": user_prompt }
+                ]
+            }))
         }
         NativeHttpProvider::Anthropic => {
             let key = env_key(&["ANTHROPIC_API_KEY"], override_key)?;
@@ -419,9 +417,7 @@ pub async fn stream_native_http_cancellable_with_key(
                     } else {
                         format!("{base}/v1beta")
                     };
-                    let url = format!(
-                        "{base_norm}/models/{model}:streamGenerateContent?alt=sse"
-                    );
+                    let url = format!("{base_norm}/models/{model}:streamGenerateContent?alt=sse");
                     let mut r = http.post(url).json(&json!({
                         "systemInstruction": { "parts": [{ "text": system_prompt }] },
                         "contents": [{ "role": "user", "parts": [{ "text": user_prompt }] }]
@@ -489,7 +485,7 @@ pub async fn stream_native_http_cancellable_with_key(
                 break 'stream;
             }
             if let Ok(val) = serde_json::from_str::<serde_json::Value>(data)
-                && let Some(delta) = extract_sse_delta(provider, &val)
+                && let Some(delta) = extract_sse_delta(&provider, &val)
             {
                 full_text.push_str(&delta);
                 let _ = tx.send(TurnEvent::Delta(delta)).await;
@@ -530,17 +526,17 @@ mod tests {
             "choices": [{ "delta": { "content": "hello" } }]
         });
         assert_eq!(
-            extract_sse_delta(NativeHttpProvider::OpenAi, &chunk),
+            extract_sse_delta(&NativeHttpProvider::OpenAi, &chunk),
             Some("hello".to_string())
         );
         assert_eq!(
-            extract_sse_delta(NativeHttpProvider::OpenRouter, &chunk),
+            extract_sse_delta(&NativeHttpProvider::OpenRouter, &chunk),
             Some("hello".to_string())
         );
         let empty = serde_json::json!({
             "choices": [{ "delta": { "content": "" } }]
         });
-        assert_eq!(extract_sse_delta(NativeHttpProvider::OpenAi, &empty), None);
+        assert_eq!(extract_sse_delta(&NativeHttpProvider::OpenAi, &empty), None);
     }
 
     #[test]
@@ -550,18 +546,21 @@ mod tests {
             "delta": { "type": "text_delta", "text": "world" }
         });
         assert_eq!(
-            extract_sse_delta(NativeHttpProvider::Anthropic, &chunk),
+            extract_sse_delta(&NativeHttpProvider::Anthropic, &chunk),
             Some("world".to_string())
         );
         let nested = serde_json::json!({
             "content_block": { "delta": { "text": "nested" } }
         });
         assert_eq!(
-            extract_sse_delta(NativeHttpProvider::Anthropic, &nested),
+            extract_sse_delta(&NativeHttpProvider::Anthropic, &nested),
             Some("nested".to_string())
         );
         let other = serde_json::json!({ "delta": { "type": "message_start" } });
-        assert_eq!(extract_sse_delta(NativeHttpProvider::Anthropic, &other), None);
+        assert_eq!(
+            extract_sse_delta(&NativeHttpProvider::Anthropic, &other),
+            None
+        );
     }
 
     #[test]
@@ -570,12 +569,12 @@ mod tests {
             "candidates": [{ "content": { "parts": [{ "text": "gemini" }] } }]
         });
         assert_eq!(
-            extract_sse_delta(NativeHttpProvider::Gemini, &chunk),
+            extract_sse_delta(&NativeHttpProvider::Gemini, &chunk),
             Some("gemini".to_string())
         );
         let empty = serde_json::json!({
             "candidates": [{ "content": { "parts": [{ "text": "" }] } }]
         });
-        assert_eq!(extract_sse_delta(NativeHttpProvider::Gemini, &empty), None);
+        assert_eq!(extract_sse_delta(&NativeHttpProvider::Gemini, &empty), None);
     }
 }

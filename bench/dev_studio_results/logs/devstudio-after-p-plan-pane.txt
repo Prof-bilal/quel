@@ -1,0 +1,46 @@
+  quel  ·  ▪ work  ·  @builder                                                                                                   0● 1◐ 0○ · 0 MiB  ● 0.0% idle
+                       │
+  ▾ PROJECTS  [+]      │    complete HyperFrames project and caption timing now, using the existing raster assets and a
+    ▸ work             │    remote TTS source that the renderer can localize on render.File writes are unsupported in this
+  ▾ BOTS   ╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────Dev Studio [Esc to close] ╮
+    ◐ ⚡ @b│  [1]Brief   [2]Bible   [3]Storyboard   [4]Render (17)   [5]Publish                                                [16:9]  ● Key Ready │
+           │───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────│
+           │                                                  │                                                                                    │
+           │  ASSETS  [a: All]                                │   PREVIEW  videocreator: Quel Launch Reel                                          │
+           │                                                  │                                                                                    │
+           │   ▪ isometric-studio-product-pho Image           │   Type:  9:16 Reel (4 scenes · ~$0.35) · 1080x1920                                 │
+           │   ▪ watch-test-mascot.png        Image           │   Path:  .quel/media/clips/quel-launch-reel.mp4                                    │
+           │   ▪ isometric-studio-product-pho Image           │                                                                                    │
+           │   ▪ isometric-studio-visual-of-a Image           │   Scene 1 (3s · imagegen): Quel Launch Reel — measured in production               │
+           │   ▪ isometric-studio-visual-of-a Image           │   Scene 2 (5s · videogen): 3.76 MiB idle RAM · 0.0% idle CPU · Warden sandboxed    │
+           │   ▪ clean-terminal-dashboard-int Image           │   Scene 3 (5s · videogen): Local + VPS + Colab GPU burst in one binary             │
+           │   ◆ system-architecture-diagram- Image           │   Scene 4 (2s · typst): Try Quel today — MIT/Apache-2.0                            │
+           │   ▪ system-architecture-diagram- Image           │                                                                                    │
+           │   ◆ clean-terminal-dashboard-int Image           │   ENGINE                                                                           │
+           │   ▪ clean-terminal-dashboard-int Image           │     Image [i]: Cloudflare Workers AI FLUX ($0 Free) (~$0.000)  ● Key Ready         │
+           │   ▪ cutaway-dark-mode-technical- Image           │     Video [v]: Google Veo (Vertex AI) (~$0.35/5s)                                  │
+           │   ▪ cutaway-dark-mode-technical- Image           │                                                                                    │
+           │   ◆ local-svg-6238ee96.svg       Image           │   ACTIONS  [g] Gen  [r] Shot  [R] Build  [a] 16:9/9:16  [d] Drip  [o] Open         │
+           │   ▪ local-svg-6238ee96.png       Image           │                                                                                    │
+           │   ◆ local-svg-40d3a45c.svg       Image           │                                                                                    │
+           │   ▪ local-svg-40d3a45c.png       Image           │                                                                                    │
+           │ ▸ ▪ videocreator: Quel Launch Re 1080x1920       │                                                                                    │
+           │                                                  │                                                                                    │
+           │                                                  │                                                                                    │
+           │                                                  │                                                                                    │
+           │                                                  │                                                                                    │
+           │                                                  │                                                                                    │
+           │                                                  │                                                                                    │
+           │                                                  │                                                                                    │
+           │                                                  │                                                                                    │
+           │                                                  │                                                                                    │
+           │                                                  │                                                                                    │
+           │                                                  │                                                                                    │
+           │                                                  │                                                                                    │
+           │                                                  │                                                                                    │
+           │                                                  │                                                                                    │──────────
+           ╰───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+                       │  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+                       │  Created 4-scene videocreator plan (~$0.35) & queued draft in /market-        @builder · swe-2-flash-medium · high · [⚡ full access]
+                       │  Tip: Press t in chat to expand/collapse Thinking & tool pills · y copies · c copies code
+                       │

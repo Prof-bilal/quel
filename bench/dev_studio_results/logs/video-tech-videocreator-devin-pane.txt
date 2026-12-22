@@ -1,0 +1,46 @@
+  quel  ·  ▪ work  ·  @builder                                                               1● 0◐ 0○ · 205 MiB  ⠙ Pollinations FLUX ($0 · No API Key!) · 6.9s
+                       │
+  ▾ PROJECTS  [+]      │    │
+    ▸ work             │    │ **Scene visuals** (real raster assets, saved to `.quel/media/images/`):
+  ▾ BOTS               │    │
+    ● ⚡ @builder ⠙ Wo │    │ Scene 1 — Problem (6s): unpooled agents, memory pressure
+                       │    │
+                       │    │ Scene 2 — Solution (8s): pooled mux, compact footprint
+                       │    │
+                       │    │ Scene 3 — Proof (6s): Warden containment
+                       │    │
+                       │    │ **Voiceover script** (for `npx hyperframes tts`):
+                       │    │ ```
+                       │    │ Scene 1: "Ten OpenCode agents on one laptop? That's 3,300 megabytes of RAM and 48 processes — just to idle."
+                       │    │ Scene 2: "Quel pools them into one mux: 609 megabytes, ten processes, on the same 8 gigabyte machine."
+                       │    │ Scene 3: "And Warden doesn't just watch — it enforces. Five of five unsafe actions blocked. Zero escapes."
+                       │    │ ```
+                       │    │
+                       │    │ **Next step**: to actually build, voice, lint, and render the HyperFrames video I need to run shell commands (`npx hyperframes
+                       │  ...`, `ffmpeg`). That was skipped twice — want me to proceed with the full build?
+                       │    │
+                       │    │ 1. Yes, run HyperFrames build + TTS + render now
+                       │    │ 2. Generate the 3 visuals first, build video next turn
+                       │    │ 3. Just wanted the assets — stop here
+                       │    │
+                       │    │ **Image Direction** (`x_launch_card` · `16:9`): Isometric editorial product photography style — calm, safe, premium containment
+                       │  visual for a launch asset.
+                       │    │ **Image Direction** (`x_launch_card` · `16:9`): Isometric editorial product photography — calm, safe, premium containment visual
+                       │  for a launch asset.
+                       │    │ **Image Direction** (`x_launch_card` · `16:9`): Dark terminal-style visual establishing the memory-bloat problem with 10 agent
+                       │  processes.
+                       │    │ **Image Direction** (`x_launch_card` · `16:9`): Clean pooled-mux visual showing ten agents consolidated into one efficient
+                       │  process.
+                       │    │ **Image Direction** (`x_launch_card` · `16:9`): Shield/containment visual communicating hard enforcement of safety boundaries.
+                       │
+                       │    │ Choose a response for @builder (focus chat & press 1 / 2 / 3):
+                       │    │ [1] ○ Yes, run HyperFrames build + TTS + render now
+                       │    │ [2] ○ Generate the 3 visuals first, build video next turn
+                       │    │ [3] ○ Just wanted the assets — stop here
+                       │
+                       │  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+                       │  > █Message @builder, type @ to switch bot, or / for commands...
+                       │  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+                       │  Generating x_launch_card via Pollinations FLUX ($0 · No API Key!)... [quel-pool] idle reclaim runtime=devin pid=53741 freed=63.95 MiB
+                       │  Tip: /connect for Colab GPU & VPS · /lab for ModelCheck A/B · /help for all shortcuts
+                       │

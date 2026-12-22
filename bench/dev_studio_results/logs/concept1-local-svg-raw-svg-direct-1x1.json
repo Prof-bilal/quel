@@ -1,0 +1,55 @@
+{
+  "label": "concept1-local-svg-raw-svg-direct-1x1",
+  "command": "/raw-img <svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1024\" height=\"1024\" viewBox=\"-320 -230 640 640\"><g> <!-- Outer shield badge --> <path d=\"M0,-330 C120,-290 210,-260 268,-235 L268,60 C268,190 170,290 0,360 C-170,290 -268,190 -268,60 L-268,-235 C-210,-260 -120,-290 0,-330 Z\" fill=\"#312E81\"/> <path d=\"M0,-300 C104,-264 182,-236 230,-214 L230,52 C230,170 146,258 0,322 C-146,258 -230,170 -230,52 L-230,-214 C-182,-236 -104,-264 0,-300 Z\" fill=\"#4F46E5\"/> <!-- Geometric bot head: rounded hexagonal chassis --> <path d=\"M-118,-88 L-118,-30 C-118,-10 -102,2 -84,2 L-52,2 C-40,2 -32,10 -32,22 L-32,64 C-32,76 -24,84 -12,84 L12,84 C24,84 32,76 32,64 L32,22 C32,10 40,2 52,2 L84,2 C102,2 118,-10 118,-30 L118,-88 C118,-104 106,-116 90,-116 L-90,-116 C-106,-116 -118,-104 -118,-88 Z\" fill=\"#F8FAFC\"/> <!-- Visor: angular eye slit --> <path d=\"M-64,-58 L-18,-44 L-18,-24 L-64,-38 Z\" fill=\"#4F46E5\"/> <path d=\"M18,-58 L64,-44 L64,-24 L18,-38 Z\" fill=\"#4F46E5\"/> <!-- Visor bridge --> <rect x=\"-16\" y=\"-50\" width=\"32\" height=\"22\" rx=\"6\" fill=\"#4F46E5\"/> <!-- Mouth grille --> <rect x=\"-34\" y=\"20\" width=\"68\" height=\"10\" rx=\"5\" fill=\"#94A3B8\"/> <rect x=\"-22\" y=\"38\" width=\"44\" height=\"10\" rx=\"5\" fill=\"#94A3B8\"/> <!-- Antenna --> <line x1=\"0\" y1=\"-116\" x2=\"0\" y2=\"-146\" stroke=\"#F8FAFC\" stroke-width=\"10\" stroke-linecap=\"round\"/> <circle cx=\"0\" cy=\"-158\" r=\"14\" fill=\"#22D3EE\"/> </g></svg>",
+  "status": "done",
+  "elapsed_s": 0.913,
+  "baseline_pss_mib": 175.3,
+  "peak_pss_mib": 206.3,
+  "post_settle_pss_mib": 175.36,
+  "pss_samples": 33,
+  "new_messages": [
+    {
+      "id": "01a29c00-4a95-70c8-a908-eec8aef8f563",
+      "thread": "direct:@builder",
+      "handle": "@you",
+      "is_user": true,
+      "body": "/raw-img <svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1024\" height=\"1024\" viewBox=\"-320 -230 640 640\"><g> <!-- Outer shield badge --> <path d=\"M0,-330 C120,-290 210,-260 268,-235 L268,60 C268,190 170,290 0,360 C-170,290 -268,190 -268,60 L-268,-235 C-210,-260 -120,-290 0,-330 Z\" fill=\"#312E81\"/> <path d=\"M0,-300 C104,-264 182,-236 230,-214 L230,52 C230,170 146,258 0,322 C-146,258 -230,170 -230,52 L-230,-214 C-182,-236 -104,-264 0,-300 Z\" fill=\"#4F46E5\"/> <!-- Geometric bot head: rounded hexagonal chassis --> <path d=\"M-118,-88 L-118,-30 C-118,-10 -102,2 -84,2 L-52,2 C-40,2 -32,10 -32,22 L-32,64 C-32,76 -24,84 -12,84 L12,84 C24,84 32,76 32,64 L32,22 C32,10 40,2 52,2 L84,2 C102,2 118,-10 118,-30 L118,-88 C118,-104 106,-116 90,-116 L-90,-116 C-106,-116 -118,-104 -118,-88 Z\" fill=\"#F8FAFC\"/> <!-- Visor: angular eye slit --> <path d=\"M-64,-58 L-18,-44 L-18,-24 L-64,-38 Z\" fill=\"#4F46E5\"/> <path d=\"M18,-58 L64,-44 L64,-24 L18,-38 Z\" fill=\"#4F46E5\"/> <!-- Visor bridge --> <rect x=\"-16\" y=\"-50\" width=\"32\" height=\"22\" rx=\"6\" fill=\"#4F46E5\"/> <!-- Mouth grille --> <rect x=\"-34\" y=\"20\" width=\"68\" height=\"10\" rx=\"5\" fill=\"#94A3B8\"/> <rect x=\"-22\" y=\"38\" width=\"44\" height=\"10\" rx=\"5\" fill=\"#94A3B8\"/> <!-- Antenna --> <line x1=\"0\" y1=\"-116\" x2=\"0\" y2=\"-146\" stroke=\"#F8FAFC\" stroke-width=\"10\" stroke-linecap=\"round\"/> <circle cx=\"0\" cy=\"-158\" r=\"14\" fill=\"#22D3EE\"/> </g></svg>",
+      "created_at": 1797913594
+    },
+    {
+      "id": "01a29c00-4af3-749a-9bb4-152ced6c3747",
+      "thread": "direct:@builder",
+      "handle": "@studio",
+      "is_user": false,
+      "body": "Generated real raster image via **`local/resvg-svg ($0 offline)`** (59.5 KiB):\n- Saved to `/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/.quel/media/images/local-svg-3dd99721.png`\n- Open `/dev-studio` and press **`o`** to view it!\n\nRendered locally with resvg at 2048\u00d72048 px (2\u00d7 crisp vector raster, $0 offline). SVG source: `/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/.quel/media/images/local-svg-3dd99721.svg`",
+      "created_at": 1797913594
+    }
+  ],
+  "new_artifacts": [
+    {
+      "id": "art-1797913594-8",
+      "thread": "direct:@builder",
+      "path": "/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/.quel/media/images/local-svg-3dd99721.png",
+      "kind": "generated_image",
+      "prompt": "",
+      "style_type": "generated",
+      "provider": "local/resvg-svg ($0 offline)",
+      "created_at": 1797913594
+    }
+  ],
+  "new_files": [
+    {
+      "path": "/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/.quel/media/images/local-svg-3dd99721.svg",
+      "mtime_ns": 1797913594609350425,
+      "size": 1375
+    },
+    {
+      "path": "/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/.quel/media/images/local-svg-3dd99721.png",
+      "mtime_ns": 1797913594609350425,
+      "size": 60944
+    }
+  ],
+  "pane_tail": "                  \u2502    Generated real raster image via `local/resvg-svg ($0 offline)` (20.6 KiB):\n                       \u2502    \u2022 Saved to\n                       \u2502      /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/.quel/media/images/loc\n                       \u2502      al-svg-97cbeb43.png\n                       \u2502    \u2022 Open /dev-studio and press `o` to view it!\n                       \u2502\n                       \u2502    Rendered locally with resvg at 2048\u00d72048 px (2\u00d7 crisp vector raster, $0 offline). SVG source:\n                       \u2502    /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/.quel/media/images/local\n                       \u2502    -svg-97cbeb43.svg\n                       \u2502\n                       \u2502  > /raw-img <svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1024\" height=\"1024\" viewBox=\"-320 -230 640 640\"><g> <!-- Outer shield\n                       \u2502  badge --> <path d=\"M0,-330 C120,-290 210,-260 268,-235 L268,60 C268,190 170,290 0,360 C-170,290 -268,190 -268,60 L-268,-235\n                       \u2502  C-210,-260 -120,-290 0,-330 Z\" fill=\"#312E81\"/> <path d=\"M0,-300 C104,-264 182,-236 230,-214 L230,52 C230,170 146,258 0,322\n                       \u2502  C-146,258 -230,170 -230,52 L-230,-214 C-182,-236 -104,-264 0,-300 Z\" fill=\"#4F46E5\"/> <!-- Geometric bot head: rounded hexagonal\n                       \u2502  chassis --> <path d=\"M-118,-88 L-118,-30 C-118,-10 -102,2 -84,2 L-52,2 C-40,2 -32,10 -32,22 L-32,64 C-32,76 -24,84 -12,84 L12,84\n                       \u2502  C24,84 32,76 32,64 L32,22 C32,10 40,2 52,2 L84,2 C102,2 118,-10 118,-30 L118,-88 C118,-104 106,-116 90,-116 L-90,-116 C-106,-116\n                       \u2502  -118,-104 -118,-88 Z\" fill=\"#F8FAFC\"/> <!-- Visor: angular eye slit --> <path d=\"M-64,-58 L-18,-44 L-18,-24 L-64,-38 Z\"\n                       \u2502  fill=\"#4F46E5\"/> <path d=\"M18,-58 L64,-44 L64,-24 L18,-38 Z\" fill=\"#4F46E5\"/> <!-- Visor bridge --> <rect x=\"-16\" y=\"-50\" width=\"32\"\n                       \u2502  height=\"22\" rx=\"6\" fill=\"#4F46E5\"/> <!-- Mouth grille --> <rect x=\"-34\" y=\"20\" width=\"68\" height=\"10\" rx=\"5\" fill=\"#94A3B8\"/> <rect\n                       \u2502  x=\"-22\" y=\"38\" width=\"44\" height=\"10\" rx=\"5\" fill=\"#94A3B8\"/> <!-- Antenna --> <line x1=\"0\" y1=\"-116\" x2=\"0\" y2=\"-146\"\n                       \u2502  stroke=\"#F8FAFC\" stroke-width=\"10\" stroke-linecap=\"round\"/> <circle cx=\"0\" cy=\"-158\" r=\"14\" fill=\"#22D3EE\"/> </g></svg>\n                       \u2502\n                       \u2502  \u25cf \ud83e\udd16 @studio \u00b7 just now\n                       \u2502    \u25b8 [\u2713 imagegen /home/abullah/Documents/agent-l\u2026 \u00b7 93ms] [t to expand]\n                       \u2502    Generated real raster image via `local/resvg-svg ($0 offline)` (59.5 KiB):\n                       \u2502    \u2022 Saved to\n                       \u2502      /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/.quel/media/images/loc\n                       \u2502      al-svg-3dd99721.png\n                       \u2502    \u2022 Open /dev-studio and press `o` to view it!\n                       \u2502\n                       \u2502    Rendered locally with resvg at 2048\u00d72048 px (2\u00d7 crisp vector raster, $0 offline). SVG source:\n                       \u2502    /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/.quel/media/images/local\n                       \u2502    -svg-3dd99721.svg\n                       \u2502\n                       \u2502  \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n                       \u2502  > \u2588Message @builder, type @ to switch bot, or / for commands...\n                       \u2502  \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n                       \u2502  \u2713 local/resvg-svg ($0 offline) saved /home/abullah/Documents/agent-le[quel-pool] idle reclaim runtime=devin pid=46797 freed=64.14 MiB\n                       \u2502  Tip: Shift+Enter / Alt+Enter inserts a newline \u00b7 Enter sends \u00b7 /clear resets thread\n                       \u2502\n",
+  "baseline_detail": "179510 45965:quel:15314,46797:warden:7582,46807:strace:1718,46809:bwrap:180,46810:bwrap:134,46811:proxy-bridge:5674,46817:devin:148908",
+  "post_detail": "179569 45965:quel:15373,46797:warden:7582,46807:strace:1718,46809:bwrap:180,46810:bwrap:134,46811:proxy-bridge:5674,46817:devin:148908"
+}

@@ -1,0 +1,46 @@
+  quel  ·  ▪ work  ·  @builder                                                                                                   0● 1◐ 0○ · 0 MiB  ● 0.0% idle
+                       │
+  ▾ PROJECTS  [+]      │    #1 default · default ⚡ @builder  (/thread new | /thread list)
+    ▸ work             │    ╭─────╮  @builder · Coding Builder
+  ▾ BOTS               │    │ ⚡   │  devin / swe-2-flash-medium · high
+    ◐ ⚡ @builder      │    ╰─────╯  Worktree: /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work · Loaded from quel.db
+                       │
+                       │  > /raw-img Isometric studio visual of a tiny brass-and-slate autonomous bot sitting calmly inside a translucent glass shield cube on
+                       │  a matte dark desk, soft warm rim light, minimalist premium editorial product photo, visually communicating lightweight, safe and
+                       │  always under control, no code, no text, no jargon.
+                       │
+                       │  ● 🤖 @studio · just now
+                       │    ▸ [✓ imagegen /home/abullah/Documents/agent-l… · 6.9s] [t to expand]
+                       │    Generated real raster image via `pollinations/flux ($0 no-key)` (38.5 KiB):
+                       │    • Saved to
+                       │      /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/.quel/media/images/iso
+                       │      metric-studio-visual-of-a-tiny-br-4d8da7.jpg
+                       │    • Open /dev-studio and press `o` to view it!
+                       │
+                       │    Generated via Pollinations.ai FLUX ($0, zero API key)
+                       │
+                       │  > /raw-img Isometric studio visual of a tiny brass-and-slate autonomous bot sitting calmly inside a translucent glass shield cube on
+                       │  a matte dark desk, soft warm rim light, minimalist premium editorial product photo, visually communicating lightweight, safe and
+                       │  always under control, no code, no text, no jargon.
+                       │
+                       │  ● 🤖 @studio · just now
+                       │    ▸ [✗ imagegen Pollinations FLUX ($0 · No API… · 295ms] [t to expand]
+                       │    Image generation failed:
+                       │    • Pollinations FLUX ($0 · No API Key!) error: Pollinations FLUX error (402 Payment Required):
+                       │      {"status":402,"success":false,"error":{"code":"FREE_LIMIT","message":"Free limit reached: 1
+                       │      image every 45 seconds per network. Retry after 37s, or get unlimite
+                       │    • Tip: Open /dev-studio and press `i` to switch image models (or wait a few seconds if
+                       │      Pollinations rate-limited you).
+                       │
+                       │
+                       │
+                       │
+                       │
+                       │
+                       │
+                       │  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+                       │  > █Message @builder, type @ to switch bot, or / for commands...
+                       │  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+                       │  Pollinations FLUX ($0 · No API Key!) error: Pollinations FLUX error (        @builder · swe-2-flash-medium · high · [⚡ full access]
+                       │  Tip: Shift+Tab switches permission mode · Ctrl+V pastes screenshots · @bot joins mid-chat · /thread new to branch
+                       │

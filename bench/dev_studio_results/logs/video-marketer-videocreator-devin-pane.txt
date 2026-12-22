@@ -1,0 +1,46 @@
+  quel  ·  ▪ work  ·  @builder                                                                                                   0● 1◐ 0○ · 0 MiB  ● 0.0% idle
+                       │
+  ▾ PROJECTS  [+]      │    UNDERSTAND
+    ▸ work             │    • Deliverable: 15s, 9:16, voiced + captioned launch video for Hush — a local-first personal
+  ▾ BOTS               │      assistant.
+    ◐ ⚡ @builder      │    • Audience: non-technical founders / everyday users. Plain language only.
+                       │    • Mood: calm, warm, premium — "Apple/Linear kinetic lighting" per the matched style, but
+                       │      softer given the "calm" positioning.
+                       │    • Scenes: (1) 4s hook — scattered tools, privacy worry, slow laptop; (2) 7s benefit — one
+                       │      outcome, hero visual of a small bot inside a glass shield cube + kinetic headlines; (3) 4s
+                       │      CTA — shield-bot mark + "Start calm today — hush.local".
+                       │
+                       │    ART DIRECTION (draft)
+                       │    • Palette: warm cream/ivory #FAF6F0, deep ink #1C1B1A, muted sage #8FAE9B, warm amber accent
+                       │      #E8B04B, glass cyan-tint #BFE3DC.
+                       │    • Type: large rounded display (SF-style sans) for kinetic headline overlays, small clean sans
+                       │      for captions.
+                       │    • Assets to generate (Nano Banana):
+                       │    1. Hero: small cute bot inside a translucent glass shield cube, warm rim lighting, floating on
+                       │       soft gradient — for Scene 2.
+                       │    2. End-card: the shield-bot mark alone, centered, minimal.
+                       │    3. Optional Scene-1 texture: soft abstract "clutter" gradient (messy warm→cool smear) rather
+                       │       than literal icons.
+                       │
+                       │    Blockers / questions
+                       │    I need shell access to actually do this — the environment checks were skipped. Two options:
+                       │
+                       │    1. I run the full pipeline — you approve the shell commands; I'll check npx hyperframes,
+                       │       generate images, write the script, TTS, lint/snapshot QA, and render to .quel/media/.
+                       │    2. You confirm tooling first — if HyperFrames or an image provider isn't installed in this
+                       │       environment, tell me what's available (or point me at the right CLI) and I'll adapt.
+                       │
+                       │    Which should I proceed with?
+                       │
+                       │    │ Choose a response for @builder (focus chat & press 1 / 2):
+                       │    │ [1] ○ I run the full pipeline** — you approve the shell commands; I'll check `npx hyperframes`, generate images, write the
+                       │  script, TTS, lint/snapshot QA, and render to `.quel/media/`.
+                       │    │ [2] ○ You confirm tooling first** — if HyperFrames or an image provider isn't installed in this environment, tell me what's
+                       │  available (or point me at the right CLI) and I'll adapt.
+                       │
+                       │  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+                       │  > █Message @builder, type @ to switch bot, or / for commands...
+                       │  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+                       │  Completed turn (devin/swe-2-flash-medium)                                    @builder · swe-2-flash-medium · high · [⚡ full access]
+                       │  Tip: Press t in chat to expand/collapse Thinking & tool pills · y copies · c copies code
+                       │

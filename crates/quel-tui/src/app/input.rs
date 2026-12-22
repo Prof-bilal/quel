@@ -1,6 +1,76 @@
 use super::*;
 
 impl App {
+    pub(super) fn handle_agent_login_key(&mut self, key: KeyEvent) {
+        let Some(mut prompt) = self.agent_login_prompt.take() else {
+            return;
+        };
+        match key.code {
+            KeyCode::Esc => {
+                if !prompt.done
+                    && let Some(tx) = &self.dispatch_tx
+                {
+                    let _ = tx.send(BackendDispatch::CancelAgentLogin {
+                        agent: prompt.agent.clone(),
+                    });
+                }
+                self.state.status_toast = Some("Closed agent login".into());
+                return;
+            }
+            KeyCode::Char('o') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if let Some(url) = &prompt.auth_url
+                    && quel_core::open_agent_login_url(url).is_ok()
+                {
+                    prompt.opened_browser = true;
+                    prompt.status_line = format!("Re-opened {url} in browser");
+                }
+                self.agent_login_prompt = Some(prompt);
+                return;
+            }
+            KeyCode::Enter => {
+                if prompt.done {
+                    self.agent_login_prompt = None;
+                    return;
+                }
+                let input = prompt.input.trim().to_string();
+                if input.is_empty() {
+                    if let Some(url) = &prompt.auth_url {
+                        if quel_core::open_agent_login_url(url).is_ok() {
+                            prompt.opened_browser = true;
+                            prompt.status_line =
+                                "Opened browser again. Finish sign-in there or paste the code below."
+                                    .into();
+                        }
+                    }
+                    self.agent_login_prompt = Some(prompt);
+                    return;
+                }
+                if let Some(tx) = &self.dispatch_tx {
+                    let _ = tx.send(BackendDispatch::SubmitAgentLogin {
+                        agent: prompt.agent.clone(),
+                        input,
+                    });
+                }
+                prompt.input.clear();
+                prompt.status_line = "Sent code. Waiting for login to finish...".into();
+                self.agent_login_prompt = Some(prompt);
+                return;
+            }
+            KeyCode::Backspace => {
+                prompt.input.pop();
+            }
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                prompt.input.push(c);
+            }
+            _ => {}
+        }
+        self.agent_login_prompt = Some(prompt);
+    }
+
     pub(super) fn handle_provider_auth_prompt_key(&mut self, key: KeyEvent) {
         let Some(mut prompt) = self.provider_auth_prompt.take() else {
             return;
@@ -134,6 +204,11 @@ impl App {
             && let Screen::Playground { session_id } = &self.state.screen
         {
             let _ = self.pty_manager.write_bytes(session_id, pasted.as_bytes());
+            return;
+        }
+        if let Some(prompt) = &mut self.agent_login_prompt {
+            let clean: String = pasted.chars().filter(|c| !c.is_control()).collect();
+            prompt.input.push_str(&clean);
             return;
         }
         if let Some(prompt) = &mut self.provider_auth_prompt {
@@ -553,7 +628,6 @@ impl App {
                     self.active_project_idx = self.state.projects.len().saturating_sub(1);
                 }
                 self.reload_workspace_threads_for_active_project();
-                self.refresh_studio_assets();
                 self.state.status_toast = Some(format!("Active project -> {name} ({chosen})"));
             }
         }
@@ -576,6 +650,7 @@ impl App {
             || self.folder_picker.is_some()
             || self.mcp_connect_modal.is_some()
             || self.provider_auth_prompt.is_some()
+            || self.agent_login_prompt.is_some()
             || self.skill_wizard.is_some()
             || self.schedule_wizard.is_some()
             || self.wizard.is_some();
@@ -625,17 +700,6 @@ impl App {
         }
         if self.command_palette_open {
             self.handle_command_palette_key(key);
-            return;
-        }
-
-        // Global Ctrl+I attaches the latest image detected by /watch-downloads
-        if key.modifiers.contains(KeyModifiers::CONTROL)
-            && matches!(key.code, KeyCode::Char('i') | KeyCode::Char('I'))
-            && let Some(path) = self.last_watched_image.take()
-        {
-            let label = self.attach_composer_image(path);
-            self.focus = FocusPane::Composer;
-            self.state.status_toast = Some(format!("Attached watched image {label}"));
             return;
         }
 
@@ -706,6 +770,10 @@ impl App {
             self.handle_provider_auth_prompt_key(key);
             return;
         }
+        if self.agent_login_prompt.is_some() {
+            self.handle_agent_login_key(key);
+            return;
+        }
         if self.skill_wizard.is_some() {
             self.handle_skill_wizard_key(key);
             return;
@@ -772,7 +840,9 @@ impl App {
                 match key.code {
                     KeyCode::Char(c @ '1'..='9') => {
                         let idx = (c as u8 - b'1') as usize;
-                        if let Some(target) = self.pty_manager.session_by_index(idx).map(str::to_string) {
+                        if let Some(target) =
+                            self.pty_manager.session_by_index(idx).map(str::to_string)
+                        {
                             self.focus_playground(&target);
                         }
                         return;
@@ -796,7 +866,9 @@ impl App {
             if let Some(sid) = self.active_playground_id().map(str::to_string) {
                 self.focus = FocusPane::Main;
                 self.sync_pty_focus();
-                self.state.status_toast = Some(format!("Focused playground `{sid}` (Ctrl+G / F2 to detach)"));
+                self.state.status_toast = Some(format!(
+                    "Focused playground `{sid}` (Ctrl+G / F2 to detach)"
+                ));
             } else if let Some(first) = self.pty_manager.session_by_index(0).map(str::to_string) {
                 self.focus_playground(&first);
             } else {
@@ -807,9 +879,7 @@ impl App {
         }
 
         // F2 re-enters Playground when on Screen::Playground and detached
-        if key.code == KeyCode::F(2)
-            && matches!(self.state.screen, Screen::Playground { .. })
-        {
+        if key.code == KeyCode::F(2) && matches!(self.state.screen, Screen::Playground { .. }) {
             self.focus = FocusPane::Main;
             self.sync_pty_focus();
             self.state.status_toast = Some("Focused playground (Ctrl+G / F2 to detach)".into());
@@ -1022,9 +1092,14 @@ impl App {
                 }
                 CustomAddStep::Kind => {}
             },
-            KeyCode::Tab if form.step == CustomAddStep::Target && form.kind == CustomAddKind::ApiProvider => {
+            KeyCode::Tab
+                if form.step == CustomAddStep::Target
+                    && form.kind == CustomAddKind::ApiProvider =>
+            {
                 form.format = match form.format {
-                    quel_core::CustomApiFormat::OpenAiCompat => quel_core::CustomApiFormat::Anthropic,
+                    quel_core::CustomApiFormat::OpenAiCompat => {
+                        quel_core::CustomApiFormat::Anthropic
+                    }
                     quel_core::CustomApiFormat::Anthropic => quel_core::CustomApiFormat::Gemini,
                     quel_core::CustomApiFormat::Gemini => quel_core::CustomApiFormat::OpenAiCompat,
                 };
@@ -1041,7 +1116,9 @@ impl App {
                         && id != "."
                         && id != ".."
                         && !id.contains("..")
-                        && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+                        && id
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
                     if !safe {
                         form.error = Some("ID must use letters, digits, . _ - (no spaces)".into());
                     } else {
@@ -1060,7 +1137,8 @@ impl App {
                         });
                     } else if form.kind == CustomAddKind::ApiProvider {
                         if !quel_core::validate_http_url(&target) {
-                            form.error = Some("Base URL must start with http:// or https://".into());
+                            form.error =
+                                Some("Base URL must start with http:// or https://".into());
                         } else {
                             form.target = target;
                             form.format = quel_core::infer_api_format(&form.target);
@@ -1087,7 +1165,9 @@ impl App {
                 form.error = None;
             }
             KeyCode::Char(c)
-                if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
             {
                 match form.step {
                     CustomAddStep::Kind => {}
@@ -1114,7 +1194,13 @@ impl App {
         let save_result = if form.kind == CustomAddKind::ApiProvider {
             let env_slug: String = id
                 .chars()
-                .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '_' })
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() {
+                        c.to_ascii_uppercase()
+                    } else {
+                        '_'
+                    }
+                })
                 .collect();
             let cfg = quel_core::CustomProviderConfig {
                 id: id.clone(),
@@ -1168,20 +1254,24 @@ impl App {
                 {
                     self.list_cursor = idx;
                 }
-                if !form.key.trim().is_empty() && form.kind == CustomAddKind::ApiProvider {
-                    if let Some(tx) = &self.dispatch_tx {
-                        let _ = tx.send(BackendDispatch::SaveSecret {
-                            alias: format!("custom_provider:{id}"),
-                            value: form.key.trim().to_string(),
-                        });
-                    }
+                if !form.key.trim().is_empty()
+                    && form.kind == CustomAddKind::ApiProvider
+                    && let Some(tx) = &self.dispatch_tx
+                {
+                    let _ = tx.send(BackendDispatch::SaveSecret {
+                        alias: format!("custom_provider:{id}"),
+                        value: form.key.trim().to_string(),
+                    });
                 }
                 self.sync_all_detected_providers();
                 let warnings = quel_core::load_custom_registry().warnings;
                 self.state.status_toast = Some(if warnings.is_empty() {
                     format!("Saved custom {kind} `{id}` · syncing live models...")
                 } else {
-                    format!("Saved custom {kind} `{id}` · config warning: {}", warnings.join("; "))
+                    format!(
+                        "Saved custom {kind} `{id}` · config warning: {}",
+                        warnings.join("; ")
+                    )
                 });
             }
             Err(e) => {
@@ -1216,20 +1306,18 @@ impl App {
                     start,
                 ));
             }
-            KeyCode::Char('x') | KeyCode::Delete => {
-                match nodes.get(self.sidebar_cursor).cloned() {
-                    Some(SidebarNode::Bot { handle, .. }) => {
-                        self.pending_destructive_command = Some(format!("/delete-bot {handle}"));
-                        self.state.status_toast = Some(format!(
-                            "Confirm destructive command `/delete-bot {handle}`? [y/N]"
-                        ));
-                    }
-                    Some(SidebarNode::Playground { session_id, .. }) => {
-                        self.close_playground(&session_id);
-                    }
-                    _ => {}
+            KeyCode::Char('x') | KeyCode::Delete => match nodes.get(self.sidebar_cursor).cloned() {
+                Some(SidebarNode::Bot { handle, .. }) => {
+                    self.pending_destructive_command = Some(format!("/delete-bot {handle}"));
+                    self.state.status_toast = Some(format!(
+                        "Confirm destructive command `/delete-bot {handle}`? [y/N]"
+                    ));
                 }
-            }
+                Some(SidebarNode::Playground { session_id, .. }) => {
+                    self.close_playground(&session_id);
+                }
+                _ => {}
+            },
             KeyCode::Enter | KeyCode::Char(' ') => {
                 if let Some(node) = nodes.get(self.sidebar_cursor).cloned() {
                     match node {
@@ -1273,9 +1361,7 @@ impl App {
             self.should_quit = true;
             return;
         }
-        if self.active_modal.is_none()
-            && matches!(key.code, KeyCode::Char('G') | KeyCode::End)
-        {
+        if self.active_modal.is_none() && matches!(key.code, KeyCode::Char('G') | KeyCode::End) {
             self.auto_follow = true;
         }
 
@@ -1329,6 +1415,15 @@ impl App {
                     };
                     return;
                 }
+                Screen::DevStudio => {
+                    let max_i = self.studio_images.len().saturating_sub(1);
+                    self.list_cursor = if is_up {
+                        self.list_cursor.saturating_sub(1)
+                    } else {
+                        (self.list_cursor + 1).min(max_i)
+                    };
+                    return;
+                }
                 Screen::Lessons => {
                     let domain = crate::ui::lessons::LESSON_DOMAINS
                         [self.lesson_domain_idx % crate::ui::lessons::LESSON_DOMAINS.len()];
@@ -1353,42 +1448,6 @@ impl App {
                         (self.state.selected_approval + 1).min(max_i)
                     };
                     return;
-                }
-                Screen::DevStudio => {
-                    // Leave `k` free for `[k] Connect Key` in /dev-studio; use Arrow Up/Down (or j) to navigate!
-                    if key.code == KeyCode::Char('k') {
-                        // Fall through to Screen::DevStudio key handler below
-                    } else {
-                        match self.studio_tab {
-                            DevStudioTab::Publish => {
-                                let max_i = CLOUD_PROVIDER_SPECS.len().saturating_sub(1);
-                                self.studio_key_cursor = if is_up {
-                                    self.studio_key_cursor.saturating_sub(1)
-                                } else {
-                                    (self.studio_key_cursor + 1).min(max_i)
-                                };
-                            }
-                            DevStudioTab::Render => {
-                                let count = self.filtered_studio_assets().len();
-                                let max_i = count.saturating_sub(1);
-                                self.state.selected_studio_asset = if is_up {
-                                    self.state.selected_studio_asset.saturating_sub(1)
-                                } else {
-                                    (self.state.selected_studio_asset + 1).min(max_i)
-                                };
-                            }
-                            DevStudioTab::Storyboard => {
-                                let max_i = self.studio_project.shots.len().saturating_sub(1);
-                                self.studio_selected_shot = if is_up {
-                                    self.studio_selected_shot.saturating_sub(1)
-                                } else {
-                                    (self.studio_selected_shot + 1).min(max_i)
-                                };
-                            }
-                            DevStudioTab::Brief | DevStudioTab::Bible => {}
-                        }
-                        return;
-                    }
                 }
                 Screen::Connect => {
                     // Handled exclusively by handle_connect_key below
@@ -1652,75 +1711,83 @@ impl App {
                     return;
                 }
                 match key.code {
-                KeyCode::Char('1') => self.start_cloud_provider_auth(CloudProviderId::OpenRouter),
-                KeyCode::Char('2') => {
-                    self.start_cloud_provider_auth(CloudProviderId::GoogleAiStudio)
-                }
-                KeyCode::Char('3') => self.start_cloud_provider_auth(CloudProviderId::AgnesAi),
-                KeyCode::Char('4') => self.start_cloud_provider_auth(CloudProviderId::HuggingFace),
-                KeyCode::Char('5') => {
-                    self.start_cloud_provider_auth(CloudProviderId::CloudflareWorkersAi)
-                }
-                KeyCode::Char('6') => self.start_cloud_provider_auth(CloudProviderId::FalAi),
-                KeyCode::Char('7') => self.start_cloud_provider_auth(CloudProviderId::Replicate),
-                KeyCode::Char('8') => {
-                    self.start_cloud_provider_auth(CloudProviderId::GoogleColabGpu)
-                }
-                KeyCode::Char('9') => self.start_cloud_provider_auth(CloudProviderId::Higgsfield),
-                KeyCode::Char('b') => {
-                    self.state.execution_backend = self.state.execution_backend.next();
-                    self.state.status_toast = Some(format!(
-                        "ExecutionBackend -> {}",
-                        self.state.execution_backend.label()
-                    ));
-                }
-                KeyCode::Char('r') => {
-                    quel_core::refresh_custom_registry_cache();
-                    self.state.runtimes = probe_local_runtimes();
-                    self.state.providers = build_live_providers(&self.state.runtimes);
-                    self.sync_all_detected_providers();
-                    let warnings = quel_core::load_custom_registry().warnings;
-                    if warnings.is_empty() {
+                    KeyCode::Char('1') => {
+                        self.start_cloud_provider_auth(CloudProviderId::OpenRouter)
+                    }
+                    KeyCode::Char('2') => {
+                        self.start_cloud_provider_auth(CloudProviderId::GoogleAiStudio)
+                    }
+                    KeyCode::Char('3') => self.start_cloud_provider_auth(CloudProviderId::AgnesAi),
+                    KeyCode::Char('4') => {
+                        self.start_cloud_provider_auth(CloudProviderId::HuggingFace)
+                    }
+                    KeyCode::Char('5') => {
+                        self.start_cloud_provider_auth(CloudProviderId::CloudflareWorkersAi)
+                    }
+                    KeyCode::Char('6') => self.start_cloud_provider_auth(CloudProviderId::FalAi),
+                    KeyCode::Char('7') => {
+                        self.start_cloud_provider_auth(CloudProviderId::Replicate)
+                    }
+                    KeyCode::Char('8') => {
+                        self.start_cloud_provider_auth(CloudProviderId::GoogleColabGpu)
+                    }
+                    KeyCode::Char('9') => {
+                        self.start_cloud_provider_auth(CloudProviderId::Higgsfield)
+                    }
+                    KeyCode::Char('b') => {
+                        self.state.execution_backend = self.state.execution_backend.next();
                         self.state.status_toast = Some(format!(
-                            "Syncing all models for {} providers in parallel...",
-                            self.state.providers.len()
-                        ));
-                    } else {
-                        self.state.status_toast = Some(format!(
-                            "Config warning: {} · syncing {} providers...",
-                            warnings.join("; "),
-                            self.state.providers.len()
+                            "ExecutionBackend -> {}",
+                            self.state.execution_backend.label()
                         ));
                     }
-                }
-                KeyCode::Char('a') => {
-                    self.custom_add_form = Some(CustomAddForm::new());
-                    self.state.status_toast = Some(
+                    KeyCode::Char('r') => {
+                        quel_core::refresh_custom_registry_cache();
+                        self.state.runtimes = probe_local_runtimes();
+                        self.state.providers = build_live_providers(&self.state.runtimes);
+                        self.sync_all_detected_providers();
+                        let warnings = quel_core::load_custom_registry().warnings;
+                        if warnings.is_empty() {
+                            self.state.status_toast = Some(format!(
+                                "Syncing all models for {} providers in parallel...",
+                                self.state.providers.len()
+                            ));
+                        } else {
+                            self.state.status_toast = Some(format!(
+                                "Config warning: {} · syncing {} providers...",
+                                warnings.join("; "),
+                                self.state.providers.len()
+                            ));
+                        }
+                    }
+                    KeyCode::Char('a') => {
+                        self.custom_add_form = Some(CustomAddForm::new());
+                        self.state.status_toast = Some(
                         "Add Custom Provider / CLI: [1] API Provider or [2] Agent CLI · Esc cancels"
                             .into(),
                     );
-                }
-                KeyCode::Enter | KeyCode::Char(' ') => {
-                    let len = self.state.providers.len();
-                    if len > 0 {
-                        let idx = self.list_cursor % len;
-                        let p = self.state.providers[idx].clone();
-                        let key = canonical_provider_key(&p.name);
-                        self.active_provider = p.name.clone();
-                        self.active_model = self
-                            .synced_models
-                            .get(&key)
-                            .and_then(|v| v.first().cloned())
-                            .unwrap_or_else(|| p.default_model.clone());
-                        self.persist_active_brain_to_bot();
-                        self.request_model_sync(&p.name);
-                        self.state.status_toast = Some(format!(
-                            "Active provider -> {} ({})",
-                            self.active_provider, self.active_model
-                        ));
                     }
-                }
-                _ => {}
+                    KeyCode::Enter | KeyCode::Char(' ') => {
+                        let len = self.state.providers.len();
+                        if len > 0 {
+                            let idx = self.list_cursor % len;
+                            let p = self.state.providers[idx].clone();
+                            let key = canonical_provider_key(&p.name);
+                            self.active_provider = p.name.clone();
+                            self.active_model = self
+                                .synced_models
+                                .get(&key)
+                                .and_then(|v| v.first().cloned())
+                                .unwrap_or_else(|| p.default_model.clone());
+                            self.persist_active_brain_to_bot();
+                            self.request_model_sync(&p.name);
+                            self.state.status_toast = Some(format!(
+                                "Active provider -> {} ({})",
+                                self.active_provider, self.active_model
+                            ));
+                        }
+                    }
+                    _ => {}
                 }
             }
             Screen::Settings => {
@@ -1761,392 +1828,69 @@ impl App {
                 }
                 _ => {}
             },
-            Screen::Connect => self.handle_connect_key(key),
-            Screen::Lessons => self.handle_lessons_key(key),
             Screen::DevStudio => match key.code {
-                KeyCode::Char('1') => {
-                    self.studio_tab = DevStudioTab::Brief;
-                    self.state.status_toast =
-                        Some("Studio [1] Brief · brief.json positioning & channels".into());
-                }
-                KeyCode::Char('2') => {
-                    self.studio_tab = DevStudioTab::Bible;
-                    self.state.status_toast = Some(
-                        "Studio [2] Bible · studio-bible.json palette, safe zones & visual anchors"
-                            .into(),
-                    );
-                }
-                KeyCode::Char('3') => {
-                    self.studio_tab = DevStudioTab::Storyboard;
-                    self.state.status_toast = Some(
-                        "Studio [3] Storyboard · [↑/↓] select shot · [r] render shot · [R] full build"
-                            .into(),
-                    );
-                }
-                KeyCode::Char('4') => {
-                    self.studio_tab = DevStudioTab::Render;
-                    self.state.status_toast = Some(
-                        "Studio [4] Render · [g] generate · [o] open (mpv/xdg-open) · [a] 16:9/9:16"
-                            .into(),
-                    );
-                }
-                KeyCode::Char('5') => {
-                    self.studio_tab = DevStudioTab::Publish;
-                    if let Some(tx) = &self.dispatch_tx {
-                        let _ = tx.send(BackendDispatch::ProbeCloudKeyStatuses);
-                    }
-                    self.state.status_toast = Some(
-                        "Studio [5] Publish · [d] queue drip · [Enter] connect key · [x] remove"
-                            .into(),
-                    );
-                }
-                KeyCode::Char('f') if self.studio_tab == DevStudioTab::Render => {
-                    self.studio_asset_filter = self.studio_asset_filter.next();
-                    self.state.selected_studio_asset = 0;
-                    self.state.status_toast = Some(format!(
-                        "Render asset filter -> {}",
-                        self.studio_asset_filter.label()
-                    ));
-                }
-                KeyCode::Char('a') => {
-                    self.studio_aspect_9x16 = !self.studio_aspect_9x16;
-                    self.state.status_toast = Some(format!(
-                        "Studio aspect -> {} (safe bottom margin: {}px)",
-                        if self.studio_aspect_9x16 {
-                            "9:16 Reels/Shorts"
-                        } else {
-                            "16:9 YouTube/X"
-                        },
-                        if self.studio_aspect_9x16 {
-                            self.studio_project.bible.safe_zone_9x16.bottom_px
-                        } else {
-                            self.studio_project.bible.safe_zone_16x9.bottom_px
-                        }
-                    ));
-                }
-                KeyCode::Char('d') => {
-                    let aspect = if self.studio_aspect_9x16 { "9:16" } else { "16:9" };
-                    self.state.publish_slots.push(PublishSlot {
-                        channel: format!("Buffer/YouTube/X ({aspect})"),
-                        time: "Next Drip Slot".into(),
-                        title: format!(
-                            "{} — {}",
-                            self.studio_project.brief.product_name,
-                            self.studio_project.brief.tagline
-                        ),
-                        status: "QUEUED_LOCAL".into(),
-                    });
-                    self.state.status_toast = Some(format!(
-                        "Queued {aspect} studio project `{}` for $0 Queue-Drip in /market-yourself",
-                        self.studio_project.slug
-                    ));
-                }
-                KeyCode::Enter | KeyCode::Char(' ')
-                    if self.studio_tab == DevStudioTab::Publish =>
-                {
-                    if let Some(spec) = CLOUD_PROVIDER_SPECS.get(self.studio_key_cursor) {
-                        self.start_cloud_provider_auth(spec.id);
-                    }
-                }
-                KeyCode::Char('x') if self.studio_tab == DevStudioTab::Publish => {
-                    if let Some(spec) = CLOUD_PROVIDER_SPECS.get(self.studio_key_cursor) {
-                        self.connected_cloud_providers.remove(&spec.id);
-                        if let Some(tx) = &self.dispatch_tx {
-                            let _ =
-                                tx.send(BackendDispatch::DeleteProviderKey { provider: spec.id });
-                        }
-                        self.state.status_toast =
-                            Some(format!("Removed {} key from OS Keychain", spec.label));
-                    }
-                }
-                KeyCode::Char('k') => {
-                    if let Some(cid) = cloud_provider_for_image_provider(self.studio_image_provider)
-                    {
-                        self.start_cloud_provider_auth(cid);
-                    } else {
-                        self.studio_tab = DevStudioTab::Publish;
-                        self.state.status_toast = Some(
-                            "Switched to [5] Publish & Keys — select any provider & press Enter"
-                                .into(),
-                        );
-                    }
-                }
-                KeyCode::Char('o') => {
-                    let filtered = self.filtered_studio_assets();
-                    if let Some(asset) = filtered.get(self.state.selected_studio_asset) {
-                        if let Some(path) = asset.resolved_path() {
-                            match clipboard::open_media_detached(&path) {
-                                Ok(opener) => {
-                                    self.state.status_toast =
-                                        Some(format!("Opened `{path}` with {opener}"));
-                                }
-                                Err(e) => {
-                                    self.state.status_toast =
-                                        Some(format!("Failed to open `{path}`: {e}"));
-                                }
-                            }
-                        } else {
-                            self.state.status_toast =
-                                Some("Selected asset has no local file path yet".into());
-                        }
-                    }
-                }
-                KeyCode::Char('r') => {
-                    let worktree = self.active_project_dir();
-                    let saved = self.studio_project.save_manifests(&worktree);
-                    self.refresh_studio_assets();
-                    match saved {
-                        Ok(dir) => {
-                            let shot_id = self
-                                .studio_project
-                                .shots
-                                .get(self.studio_selected_shot)
-                                .map(|s| s.id.as_str())
-                                .unwrap_or("shot-01");
-                            self.state.status_toast = Some(format!(
-                                "Saved manifests to {} · queued shot `{shot_id}` ({} assets)",
-                                dir.display(),
-                                self.state.studio_assets.len()
-                            ));
-                        }
-                        Err(e) => {
-                            self.state.status_toast =
-                                Some(format!("Studio manifest save failed: {e}"));
-                        }
-                    }
-                }
-                KeyCode::Char('R') => {
-                    let worktree = self.active_project_dir();
-                    match quel_core::HostStudioRunner::assert_budget_approved(&self.studio_project)
-                    {
-                        Ok(()) => {
-                            let _ = self.studio_project.save_manifests(&worktree);
-                            self.state.status_toast = Some(format!(
-                                "Host Studio Runner ready for dual 16:9 + 9:16 build of `{}` ($0 / approved)",
-                                self.studio_project.slug
-                            ));
-                        }
-                        Err(e) => {
-                            self.state.status_toast = Some(format!("Approval required: {e}"));
-                        }
-                    }
-                }
-                KeyCode::Char('i') => {
+                KeyCode::Char('i') | KeyCode::Char('I') => {
                     let next = self.studio_image_provider.next();
                     self.set_studio_image_provider(next);
-                    let est = estimate_imagegen_cost(self.studio_image_provider, 1);
+                    self.state.status_toast = Some(format!("Image model -> {}", next.label()));
+                }
+                KeyCode::Char('r') | KeyCode::Char('R') => {
+                    self.refresh_studio_images();
                     self.state.status_toast = Some(format!(
-                        "imagegen -> {} (~${:.3} · {})",
-                        self.studio_image_provider.label(),
-                        est.est_usd,
-                        if est.requires_approval {
-                            "/approve gated"
-                        } else {
-                            "$0 instant"
-                        }
+                        "Dev Studio refreshed · {} images in .quel/media/images",
+                        self.studio_images.len()
                     ));
                 }
-                KeyCode::Char('v') => {
-                    let next = self.studio_video_provider.next();
-                    self.set_studio_video_provider(next);
-                    let est = estimate_videogen_cost(self.studio_video_provider, 5);
-                    self.state.status_toast = Some(format!(
-                        "videogen -> {} (~${:.2}/5s · {})",
-                        self.studio_video_provider.label(),
-                        est.est_usd,
-                        if est.requires_approval {
-                            "/approve gated"
-                        } else {
-                            "$0 local"
+                KeyCode::Char('d') | KeyCode::Char('D') => {
+                    let dir = self.active_project_dir().join(".quel/media/images");
+                    match std::fs::create_dir_all(&dir) {
+                        Ok(()) => match clipboard::open_path_detached(&dir.to_string_lossy()) {
+                            Ok(()) => {
+                                self.state.status_toast = Some(format!(
+                                    "Opened images folder `{}`",
+                                    dir.display()
+                                ));
+                            }
+                            Err(e) => {
+                                self.state.status_toast =
+                                    Some(format!("Could not open images folder: {e}"));
+                            }
+                        },
+                        Err(e) => {
+                            self.state.status_toast =
+                                Some(format!("Could not create images folder: {e}"));
                         }
-                    ));
+                    }
                 }
-                KeyCode::Char('g') => {
-                    let direct_native = matches!(
-                        self.studio_image_provider,
-                        ImageGenProvider::PollinationsFluxFree
-                            | ImageGenProvider::HuggingFaceFluxFree
-                            | ImageGenProvider::CloudflareFluxFree
-                            | ImageGenProvider::NanoBananaFlash
-                            | ImageGenProvider::NanoBananaLite
-                            | ImageGenProvider::NanoBananaPro
-                            | ImageGenProvider::AgnesImage21Flash
-                            | ImageGenProvider::AgnesImage20Flash
-                    );
-
-                    if direct_native {
-                        if let Some(tx) = self.dispatch_tx.clone() {
-                            let tid = self
-                                .resolved_active_bot()
-                                .map(|b| self.active_thread_key_for_bot(&b))
-                                .unwrap_or_else(|| "team".into());
-                            let (turn_id, cancel) = self.allocate_turn_token();
-                            let out_dir = self.active_project_dir().join(".quel/media/images");
-                            let cancel_for_run = cancel.clone();
-                            let _ = tx.send(BackendDispatch::GenerateImage {
-                                turn_id,
-                                cancel,
-                                thread_id: tid.clone(),
-                                prompt: "Minimalist dark graphite developer product hero card for QUEL AI agent workspace, crisp Swiss typography, warm amber accent, studio lighting, ultra clean".into(),
-                                provider: self.studio_image_provider,
-                                out_dir,
-                                reference_images: Vec::new(),
-                                aspect_ratio: Some(
-                                    if self.studio_aspect_9x16 { "9:16" } else { "16:9" }
-                                        .to_string(),
-                                ),
-                            });
-                            self.thread_runs.insert(
-                                turn_id,
-                                ThreadRunState::new(
-                                    self.studio_image_provider.label().into(),
-                                    None,
-                                    false,
-                                )
-                                .with_target(tid, "@studio", None)
-                                .bind_turn(turn_id, cancel_for_run),
-                            );
-                            self.state.status_toast = Some(format!(
-                                "Generating sample raster PNG via {}...",
-                                self.studio_image_provider.label()
-                            ));
-                        } else {
-                            self.state.status_toast = Some(
-                                "Use /imagegen <your prompt> in live mode to generate!".into(),
-                            );
-                        }
-                    } else {
-                        let est = estimate_imagegen_cost(self.studio_image_provider, 1);
-                        if est.requires_approval {
-                            let id = format!("APR-IMG-{}", self.state.approvals.len() + 1);
-                            self.state.approvals.push(ApprovalItem {
-                                id: id.clone(),
-                                bot_handle: "@studio".into(),
-                                kind: "MediaCost".into(),
-                                title: format!(
-                                    "Approve imagegen ({}, ~${:.3})",
-                                    self.studio_image_provider.label(),
-                                    est.est_usd
-                                ),
-                                summary: est.note,
-                                command_or_path: self.studio_image_provider.label().into(),
-                                diff_lines: vec![
-                                    format!("+ provider: {}", self.studio_image_provider.label()),
-                                    format!("+ est_cost_usd: ${:.3}", est.est_usd),
-                                ],
-                                warden_policy: vec!["media.cost_gate: HITL_REQUIRED".into()],
-                                status: ApprovalStatus::Pending,
-                            });
-                            self.state.status_toast = Some(format!(
-                                "Queued paid imagegen for cost approval ({id}) in /approve"
-                            ));
-                        } else {
-                            let out_dir = self.active_project_dir().join(".quel/media/images");
-                            let title =
-                                format!("Quel Asset #{}", self.state.studio_assets.len() + 1);
-                            match render_local_imagegen_svg(
-                                &title,
-                                "3.76 MiB Idle · 0.0% CPU",
-                                AspectPreset::Landscape16x9,
-                                &out_dir,
-                            ) {
-                                Ok(path) => {
-                                    let id = format!("IMG-{}", self.state.studio_assets.len() + 1);
-                                    self.state.studio_assets.push(StudioAsset {
-                                        id,
-                                        title: title.clone(),
-                                        kind: "imagegen (Local SVG $0)".into(),
-                                        resolution: "1280x720".into(),
-                                        protocol: "Pure-Rust SVG -> Kitty/Halfblocks".into(),
-                                        preview_art: vec![
-                                            "┏━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓".into(),
-                                            "┃  [QUEL STUDIO]                       ┃".into(),
-                                            format!("┃  {:<36}┃", title),
-                                            "┃  3.76 MiB Idle · 0.0% CPU            ┃".into(),
-                                            "┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛".into(),
-                                        ],
-                                        metadata: format!("Saved to {}", path.display()),
-                                        path: Some(path.clone()),
-                                    });
-                                    self.state.selected_studio_asset =
-                                        self.state.studio_assets.len().saturating_sub(1);
-                                    self.state.status_toast =
-                                        Some(format!("Generated $0 SVG -> {}", path.display()));
+                KeyCode::Char('o') | KeyCode::Enter => {
+                    let selected = self.studio_images.get(self.list_cursor).cloned();
+                    match selected {
+                        Some(img) => {
+                            let path = img.path.to_string_lossy().to_string();
+                            match clipboard::open_media_detached(&path) {
+                                Ok(opener) => {
+                                    self.state.status_toast = Some(format!(
+                                        "Opened `{}` with {opener}",
+                                        img.name
+                                    ));
                                 }
                                 Err(e) => {
-                                    self.state.status_toast = Some(format!("imagegen failed: {e}"));
+                                    self.state.status_toast =
+                                        Some(format!("Could not open `{}`: {e}", img.name));
                                 }
                             }
                         }
-                    }
-                }
-                KeyCode::Char('p') => {
-                    let plan = build_videocreator_plan(
-                        "Quel Launch Reel",
-                        AspectPreset::Portrait9x16,
-                        self.studio_image_provider,
-                        self.studio_video_provider,
-                        std::path::Path::new(".quel/media/clips/quel-launch-reel.mp4"),
-                    );
-                    let id = format!("VID-{}", self.state.studio_assets.len() + 1);
-                    self.state.studio_assets.push(StudioAsset {
-                        id,
-                        title: format!("videocreator: {}", plan.title),
-                        kind: format!(
-                            "9:16 Reel ({} scenes · ~${:.2})",
-                            plan.scenes.len(),
-                            plan.total_est_usd
-                        ),
-                        resolution: "1080x1920".into(),
-                        protocol: "Remotion + Typst + FFmpeg (+faststart)".into(),
-                        preview_art: plan
-                            .scenes
-                            .iter()
-                            .map(|s| {
-                                format!(
-                                    "Scene {} ({}s · {}): {}",
-                                    s.index, s.duration_secs, s.tool, s.caption
-                                )
-                            })
-                            .collect(),
-                        metadata: "Ready to drip via /market-yourself (Buffer/IG/YT)".into(),
-                        path: Some(std::path::PathBuf::from(
-                            ".quel/media/clips/quel-launch-reel.mp4",
-                        )),
-                    });
-                    self.state.publish_slots.push(PublishSlot {
-                        channel: "IG Reels / YT Shorts".into(),
-                        time: "Next Drip Slot".into(),
-                        title: plan.title.clone(),
-                        status: "DRAFT (videocreator)".into(),
-                    });
-                    self.state.selected_studio_asset =
-                        self.state.studio_assets.len().saturating_sub(1);
-                    self.state.status_toast = Some(format!(
-                        "Created 4-scene videocreator plan (~${:.2}) & queued draft in /market-yourself",
-                        plan.total_est_usd
-                    ));
-                }
-                KeyCode::Left | KeyCode::Char('h') => {
-                    let len = self.state.studio_assets.len();
-                    if len > 0 {
-                        self.state.selected_studio_asset = if self.state.selected_studio_asset == 0
-                        {
-                            len - 1
-                        } else {
-                            self.state.selected_studio_asset - 1
-                        };
-                    }
-                }
-                KeyCode::Right | KeyCode::Char('l') | KeyCode::Enter => {
-                    let len = self.state.studio_assets.len();
-                    if len > 0 {
-                        self.state.selected_studio_asset =
-                            (self.state.selected_studio_asset + 1) % len;
+                        None => {
+                            self.state.status_toast = Some(
+                                "No generated images yet. Run /imggen <prompt> first.".into(),
+                            );
+                        }
                     }
                 }
                 _ => {}
             },
+            Screen::Connect => self.handle_connect_key(key),
+            Screen::Lessons => self.handle_lessons_key(key),
             _ => {}
         }
     }
@@ -2184,8 +1928,7 @@ impl App {
                     self.slash_explicitly_selected = true;
                     return;
                 }
-                KeyCode::Enter
-                | KeyCode::Tab
+                KeyCode::Enter | KeyCode::Tab
                     if !(key.code == KeyCode::Tab
                         && key.modifiers.contains(KeyModifiers::SHIFT)) =>
                 {
@@ -2201,7 +1944,7 @@ impl App {
                             if key.code == KeyCode::Tab
                                 || matches!(
                                     opt.value.as_str(),
-                                    "/imagegen" | "/raw-img" | "/videogen" | "/videocreator"
+                                    "/imggen" | "/rawimage"
                                 )
                             {
                                 self.slash_popup_open = false;
@@ -2210,7 +1953,7 @@ impl App {
                                 self.composer_row = 0;
                                 if matches!(
                                     opt.value.as_str(),
-                                    "/imagegen" | "/raw-img" | "/videogen" | "/videocreator"
+                                    "/imggen" | "/rawimage"
                                 ) {
                                     self.state.status_toast = Some(format!(
                                         "Type your idea after `{} ` and press Enter (Research -> Plan -> Generate)",
@@ -2355,8 +2098,7 @@ impl App {
                 self.send_chat_message(pending.prompt);
             }
             KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
-                self.state.status_toast =
-                    Some(format!("Cancelled creating {}", pending.handle));
+                self.state.status_toast = Some(format!("Cancelled creating {}", pending.handle));
             }
             _ => {
                 self.pending_quick_spawn = Some(pending);
@@ -2712,57 +2454,18 @@ impl App {
         match key.code {
             KeyCode::Char('1') => {
                 self.connect.mcp_search_active = false;
-                self.connect.tab = ConnectTab::Colab;
-                self.state.status_toast = Some("Tab [1]: BYO Google Colab GPU Burst".into());
-            }
-            KeyCode::Char('2') => {
-                self.connect.mcp_search_active = false;
                 self.connect.tab = ConnectTab::VpsQuelBox;
                 self.state.status_toast =
-                    Some("Tab [2]: VPS / Quel Box · [a/b/c or ←/→] switch path".into());
+                    Some("Tab [1]: VPS / Quel Box · [a/b/c or ←/→] switch path".into());
             }
-            KeyCode::Char('3') => {
+            KeyCode::Char('2') | KeyCode::Char('3') => {
                 self.connect.mcp_search_active = false;
                 self.connect.tab = ConnectTab::McpMarketplace;
                 self.state.status_toast = Some(
-                    "Tab [3]: MCP Marketplace · [↑/↓] browse · [s] search · [f] filter".into(),
+                    "Tab [2]: MCP Marketplace · [↑/↓] browse · [s] search · [f] filter".into(),
                 );
             }
             _ => match self.connect.tab {
-                ConnectTab::Colab => match key.code {
-                    KeyCode::Char('g') => {
-                        self.connect.colab_gpu_idx = (self.connect.colab_gpu_idx + 1) % 4;
-                    }
-                    KeyCode::Char('m') => {
-                        self.connect.colab_oneshot = !self.connect.colab_oneshot;
-                    }
-                    KeyCode::Char('r') => {
-                        if let Some(tx) = &self.dispatch_tx {
-                            let _ = tx.send(BackendDispatch::ProbeColab);
-                            self.state.status_toast =
-                                Some("Probing local google-colab-cli...".into());
-                        } else {
-                            self.state.status_toast =
-                                Some("Colab probe requires live mode (not --demo)".into());
-                        }
-                    }
-                    KeyCode::Char('i') => {
-                        let (bin, args) = colab_install_command();
-                        let args_vec: Vec<String> = args.into_iter().map(str::to_string).collect();
-                        self.spawn_playground("colab-install", bin, args_vec);
-                    }
-                    KeyCode::Char('l') => {
-                        let (bin, args) = colab_auth_command();
-                        let args_vec: Vec<String> = args.into_iter().map(str::to_string).collect();
-                        self.spawn_playground("colab-login", bin, args_vec);
-                    }
-                    KeyCode::Char('b') => {
-                        self.state.execution_backend = ExecutionBackend::ByoColabCli;
-                        self.state.status_toast =
-                            Some("ExecutionBackend -> BYO Colab CLI (GPU Burst)".into());
-                    }
-                    _ => {}
-                },
                 ConnectTab::VpsQuelBox => match key.code {
                     KeyCode::Char('a') => {
                         self.connect.vps_mode = 0;
@@ -2812,7 +2515,15 @@ impl App {
                         } else {
                             "/tmp/quel-box-bootstrap.sh"
                         };
-                        let _ = std::fs::write(out_path, content);
+                        let content = content.to_string();
+                        let path_for_write = out_path.to_string();
+                        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                            handle.spawn_blocking(move || {
+                                let _ = std::fs::write(&path_for_write, content);
+                            });
+                        } else {
+                            let _ = std::fs::write(out_path, content);
+                        }
                         self.state.status_toast =
                             Some(format!("Exported Quel Box setup to {out_path}"));
                     }

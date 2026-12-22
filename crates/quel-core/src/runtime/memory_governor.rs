@@ -167,10 +167,7 @@ impl MemoryGovernor {
             if rel.is_empty() || rel == "/" {
                 continue;
             }
-            let dir = self
-                .inner
-                .cgroup_root
-                .join(rel.trim_start_matches('/'));
+            let dir = self.inner.cgroup_root.join(rel.trim_start_matches('/'));
             if dir.join("memory.reclaim").is_file() {
                 return Some(dir);
             }
@@ -451,8 +448,11 @@ mod tests {
     #[test]
     fn idle_secs_defaults_to_30_when_env_unset_or_invalid() {
         let any_valid = env_secs(IDLE_RECLAIM_ENV).or_else(|| env_secs(LEGACY_RECLAIM_ENV));
-        assert_eq!(any_valid.unwrap_or(DEFAULT_IDLE_RECLAIM_S), idle_reclaim_secs());
-        assert!(DEFAULT_IDLE_RECLAIM_S >= 30);
+        assert_eq!(
+            any_valid.unwrap_or(DEFAULT_IDLE_RECLAIM_S),
+            idle_reclaim_secs()
+        );
+        const { assert!(DEFAULT_IDLE_RECLAIM_S >= 30) };
     }
 
     #[cfg(unix)]
@@ -460,10 +460,7 @@ mod tests {
     fn noops_when_cgroup_v2_is_missing_or_not_writable() {
         use std::os::unix::fs::PermissionsExt;
 
-        let base = std::env::temp_dir().join(format!(
-            "quel-mem-gov-test-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let base = std::env::temp_dir().join(format!("quel-mem-gov-test-{}", uuid::Uuid::new_v4()));
         let proc_root = base.join("proc");
         let cgroup_root = base.join("cg");
         std::fs::create_dir_all(proc_root.join("4242")).unwrap();
@@ -491,7 +488,10 @@ mod tests {
         let freed = gov.reclaim_pid(4242);
         assert_eq!(freed, 0, "no memory.current delta => 0");
         let events = gov.reap_once(now_ms() + 5_000);
-        assert!(events.len() <= 1, "reaper must not fail on an unwritable cgroup");
+        assert!(
+            events.len() <= 1,
+            "reaper must not fail on an unwritable cgroup"
+        );
 
         // A completely missing cgroup file is also a silent no-op.
         let gov2 = MemoryGovernor::with_config(

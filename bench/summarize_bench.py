@@ -49,6 +49,14 @@ def meta_machine(meta: dict[str, Any]) -> str:
     return str(meta.get("machine", ""))
 
 
+def commit_for_run(doc: dict[str, Any], meta: dict[str, Any]) -> str:
+    date = str(doc.get("started_at") or "")[:10]
+    sup = meta.get("supplement") or {}
+    if date and str(sup.get("date") or "") == date and sup.get("commit_short"):
+        return str(sup["commit_short"])
+    return meta_commit(meta)
+
+
 def runtime_for(doc: dict[str, Any]) -> str:
     rt = doc.get("runtime")
     if rt in ("opencode", "devin"):
@@ -147,7 +155,7 @@ def row_for_run(doc: dict[str, Any], meta: dict[str, Any]) -> dict[str, Any]:
     started = doc.get("started_at", "")
     return {
         "date": started[:10] if started else meta_date(meta),
-        "commit": meta_commit(meta),
+        "commit": commit_for_run(doc, meta),
         "machine": meta_machine(meta),
         "runtime": runtime_for(doc),
         "condition": cond,
@@ -227,6 +235,13 @@ def write_notes(results_dir: Path, meta: dict[str, Any], docs: list[dict[str, An
         "| Runtime | Condition | Run | Valid | Tasks | Attempts | Task retries | Failure classes | Notes |",
         "|---|---|---|---|---|---:|---:|---|---|",
     ]
+    sup = meta.get("supplement") or {}
+    if sup:
+        lines.insert(4, (
+            f"- Supplement: {sup.get('date', '')} opencode quota-reset reruns, "
+            f"commit `{sup.get('commit_short', '')}` (dirty={sup.get('git_dirty')}); "
+            f"{sup.get('reason', '')}"
+        ))
     for d in sorted(docs, key=lambda x: (runtime_for(x), str(x.get("condition")), str(x.get("run_id")))):
         s = d.get("summary", {})
         attempts = d.get("attempts") or []

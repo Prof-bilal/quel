@@ -1,24 +1,30 @@
 use crate::exec::{BackendError, ExecOutput, ExecRequest, ExecutionBackend, posix_single_quote};
 use crate::security::{WardenPolicySpec, strip_ansi_escapes};
 use async_trait::async_trait;
+use std::collections::HashMap;
 use std::process::Stdio;
-use std::time::Instant;
+use std::sync::{LazyLock, RwLock};
+use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
+
+const SSH_PREFLIGHT_TTL: Duration = Duration::from_secs(120);
+
+/// Successful remote `warden doctor` checks per `user@host`, cached to match local WardenRunner.
+static SSH_PREFLIGHT_CACHE: LazyLock<RwLock<HashMap<String, Instant>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
 
 /// Fail-closed remote execution backend over Tailscale / SSH ("Quel Box").
 /// Runs `warden doctor` on the remote host before executing; never runs unsandboxed remotely.
 #[derive(Debug, Clone)]
 pub struct SshQuelBox {
     pub user_host: String, // e.g. "ubuntu@quel-oracle-box" (Tailscale MagicDNS)
-    pub remote_policy_path: String,
 }
 
 impl SshQuelBox {
     pub fn new(user_host: impl Into<String>) -> Self {
         Self {
             user_host: user_host.into(),
-            remote_policy_path: "/run/user/1000/quel/bot-policy.yaml".into(),
         }
     }
 
@@ -28,7 +34,10 @@ impl SshQuelBox {
         let q_bundle = posix_single_quote(bundle_path);
         let q_host = posix_single_quote(&self.user_host);
         let q_rdir = posix_single_quote(remote_dir);
-        let scp_target = posix_single_quote(&format!("{}:{}/quel-sync.bundle", self.user_host, remote_dir));
+        let scp_target = posix_single_quote(&format!(
+            "{}:{}/quel-sync.bundle",
+            self.user_host, remote_dir
+        ));
         let inner = format!(
             "mkdir -p {q_rdir} && cd {q_rdir} && (git rev-parse --is-inside-work-tree >/dev/null 2>&1 || git init) && git pull ./quel-sync.bundle HEAD"
         );
@@ -47,7 +56,7 @@ impl SshQuelBox {
             .collect::<Vec<_>>()
             .join(" ");
         format!(
-            "POL=$(mktemp /tmp/quel-policy-XXXXXX.yaml) && chmod 600 \"$POL\" && trap 'rm -f \"$POL\"' EXIT && cat > \"$POL\" && warden run --policy \"$POL\" -- {quoted_args}"
+            "POL=$(mktemp /tmp/quel-policy-XXXXXX.yaml) && chmod 600 \"$POL\" && trap 'rm -f \"$POL\"' EXIT && cat > \"$POL\" && POL_SHA=$(sha256sum \"$POL\" | cut -d' ' -f1) && warden run --policy \"$POL\" --policy-sha256 \"$POL_SHA\" -- {quoted_args}"
         )
     }
 
@@ -69,6 +78,12 @@ impl ExecutionBackend for SshQuelBox {
     }
 
     async fn preflight(&self) -> Result<(), BackendError> {
+        if let Ok(cache) = SSH_PREFLIGHT_CACHE.read()
+            && let Some(checked_at) = cache.get(&self.user_host)
+            && checked_at.elapsed() < SSH_PREFLIGHT_TTL
+        {
+            return Ok(());
+        }
         let mut args = self.base_ssh_args();
         args.push("warden doctor".into());
         let out = Command::new("ssh")
@@ -89,24 +104,31 @@ impl ExecutionBackend for SshQuelBox {
                 self.user_host
             )));
         }
+        if let Ok(mut cache) = SSH_PREFLIGHT_CACHE.write() {
+            cache.insert(self.user_host.clone(), Instant::now());
+        }
         Ok(())
     }
 
     async fn execute(&self, req: ExecRequest) -> Result<ExecOutput, BackendError> {
         self.preflight().await?;
         let t0 = Instant::now();
-        let policy_spec = WardenPolicySpec {
+        let mut policy_spec = WardenPolicySpec {
             command: req.command.clone(),
             read_paths: req.policy.read_only_paths.clone(),
-            write_paths: vec![req.policy.worktree.clone()],
-            mask_secrets: true,
-            mask_paths: Vec::new(),
+            write_paths: req.policy.write_paths.clone(),
+            mask_secrets: req.policy.mask_secrets,
+            mask_paths: req.policy.mask_paths.clone(),
             allow_hosts: req.policy.allow_hosts.clone(),
             allow_env: req.policy.allow_env.clone(),
-            run_shell: false,
+            run_shell: req.policy.run_shell,
             memory_mb: req.policy.memory_mb,
             timeout_s: req.policy.timeout_secs.min(u32::MAX as u64) as u32,
         };
+        if !policy_spec.read_paths.contains(&req.policy.worktree) {
+            policy_spec.read_paths.push(req.policy.worktree.clone());
+        }
+        policy_spec.sanitize_mount_paths();
         let policy_yaml = policy_spec.to_yaml();
         let remote_cmd = Self::build_remote_exec_command(&req.command);
         let mut args = self.base_ssh_args();
@@ -132,8 +154,8 @@ impl ExecutionBackend for SshQuelBox {
 
         Ok(ExecOutput {
             exit_code: out.status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            stdout: crate::context::redact_secrets(&String::from_utf8_lossy(&out.stdout)),
+            stderr: crate::context::redact_secrets(&String::from_utf8_lossy(&out.stderr)),
             duration: t0.elapsed(),
             backend_id: self.id(),
         })
@@ -161,5 +183,7 @@ mod tests {
         ]);
         assert!(exec.contains("'echo' 'hello; $(whoami) '\\''quoted'\\'''"));
         assert!(exec.contains("mktemp /tmp/quel-policy-XXXXXX.yaml"));
+        assert!(exec.contains("--policy-sha256"));
+        assert!(exec.contains("sha256sum"));
     }
 }

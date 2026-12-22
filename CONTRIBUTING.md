@@ -29,7 +29,7 @@ Live agent turns use a separate [Warden](https://github.com/Prof-bilal/Warden) b
 | `quel-rea` | Reverse-engineering and analysis tooling |
 | `quel-tui` | `ratatui` terminal UI and the `quel` binary |
 
-The legacy egui GUI lives in `archive/quel-ui/` and is excluded from the workspace. Old design notes are in `docs/archive/`.
+Old design notes are in `docs/archive/`.
 
 ## Checks to run before opening a PR
 
@@ -40,6 +40,12 @@ cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo deny check
+```
+
+For one end-to-end verification command (core tests, TUI tests, release builds, and the Warden safety suite), run:
+
+```bash
+bash scripts/verify.sh
 ```
 
 Useful focused checks while developing the TUI:

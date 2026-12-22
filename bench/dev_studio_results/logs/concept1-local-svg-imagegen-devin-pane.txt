@@ -1,0 +1,46 @@
+  quel  ·  ▪ work  ·  @builder                                                                                                   0● 1◐ 0○ · 0 MiB  ● 0.0% idle
+                       │
+  ▾ PROJECTS  [+]      │  clean text/data card, DO NOT send text-heavy graphics to FLUX.
+    ▸ work             │    Instead, output one self-contained, clean 16:9 (viewBox="0 0 1600 900") SVG inside:
+  ▾ BOTS               │    [[QUEL_RENDER_SVG]]<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 900">...</svg>[[/QUEL_RENDER_SVG]]
+    ◐ ⚡ @builder      │    Use the exact real numbers, labels, and units from the user request. Use crisp system sans-serif/monospace fonts (`Inter, DejaVu
+                       │  Sans, sans-serif` and `DejaVu Sans Mono, monospace`). Keep generous whitespace, zero clipped text, and zero gridline clutter.
+                       │    Quel extracts the SVG and renders it locally with pure-Rust resvg into `.svg` + 2x `.png` in under 50ms at $0 offline.
+                       │    Save final output in `.quel/media/` so the user can press `[o]` in `/dev-studio` immediately.
+                       │
+                       │  ● ⚡ @builder · now
+                       │    ▸ Thought (9.1s) · [✓ devin-pool Finished `devin` (swe-2-flash-m… · 9.0s] [✓ generate_image exact vector SVG · resvg ($0 of…] [t
+                       │  to expand]
+                       │    DEVIN_TUI_BOT_OKI'll create the Quel mascot/brand mark as a self-contained vector SVG —
+                       │    geometric bot emblem paired with a shield badge, flat fills only, no text, no gradients.
+                       │
+                       │    Rendering exact vector SVG locally with resvg ($0 offline).
+                       │
+                       │    Design rationale:
+                       │    • Concept: Warden-containment shield badge housing a geometric bot head — the shield reads
+                       │      "containment," the bot reads "builder agent." Flat vector, zero gradients, no text.
+                       │    • Palette: deep indigo #312E81 / #4F46E5 (badge + visor), off-white #F8FAFC (bot chassis —
+                       │      legible on both dark and light backgrounds), cyan #22D3EE (antenna beacon accent), slate
+                       │      #94A3B8 (grille detail).
+                       │    • Legibility: The badge silhouette and high-contrast white-on-indigo emblem hold at 64×64;
+                       │      geometry uses only straight lines, arcs, and rounded joins so it stays crisp at any scale.
+                       │    • Negative constraints honored: no raster, no gradients, no text, no grid clutter.
+                       │
+                       │  ● 🤖 @studio · just now
+                       │    ▸ [✓ imagegen /home/abullah/Documents/agent-l… · 3.2s] [t to expand]
+                       │    Generated real raster image via `local/resvg-svg ($0 offline)` (42.5 KiB):
+                       │    • Saved to
+                       │      /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/.quel/media/images/loc
+                       │      al-svg-40d3a45c.png
+                       │    • Open /dev-studio and press `o` to view it!
+                       │
+                       │    Rendered locally with resvg at 2560×1440 px (2× crisp vector raster, $0 offline). SVG source:
+                       │    /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/.quel/media/images/local
+                       │    -svg-40d3a45c.svg
+                       │
+                       │  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+                       │  > █Message @builder, type @ to switch bot, or / for commands...
+                       │  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+                       │  ✓ local/resvg-svg ($0 offline) saved /home/abullah/Documents/agent-le        @builder · swe-2-flash-medium · high · [⚡ full access]
+                       │  Tip: Shift+Enter / Alt+Enter inserts a newline · Enter sends · /clear resets thread
+                       │

@@ -6,7 +6,6 @@ members = [
     "crates/quel-rea",
     "crates/quel-tui",
 ]
-exclude = ["ui", "archive/quel-ui"]
 
 [workspace.package]
 version = "0.1.0"

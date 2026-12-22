@@ -16,12 +16,10 @@ const INLINE_CODE_FG: Color = Color::Rgb(138, 196, 255);
 pub fn render_markdown(body: &str, indent: &str, max_width: u16) -> Vec<Line<'static>> {
     let mut out = Vec::new();
     let mut in_code_block = false;
-    let prose_width = max_width.min(MAX_PROSE_WIDTH).max(MIN_PROSE_WIDTH) as usize;
+    let prose_width = max_width.clamp(MIN_PROSE_WIDTH, MAX_PROSE_WIDTH) as usize;
     let code_total_width = max_width.saturating_sub(4).max(1) as usize;
     let code_prefix_width = UnicodeWidthStr::width(indent) + 2;
-    let code_content_width = code_total_width
-        .saturating_sub(code_prefix_width)
-        .max(1);
+    let code_content_width = code_total_width.saturating_sub(code_prefix_width).max(1);
 
     for raw_line in body.lines() {
         let trimmed = raw_line.trim();
@@ -48,10 +46,7 @@ pub fn render_markdown(body: &str, indent: &str, max_width: u16) -> Vec<Line<'st
             for chunk in wrap_code_line(raw_line, code_content_width) {
                 out.push(Line::from(vec![
                     Span::styled(format!("{indent}│ "), theme::muted_style()),
-                    Span::styled(
-                        chunk,
-                        Style::default().fg(theme::EMERALD).bg(theme::BG),
-                    ),
+                    Span::styled(chunk, Style::default().fg(theme::EMERALD).bg(theme::BG)),
                 ]));
             }
             continue;
@@ -161,9 +156,7 @@ fn parse_numbered_item(trimmed: &str) -> Option<(&str, &str)> {
 }
 
 fn line_is_blank(line: &Line<'_>) -> bool {
-    line.spans
-        .iter()
-        .all(|span| span.content.trim().is_empty())
+    line.spans.iter().all(|span| span.content.trim().is_empty())
 }
 
 fn wrap_code_line(raw: &str, max_width: usize) -> Vec<String> {
@@ -340,19 +333,48 @@ fn find_single_asterisk(text: &str) -> Option<usize> {
     None
 }
 
+/// Find the next `[label](url)` inline Markdown link in `text`.
+/// Returns `(start, label_end, url_start, url_end)` byte offsets.
+fn next_markdown_link(text: &str) -> Option<(usize, usize, usize, usize)> {
+    let mut search_from = 0usize;
+    while let Some(rel_start) = text[search_from..].find('[') {
+        let start = search_from + rel_start;
+        let label_start = start + 1;
+        let Some(label_end_rel) = text[label_start..].find(']') else {
+            return None;
+        };
+        let label_end = label_start + label_end_rel;
+        let after_label = label_end + 1;
+        if text[after_label..].starts_with('(') {
+            let url_start = after_label + 1;
+            if let Some(url_end_rel) = text[url_start..].find(')') {
+                let url_end = url_start + url_end_rel;
+                if label_end > label_start && url_end > url_start {
+                    return Some((start, label_end, url_start, url_end));
+                }
+            }
+        }
+        search_from = start + 1;
+    }
+    None
+}
+
 fn parse_inline_spans(text: &str) -> Vec<Span<'static>> {
     let plain = || Style::default().fg(theme::PRIMARY);
     let bold = || plain().add_modifier(Modifier::BOLD);
     let italic = || plain().add_modifier(Modifier::ITALIC);
     let code = || Style::default().fg(INLINE_CODE_FG).bg(theme::SURFACE);
+    let link = || Style::default().fg(INLINE_CODE_FG).add_modifier(Modifier::UNDERLINED);
 
     let mut spans = Vec::new();
     let mut rest = text;
     while !rest.is_empty() {
+        let link_match = next_markdown_link(rest);
         let next = [
             (rest.find("**"), 0u8),
             (find_single_asterisk(rest), 1u8),
             (rest.find('`'), 2u8),
+            (link_match.map(|l| l.0), 3u8),
         ]
         .into_iter()
         .filter_map(|(idx, kind)| idx.map(|i| (i, kind)))
@@ -386,13 +408,23 @@ fn parse_inline_spans(text: &str) -> Vec<Span<'static>> {
                     break;
                 }
             }
-            _ => {
+            2 => {
                 let after = &rest[idx + 1..];
                 if let Some(end) = after.find('`') {
                     if end > 0 {
                         spans.push(Span::styled(after[..end].to_string(), code()));
                     }
                     rest = &after[end + 1..];
+                } else {
+                    spans.push(Span::styled(rest[idx..].to_string(), plain()));
+                    break;
+                }
+            }
+            _ => {
+                if let Some((_, label_end, _url_start, url_end)) = link_match {
+                    let label = &rest[idx + 1..label_end];
+                    spans.push(Span::styled(label.to_string(), link()));
+                    rest = &rest[url_end + 1..];
                 } else {
                     spans.push(Span::styled(rest[idx..].to_string(), plain()));
                     break;
@@ -483,7 +515,8 @@ mod tests {
             lines
                 .iter()
                 .flat_map(|line| line.spans.iter())
-                .all(|span| !span.content.contains(" Cargo.toml ") && !span.content.contains(" foo "))
+                .all(|span| !span.content.contains(" Cargo.toml ")
+                    && !span.content.contains(" foo "))
         );
         let body_line = lines
             .iter()
@@ -491,6 +524,23 @@ mod tests {
             .find(|line| line.contains("Open"))
             .expect("paragraph line");
         assert_eq!(body_line, "  Open Cargo.toml and check foo.");
+    }
+
+    #[test]
+    fn markdown_links_render_label_without_raw_url_syntax() {
+        let body = "## How questions work\n\n**1. Prompt layer** see [chat.rs:1010-1012](file:///home/abullah/chat.rs#L1010-L1012) for details.";
+        let rendered: Vec<String> = render_markdown(body, "  ", 100)
+            .iter()
+            .map(line_text)
+            .collect();
+        let joined = rendered.join("\n");
+        assert!(joined.contains("How questions work"));
+        assert!(!joined.contains("## How questions work"));
+        assert!(joined.contains("1. Prompt layer"));
+        assert!(!joined.contains("**1. Prompt layer**"));
+        assert!(joined.contains("chat.rs:1010-1012"));
+        assert!(!joined.contains("file:///home/abullah/chat.rs"));
+        assert!(!joined.contains("](file://"));
     }
 
     #[test]
