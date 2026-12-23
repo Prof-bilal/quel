@@ -63,7 +63,7 @@ def _launch_tmux(session, state_dir, workdir):
     time.sleep(3.2)
 
 
-def prepare_state(image_provider="pollinations", video_provider="hyperframes",
+def prepare_state(image_provider="local_svg", video_provider="hyperframes",
                   state_dir=STATE, workdir=WORKDIR, clean_workdir=False):
     global STATE, DB
     if clean_workdir:

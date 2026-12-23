@@ -1,0 +1,76 @@
+{
+  "shots": [
+    {
+      "id": "quel-team-chat",
+      "target_type": "terminal",
+      "path": "quel-team-chat.mp4",
+      "media_kind": "video",
+      "duration_s": 17.933333,
+      "focus_rects": [
+        {
+          "t": 7.0,
+          "x": 560,
+          "y": 220,
+          "w": 1160,
+          "h": 520,
+          "label": "One workspace \u00b7 Shared SQLite memory \u00b7 Zero cloud control plane"
+        }
+      ],
+      "summary": "Controlled PTY capture of `target/debug/quel --demo` (538 frame(s) at 30fps, exit 0)"
+    },
+    {
+      "id": "quel-team-chat-key",
+      "target_type": "terminal",
+      "path": "quel-team-chat-key.png",
+      "media_kind": "image",
+      "duration_s": 0.0,
+      "focus_rects": [],
+      "summary": "Keyframe screenshot from `target/debug/quel --demo`"
+    },
+    {
+      "id": "quel-threads",
+      "target_type": "terminal",
+      "path": "quel-threads.mp4",
+      "media_kind": "video",
+      "duration_s": 19.2,
+      "focus_rects": [],
+      "summary": "Controlled PTY capture of `target/debug/quel --demo` (576 frame(s) at 30fps, exit 0)"
+    },
+    {
+      "id": "quel-threads-key",
+      "target_type": "terminal",
+      "path": "quel-threads-key.png",
+      "media_kind": "image",
+      "duration_s": 0.0,
+      "focus_rects": [],
+      "summary": "Keyframe screenshot from `target/debug/quel --demo`"
+    },
+    {
+      "id": "quel-approval",
+      "target_type": "terminal",
+      "path": "quel-approval.mp4",
+      "media_kind": "video",
+      "duration_s": 15.333333,
+      "focus_rects": [
+        {
+          "t": 6.5,
+          "x": 420,
+          "y": 560,
+          "w": 520,
+          "h": 350,
+          "label": "Warden fail-closed \u00b7 .env ~/.ssh ~/.aws denied"
+        }
+      ],
+      "summary": "Controlled PTY capture of `target/debug/quel --demo` (460 frame(s) at 30fps, exit 0)"
+    },
+    {
+      "id": "quel-approval-key",
+      "target_type": "terminal",
+      "path": "quel-approval-key.png",
+      "media_kind": "image",
+      "duration_s": 0.0,
+      "focus_rects": [],
+      "summary": "Keyframe screenshot from `target/debug/quel --demo`"
+    }
+  ]
+}

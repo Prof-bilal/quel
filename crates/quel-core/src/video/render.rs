@@ -1,0 +1,1270 @@
+use crate::studio::capture::{FocusRect, ShotEntry, ShotManifest, ShotMediaKind, probe_duration_s};
+use crate::studio::{
+    ImageCredentials, ImageGenOptions, ImageGenProvider, ImageGenRequest, generate_image,
+    generate_local_brand_svg_image_with_aspect,
+};
+use crate::video::archetypes;
+use crate::video::avatar;
+use crate::video::grounding::{self, ProductRelevance};
+use crate::video::product_context::{
+    BrandPalette, ProductContext, ProductContextInput, ProductMetric,
+    build_product_context,
+};
+use crate::video::storyboard::{
+    MediaKind, Scene, SceneKind, SceneLayout, Storyboard, VideoMode, VisualType,
+    find_shot_for_scene, is_video_ext,
+};
+use crate::video::local_tts;
+use crate::video::tts::{
+    CaptionBeat, WordTiming, build_caption_beats, ffprobe_duration_sec, format_srt, format_vtt,
+    resolve_voice_clip, word_timings,
+};
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const RENDERER_JS: &str = include_str!("../../assets/studio/renderer/quel_renderer.mjs");
+
+#[derive(Debug, Clone, Default)]
+pub struct RenderOptions {
+    pub project_dir: PathBuf,
+    /// Final media output directory. Default: `<project>/.quel/media/videos`.
+    pub out_dir: Option<PathBuf>,
+    /// Embed an SRT subtitle stream into the MP4 in addition to sidecar files.
+    pub embed_subtitles: bool,
+    /// Keep the captured per-frame JPEGs after encoding.
+    pub keep_frames: bool,
+    pub image_credentials: ImageCredentials,
+    /// Output mode: marketing | technical | presenter. Overrides storyboard.mode.
+    pub mode: Option<VideoMode>,
+    /// Optional shots folder override.
+    pub shots_dir: Option<PathBuf>,
+    /// Optional target URL override for product grounding.
+    pub target_url: Option<String>,
+    /// Capture FPS for the HTML renderer frames (default: min(board.fps, 30)).
+    pub capture_fps: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScenePlan {
+    pub id: String,
+    pub kind: String,
+    pub duration_sec: f64,
+    pub voice_clip: String,
+    pub media_source: String,
+    pub media_path: Option<String>,
+    pub media_is_video: bool,
+    pub visual_type: String,
+    pub layout: String,
+    pub product_grounded: bool,
+    pub focus_rects: usize,
+    pub beats: usize,
+    pub captions: Vec<CaptionBeat>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct QaFailure {
+    #[serde(default)]
+    pub check: String,
+    #[serde(default)]
+    pub scene: Option<String>,
+    pub message: String,
+    #[serde(default)]
+    pub time: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct QaReport {
+    #[serde(default)]
+    pub passed: bool,
+    #[serde(default)]
+    pub failures: Vec<QaFailure>,
+    #[serde(default)]
+    pub checks_run: Vec<String>,
+    #[serde(default)]
+    pub samples_checked: u32,
+    #[serde(default)]
+    pub product_relevance_ratio: f64,
+    #[serde(default)]
+    pub grounded_scenes: usize,
+    #[serde(default)]
+    pub total_scenes: usize,
+    #[serde(default)]
+    pub keyframes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RenderReport {
+    pub title: String,
+    pub archetype: String,
+    pub mode: String,
+    pub aspect_ratio: String,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub capture_fps: u32,
+    pub total_duration: f64,
+    pub end_card_start: Option<f64>,
+    pub output_mp4: String,
+    pub poster_png_path: String,
+    pub lint_report_path: String,
+    pub qa_report_path: String,
+    pub timeline_path: String,
+    pub product_context_path: String,
+    pub brand_kit_path: String,
+    pub srt_path: String,
+    pub vtt_path: String,
+    pub full_audio_path: String,
+    pub frames_captured: usize,
+    pub work_dir: String,
+    pub keyframes_dir: String,
+    pub product_relevance_ratio: f64,
+    pub scenes: Vec<ScenePlan>,
+    pub lint: crate::video::linter::LintReport,
+    pub warnings: Vec<String>,
+}
+
+// ---------- Timeline JSON passed to the HTML/Playwright renderer ----------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BrandFonts {
+    pub display: String,
+    pub body: String,
+    pub mono: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BrandKit {
+    pub brand_name: String,
+    pub palette: BrandPalette,
+    pub fonts: BrandFonts,
+    pub negative_cliches: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TimedWord {
+    pub text: String,
+    pub start: f64,
+    pub end: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TimedCaption {
+    pub text: String,
+    pub start: f64,
+    pub end: f64,
+    pub words: Vec<TimedWord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RenderMedia {
+    /// "image" | "video_frames"
+    pub kind: String,
+    #[serde(default)]
+    pub image_path: Option<String>,
+    #[serde(default)]
+    pub video_frames: Vec<String>,
+    #[serde(default)]
+    pub frame_fps: u32,
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
+    #[serde(default)]
+    pub is_presenter: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RenderScene {
+    pub id: String,
+    pub kind: String,
+    pub layout: String,
+    pub visual_type: String,
+    pub start: f64,
+    pub end: f64,
+    pub duration: f64,
+    pub eyebrow: String,
+    pub headline: String,
+    pub body: Option<String>,
+    pub points: Vec<String>,
+    pub annotations: Vec<String>,
+    pub cta: Option<String>,
+    pub under_development: bool,
+    pub media: Option<RenderMedia>,
+    pub presenter_media: Option<RenderMedia>,
+    pub focus_rects: Vec<FocusRect>,
+    pub captions: Vec<TimedCaption>,
+    pub metrics: Vec<ProductMetric>,
+    pub features: Vec<String>,
+    /// Optional chart variant hint (e.g. `horizontal_bars`).
+    #[serde(default)]
+    pub chart_variant: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RenderTimeline {
+    pub title: String,
+    pub mode: String,
+    pub aspect_ratio: String,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub capture_fps: u32,
+    pub total_duration: f64,
+    pub brand: BrandKit,
+    pub product_context: ProductContext,
+    pub product_relevance: ProductRelevance,
+    pub shots_dir: String,
+    pub product_context_path: String,
+    pub scenes: Vec<RenderScene>,
+}
+
+fn slugify(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev = false;
+        } else if !prev && !out.is_empty() {
+            out.push('-');
+            prev = true;
+        }
+    }
+    let s = out.trim_matches('-');
+    if s.is_empty() { "video".to_string() } else { s.chars().take(48).collect() }
+}
+
+fn run_cmd(cmd: &mut Command, label: &str) -> Result<()> {
+    let output = cmd
+        .output()
+        .with_context(|| format!("failed to launch {label} (is ffmpeg installed?)"))?;
+    if !output.status.success() {
+        bail!(
+            "{label} failed (exit {:?}):\n{}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
+fn scene_kind_label(kind: SceneKind) -> &'static str {
+    match kind {
+        SceneKind::Beat => "beat",
+        SceneKind::Hook => "hook",
+        SceneKind::Chapter => "chapter",
+        SceneKind::EndCard => "end_card",
+    }
+}
+
+fn board_palette(board: &Storyboard, archetype: &crate::video::archetypes::ArchetypeSpec) -> BrandPalette {
+    let mut p = BrandPalette {
+        background: archetype.palette.background.clone(),
+        surface: archetype.palette.surface.clone(),
+        primary: archetype.palette.primary.clone(),
+        muted: archetype.palette.muted.clone(),
+        accent: archetype.palette.accent.clone(),
+        accent_secondary: archetype.palette.accent_secondary.clone(),
+        caption_bg: "rgba(10,11,14,0.72)".into(),
+        caption_fg: "#FFFFFF".into(),
+    };
+    if let Some(ov) = &board.palette {
+        if let Some(v) = &ov.background { p.background = v.clone(); }
+        if let Some(v) = &ov.surface { p.surface = v.clone(); }
+        if let Some(v) = &ov.primary { p.primary = v.clone(); }
+        if let Some(v) = &ov.muted { p.muted = v.clone(); }
+        if let Some(v) = &ov.accent { p.accent = v.clone(); }
+        if let Some(v) = &ov.accent_secondary { p.accent_secondary = v.clone(); }
+    }
+    p
+}
+
+/// Extract a clip into numbered JPEG frames for the HTML renderer.
+fn extract_video_frames(path: &Path, out_dir: &Path, fps: u32) -> Result<Vec<String>> {
+    if out_dir.exists() {
+        let _ = std::fs::remove_dir_all(out_dir);
+    }
+    std::fs::create_dir_all(out_dir)?;
+    let pattern = out_dir.join("frame-%05d.jpg");
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
+        .arg(path)
+        .args(["-vf", &format!("fps={fps}"), "-an", "-q:v", "2"])
+        .arg(&pattern);
+    run_cmd(&mut cmd, "ffmpeg (extract clip frames)")?;
+    let mut frames: Vec<PathBuf> = std::fs::read_dir(out_dir)?
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("frame-") && n.ends_with(".jpg"))
+        })
+        .collect();
+    frames.sort();
+    if frames.is_empty() {
+        bail!("ffmpeg extracted no frames from clip {}", path.display());
+    }
+    Ok(frames
+        .into_iter()
+        .map(|p| {
+            std::fs::canonicalize(&p)
+                .unwrap_or(p)
+                .display()
+                .to_string()
+        })
+        .collect())
+}
+
+fn find_manifest_entry<'a>(manifest: &'a ShotManifest, scene: &Scene) -> Option<&'a ShotEntry> {
+    if let Some(id) = scene.shot_id.as_deref() {
+        if let Some(e) = manifest.find(id) {
+            return Some(e);
+        }
+    }
+    manifest
+        .shots
+        .iter()
+        .find(|s| s.id == scene.id)
+        .or_else(|| {
+            manifest.shots.iter().find(|s| {
+                s.id.starts_with(&format!("{}-", scene.id))
+                    || s.id.starts_with(&format!("{}_", scene.id))
+                    || scene.id.starts_with(&format!("{}-", s.id))
+            })
+        })
+}
+
+async fn resolve_non_prompt_media(
+    scene: &Scene,
+    manifest: &ShotManifest,
+    storyboard_base: &Path,
+    shots_dir: &Path,
+    work_dir: &Path,
+) -> Result<(Option<PathBuf>, bool, String)> {
+    if scene.kind == SceneKind::EndCard {
+        return Ok((None, false, "none (end card)".into()));
+    }
+    let spec = scene.media.clone().unwrap_or_default();
+    match spec.kind {
+        MediaKind::ImagePrompt => Ok((None, false, "image_prompt (deferred)".into())),
+        MediaKind::File | MediaKind::Clip => {
+            let raw = spec
+                .path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .context("media.kind=file/clip needs media.path")?;
+            let p = PathBuf::from(raw);
+            let resolved = if p.is_absolute() { p } else { storyboard_base.join(&p) };
+            if !resolved.is_file() {
+                let alt = shots_dir.join(Path::new(raw).file_name().unwrap_or_default());
+                if alt.is_file() {
+                    let is_vid = spec.kind == MediaKind::Clip || is_video_ext(&alt);
+                    return Ok((Some(alt), is_vid, "shots-drop".into()));
+                }
+                bail!(
+                    "scene `{}` media file not found: {} (also checked {})",
+                    scene.id,
+                    resolved.display(),
+                    shots_dir.display()
+                );
+            }
+            let is_vid = spec.kind == MediaKind::Clip || is_video_ext(&resolved);
+            let source = if resolved.starts_with(shots_dir) { "shots-drop" } else { "file" };
+            Ok((Some(resolved), is_vid, source.into()))
+        }
+        MediaKind::LocalSvg => {
+            let prompt = spec
+                .prompt
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&scene.headline);
+            let assets_dir = work_dir.join("assets");
+            let res = generate_local_brand_svg_image_with_aspect(
+                prompt,
+                &assets_dir,
+                Some("16:9"),
+            )?;
+            Ok((Some(res.path), false, "local-svg".into()))
+        }
+        MediaKind::Auto => {
+            // 1. Captured shots manifest entry (clip or screenshot).
+            if let Some(entry) = find_manifest_entry(manifest, scene) {
+                let p = PathBuf::from(&entry.path);
+                let resolved = if p.is_absolute() { p } else { shots_dir.join(p) };
+                if resolved.is_file() {
+                    let is_vid = entry.media_kind == ShotMediaKind::Video || is_video_ext(&resolved);
+                    return Ok((Some(resolved), is_vid, "shots-manifest".into()));
+                }
+            }
+            // 2. Dropped file in shots/ matching the scene id.
+            if let Some(found) = find_shot_for_scene(shots_dir, &scene.id) {
+                let is_vid = is_video_ext(&found);
+                return Ok((Some(found), is_vid, "shots-drop".into()));
+            }
+            // 3. No stock/SVG fallback: visual routing will use a grounded
+            //    live mockup, product diagram, or metric chart.
+            Ok((None, false, "none (grounded visual)".into()))
+        }
+    }
+}
+
+async fn generate_editorial_image(
+    scene: &Scene,
+    brand_name: &str,
+    palette_hex: &[&str],
+    board_aspect: &str,
+    work_dir: &Path,
+    creds: &ImageCredentials,
+) -> Result<PathBuf> {
+    let spec = scene.media.clone().unwrap_or_default();
+    let provider_key = spec
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("gemini_nano_banana_3");
+    let provider = ImageGenProvider::from_str_loose(provider_key)
+        .with_context(|| format!("unknown image provider `{provider_key}`"))?;
+    if !provider.is_remote() {
+        bail!("editorial_art needs an AI image provider (e.g. gemini_nano_banana_3, openai_gpt_image)");
+    }
+    let raw_prompt = spec
+        .prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&scene.headline);
+    let prompt = grounding::screen_editorial_prompt(raw_prompt, brand_name, palette_hex)?;
+    // Request 16:10 for wide containers, 4:3 otherwise so slots cover cleanly.
+    let request_aspect = if board_aspect == "9:16" {
+        "4:3"
+    } else {
+        "16:10"
+    };
+    let req = ImageGenRequest {
+        prompt,
+        out_dir: work_dir.join("assets").join("editorial"),
+        width: 0,
+        height: 0,
+        options: ImageGenOptions {
+            aspect_ratio: Some(request_aspect.to_string()),
+            ..Default::default()
+        },
+    };
+    let res = generate_image(provider, &req, creds).await?;
+    Ok(res.path)
+}
+
+fn norm_caption_token(tok: &str) -> String {
+    tok.trim_matches(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .to_ascii_lowercase()
+}
+
+/// Build karaoke word timings for one caption beat. When a measured
+/// alignment sidecar exists (local TTS), words are matched against the real
+/// synthesized audio timeline; otherwise falls back to proportional timing.
+fn caption_words(
+    beat_text: &str,
+    beat_start: f64,
+    beat_end: f64,
+    alignment: &[WordTiming],
+    cursor: &mut usize,
+) -> Vec<TimedWord> {
+    let fallback = || {
+        word_timings(beat_text, beat_start, beat_end)
+            .into_iter()
+            .map(|w| TimedWord {
+                text: w.text,
+                start: w.start,
+                end: w.end,
+            })
+            .collect::<Vec<_>>()
+    };
+    if alignment.is_empty() {
+        return fallback();
+    }
+    let tokens: Vec<&str> = beat_text.split_whitespace().collect();
+    if tokens.is_empty() {
+        return Vec::new();
+    }
+    let mut matched: Vec<Option<(f64, f64)>> = vec![None; tokens.len()];
+    let mut idx = *cursor;
+    let mut hits = 0usize;
+    'outer: for (ti, tok) in tokens.iter().enumerate() {
+        let want = norm_caption_token(tok);
+        if want.is_empty() {
+            continue;
+        }
+        let limit = (idx + 60).min(alignment.len());
+        let mut j = idx;
+        while j < limit {
+            if norm_caption_token(&alignment[j].text) == want {
+                matched[ti] = Some((alignment[j].start, alignment[j].end));
+                idx = j + 1;
+                hits += 1;
+                continue 'outer;
+            }
+            j += 1;
+        }
+        // Token not found ahead; keep scanning window but don't advance cursor.
+    }
+    *cursor = idx;
+    if hits * 2 < tokens.len() {
+        return fallback();
+    }
+    // Fill unmatched tokens by interpolating between neighbouring matches,
+    // clamped inside the beat window.
+    let mut out: Vec<TimedWord> = Vec::with_capacity(tokens.len());
+    let mut last_end = beat_start;
+    for (ti, tok) in tokens.iter().enumerate() {
+        if let Some((s, e)) = matched[ti] {
+            let ws = s.max(beat_start);
+            let we = e.max(ws + 0.01).min(beat_end.max(ws + 0.02));
+            last_end = we;
+            out.push(TimedWord {
+                text: tok.to_string(),
+                start: ws,
+                end: we,
+            });
+        } else {
+            // Proportional slot inside the remaining beat space.
+            let span = (beat_end - last_end).max(0.05);
+            let per = span / (tokens.len() - ti).max(1) as f64;
+            out.push(TimedWord {
+                text: tok.to_string(),
+                start: last_end,
+                end: (last_end + per).min(beat_end),
+            });
+            last_end += per;
+        }
+    }
+    out
+}
+
+fn build_scene_wavs(
+    voice_paths: &[PathBuf],
+    durations: &[f64],
+    audio_dir: &Path,
+) -> Result<Vec<PathBuf>> {
+    let mut scene_wavs = Vec::new();
+    for (idx, (voice, dur)) in voice_paths.iter().zip(durations.iter()).enumerate() {
+        let wav = audio_dir.join(format!("scene-{idx:02}.wav"));
+        let mut cmd = Command::new("ffmpeg");
+        cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
+            .arg(voice)
+            .arg("-af")
+            .arg(format!(
+                "apad=whole_dur={dur:.6},atrim=0:{dur:.6}"
+            ))
+            .args(["-t", &format!("{dur:.6}"), "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le"])
+            .arg(&wav);
+        run_cmd(&mut cmd, "ffmpeg (voice clip → wav)")?;
+        scene_wavs.push(wav);
+    }
+    Ok(scene_wavs)
+}
+
+fn concat_voiceover(scene_wavs: &[PathBuf], out: &Path) -> Result<()> {
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-y", "-hide_banner", "-loglevel", "error"]);
+    for wav in scene_wavs {
+        cmd.arg("-i").arg(wav);
+    }
+    if scene_wavs.len() == 1 {
+        cmd.args(["-c:a", "pcm_s16le"]).arg(out);
+    } else {
+        let mut filters = String::new();
+        for i in 0..scene_wavs.len() {
+            filters.push_str(&format!("[{i}:a]"));
+        }
+        filters.push_str(&format!("concat=n={}:v=0:a=1[out]", scene_wavs.len()));
+        cmd.args(["-filter_complex", &filters, "-map", "[out]", "-c:a", "pcm_s16le"])
+            .arg(out);
+    }
+    run_cmd(&mut cmd, "ffmpeg (concat voiceover)")
+}
+
+fn find_node() -> Result<String> {
+    if crate::runtime::find_in_path("node").is_none() {
+        bail!(
+            "Node.js is required for the Quel Studio HTML renderer + Playwright QA linter. Install Node or add it to PATH."
+        );
+    }
+    Ok("node".to_string())
+}
+
+/// End-to-end 3-mode video render:
+/// product_context.json → visual routing + relevance gate → timeline.json →
+/// audio-first captions (phrase-aware + word timing) → HTML renderer with
+/// Playwright DOM QA → keyframes → FFmpeg final MP4.
+pub async fn render_storyboard(
+    storyboard_path: &Path,
+    options: RenderOptions,
+) -> Result<RenderReport> {
+    let board = Storyboard::load(storyboard_path)?;
+    let archetype = archetypes::load(&board.archetype)?;
+    let layout = archetype.aspect(&board.aspect_ratio)?.clone();
+    let mode = options.mode.or(board.mode).unwrap_or(VideoMode::Marketing);
+    let capture_fps = options
+        .capture_fps
+        .unwrap_or_else(|| board.fps.max(12).min(30))
+        .clamp(10, 60);
+    let storyboard_base = Storyboard::base_dir(storyboard_path);
+    let project_dir = if options.project_dir.as_os_str().is_empty() {
+        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+    } else {
+        options.project_dir.clone()
+    };
+    // Canonicalize so Node (launched with `current_dir = work_dir`) and FFmpeg
+    // receive absolute paths and never double-prefix relative work directories.
+    let project_dir = std::fs::canonicalize(&project_dir).unwrap_or(project_dir);
+    let shots_dir = options
+        .shots_dir
+        .clone()
+        .unwrap_or_else(|| board.shots_dir(&storyboard_base, &project_dir));
+
+    let slug = slugify(&board.title);
+    let unique = &uuid::Uuid::new_v4().simple().to_string()[..6];
+    let work_dir = project_dir
+        .join(".quel/media/video_work")
+        .join(format!("{slug}-{unique}"));
+    let assets_dir = work_dir.join("assets");
+    let audio_dir = work_dir.join("audio");
+    std::fs::create_dir_all(&assets_dir)?;
+    std::fs::create_dir_all(&audio_dir)?;
+    let work_dir = std::fs::canonicalize(&work_dir).unwrap_or(work_dir);
+
+    let palette = board_palette(&board, &archetype);
+    let palette_hex = [
+        palette.accent.as_str(),
+        palette.accent_secondary.as_str(),
+        palette.primary.as_str(),
+        palette.background.as_str(),
+    ];
+
+    // ---- Product grounding layer (before any scene/image generation) ----
+    let mut extra_metrics: Vec<ProductMetric> = Vec::new();
+    for scene in &board.scenes {
+        for m in &scene.metrics {
+            extra_metrics.push(ProductMetric {
+                label: m.label.clone(),
+                value: m.value.clone(),
+                numeric: m.numeric,
+                source: Some("storyboard".into()),
+            });
+        }
+    }
+    let target_url = options.target_url.clone().or(board.target_url.clone());
+    let product_ctx = build_product_context(&ProductContextInput {
+        project_dir: project_dir.clone(),
+        shots_dir: shots_dir.clone(),
+        brand_override: board.brand.clone(),
+        target_url,
+        palette: Some(palette.clone()),
+        extra_metrics,
+    })?;
+    let media_root = project_dir.join(".quel/media");
+    std::fs::create_dir_all(&media_root)?;
+    let product_context_path = media_root.join("product_context.json");
+    product_ctx.write(&product_context_path)?;
+    product_ctx.write(&work_dir.join("product_context.json"))?;
+    let brand_kit = BrandKit {
+        brand_name: product_ctx.brand_name.clone(),
+        palette: palette.clone(),
+        fonts: BrandFonts {
+            display: archetype.typography.display.clone(),
+            body: archetype.typography.body.clone(),
+            mono: archetype.typography.mono.clone(),
+        },
+        negative_cliches: grounding::BANNED_STOCK_TROPES
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+    };
+    let brand_kit_path = media_root.join("brand_kit.json");
+    std::fs::write(&brand_kit_path, serde_json::to_string_pretty(&brand_kit)?)?;
+    std::fs::write(
+        work_dir.join("brand_kit.json"),
+        serde_json::to_string_pretty(&brand_kit)?,
+    )?;
+
+    let manifest = ShotManifest::load(&shots_dir);
+
+    // ---- Pass 1: media + voice + raw durations ----
+    struct ResolvedScene {
+        media_path: Option<PathBuf>,
+        media_is_video: bool,
+        media_is_image_prompt: bool,
+        media_source: String,
+        voice_path: PathBuf,
+        raw_duration: f64,
+        focus_rects: Vec<FocusRect>,
+        alignment: Vec<WordTiming>,
+    }
+    let mut resolved: Vec<ResolvedScene> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    for scene in &board.scenes {
+        let (media_path, media_is_video, media_source) =
+            resolve_non_prompt_media(scene, &manifest, &storyboard_base, &shots_dir, &work_dir)
+                .await?;
+        let media_is_image_prompt = scene
+            .media
+            .as_ref()
+            .map(|m| m.kind == MediaKind::ImagePrompt)
+            .unwrap_or(false);
+        let voice_path = resolve_voice_clip(
+            scene,
+            &board.tts,
+            &storyboard_base,
+            &shots_dir,
+            &audio_dir,
+        )
+        .await?;
+        let raw_duration = ffprobe_duration_sec(&voice_path)?;
+        let alignment = local_tts::load_alignment(&voice_path).unwrap_or_default();
+        let focus_rects = find_manifest_entry(&manifest, scene)
+            .map(|e| e.focus_rects.clone())
+            .unwrap_or_default();
+        resolved.push(ResolvedScene {
+            media_path,
+            media_is_video,
+            media_is_image_prompt,
+            media_source,
+            voice_path,
+            raw_duration,
+            focus_rects,
+            alignment,
+        });
+    }
+
+    // ---- Mode pacing (marketing 4–9s scenes, 45–75s default) ----
+    let raw_durations: Vec<f64> = resolved.iter().map(|r| r.raw_duration).collect();
+    let (durations, pacing_warnings) =
+        grounding::fit_scene_durations(&board.scenes, &raw_durations, mode);
+    warnings.extend(pacing_warnings);
+
+    // ---- Visual routing + Product Relevance Gate ----
+    let mut scenes_for_gate: Vec<Scene> = board.scenes.clone();
+    let mut visuals: Vec<VisualType> = Vec::new();
+    let mut editorial_used = 0usize;
+    for (idx, scene) in scenes_for_gate.iter().enumerate() {
+        let r = &resolved[idx];
+        let mut v = grounding::route_visual_type(
+            scene,
+            mode,
+            idx,
+            &product_ctx,
+            &manifest,
+            r.media_path.as_deref(),
+            r.media_is_video,
+            r.media_is_image_prompt,
+            editorial_used,
+        );
+        // Sanitize impossible captured visuals.
+        if v == VisualType::CapturedVideoZoom && !r.media_is_video {
+            v = if r.media_path.is_some() {
+                VisualType::CapturedUiZoom
+            } else {
+                VisualType::ProductDiagram
+            };
+        }
+        if v == VisualType::CapturedUiZoom
+            && r.media_path.is_none()
+            && !r.media_is_image_prompt
+        {
+            v = VisualType::ProductDiagram;
+        }
+        if v == VisualType::EditorialArt {
+            editorial_used += 1;
+        }
+        visuals.push(v);
+    }
+    let relevance = grounding::enforce_product_relevance(&mut scenes_for_gate, &mut visuals, mode)?;
+
+    // Generate editorial art only for scenes that kept `editorial_art`.
+    for (idx, scene) in board.scenes.iter().enumerate() {
+        if visuals[idx] != VisualType::EditorialArt {
+            continue;
+        }
+        let r = &mut resolved[idx];
+        if r.media_is_image_prompt {
+            let path = generate_editorial_image(
+                scene,
+                &product_ctx.brand_name,
+                &palette_hex,
+                &board.aspect_ratio,
+                &work_dir,
+                &options.image_credentials,
+            )
+            .await?;
+            r.media_path = Some(path);
+            r.media_is_video = false;
+            r.media_source = "image:editorial".into();
+        } else if r.media_path.is_none() {
+            bail!(
+                "editorial_art scene `{}` has no image. Add media.prompt + BYOK provider.",
+                scene.id
+            );
+        }
+    }
+
+    // ---- Layout rotation (no consecutive duplicates; end card -> kinetic_cta) ----
+    let layouts = grounding::assign_layouts(&board.scenes, mode);
+    for pair in layouts.windows(2) {
+        if pair[0] == pair[1] {
+            bail!("layout rotation error: consecutive duplicate layout {:?}", pair[0]);
+        }
+    }
+
+    // ---- Build RenderTimeline scenes ----
+    let mut render_scenes: Vec<RenderScene> = Vec::new();
+    let mut scene_plans: Vec<ScenePlan> = Vec::new();
+    let mut voice_paths: Vec<PathBuf> = Vec::new();
+    let mut cursor = 0.0_f64;
+    let mut end_card_start: Option<f64> = None;
+    for (idx, scene) in board.scenes.iter().enumerate() {
+        let r = &resolved[idx];
+        let duration = durations[idx];
+        let start = cursor;
+        let end = cursor + duration;
+        if scene.kind == SceneKind::EndCard {
+            end_card_start = Some(start);
+        }
+        let caption_text = scene.render_caption_text();
+        let caption_beats = if caption_text.trim().is_empty() {
+            Vec::new()
+        } else {
+            build_caption_beats(
+                &caption_text,
+                duration,
+                &board.aspect_ratio,
+                archetype.motion.beat_sec.max.max(2.0),
+            )
+        };
+        let mut align_cursor = 0usize;
+        let timed_captions: Vec<TimedCaption> = caption_beats
+            .iter()
+            .map(|b| TimedCaption {
+                text: b.text.clone(),
+                start: b.start,
+                end: b.end,
+                words: caption_words(&b.text, b.start, b.end, &r.alignment, &mut align_cursor),
+            })
+            .collect();
+
+        // Media frames/images for the HTML renderer.
+        let media = if let Some(path) = r.media_path.as_deref() {
+            if r.media_is_video || is_video_ext(path) {
+                let frame_dir = work_dir
+                    .join("assets/clips")
+                    .join(format!("{idx:02}-{}", slugify(&scene.id)));
+                let frames = extract_video_frames(path, &frame_dir, capture_fps)?;
+                Some(RenderMedia {
+                    kind: "video_frames".into(),
+                    image_path: None,
+                    video_frames: frames,
+                    frame_fps: capture_fps,
+                    width: layout.width,
+                    height: layout.height,
+                    is_presenter: false,
+                })
+            } else {
+                let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+                Some(RenderMedia {
+                    kind: "image".into(),
+                    image_path: Some(abs.display().to_string()),
+                    video_frames: Vec::new(),
+                    frame_fps: 0,
+                    width: layout.width,
+                    height: layout.height,
+                    is_presenter: false,
+                })
+            }
+        } else {
+            None
+        };
+
+        // Presenter A-roll (webcam/phone clip or BYOK avatar output) in shots/.
+        let presenter_media = if mode == VideoMode::Presenter {
+            if let Some(p) = avatar::resolve_presenter_media(&shots_dir, scene.presenter_media.as_deref()) {
+                if is_video_ext(&p) {
+                    let dir = work_dir.join("assets/presenter").join(format!("{idx:02}"));
+                    let frames = extract_video_frames(&p, &dir, capture_fps)?;
+                    Some(RenderMedia {
+                        kind: "video_frames".into(),
+                        image_path: None,
+                        video_frames: frames,
+                        frame_fps: capture_fps,
+                        width: layout.width,
+                        height: layout.height,
+                        is_presenter: true,
+                    })
+                } else {
+                    let abs = std::fs::canonicalize(&p).unwrap_or(p);
+                    Some(RenderMedia {
+                        kind: "image".into(),
+                        image_path: Some(abs.display().to_string()),
+                        video_frames: Vec::new(),
+                        frame_fps: 0,
+                        width: layout.width,
+                        height: layout.height,
+                        is_presenter: true,
+                    })
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let mut visual = visuals[idx];
+        let layout_sel = layouts[idx];
+        let eyebrow = scene
+            .eyebrow
+            .clone()
+            .unwrap_or_else(|| format!("{:02} · {}", idx + 1, mode.label().to_uppercase()));
+        let feature_cap = if visual == VisualType::ProductDiagram
+            && scene
+                .chart_variant
+                .as_deref()
+                .is_some_and(|v| v.eq_ignore_ascii_case("collapse"))
+        {
+            6
+        } else {
+            5
+        };
+        let features = grounding::scene_features(scene, &product_ctx, feature_cap);
+        let metrics = if visual == VisualType::MetricChart || layout_sel == SceneLayout::MetricSpotlight {
+            grounding::scene_metrics(scene, &product_ctx, 4)
+        } else if !scene.metrics.is_empty() {
+            grounding::scene_metrics(scene, &product_ctx, 3)
+        } else {
+            Vec::new()
+        };
+        if visual == VisualType::MetricChart && metrics.is_empty() {
+            visual = VisualType::ProductDiagram;
+        }
+        let under_development = scene.under_development || scene.kind == SceneKind::EndCard;
+
+        render_scenes.push(RenderScene {
+            id: scene.id.clone(),
+            kind: scene_kind_label(scene.kind).to_string(),
+            layout: layout_sel.as_str().to_string(),
+            visual_type: visual.as_str().to_string(),
+            start,
+            end,
+            duration,
+            eyebrow: eyebrow.clone(),
+            headline: scene.headline.clone(),
+            body: scene.body.clone(),
+            points: scene.points.clone(),
+            annotations: scene.annotations.clone(),
+            cta: scene.cta.clone(),
+            under_development,
+            media,
+            presenter_media,
+            focus_rects: r.focus_rects.clone(),
+            captions: timed_captions,
+            metrics,
+            features,
+            chart_variant: scene.chart_variant.clone(),
+        });
+        scene_plans.push(ScenePlan {
+            id: scene.id.clone(),
+            kind: scene_kind_label(scene.kind).to_string(),
+            duration_sec: duration,
+            voice_clip: r.voice_path.display().to_string(),
+            media_source: r.media_source.clone(),
+            media_path: r.media_path.as_ref().map(|p| p.display().to_string()),
+            media_is_video: r.media_is_video,
+            visual_type: visual.as_str().to_string(),
+            layout: layout_sel.as_str().to_string(),
+            product_grounded: visual.is_product_grounded(),
+            focus_rects: r.focus_rects.len(),
+            beats: caption_beats.len(),
+            captions: caption_beats,
+        });
+        voice_paths.push(r.voice_path.clone());
+        cursor = end;
+    }
+    let total_duration = cursor;
+
+    let timeline = RenderTimeline {
+        title: board.title.clone(),
+        mode: mode.as_str().to_string(),
+        aspect_ratio: board.aspect_ratio.clone(),
+        width: layout.width,
+        height: layout.height,
+        fps: board.fps.max(1),
+        capture_fps,
+        total_duration,
+        brand: brand_kit,
+        product_context: product_ctx.clone(),
+        product_relevance: relevance.clone(),
+        shots_dir: shots_dir.display().to_string(),
+        product_context_path: product_context_path.display().to_string(),
+        scenes: render_scenes,
+    };
+    let timeline_work = work_dir.join("timeline.json");
+    std::fs::write(&timeline_work, serde_json::to_string_pretty(&timeline)?)?;
+    let timeline_media = media_root.join("timeline.json");
+    std::fs::write(&timeline_media, serde_json::to_string_pretty(&timeline)?)?;
+
+    // ---- Audio-first per-scene WAVs + concatenated voiceover ----
+    let scene_wavs = build_scene_wavs(&voice_paths, &durations, &audio_dir)?;
+    let full_audio_path = audio_dir.join("voiceover.wav");
+    concat_voiceover(&scene_wavs, &full_audio_path)?;
+
+    // ---- Caption sidecars ----
+    let global_captions: Vec<(f64, f64, String)> = timeline
+        .scenes
+        .iter()
+        .flat_map(|s| {
+            s.captions.iter().map(move |c| (s.start + c.start, s.start + c.end, c.text.clone()))
+        })
+        .collect();
+    let srt_text = format_srt(&global_captions);
+    let vtt_text = format_vtt(&global_captions);
+    let srt_work = work_dir.join("captions.srt");
+    let vtt_work = work_dir.join("captions.vtt");
+    std::fs::write(&srt_work, &srt_text)?;
+    std::fs::write(&vtt_work, &vtt_text)?;
+
+    // ---- HTML renderer + Playwright DOM QA linter + keyframes + frames ----
+    let node = find_node()?;
+    let renderer_script = work_dir.join("quel_renderer.mjs");
+    std::fs::write(&renderer_script, RENDERER_JS)?;
+    let mut node_cmd = Command::new(&node);
+    node_cmd
+        .arg(&renderer_script)
+        .arg(&timeline_work)
+        .arg(&work_dir)
+        .current_dir(&work_dir)
+        .env("QUEL_PLAYWRIGHT_NODE_MODULES", std::env::var("QUEL_PLAYWRIGHT_NODE_MODULES").unwrap_or_default());
+    if let Some(node_path) = crate::studio::capture::playwright_node_path() {
+        node_cmd.env("NODE_PATH", node_path);
+    }
+    if let Some(chromium) = crate::studio::capture::find_chromium() {
+        node_cmd.env("QUEL_CHROMIUM", chromium);
+    }
+    let node_output = node_cmd
+        .output()
+        .context("failed launching Node HTML renderer (is node installed?)")?;
+    let qa_report_path = work_dir.join("qa-report.json");
+    let qa_report: Option<QaReport> = std::fs::read_to_string(&qa_report_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok());
+    if !node_output.status.success() {
+        if let Some(qa) = &qa_report
+            && !qa.passed
+        {
+            let detail = qa
+                .failures
+                .iter()
+                .take(12)
+                .map(|f| {
+                    format!(
+                        "[{}] {}: {}",
+                        f.check,
+                        f.scene.clone().unwrap_or_else(|| "-".into()),
+                        f.message
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n  ");
+            bail!(
+                "Pre-encode QA linter failed ({} issue(s)). See {}.\n  {}",
+                qa.failures.len(),
+                qa_report_path.display(),
+                detail
+            );
+        }
+        bail!(
+            "HTML renderer failed (exit {:?}):\n{}\n{}",
+            node_output.status.code(),
+            String::from_utf8_lossy(&node_output.stdout)
+                .chars()
+                .rev()
+                .take(1200)
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect::<String>(),
+            String::from_utf8_lossy(&node_output.stderr)
+                .chars()
+                .rev()
+                .take(1800)
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect::<String>()
+        );
+    }
+    let qa_report = qa_report.context("HTML renderer did not write qa-report.json")?;
+    if !qa_report.passed {
+        bail!(
+            "Pre-encode QA linter failed: {} issue(s). See {}.",
+            qa_report.failures.len(),
+            qa_report_path.display()
+        );
+    }
+    let lint = crate::video::linter::LintReport {
+        passed: qa_report.passed,
+        width: layout.width,
+        height: layout.height,
+        total_duration,
+        samples_checked: qa_report.samples_checked,
+        checks_run: qa_report.checks_run.clone(),
+        first_frame: None,
+        failures: qa_report
+            .failures
+            .iter()
+            .map(|f| crate::video::linter::LintFailure {
+                check: f.check.clone(),
+                time: f.time,
+                message: f.message.clone(),
+                scene: f.scene.clone(),
+                beat: None,
+            })
+            .collect(),
+    };
+
+    // ---- Final FFmpeg encode ----
+    let out_dir = options
+        .out_dir
+        .clone()
+        .unwrap_or_else(|| project_dir.join(".quel/media/videos"));
+    std::fs::create_dir_all(&out_dir)?;
+    let output_mp4 = out_dir.join(format!("{slug}.mp4"));
+    let srt_path = out_dir.join(format!("{slug}.srt"));
+    let vtt_path = out_dir.join(format!("{slug}.vtt"));
+    std::fs::copy(&srt_work, &srt_path)?;
+    std::fs::copy(&vtt_work, &vtt_path)?;
+    let keyframes_dir = work_dir.join("keyframes");
+    let first_key = qa_report
+        .keyframes
+        .first()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| keyframes_dir.join("scene-01.png"));
+    let poster_png_path = out_dir.join(format!("{slug}.poster.png"));
+    if first_key.is_file() {
+        std::fs::copy(&first_key, &poster_png_path)?;
+    } else {
+        let _ = std::fs::copy(first_key, &poster_png_path);
+    }
+    let qa_copy = out_dir.join(format!("{slug}.qa.json"));
+    std::fs::copy(&qa_report_path, &qa_copy)?;
+    let lint_copy = out_dir.join(format!("{slug}.lint.json"));
+    std::fs::copy(&qa_report_path, &lint_copy)?;
+
+    let frames_dir = work_dir.join("frames");
+    let frames_glob = frames_dir.join("frame-%05d.jpg");
+    let frames_captured = std::fs::read_dir(&frames_dir)
+        .map(|entries| {
+            entries
+                .filter_map(|e| e.ok())
+                .filter(|e| {
+                    e.file_name()
+                        .to_str()
+                        .is_some_and(|n| n.starts_with("frame-") && n.ends_with(".jpg"))
+                })
+                .count()
+        })
+        .unwrap_or(0);
+    if frames_captured == 0 {
+        bail!("HTML renderer produced no frames in {}", frames_dir.display());
+    }
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-y", "-hide_banner", "-loglevel", "error"])
+        .args(["-framerate", &capture_fps.to_string(), "-start_number", "1", "-i"])
+        .arg(&frames_glob)
+        .arg("-i")
+        .arg(&full_audio_path);
+    if options.embed_subtitles {
+        cmd.arg("-i").arg(&srt_work);
+    }
+    cmd.args(["-vf", &format!("fps={},format=yuv420p", timeline.fps)])
+        .args(["-map", "0:v:0", "-map", "1:a:0"]);
+    if options.embed_subtitles {
+        cmd.args(["-map", "2:s:0"]);
+    }
+    cmd.args([
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-x264-params",
+        "threads=4",
+        "-crf",
+        "20",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "160k",
+    ]);
+    if options.embed_subtitles {
+        cmd.args(["-c:s", "mov_text", "-metadata:s:s:0", "language=eng"]);
+    }
+    cmd.args(["-t", &format!("{:.6}", total_duration)])
+        .args(["-movflags", "+faststart"])
+        .arg(&output_mp4);
+    run_cmd(&mut cmd, "ffmpeg (final video + voiceover mux)")?;
+
+    if !options.keep_frames {
+        let _ = std::fs::remove_dir_all(&frames_dir);
+    }
+
+    Ok(RenderReport {
+        title: board.title.clone(),
+        archetype: archetype.id.clone(),
+        mode: mode.as_str().to_string(),
+        aspect_ratio: board.aspect_ratio.clone(),
+        width: layout.width,
+        height: layout.height,
+        fps: timeline.fps,
+        capture_fps,
+        total_duration,
+        end_card_start,
+        output_mp4: output_mp4.display().to_string(),
+        poster_png_path: poster_png_path.display().to_string(),
+        lint_report_path: lint_copy.display().to_string(),
+        qa_report_path: qa_copy.display().to_string(),
+        timeline_path: timeline_media.display().to_string(),
+        product_context_path: product_context_path.display().to_string(),
+        brand_kit_path: brand_kit_path.display().to_string(),
+        srt_path: srt_path.display().to_string(),
+        vtt_path: vtt_path.display().to_string(),
+        full_audio_path: full_audio_path.display().to_string(),
+        frames_captured,
+        work_dir: work_dir.display().to_string(),
+        keyframes_dir: keyframes_dir.display().to_string(),
+        product_relevance_ratio: qa_report.product_relevance_ratio,
+        scenes: scene_plans,
+        lint,
+        warnings,
+    })
+}
+
+/// Probe a clip for tests/tools.
+pub fn probe_media_duration(path: &Path) -> f64 {
+    probe_duration_s(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slugify_is_filesystem_safe() {
+        assert_eq!(slugify("Quel — Studio v2!"), "quel-studio-v2");
+        assert_eq!(slugify("!!!"), "video");
+    }
+}

@@ -12,7 +12,7 @@ import pss_tree  # noqa: E402
 HERE = os.path.dirname(os.path.abspath(__file__))
 RESULTS = os.path.dirname(HERE)
 HARNESS = os.path.join(RESULTS, "work", "video_bench")
-HERO = os.path.join(RESULTS, "images", "concept3_pollinations_raw_cold.jpg")
+HERO = os.path.join(RESULTS, "images", "concept2_cloudflare_diagram_warm.png")
 EMBLEM = os.path.join(RESULTS, "images", "concept1_mascot_1x1.svg")
 
 

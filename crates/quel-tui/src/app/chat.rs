@@ -1943,7 +1943,8 @@ impl App {
         if !image_requests.is_empty()
             && let Some(tx) = self.dispatch_tx.clone()
         {
-            let out_dir = self.active_project_dir().join(".quel/media/images");
+            let project_dir = self.active_project_dir();
+            let out_dir = project_dir.join(".quel/media/images");
             let mut seen_requests = std::collections::HashSet::new();
             for req in image_requests.iter().take(2) {
                 let prompt = req.prompt.trim().to_string();
@@ -1964,7 +1965,7 @@ impl App {
                     continue;
                 }
                 let provider = if quel_core::prompt_prefers_vector_template(&prompt) {
-                    ImageGenProvider::LocalBrandSvg
+                    ImageGenProvider::LocalSvg
                 } else {
                     self.studio_image_provider
                 };
@@ -1980,6 +1981,7 @@ impl App {
                         prompt: prompt.clone(),
                         provider,
                         out_dir: out_dir.clone(),
+                        project_dir: project_dir.clone(),
                         reference_images,
                         aspect_ratio,
                     })
@@ -2029,104 +2031,6 @@ impl App {
         if !self.is_busy() {
             self.emit_osc(Osc7501State::Idle);
         }
-    }
-}
-
-struct ExtractedSvgBlocks {
-    cleaned_text: String,
-    svgs: Vec<String>,
-}
-
-const SVG_RENDER_CONFIRMATION: &str = "Rendering exact vector SVG locally with resvg ($0 offline).";
-
-fn extract_svg_from_payload(payload: &str) -> Option<String> {
-    let trimmed = payload.trim();
-    let body = if let Some(rest) = trimmed.strip_prefix("```") {
-        let content = rest.find('\n').map(|nl| &rest[nl + 1..]).unwrap_or(rest);
-        let content = content.trim_end();
-        content.strip_suffix("```").unwrap_or(content).trim()
-    } else {
-        trimmed
-    };
-    let lower = body.to_ascii_lowercase();
-    let start = lower.find("<svg")?;
-    let end_rel = lower[start..].find("</svg>")?;
-    let end = start + end_rel + "</svg>".len();
-    body.get(start..end).map(|s| s.trim().to_string())
-}
-
-fn extract_quel_render_svg_blocks(reply: &str, allow_fenced_svg: bool) -> ExtractedSvgBlocks {
-    const OPEN: &str = "[[QUEL_RENDER_SVG]]";
-    const CLOSE: &str = "[[/QUEL_RENDER_SVG]]";
-
-    let mut cleaned = String::with_capacity(reply.len());
-    let mut svgs = Vec::new();
-    let mut cursor = 0usize;
-    while let Some(rel_start) = reply[cursor..].find(OPEN) {
-        let start = cursor + rel_start;
-        let payload_start = start + OPEN.len();
-        let Some(rel_end) = reply[payload_start..].find(CLOSE) else {
-            break;
-        };
-        let payload_end = payload_start + rel_end;
-        let after_close = payload_end + CLOSE.len();
-        cleaned.push_str(&reply[cursor..start]);
-        if let Some(svg_xml) = extract_svg_from_payload(&reply[payload_start..payload_end]) {
-            svgs.push(svg_xml);
-            cleaned.push_str(SVG_RENDER_CONFIRMATION);
-        } else {
-            cleaned.push_str(&reply[start..after_close]);
-        }
-        cursor = after_close;
-    }
-    cleaned.push_str(&reply[cursor..]);
-
-    if allow_fenced_svg {
-        let mut fenced_cleaned = String::with_capacity(cleaned.len());
-        let mut fence_cursor = 0usize;
-        while let Some(rel_start) = cleaned[fence_cursor..].find("```svg") {
-            let start = fence_cursor + rel_start;
-            let after_fence = start + "```svg".len();
-            let Some(nl_rel) = cleaned[after_fence..].find('\n') else {
-                break;
-            };
-            let body_start = after_fence + nl_rel + 1;
-            let Some(end_rel) = cleaned[body_start..].find("```") else {
-                break;
-            };
-            let body_end = body_start + end_rel;
-            let after_block = body_end + "```".len();
-            if let Some(svg_xml) = extract_svg_from_payload(&cleaned[body_start..body_end]) {
-                fenced_cleaned.push_str(&cleaned[fence_cursor..start]);
-                fenced_cleaned.push_str(SVG_RENDER_CONFIRMATION);
-                svgs.push(svg_xml);
-                fence_cursor = after_block;
-            } else {
-                fenced_cleaned.push_str(&cleaned[fence_cursor..start]);
-                fenced_cleaned.push_str(&cleaned[start..after_block]);
-                fence_cursor = after_block;
-            }
-        }
-        fenced_cleaned.push_str(&cleaned[fence_cursor..]);
-        cleaned = fenced_cleaned;
-    }
-
-    let mut normalized = String::with_capacity(cleaned.len());
-    let mut newline_run = 0usize;
-    for ch in cleaned.chars() {
-        if ch == '\n' {
-            newline_run += 1;
-            if newline_run <= 2 {
-                normalized.push(ch);
-            }
-        } else {
-            newline_run = 0;
-            normalized.push(ch);
-        }
-    }
-    ExtractedSvgBlocks {
-        cleaned_text: normalized.trim().to_string(),
-        svgs,
     }
 }
 

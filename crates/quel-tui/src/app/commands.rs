@@ -14,6 +14,8 @@ const MODAL_SLASH_COMMANDS: &[&str] = &[
     "/remote",
     "/lessons",
     "/agent-tube",
+    "/capture",
+    "/capture-plan",
     "/qlesson",
     "/workflows",
     "/loops",
@@ -501,7 +503,7 @@ impl App {
         let mut provider = self.studio_image_provider;
         if let Some(rest) = prompt.strip_prefix("--local ") {
             prompt = rest.trim();
-            provider = ImageGenProvider::LocalBrandSvg;
+            provider = ImageGenProvider::LocalSvg;
         }
         if prompt.is_empty() {
             self.state.status_toast = Some("Image prompt is empty".into());
@@ -539,7 +541,8 @@ impl App {
         self.auto_follow = true;
         if let Some(tx) = self.dispatch_tx.clone() {
             let (turn_id, cancel) = self.allocate_turn_token();
-            let out_dir = self.active_project_dir().join(".quel/media/images");
+            let project_dir = self.active_project_dir();
+            let out_dir = project_dir.join(".quel/media/images");
             let cancel_for_run = cancel.clone();
             let sent = tx
                 .send(BackendDispatch::GenerateImage {
@@ -549,6 +552,7 @@ impl App {
                     prompt: prompt.to_string(),
                     provider,
                     out_dir,
+                    project_dir,
                     reference_images,
                     aspect_ratio,
                 })
@@ -842,6 +846,38 @@ impl App {
                 self.open_modal(Screen::Workflows);
                 self.state.status_toast =
                     Some("Autonomous Objective Loops · Space to pause/resume".into());
+            }
+            "/capture" | "/capture-plan" => {
+                let rest: Vec<&str> = parts.collect();
+                let raw_path = arg
+                    .map(|a| if rest.is_empty() { a.to_string() } else { format!("{a} {}", rest.join(" ")) })
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                if raw_path.is_empty() {
+                    self.state.status_toast =
+                        Some("Usage: /capture <plan.json> — loads the exact plan for approval in Dev Studio".into());
+                } else {
+                    let mut path = std::path::PathBuf::from(&raw_path);
+                    if path.is_relative() && !path.exists() {
+                        let alt = self.active_project_dir().join(&path);
+                        if alt.exists() {
+                            path = alt;
+                        }
+                    }
+                    match quel_core::CapturePlan::load(&path) {
+                        Ok(plan) => {
+                            self.capture_plan = Some(plan);
+                            self.open_modal(Screen::DevStudio);
+                            self.state.status_toast = Some(
+                                "Capture plan loaded — review exact plan, press [y] approve · [m] manual-guided · [n]/Esc cancel".into(),
+                            );
+                        }
+                        Err(e) => {
+                            self.state.status_toast = Some(format!("Capture plan failed to load: {e}"));
+                        }
+                    }
+                }
             }
             "/dev-studio" | "/studio" => {
                 self.refresh_studio_images();

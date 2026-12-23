@@ -5,7 +5,7 @@
   ▾ BOTS   ╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────Dev Studio [Esc to close] ╮
     ◐ ⚡ @b│ Dev Studio (/dev-studio) ─────────────────────────────────────────────────────────────────────────────────────────────────────────────│
            │                                                                                                                                       │
-           │   Image model [i]: Local Brand SVG ($0 Offline · Pure Rust)   [i] next: Pollinations FLUX ($0 · No API Key!)                          │
+           │   Image model [i]: Local Brand SVG ($0 Offline · Pure Rust)   [i] next: Legacy Free Image FLUX ($0 · No API Key!)                          │
            │   Images folder [d]:                                                                                                                  │
            │ /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22/.quel/media/images                     │
            │   [Up/Down: select · o/Enter: open media · d: open images folder · i: change image model · r: refresh · Esc: close]                   │

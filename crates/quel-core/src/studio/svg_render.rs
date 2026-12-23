@@ -10,6 +10,21 @@ fn system_font_db() -> Arc<resvg::usvg::fontdb::Database> {
         .get_or_init(|| {
             let mut db = resvg::usvg::fontdb::Database::new();
             db.load_system_fonts();
+            // Sandboxed/headless environments may have no system fonts at
+            // all; embed the studio font pack so SVG text always resolves.
+            for data in [
+                include_bytes!("../../assets/studio/fonts/Inter-Regular.ttf").as_slice(),
+                include_bytes!("../../assets/studio/fonts/Inter-Bold.ttf").as_slice(),
+                include_bytes!("../../assets/studio/fonts/LiberationSans-Regular.ttf").as_slice(),
+                include_bytes!("../../assets/studio/fonts/LiberationSans-Bold.ttf").as_slice(),
+                include_bytes!("../../assets/studio/fonts/LiberationMono-Regular.ttf").as_slice(),
+                include_bytes!("../../assets/studio/fonts/LiberationMono-Bold.ttf").as_slice(),
+            ] {
+                let _ = db.load_font_data(data.to_vec());
+            }
+            let _ = db.set_sans_serif_family("Inter");
+            let _ = db.set_monospace_family("Liberation Mono");
+            let _ = db.set_serif_family("Liberation Sans");
             Arc::new(db)
         })
         .clone()
@@ -123,6 +138,46 @@ pub fn render_svg_string_to_png(
         bytes_written: png_bytes.len(),
         review: None,
     })
+}
+
+/// Rasterize an SVG frame to a PNG at the exact SVG pixel size (no upscaling).
+/// Used by the video engine to turn still SVG frames into FFmpeg inputs.
+pub fn render_svg_to_png_file(svg_xml: &str, out_png: &Path) -> Result<(u32, u32)> {
+    if !has_svg_root(svg_xml) {
+        bail!("SVG render failed: input must have a root <svg> element");
+    }
+    let db = system_font_db();
+    let font_resolver = resvg::usvg::FontdbResolver::new(move || db);
+    let resolvers = resvg::usvg::Resolvers {
+        font: &font_resolver,
+        ..Default::default()
+    };
+    let options = resvg::usvg::Options {
+        font_family: "DejaVu Sans".to_string(),
+        ..Default::default()
+    };
+    let tree = resvg::usvg::Tree::from_str(svg_xml, &options, &resolvers)
+        .context("failed to parse SVG XML")?;
+    let size = tree.size();
+    let width = size.width().max(1.0).round() as u32;
+    let height = size.height().max(1.0).round() as u32;
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(width, height)
+        .context("failed to allocate SVG raster buffer")?;
+    resvg::render(
+        &tree,
+        resvg::tiny_skia::Transform::from_scale(width as f32 / size.width(), height as f32 / size.height()),
+        &mut pixmap.as_mut(),
+    );
+    let png_bytes = pixmap
+        .encode_png()
+        .context("failed to encode rendered SVG as PNG")?;
+    if let Some(parent) = out_png.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed creating output directory {}", parent.display()))?;
+    }
+    std::fs::write(out_png, &png_bytes)
+        .with_context(|| format!("failed writing {}", out_png.display()))?;
+    Ok((width, height))
 }
 
 #[derive(Debug, Clone, Copy)]

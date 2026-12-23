@@ -1,4 +1,4 @@
-  quel  ·  ▪ work  ·  @builder                                                               1● 0◐ 0○ · 205 MiB  ⠙ Pollinations FLUX ($0 · No API Key!) · 6.9s
+  quel  ·  ▪ work  ·  @builder                                                               1● 0◐ 0○ · 205 MiB  ⠙ Legacy Free Image FLUX ($0 · No API Key!) · 6.9s
                        │
   ▾ PROJECTS  [+]      │    │
     ▸ work             │    │ **Scene visuals** (real raster assets, saved to `.quel/media/images/`):
@@ -41,6 +41,6 @@
                        │  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
                        │  > █Message @builder, type @ to switch bot, or / for commands...
                        │  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-                       │  Generating x_launch_card via Pollinations FLUX ($0 · No API Key!)... [quel-pool] idle reclaim runtime=devin pid=53741 freed=63.95 MiB
+                       │  Generating x_launch_card via Legacy Free Image FLUX ($0 · No API Key!)... [quel-pool] idle reclaim runtime=devin pid=53741 freed=63.95 MiB
                        │  Tip: /connect for Colab GPU & VPS · /lab for ModelCheck A/B · /help for all shortcuts
                        │

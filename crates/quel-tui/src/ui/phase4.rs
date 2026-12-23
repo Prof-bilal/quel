@@ -105,8 +105,37 @@ pub fn render_dev_studio(frame: &mut Frame, app: &App, area: Rect, focused: bool
             "  [Up/Down: select · o/Enter: open media · d: open images folder · i: change image model · r: refresh · Esc: close]",
             theme::muted_style(),
         )),
+        Line::from(Span::styled(
+            "  $0 Manual Shots: copy prompt + drop media into .quel/media_inbox/ or shots/ (auto-imported).",
+            theme::muted_style(),
+        )),
         Line::from(""),
     ];
+    if let Some(plan) = &app.capture_plan {
+        let mut head = vec![Line::from(Span::styled(
+            "  CAPTURE APPROVAL REQUIRED — review the exact plan before anything launches, clicks, types, or records",
+            Style::default().fg(theme::AMBER).add_modifier(Modifier::BOLD),
+        ))];
+        for l in plan.describe().lines() {
+            head.push(Line::from(Span::styled(format!("  {l}"), Style::default().fg(theme::PRIMARY))));
+        }
+        head.push(Line::from(Span::styled(
+            "  [y] approve & run · [m] approve manual-guided · [n]/Esc reject (nothing runs)",
+            theme::emerald_style(),
+        )));
+        head.push(Line::from(""));
+        head.extend(lines);
+        lines = head;
+    }
+    if app.capture_abort.is_some() {
+        lines.insert(
+            0,
+            Line::from(Span::styled(
+                "  ● CAPTURE RUNNING — press Esc or x for the immediate kill switch (stops input, finalizes recorder)",
+                Style::default().fg(theme::AMBER).add_modifier(Modifier::BOLD),
+            )),
+        );
+    }
     if app.studio_images.is_empty() {
         lines.push(Line::from(Span::styled(
             "  No media yet. Run `/imggen <prompt>` or `/rawimage <prompt>` to generate one.",

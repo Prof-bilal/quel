@@ -441,6 +441,7 @@ pub enum BackendDispatch {
         prompt: String,
         provider: ImageGenProvider,
         out_dir: std::path::PathBuf,
+        project_dir: std::path::PathBuf,
         reference_images: Vec<std::path::PathBuf>,
         aspect_ratio: Option<String>,
     },
@@ -470,12 +471,16 @@ pub enum BackendDispatch {
     },
     DetectWranglerAccountId,
     ProbeCloudKeyStatuses,
-    DeleteProviderKey {
-        provider: CloudProviderId,
-    },
     ReadClipboard {
         attach_dir: std::path::PathBuf,
         try_image: bool,
+    },
+    /// Run an already-approved computer-use capture plan (approval is granted in the
+    /// TUI only after the user reviews the exact plan and presses `y`/`m`).
+    RunCapture {
+        plan: quel_core::CapturePlan,
+        approval: quel_core::CaptureApproval,
+        abort: quel_core::AbortFlag,
     },
 }
 
@@ -678,6 +683,10 @@ pub struct App {
     pub lesson_domain_idx: usize,
     pub studio_image_provider: ImageGenProvider,
     pub studio_images: Vec<StudioImageEntry>,
+    /// Capture plan waiting for explicit user approval in Dev Studio (`y` approve, `m` manual-guided, `n`/Esc reject).
+    pub capture_plan: Option<quel_core::CapturePlan>,
+    /// Kill-switch handle for the running capture job (`Esc`/`x` triggers it).
+    pub capture_abort: Option<quel_core::AbortFlag>,
     pub connected_cloud_providers: std::collections::HashSet<CloudProviderId>,
     /// Native HTTP providers whose API key was found in the OS keychain (`openai`, `anthropic`, ...).
     pub native_keychain_providers: std::collections::HashSet<String>,
@@ -805,7 +814,9 @@ impl App {
             connect: ConnectState::default(),
             lessons: starter_lessons(),
             lesson_domain_idx: 0,
-            studio_image_provider: ImageGenProvider::PollinationsFluxFree,
+            studio_image_provider: ImageGenProvider::LocalSvg,
+            capture_plan: None,
+            capture_abort: None,
             studio_images: Vec::new(),
             connected_cloud_providers: std::collections::HashSet::new(),
             native_keychain_providers: std::collections::HashSet::new(),
@@ -868,7 +879,6 @@ impl App {
         state.runtimes = probe_local_runtimes();
         state.providers = build_live_providers(&state.runtimes);
         state.skills = scan_local_skills();
-        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
         let saved_mcp_ids = store.list_enabled_mcp_ids().unwrap_or_default();
         let default_connect = ConnectState {
             connected_mcps: saved_mcp_ids.clone(),
@@ -962,7 +972,7 @@ impl App {
             .ok()
             .flatten()
             .and_then(|s| ImageGenProvider::from_str_loose(&s))
-            .unwrap_or(ImageGenProvider::PollinationsFluxFree);
+            .unwrap_or(ImageGenProvider::LocalSvg);
         let saved_last_bot = store.get_setting("last_active_bot").ok().flatten();
         let initial_bot_obj = saved_last_bot
             .as_deref()
@@ -1064,6 +1074,8 @@ impl App {
             lessons: starter_lessons(),
             lesson_domain_idx: 0,
             studio_image_provider: saved_studio_image_provider,
+            capture_plan: None,
+            capture_abort: None,
             studio_images: Vec::new(),
             connected_cloud_providers: std::collections::HashSet::new(),
             native_keychain_providers: std::collections::HashSet::new(),
@@ -1954,8 +1966,11 @@ impl App {
     }
 
     /// Scan project media folders and benchmark results for `/dev-studio`.
+    /// Also auto-imports any new image/clip dropped into `.quel/media_inbox/`
+    /// (or `shots/`) before scanning.
     pub fn refresh_studio_images(&mut self) {
         let project = self.active_project_dir();
+        let _ = quel_core::import_media_inbox(&project);
         let mut entries = Vec::new();
         let media_root = project.join(".quel/media");
         for (sub, depth) in [("images", 4u8), ("videos", 2), ("clips", 2)] {
@@ -2473,23 +2488,6 @@ impl App {
         }
     }
 
-}
-
-/// Normalize `.` / `..` components without touching the filesystem, keeping the TUI event loop
-/// free of synchronous `canonicalize` calls.
-fn normalize_path_lexically(path: &std::path::Path) -> std::path::PathBuf {
-    use std::path::Component;
-    let mut out = std::path::PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
 }
 
 fn extract_last_code_block(markdown: &str) -> Option<String> {
@@ -4053,7 +4051,7 @@ mod tests {
         app.execute_slash_command("/imggen --local dark product card");
         match rx.try_recv().expect("expected GenerateImage for /imggen") {
             BackendDispatch::GenerateImage { provider, prompt, .. } => {
-                assert_eq!(provider, ImageGenProvider::LocalBrandSvg);
+                assert_eq!(provider, ImageGenProvider::LocalSvg);
                 assert_eq!(prompt, "dark product card");
             }
             other => panic!("expected GenerateImage, got {other:?}"),

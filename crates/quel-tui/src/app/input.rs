@@ -1828,7 +1828,56 @@ impl App {
                 }
                 _ => {}
             },
-            Screen::DevStudio => match key.code {
+            Screen::DevStudio => {
+                if self.capture_abort.is_some()
+                    && matches!(key.code, KeyCode::Esc | KeyCode::Char('x') | KeyCode::Char('X'))
+                {
+                    if let Some(abort) = &self.capture_abort {
+                        abort.trigger();
+                    }
+                    self.state.status_toast = Some(
+                        "⏹ Capture abort requested (kill switch): stopping input automation and finalizing recorder".into(),
+                    );
+                    return;
+                }
+                if let Some(plan) = self.capture_plan.clone() {
+                    match key.code {
+                        KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Char('m') | KeyCode::Char('M') => {
+                            let manual = matches!(key.code, KeyCode::Char('m') | KeyCode::Char('M'));
+                            let mut plan = plan;
+                            if manual {
+                                plan.manual_guided = true;
+                            }
+                            if let Some(tx) = &self.dispatch_tx {
+                                let approval = quel_core::CaptureApproval::grant(&plan);
+                                let abort = quel_core::AbortFlag::new();
+                                let _ = tx.send(BackendDispatch::RunCapture {
+                                    plan: plan.clone(),
+                                    approval,
+                                    abort: abort.clone(),
+                                });
+                                self.capture_abort = Some(abort);
+                                self.capture_plan = None;
+                                self.state.status_toast = Some(format!(
+                                    "▶ Capture approved{} · running… Esc/x = immediate kill switch",
+                                    if manual { " (manual-guided)" } else { "" }
+                                ));
+                            } else {
+                                self.state.status_toast = Some("Capture needs live mode (not demo).".into());
+                            }
+                            return;
+                        }
+                        KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                            self.capture_plan = None;
+                            self.state.status_toast = Some(
+                                "Capture plan rejected. Nothing was launched, clicked, typed, or recorded.".into(),
+                            );
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+                match key.code {
                 KeyCode::Char('i') | KeyCode::Char('I') => {
                     let next = self.studio_image_provider.next();
                     self.set_studio_image_provider(next);
@@ -1888,7 +1937,8 @@ impl App {
                     }
                 }
                 _ => {}
-            },
+                }
+            }
             Screen::Connect => self.handle_connect_key(key),
             Screen::Lessons => self.handle_lessons_key(key),
             _ => {}

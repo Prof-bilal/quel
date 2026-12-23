@@ -1,0 +1,76 @@
+1
+00:00:00,000 --> 00:00:01,500
+Meet Quel Studio:
+
+2
+00:00:01,500 --> 00:00:03,500
+capture your real app,
+
+3
+00:00:03,500 --> 00:00:07,000
+ground every scene, and render in minutes.
+
+4
+00:00:07,000 --> 00:00:10,333
+TerminalDriver records a real PTY
+
+5
+00:00:10,333 --> 00:00:15,000
+with natural typing cadence, crisp at 1080p.
+
+6
+00:00:15,000 --> 00:00:17,462
+Nothing launches, clicks, types,
+
+7
+00:00:17,462 --> 00:00:20,538
+or records until you approve
+
+8
+00:00:20,538 --> 00:00:23,000
+the exact capture plan.
+
+9
+00:00:23,000 --> 00:00:26,077
+Product context routes every scene,
+
+10
+00:00:26,077 --> 00:00:29,154
+and the relevance gate blocks
+
+11
+00:00:29,154 --> 00:00:31,000
+unrelated stock photos.
+
+12
+00:00:31,000 --> 00:00:33,857
+Quel ships as a 6.17
+
+13
+00:00:33,857 --> 00:00:36,714
+mebibyte binary and idles near
+
+14
+00:00:36,714 --> 00:00:39,000
+3.76 mebibytes of memory.
+
+15
+00:00:39,000 --> 00:00:41,917
+Pick marketing, technical, or presenter
+
+16
+00:00:41,917 --> 00:00:46,000
+mode, with layout rotation across every scene.
+
+17
+00:00:46,000 --> 00:00:47,000
+Quel Studio.
+
+18
+00:00:47,000 --> 00:00:49,000
+Capture your real product,
+
+19
+00:00:49,000 --> 00:00:52,000
+then render a grounded launch video.
+

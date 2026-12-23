@@ -5,7 +5,7 @@ mod pty_manager;
 mod theme;
 mod ui;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use app::{App, BackendDispatch};
 use crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
@@ -122,13 +122,11 @@ enum CoreEvent {
         verifier: String,
     },
     WranglerAccountDetected(String),
-    ProviderKeyRequired {
-        provider: quel_core::CloudProviderId,
-    },
     CloudKeyStatuses(Vec<quel_core::CloudProviderId>),
     NativeKeysDetected(Vec<String>),
     ClipboardImage(std::path::PathBuf),
     ClipboardText(String),
+    MediaInboxImported(Vec<String>),
     PoolRssSampled(Vec<(String, f32)>),
     StatusToast(String),
     AgentLoginUpdate {
@@ -141,6 +139,10 @@ enum CoreEvent {
         agent: String,
         ok: bool,
         status: String,
+    },
+    CaptureFinished {
+        ok: bool,
+        message: String,
     },
 }
 
@@ -464,14 +466,213 @@ fn run_pool_sweep(app: &mut App, core_tx: &mpsc::UnboundedSender<CoreEvent>) {
     }
 }
 
-fn pollinations_dimensions(aspect: Option<&str>) -> (u32, u32) {
-    match aspect.map(str::trim) {
-        Some("1:1") => (1024, 1024),
-        Some("4:5") | Some("portrait") => (896, 1120),
-        Some("9:16") | Some("vertical") => (720, 1280),
-        Some("2:1") => (1280, 640),
-        Some("3:2") => (1200, 800),
-        _ => (1280, 720),
+async fn image_credentials_from_store(ks: &dyn SecretStore) -> quel_core::ImageCredentials {
+    async fn get(ks: &dyn SecretStore, alias: &str) -> Option<String> {
+        ks.get(alias)
+            .await
+            .ok()
+            .flatten()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    }
+    let keychain = quel_core::ImageCredentials {
+        cloudflare_account_id: get(ks, "cloudflare_account_id").await,
+        cloudflare_api_token: get(ks, "cloudflare_api_token").await,
+        hf_token: get(ks, "hf_token").await,
+        gemini_api_key: get(ks, "gemini_api_key").await,
+        openai_api_key: get(ks, "openai_api_key").await,
+        fal_api_key: get(ks, "fal_api_key").await,
+        openrouter_api_key: get(ks, "openrouter_api_key").await,
+    };
+    let mut creds = keychain;
+    creds.overlay(&quel_core::ImageCredentials::from_env());
+    creds
+}
+
+async fn run_video_cli(args: &[String]) -> Result<()> {
+    let sub = args.first().map(|s| s.as_str()).unwrap_or("help");
+    match sub {
+        "archetypes" | "list" => {
+            for spec in quel_core::all_archetypes() {
+                println!(
+                    "{:<15} {:<18} {}",
+                    spec.id, spec.label, spec.description
+                );
+                println!(
+                    "  beat {:.1}–{:.1}s · hook max {:.1}s · end card >= {:.1}s · aspects: {}",
+                    spec.motion.beat_sec.min,
+                    spec.motion.beat_sec.max,
+                    spec.motion.hook_max_sec,
+                    spec.motion.end_card_min_sec,
+                    spec.layout.aspects.keys().cloned().collect::<Vec<_>>().join(", ")
+                );
+            }
+            Ok(())
+        }
+        "modes" => {
+            for mode in quel_core::VideoMode::ALL {
+                let (min, max) = mode.scene_duration_bounds(false);
+                let (tmin, tmax) = mode.total_duration_bounds();
+                println!(
+                    "{:<10} scenes {:.0}–{:.0}s · total {:.0}–{:.0}s · grounded >= {:.0}% · editorial_art cap {}",
+                    mode.as_str(),
+                    min,
+                    max,
+                    tmin,
+                    tmax,
+                    mode.min_product_grounded_ratio() * 100.0,
+                    mode.editorial_art_cap()
+                );
+            }
+            Ok(())
+        }
+        "render" => {
+            let storyboard = args
+                .get(1)
+                .context("usage: quel video render <storyboard.json> [--out <dir>] [--project <dir>] [--mode marketing|technical|presenter] [--shots <dir>] [--target-url <url>] [--capture-fps <n>] [--embed-subs] [--keep-frames]")?;
+            let mut out_dir: Option<std::path::PathBuf> = None;
+            let mut project_dir: std::path::PathBuf = std::env::current_dir()?;
+            let mut embed_subs = false;
+            let mut keep_frames = false;
+            let mut mode: Option<quel_core::VideoMode> = None;
+            let mut shots_dir: Option<std::path::PathBuf> = None;
+            let mut target_url: Option<String> = None;
+            let mut capture_fps: Option<u32> = None;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--out" => {
+                        out_dir = args.get(i + 1).map(std::path::PathBuf::from);
+                        i += 2;
+                    }
+                    "--project" => {
+                        if let Some(p) = args.get(i + 1) {
+                            project_dir = std::path::PathBuf::from(p);
+                        }
+                        i += 2;
+                    }
+                    "--mode" => {
+                        let raw = args.get(i + 1).context("--mode needs marketing|technical|presenter")?;
+                        mode = Some(
+                            quel_core::VideoMode::from_str_loose(raw)
+                                .with_context(|| format!("unknown video mode `{raw}`; use marketing | technical | presenter"))?,
+                        );
+                        i += 2;
+                    }
+                    "--shots" => {
+                        shots_dir = args.get(i + 1).map(std::path::PathBuf::from);
+                        i += 2;
+                    }
+                    "--target-url" => {
+                        target_url = args.get(i + 1).cloned();
+                        i += 2;
+                    }
+                    "--capture-fps" => {
+                        let raw = args.get(i + 1).context("--capture-fps needs a number")?;
+                        capture_fps = Some(raw.parse().with_context(|| format!("invalid --capture-fps `{raw}`"))?);
+                        i += 2;
+                    }
+                    "--embed-subs" => {
+                        embed_subs = true;
+                        i += 1;
+                    }
+                    "--keep-frames" => {
+                        keep_frames = true;
+                        i += 1;
+                    }
+                    other => anyhow::bail!("unknown video render option `{other}`"),
+                }
+            }
+            let ks = quel_core::KeychainSecretStore::new();
+            let image_credentials = image_credentials_from_store(&ks).await;
+            let options = quel_core::RenderOptions {
+                project_dir,
+                out_dir,
+                embed_subtitles: embed_subs,
+                keep_frames,
+                image_credentials,
+                mode,
+                shots_dir,
+                target_url,
+                capture_fps,
+            };
+            let report = quel_core::render_storyboard(std::path::Path::new(storyboard), options).await?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok(())
+        }
+        "capture" => {
+            use std::io::{IsTerminal, Write};
+            let plan_path = args
+                .get(1)
+                .context("usage: quel video capture <plan.json> [--approve] [--manual-guided] [--shots <dir>]")?;
+            let mut approved = false;
+            let mut manual_guided = false;
+            let mut shots_override: Option<std::path::PathBuf> = None;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--approve" => {
+                        approved = true;
+                        i += 1;
+                    }
+                    "--manual-guided" => {
+                        manual_guided = true;
+                        i += 1;
+                    }
+                    "--shots" => {
+                        shots_override = args.get(i + 1).map(std::path::PathBuf::from);
+                        i += 2;
+                    }
+                    other => anyhow::bail!("unknown video capture option `{other}`"),
+                }
+            }
+            let mut plan = quel_core::CapturePlan::load(std::path::Path::new(plan_path))?;
+            if manual_guided {
+                plan.manual_guided = true;
+            }
+            if let Some(s) = shots_override {
+                plan.shots_dir = s;
+            }
+            println!("--- CAPTURE PLAN ---");
+            println!("{}", plan.describe());
+            println!("--------------------");
+            let approval = if approved {
+                quel_core::CaptureApproval::grant(&plan)
+            } else if std::io::stdin().is_terminal() {
+                print!("Approve this exact capture plan? [y/N] ");
+                let _ = std::io::stdout().flush();
+                let mut line = String::new();
+                let _ = std::io::stdin().read_line(&mut line);
+                if matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+                    quel_core::CaptureApproval::grant(&plan)
+                } else {
+                    anyhow::bail!(
+                        "Capture not approved. Nothing was launched, clicked, typed, or recorded."
+                    );
+                }
+            } else {
+                anyhow::bail!(
+                    "Capture requires explicit approval. Re-run with --approve after reviewing the plan above."
+                );
+            };
+            if plan.manual_guided && !approved {
+                println!("Manual-guided mode approved: you drive the app; Quel records only the target window.");
+            }
+            let abort = quel_core::AbortFlag::new();
+            let ctrlc = quel_core::install_ctrl_c_abort(abort.clone());
+            println!("[capture] Approved. Press Ctrl+C at any time for the immediate kill switch.");
+            let result = quel_core::run_capture(&plan, &approval, &abort).await;
+            ctrlc.abort();
+            let entries = result?;
+            println!("{}", serde_json::to_string_pretty(&entries)?);
+            Ok(())
+        }
+        _ => {
+            println!(
+                "Quel Studio Video & Capture Engine\n\nUsage: quel video <command>\n  archetypes                         List the 5 playbooks and specs\n  modes                              List marketing | technical | presenter defaults\n  render <storyboard.json> [--mode marketing|technical|presenter] [--out <dir>] [--project <dir>] [--shots <dir>] [--target-url <url>] [--capture-fps <n>] [--embed-subs] [--keep-frames]\n  capture <plan.json> [--approve] [--manual-guided] [--shots <dir>]"
+            );
+            Ok(())
+        }
     }
 }
 
@@ -488,7 +689,12 @@ Options:\n  \
   box cloud-init         Print Oracle Cloud init script\n  \
   -h, --help             Show this help\n  \
   -V, --version          Show version\n\n\
-Inside the TUI: /dev-studio changes the image model and browses images, /imggen <prompt> generates images, /rawimage renders raw SVG prompt text."
+Inside the TUI: /dev-studio changes the image model and browses images, /imggen <prompt> generates images, /rawimage renders raw SVG prompt text.\n\n\
+Video Direction Engine (headless):\n  \
+  quel video archetypes\n  \
+  quel video modes\n  \
+  quel video render <storyboard.json> [--mode marketing|technical|presenter] [--out <dir>] [--project <dir>]\n  \
+  quel video capture <plan.json> [--approve] [--manual-guided]"
     );
 }
 
@@ -507,6 +713,11 @@ async fn main() -> Result<()> {
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("quel {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
+    }
+
+    // Headless video direction engine CLI (`quel video render|lint|archetypes`)
+    if args.get(1).map(|s| s.as_str()) == Some("video") {
+        return run_video_cli(&args[2..]).await;
     }
 
     // Fast headless smoke verification
@@ -581,6 +792,42 @@ async fn main() -> Result<()> {
             }
         }
     };
+
+    // Auto-import watcher for local drop folders (.quel/media_inbox/ and shots/).
+    // $0 Manual Shots users download media, drop it in the folder, and Quel
+    // imports it into the project without any scraping or DOM auto-pasting.
+    {
+        let mut watch_dirs: Vec<PathBuf> = app
+            .state
+            .projects
+            .iter()
+            .map(|p| PathBuf::from(&p.path))
+            .filter(|p| p.is_dir())
+            .collect();
+        if let Ok(cwd) = std::env::current_dir() {
+            watch_dirs.push(cwd);
+        }
+        watch_dirs.sort();
+        watch_dirs.dedup();
+        if !watch_dirs.is_empty() {
+            let tx_inbox = core_tx.clone();
+            tokio::spawn(async move {
+                let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
+                loop {
+                    interval.tick().await;
+                    let mut imported = Vec::new();
+                    for dir in &watch_dirs {
+                        for item in quel_core::import_media_inbox(dir) {
+                            imported.push(item.destination.to_string_lossy().to_string());
+                        }
+                    }
+                    if !imported.is_empty() {
+                        let _ = tx_inbox.send(CoreEvent::MediaInboxImported(imported));
+                    }
+                }
+            });
+        }
+    }
 
     app.allow_unsandboxed = allow_unsandboxed;
     if !demo_mode {
@@ -810,6 +1057,32 @@ async fn main() -> Result<()> {
                         job.cancel.cancel();
                     }
                 }
+                BackendDispatch::RunCapture { plan, approval, abort } => {
+                    let tx_out = worker_core_tx.clone();
+                    tokio::spawn(async move {
+                        let ctrlc = quel_core::install_ctrl_c_abort(abort.clone());
+                        let result = quel_core::run_capture(&plan, &approval, &abort).await;
+                        ctrlc.abort();
+                        match result {
+                            Ok(entries) => {
+                                let _ = tx_out.send(CoreEvent::CaptureFinished {
+                                    ok: true,
+                                    message: format!(
+                                        "✓ Capture complete: {} shot(s) written to {}",
+                                        entries.len(),
+                                        plan.shots_dir.display()
+                                    ),
+                                });
+                            }
+                            Err(e) => {
+                                let _ = tx_out.send(CoreEvent::CaptureFinished {
+                                    ok: false,
+                                    message: format!("Capture failed or aborted: {e:#}"),
+                                });
+                            }
+                        }
+                    });
+                }
                 BackendDispatch::ProbeCloudKeyStatuses => {
                     let ks = secret_store.clone();
                     let tx_out = worker_core_tx.clone();
@@ -818,20 +1091,6 @@ async fn main() -> Result<()> {
                         let _ = tx_out.send(CoreEvent::CloudKeyStatuses(connected));
                         let native_keys = probe_native_keychain_keys(ks.as_ref()).await;
                         let _ = tx_out.send(CoreEvent::NativeKeysDetected(native_keys));
-                    });
-                }
-                BackendDispatch::DeleteProviderKey { provider } => {
-                    let ks = secret_store.clone();
-                    let tx_out = worker_core_tx.clone();
-                    tokio::spawn(async move {
-                        use quel_core::SecretStore;
-                        let spec = quel_core::provider_auth_spec(provider);
-                        let _ = ks.delete(spec.keychain_alias).await;
-                        if let Some(sec) = spec.secondary_alias {
-                            let _ = ks.delete(sec).await;
-                        }
-                        let connected = probe_connected_cloud_providers(ks.as_ref()).await;
-                        let _ = tx_out.send(CoreEvent::CloudKeyStatuses(connected));
                     });
                 }
                 BackendDispatch::DetectWranglerAccountId => {
@@ -851,6 +1110,7 @@ async fn main() -> Result<()> {
                     prompt,
                     provider,
                     out_dir,
+                    project_dir,
                     reference_images,
                     aspect_ratio,
                 } => {
@@ -858,67 +1118,38 @@ async fn main() -> Result<()> {
                     let ks = secret_store.clone();
                     let job_thread_id = thread_id.clone();
                     let job = tokio::spawn(async move {
-                        use quel_core::SecretStore;
                         if cancel.is_cancelled() {
                             return;
                         }
-                        let local = |prompt: &str, out_dir: &std::path::Path| {
-                            quel_core::generate_local_brand_svg_image_with_aspect(
-                                prompt,
-                                out_dir,
-                                aspect_ratio.as_deref(),
-                            )
-                        };
+                        let creds = image_credentials_from_store(ks.as_ref()).await;
                         let prefers_vector = quel_core::prompt_prefers_vector_template(&prompt);
-                        let mut fallback_reason: Option<String> = None;
                         let mut route_note: Option<String> = None;
-                        let result = if provider == quel_core::ImageGenProvider::LocalBrandSvg {
-                            local(&prompt, &out_dir)
-                        } else if prefers_vector {
+                        let effective = if provider != quel_core::ImageGenProvider::LocalSvg
+                            && provider.is_remote()
+                            && prefers_vector
+                        {
                             route_note = Some(format!(
                                 "Prompt requests a text/data/social template, so Quel routed it to the local vector engine instead of `{}` (exact text, deterministic layout, $0).",
                                 provider.label()
                             ));
-                            local(&prompt, &out_dir)
+                            quel_core::ImageGenProvider::LocalSvg
                         } else {
-                            match provider {
-                                quel_core::ImageGenProvider::PollinationsFluxFree => {
-                                    let (pw, ph) = pollinations_dimensions(aspect_ratio.as_deref());
-                                    match quel_core::generate_pollinations_flux_image(&prompt, pw, ph, &out_dir).await {
-                                        Ok(r) => Ok(r),
-                                        Err(err) => {
-                                            fallback_reason = Some(format!("HTTP provider `{}` failed: {err}", provider.label()));
-                                            local(&prompt, &out_dir)
-                                        }
-                                    }
-                                }
-                                quel_core::ImageGenProvider::CloudflareFluxFree => {
-                                    let token = ks.get("cloudflare_api_token").await.ok().flatten()
-                                        .map(|v| v.to_string())
-                                        .or_else(|| std::env::var("CLOUDFLARE_API_TOKEN").ok())
-                                        .or_else(|| std::env::var("CF_API_TOKEN").ok())
-                                        .unwrap_or_default();
-                                    let account = ks.get("cloudflare_account_id").await.ok().flatten()
-                                        .map(|v| v.to_string())
-                                        .or_else(|| std::env::var("CLOUDFLARE_ACCOUNT_ID").ok())
-                                        .or_else(|| std::env::var("CF_ACCOUNT_ID").ok())
-                                        .unwrap_or_default();
-                                    if token.trim().is_empty() || account.trim().is_empty() {
-                                        fallback_reason = Some(format!("HTTP provider `{}` has no Cloudflare credentials", provider.label()));
-                                        local(&prompt, &out_dir)
-                                    } else {
-                                        match quel_core::generate_cloudflare_flux_image_with_creds(&prompt, &account, &token, &out_dir).await {
-                                            Ok(r) => Ok(r),
-                                            Err(err) => {
-                                                fallback_reason = Some(format!("HTTP provider `{}` failed: {err}", provider.label()));
-                                                local(&prompt, &out_dir)
-                                            }
-                                        }
-                                    }
-                                }
-                                quel_core::ImageGenProvider::LocalBrandSvg => local(&prompt, &out_dir),
-                            }
+                            provider
                         };
+                        let req = quel_core::ImageGenRequest {
+                            prompt: prompt.clone(),
+                            out_dir: out_dir.clone(),
+                            width: 0,
+                            height: 0,
+                            options: quel_core::ImageGenOptions {
+                                aspect_ratio: aspect_ratio.clone(),
+                                reference_images: reference_images.clone(),
+                                project_dir: Some(project_dir.clone()),
+                                web_pack_open_url: std::env::var("QUEL_WEB_PACK_URL").ok(),
+                                ..Default::default()
+                            },
+                        };
+                        let result = quel_core::generate_image(effective, &req, &creds).await;
                         if cancel.is_cancelled() {
                             return;
                         }
@@ -929,14 +1160,13 @@ async fn main() -> Result<()> {
                                 if let Some(note) = route_note {
                                     notes.push(note);
                                 }
-                                if let Some(reason) = fallback_reason {
-                                    notes.push(format!("{reason}; rendered local SVG fallback."));
-                                } else if provider != quel_core::ImageGenProvider::LocalBrandSvg
-                                    && res.model.starts_with("local/")
+                                if !reference_images.is_empty()
+                                    && !matches!(
+                                        effective,
+                                        quel_core::ImageGenProvider::GeminiNanoBanana3
+                                            | quel_core::ImageGenProvider::ManualShots
+                                    )
                                 {
-                                    notes.push(format!("HTTP provider `{}` failed; rendered local SVG fallback.", provider.label()));
-                                }
-                                if !reference_images.is_empty() {
                                     notes.push(format!(
                                         "{} reference image(s) were not sent because the selected provider does not support image conditioning.",
                                         reference_images.len()
@@ -961,7 +1191,7 @@ async fn main() -> Result<()> {
                                 let _ = tx_out.send(CoreEvent::ImageError {
                                     turn_id,
                                     thread_id,
-                                    message: format!("{} error: {err}", provider.label()),
+                                    message: format!("{} error: {err:#}", provider.label()),
                                 });
                             }
                         }
@@ -1501,9 +1731,6 @@ async fn main() -> Result<()> {
                                     "Auto-detected Cloudflare Account ID via `wrangler whoami`!".into();
                             }
                         }
-                        CoreEvent::ProviderKeyRequired { provider } => {
-                            app.start_cloud_provider_auth(provider);
-                        }
                         CoreEvent::CloudKeyStatuses(connected) => {
                             let newly_connected: Vec<quel_core::CloudProviderId> = connected
                                 .iter()
@@ -1527,6 +1754,15 @@ async fn main() -> Result<()> {
                         CoreEvent::ClipboardText(text) => {
                             app.handle_paste(&text);
                         }
+                        CoreEvent::MediaInboxImported(paths) => {
+                            app.refresh_studio_images();
+                            if !paths.is_empty() {
+                                app.state.status_toast = Some(format!(
+                                    "Imported {} dropped media file(s) into the project",
+                                    paths.len()
+                                ));
+                            }
+                        }
                         CoreEvent::PoolRssSampled(samples) => {
                             app.apply_pool_rss_samples(&samples);
                         }
@@ -1538,6 +1774,13 @@ async fn main() -> Result<()> {
                         }
                         CoreEvent::AgentLoginFinished { agent, ok, status } => {
                             app.apply_agent_login_finished(&agent, ok, &status);
+                        }
+                        CoreEvent::CaptureFinished { ok, message } => {
+                            app.capture_abort = None;
+                            app.state.status_toast = Some(message);
+                            if ok {
+                                app.refresh_studio_images();
+                            }
                         }
                         CoreEvent::WardenEgressBlocked {
                             turn_id,

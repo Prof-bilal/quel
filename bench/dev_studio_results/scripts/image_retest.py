@@ -70,7 +70,6 @@ def main():
     prompts = PROMPTS["images"]
     diagram_prompt = prompts["concept2_cloudflare_diagram"]["prompt"]
     ui_prompt = prompts["concept2_cloudflare_ui_mockup"]["prompt"]
-    hero_prompt = prompts["concept3_pollinations_hero_raw"]["prompt"]
     mascot_prompt = prompts["concept1_localbrandsvg_mascot"]["prompt"]
 
     # --- Cloudflare Worker AI FLUX ---
@@ -112,28 +111,6 @@ def main():
     r = audit_lib.run_command(info, f"/imggen {vector_probe}", "cf-vector-route-note", timeout=90)
     summary["cf-vector-route-note"] = r
     save_case(r, "cf-vector-route-note", copied)
-    audit_lib.tmux("kill-session", "-t", info["session"], check=False)
-
-    # --- Pollinations FLUX ---
-    audit_lib.prepare_state(image_provider="pollinations", state_dir=STATE, workdir=WORKDIR)
-    info = audit_lib.start_tui("qretest", STATE, WORKDIR, label="retest-pollinations")
-    r = audit_lib.run_command(info, f"/rawimage {hero_prompt}", "pollinations-raw-cold", timeout=130)
-    summary["pollinations-raw-cold"] = r
-    save_case(r, "pollinations-raw-cold", copied)
-
-    r = audit_lib.run_command(
-        info, f"/rawimage {hero_prompt}", "pollinations-raw-immediate-warm", timeout=60
-    )
-    summary["pollinations-raw-immediate-warm"] = r
-    save_case(r, "pollinations-raw-immediate-warm", copied)
-
-    print("\nWaiting 47s for Pollinations free-tier window...", flush=True)
-    time.sleep(47)
-    r = audit_lib.run_command(
-        info, f"/rawimage {hero_prompt}", "pollinations-raw-after-47s", timeout=130
-    )
-    summary["pollinations-raw-after-47s"] = r
-    save_case(r, "pollinations-raw-after-47s", copied)
     audit_lib.tmux("kill-session", "-t", info["session"], check=False)
 
     # --- Local Brand SVG ---

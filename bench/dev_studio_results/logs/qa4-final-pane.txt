@@ -1,46 +1,46 @@
   quel  ·  ▪ work  ·  @builder                                                                                                   0● 1◐ 0○ · 0 MiB  ● 0.0% idle
                        │
-  ▾ PROJECTS  [+]      │    Generated via Pollinations.ai FLUX ($0, zero API key)
+  ▾ PROJECTS  [+]      │    Generated via Legacy Free Image FLUX ($0, zero API key)
     ▸ work             │
   ▾ BOTS               │  ● 🤖 @studio · just now
-    ◐ ⚡ @builder      │    ▸ [✗ imagegen Pollinations FLUX ($0 · No API… · 571ms] [t to expand]
+    ◐ ⚡ @builder      │    ▸ [✗ imagegen Legacy Free Image FLUX ($0 · No API… · 571ms] [t to expand]
                        │    Image generation failed:
-                       │    • Pollinations FLUX ($0 · No API Key!) error: Pollinations FLUX error (402 Payment Required):
+                       │    • Legacy Free Image FLUX ($0 · No API Key!) error: Legacy Free Image FLUX error (402 Payment Required):
                        │      {"status":402,"success":false,"error":{"code":"FREE_LIMIT","message":"Free limit reached: 1
                        │      image every 45 seconds per network. Retry after 38s, or get unlimite
                        │    • Tip: Open /dev-studio and press `i` to switch image models (or wait a few seconds if
-                       │      Pollinations rate-limited you).
+                       │      Legacy Free Image rate-limited you).
                        │
                        │  ● 🤖 @studio · just now
-                       │    ▸ [✗ imagegen Pollinations FLUX ($0 · No API… · 374ms] [t to expand]
+                       │    ▸ [✗ imagegen Legacy Free Image FLUX ($0 · No API… · 374ms] [t to expand]
                        │    Image generation failed:
-                       │    • Pollinations FLUX ($0 · No API Key!) error: Pollinations FLUX error (402 Payment Required):
+                       │    • Legacy Free Image FLUX ($0 · No API Key!) error: Legacy Free Image FLUX error (402 Payment Required):
                        │      {"status":402,"success":false,"error":{"code":"FREE_LIMIT","message":"Free limit reached: 1
                        │      image every 45 seconds per network. Retry after 38s, or get unlimite
                        │    • Tip: Open /dev-studio and press `i` to switch image models (or wait a few seconds if
-                       │      Pollinations rate-limited you).
+                       │      Legacy Free Image rate-limited you).
                        │
                        │  ● 🤖 @studio · just now
-                       │    ▸ [✗ imagegen Pollinations FLUX ($0 · No API… · 303ms] [t to expand]
+                       │    ▸ [✗ imagegen Legacy Free Image FLUX ($0 · No API… · 303ms] [t to expand]
                        │    Image generation failed:
-                       │    • Pollinations FLUX ($0 · No API Key!) error: Pollinations FLUX error (402 Payment Required):
+                       │    • Legacy Free Image FLUX ($0 · No API Key!) error: Legacy Free Image FLUX error (402 Payment Required):
                        │      {"status":402,"success":false,"error":{"code":"FREE_LIMIT","message":"Free limit reached: 1
                        │      image every 45 seconds per network. Retry after 37s, or get unlimite
                        │    • Tip: Open /dev-studio and press `i` to switch image models (or wait a few seconds if
-                       │      Pollinations rate-limited you).
+                       │      Legacy Free Image rate-limited you).
                        │
                        │  ● 🤖 @studio · just now
-                       │    ▸ [✗ imagegen Pollinations FLUX ($0 · No API… · 277ms] [t to expand]
+                       │    ▸ [✗ imagegen Legacy Free Image FLUX ($0 · No API… · 277ms] [t to expand]
                        │    Image generation failed:
-                       │    • Pollinations FLUX ($0 · No API Key!) error: Pollinations FLUX error (402 Payment Required):
+                       │    • Legacy Free Image FLUX ($0 · No API Key!) error: Legacy Free Image FLUX error (402 Payment Required):
                        │      {"status":402,"success":false,"error":{"code":"FREE_LIMIT","message":"Free limit reached: 1
                        │      image every 45 seconds per network. Retry after 37s, or get unlimite
                        │    • Tip: Open /dev-studio and press `i` to switch image models (or wait a few seconds if
-                       │      Pollinations rate-limited you).
+                       │      Legacy Free Image rate-limited you).
                        │
                        │  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
                        │  > █Message @builder, type @ to switch bot, or / for commands...
                        │  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-                       │  Pollinations FLUX ($0 · No API Key!) error: Pollinations FLUX error ([quel-pool] idle reclaim runtime=devin pid=53741 freed=63.95 MiB
+                       │  Legacy Free Image FLUX ($0 · No API Key!) error: Legacy Free Image FLUX error ([quel-pool] idle reclaim runtime=devin pid=53741 freed=63.95 MiB
                        │  Tip: /connect for Colab GPU & VPS · /lab for ModelCheck A/B · /help for all shortcuts
                        │

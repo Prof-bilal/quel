@@ -17,6 +17,7 @@ pub mod store;
 pub mod companion;
 pub mod studio;
 pub mod traits;
+pub mod video;
 pub mod workflows;
 
 pub use auth::agent_login::{
@@ -134,9 +135,28 @@ pub use skills::{
 };
 pub use store::QuelStore;
 pub use studio::{
-    ImageGenProvider, NanoBananaResult, StudioReview, generate_cloudflare_flux_image_with_creds,
-    generate_local_brand_svg_image, generate_local_brand_svg_image_with_aspect,
-    generate_pollinations_flux_image, prompt_prefers_vector_template, render_svg_string_to_png,
+    GEMINI_NANO_BANANA_3_MODEL, ImageCredentials, ImageGenOptions, ImageGenProvider,
+    ImageGenRequest, MediaInboxImport, NanoBananaResult, OPENAI_GPT_IMAGE_MODEL, StudioReview,
+    create_manual_web_pack, generate_cloudflare_flux_image_with_creds, generate_gemini_nano_banana_3_image,
+    generate_huggingface_flux_image, generate_image, generate_local_brand_svg_image,
+    generate_local_brand_svg_image_with_aspect, generate_openai_gpt_image, image_dimensions_for_aspect,
+    import_media_inbox, manual_web_pack_text, prompt_prefers_vector_template,
+    render_svg_string_to_png, render_svg_to_png_file,
+};
+pub use studio::capture::{
+    AbortFlag, CaptureApproval, CaptureDriver, CapturePlan, CaptureStep, CaptureTargetType,
+    FocusRect, ManualGuidedSession, ShotEntry, ShotManifest, ShotMediaKind,
+    driver_for, install_ctrl_c_abort, plan_digest, require_approval, run_capture,
+};
+pub use video::{
+    ArchetypeSpec, BANNED_STOCK_TROPES, BrandKit, BrandPalette, CaptionBeat, LintFailure,
+    LintReport, MetricInput, PRODUCT_RELEVANCE_MIN_RATIO, ProductContext, ProductContextInput,
+    ProductMetric, ProductRelevance, ProductType, QaFailure, QaReport, RenderOptions,
+    RenderReport, RenderScene, RenderTimeline, Scene, SceneKind, SceneLayout, Storyboard,
+    TtsProvider, VideoMode, VisualType, WordTiming, all_archetypes, assign_layouts,
+    build_caption_beats, build_product_context, check_frames, editorial_prompt_violation,
+    enforce_product_relevance, ffprobe_duration_sec, fit_scene_durations, load_archetype,
+    render_storyboard, route_visual_type, screen_editorial_prompt, word_timings,
 };
 pub use traits::{ScheduledJob, SecretBackendKind, SecretError, SecretStore, TurnEvent};
 pub use workflows::{

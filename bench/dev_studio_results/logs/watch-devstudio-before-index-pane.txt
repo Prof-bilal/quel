@@ -23,7 +23,7 @@
            │   ◆ local-svg-40d3a45c.svg       Image           │                                                                                    │
            │   ▪ local-svg-40d3a45c.png       Image           │                                                                                    │
            │                                                  │   ENGINE                                                                           │
-           │                                                  │     Image [i]: Pollinations FLUX ($0 · No API Key!) (~$0.000)  ● $0 Zero-Key       │
+           │                                                  │     Image [i]: Legacy Free Image FLUX ($0 · No API Key!) (~$0.000)  ● $0 Zero-Key       │
            │                                                  │     Video [v]: HyperFrames ($0 · Apache-2.0 HTML/CSS/GSAP · npx hyperframes)       │
            │                                                  │ (~$0.00/5s)                                                                        │
            │                                                  │                                                                                    │

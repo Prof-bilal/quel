@@ -1,0 +1,63 @@
+{
+  "project": "quel",
+  "title": "Quel Studio Product Launch Demo",
+  "archetype": "product_launch",
+  "aspect_ratio": "16:9",
+  "fps": 30,
+  "shots_dir": "shots",
+  "tts": { "provider": "local_wav" },
+  "scenes": [
+    {
+      "id": "s01-hook",
+      "kind": "hook",
+      "eyebrow": "QUEL STUDIO",
+      "headline": "Your media pipeline, under control.",
+      "body": "One router for every clean image and video provider.",
+      "caption": "Meet Quel Studio. One clean pipeline for images and video.",
+      "media": {
+        "kind": "local_svg",
+        "prompt": "dark minimal launch card for Quel Studio: one router, clean providers, under control"
+      }
+    },
+    {
+      "id": "s02-proof",
+      "kind": "beat",
+      "eyebrow": "02 · PROOF",
+      "headline": "Clean providers. Zero silent fallbacks.",
+      "body": "BYOK keys fail clearly when unconfigured.",
+      "points": [
+        "Cloudflare Workers AI",
+        "Hugging Face Inference",
+        "Google Nano Banana 3",
+        "OpenAI GPT Image",
+        "Local SVG · resvg"
+      ],
+      "caption": "Cloudflare, Hugging Face, Gemini, OpenAI, and local SVG. Keys fail clearly.",
+      "media": { "kind": "auto" }
+    },
+    {
+      "id": "s03-flow",
+      "kind": "beat",
+      "eyebrow": "03 · FLOW",
+      "headline": "Voice locks every beat. Captions stay in their lane.",
+      "body": "check_frames blocks overlaps before a single frame renders.",
+      "points": [
+        "ffprobe locks scene duration",
+        "Captions: max 2 short lines",
+        "Strict 3-zone grid",
+        "No absolute text stacking"
+      ],
+      "caption": "Every scene locks to its voice clip. The overlap linter blocks bad layouts before render.",
+      "media": { "kind": "auto" }
+    },
+    {
+      "id": "s04-end",
+      "kind": "end_card",
+      "eyebrow": "QUEL",
+      "headline": "Render without overlaps.",
+      "body": "Images · Video · Audio-first captions",
+      "cta": "Clone Quel and render today",
+      "caption": "Quel. Render without overlaps. Start today."
+    }
+  ]
+}
