@@ -14,3 +14,5 @@ YC_STARTUP_BLUEPRINT.md
 examples/video/*/tools/
 examples/video/*/shots/.capture-work/
 bench/dev_studio_results/work/
+__pycache__/
+*.pyc
