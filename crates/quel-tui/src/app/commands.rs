@@ -1263,10 +1263,11 @@ impl App {
 
     pub fn sync_studio_job_message(&mut self) {
         let spinner = self.spinner_glyph();
+        let workspace_root = self.active_project_dir();
         let Some(job) = &self.active_studio_job else {
             return;
         };
-        let body = job.render_markdown(spinner);
+        let body = job.render_markdown_in_workspace(spinner, Some(&workspace_root));
         let tool_calls = job.tool_calls.clone();
         let tid = job.thread_id.clone();
         let idx = job.msg_idx;
@@ -1330,6 +1331,38 @@ impl App {
             self.state.status_toast = Some(format!("{clean_msg} · press [o] to open"));
         } else {
             self.state.status_toast = Some(clean_msg);
+        }
+    }
+
+    /// Open the completed active studio job's exact `output_path` via the OS
+    /// opener, surfacing a clean inline error if the file no longer exists.
+    pub fn open_active_studio_output(&mut self) -> Result<String, String> {
+        let Some(path) = self
+            .active_studio_job
+            .as_ref()
+            .and_then(|j| j.output_path.clone())
+        else {
+            let err = "No studio output path recorded yet.".to_string();
+            self.state.status_toast = Some(err.clone());
+            return Err(err);
+        };
+        if !std::path::Path::new(&path).exists() {
+            let err = format!("Output file no longer exists: {path}");
+            self.state.status_toast = Some(err.clone());
+            return Err(err);
+        }
+        match crate::clipboard::open_media_detached(&path) {
+            Ok(opener) => {
+                let openable =
+                    super::format_openable_output_path(&path, Some(&self.active_project_dir()));
+                self.state.status_toast = Some(format!("Opened `{openable}` with {opener}"));
+                Ok(path)
+            }
+            Err(e) => {
+                let err = format!("Could not open `{path}`: {e}");
+                self.state.status_toast = Some(err.clone());
+                Err(err)
+            }
         }
     }
 }

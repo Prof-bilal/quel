@@ -390,6 +390,14 @@ impl ActiveStudioJob {
     }
 
     pub fn render_markdown(&self, spinner: &str) -> String {
+        self.render_markdown_in_workspace(spinner, None)
+    }
+
+    pub fn render_markdown_in_workspace(
+        &self,
+        spinner: &str,
+        workspace_root: Option<&std::path::Path>,
+    ) -> String {
         let heading = match self.kind {
             StudioJobKind::Video => format!("**Video Pipeline** · `{}`", self.title),
             StudioJobKind::Image => format!("**Image Pipeline** · `{}`", self.title),
@@ -415,10 +423,29 @@ impl ActiveStudioJob {
             lines.push(format!("{glyph} {}. {}{timing}{detail}", idx + 1, step.label));
         }
         if let Some(out) = &self.output_path {
-            lines.push(format!("\nOutput: `{}`", sanitize_footer_paths(out)));
+            let openable = format_openable_output_path(out, workspace_root);
+            lines.push(format!("\nOutput: `{openable}` · `[o]` open output"));
         }
         lines.join("\n")
     }
+}
+
+/// Return a real openable path (workspace-relative when inside `workspace_root`,
+/// otherwise the exact full path). Never middle-truncates to `~/…/file`.
+pub fn format_openable_output_path(
+    path: &str,
+    workspace_root: Option<&std::path::Path>,
+) -> String {
+    let trimmed = path.trim();
+    if let Some(root) = workspace_root
+        && let Ok(rel) = std::path::Path::new(trimmed).strip_prefix(root)
+    {
+        let rel_str = rel.to_string_lossy();
+        if !rel_str.is_empty() {
+            return rel_str.into_owned();
+        }
+    }
+    trimmed.to_string()
 }
 
 /// Strip raw `/home/<user>/...` prefixes from user-facing footer/timeline text.
@@ -490,14 +517,24 @@ pub fn format_studio_footer_ticker(
     let full = sanitize_footer_paths(&format!(
         "{spinner} {kind} [{stage}/{total}] {short_label}{count_suffix} · {clock}{tail}"
     ));
-    let char_count = full.chars().count();
-    if max_width == 0 || char_count <= max_width {
+    let display_width = unicode_width::UnicodeWidthStr::width(full.as_str());
+    if max_width == 0 || display_width <= max_width {
         return full;
     }
     if max_width <= 1 {
         return "…".to_string();
     }
-    let mut clipped: String = full.chars().take(max_width - 1).collect();
+    let budget = max_width - 1;
+    let mut used = 0usize;
+    let mut clipped = String::new();
+    for ch in full.chars() {
+        let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + w > budget {
+            break;
+        }
+        clipped.push(ch);
+        used += w;
+    }
     clipped.push('…');
     clipped
 }
@@ -5554,6 +5591,59 @@ mod tests {
             Some("https://github.com/acme/demo-app")
         );
         assert!(analysis.summary().contains("github=https://github.com/acme/demo-app"));
+    }
+
+    #[test]
+    fn footer_ticker_respects_column_widths_and_output_path_stays_openable() {
+        let mut job = ActiveStudioJob::new_video(
+            "team".into(),
+            0,
+            "/home/alice/project/storyboard.json",
+        );
+        job.apply_event(&quel_core::RenderEvent::StageProgress {
+            stage: 3,
+            detail: "scene 4/6 · 2400 frames".into(),
+            done: 4,
+            total: 6,
+        });
+        for width in [60usize, 80, 120] {
+            let ticker = format_studio_footer_ticker(&job, "⠹", width);
+            let cols = unicode_width::UnicodeWidthStr::width(ticker.as_str());
+            assert!(
+                cols <= width,
+                "ticker width {cols} exceeded {width} columns: {ticker:?}"
+            );
+            assert!(!ticker.contains("/home/"));
+        }
+
+        // Openable path formatting: workspace-relative inside root, exact absolute outside.
+        let ws = std::path::Path::new("/home/alice/workspace/quel");
+        let inside = "/home/alice/workspace/quel/out/warden-technical.mp4";
+        let outside = "/tmp/other-dir/warden-technical.mp4";
+        assert_eq!(
+            format_openable_output_path(inside, Some(ws)),
+            "out/warden-technical.mp4"
+        );
+        assert_eq!(
+            format_openable_output_path(outside, Some(ws)),
+            outside
+        );
+        assert!(!format_openable_output_path(inside, None).contains("~/…/"));
+
+        job.output_path = Some(inside.to_string());
+        let md = job.render_markdown_in_workspace("✓", Some(ws));
+        assert!(md.contains("Output: `out/warden-technical.mp4`"));
+        assert!(!md.contains("~/…/"));
+
+        // [o] open handler reports a clean error when the file does not exist on disk.
+        let mut app = App::new_demo();
+        let mut missing_job = ActiveStudioJob::new_video("team".into(), 0, "demo");
+        let missing_path = "/tmp/quel-step3-does-not-exist-987654.mp4";
+        missing_job.output_path = Some(missing_path.to_string());
+        app.active_studio_job = Some(missing_job);
+        let err = app.open_active_studio_output().unwrap_err();
+        assert!(err.contains("no longer exists"), "unexpected error: {err}");
+        assert!(err.contains(missing_path));
     }
 
     fn uuid_like() -> String {

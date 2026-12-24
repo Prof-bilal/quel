@@ -1946,6 +1946,16 @@ impl App {
                     }
                 }
                 KeyCode::Char('o') | KeyCode::Enter => {
+                    if key.code == KeyCode::Char('o')
+                        && self.studio_images.is_empty()
+                        && self
+                            .active_studio_job
+                            .as_ref()
+                            .is_some_and(|j| j.output_path.is_some())
+                    {
+                        self.open_active_studio_output();
+                        return;
+                    }
                     let selected = self.studio_images.get(self.list_cursor).cloned();
                     match selected {
                         Some(img) => {
@@ -1964,9 +1974,17 @@ impl App {
                             }
                         }
                         None => {
-                            self.state.status_toast = Some(
-                                "No generated images yet. Run /imggen <prompt> first.".into(),
-                            );
+                            if self
+                                .active_studio_job
+                                .as_ref()
+                                .is_some_and(|j| j.output_path.is_some())
+                            {
+                                self.open_active_studio_output();
+                            } else {
+                                self.state.status_toast = Some(
+                                    "No generated images yet. Run /imggen <prompt> first.".into(),
+                                );
+                            }
                         }
                     }
                 }

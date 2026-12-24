@@ -1809,4 +1809,64 @@ mod tests {
             "different render modes must not share a checkpoint"
         );
     }
+
+    #[test]
+    fn on_progress_emits_ordered_stages_and_preserves_exact_path() {
+        let events: std::sync::Arc<std::sync::Mutex<Vec<RenderEvent>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured = events.clone();
+        let cb: Option<RenderEventCallback> = Some(std::sync::Arc::new(move |ev| {
+            captured.lock().unwrap().push(ev);
+        }));
+        let exact_path = "/home/alice/workspace/quel/out/demo-video.mp4";
+        let stages = [
+            RenderStage::Storyboard,
+            RenderStage::CaptureMedia,
+            RenderStage::Voiceover,
+            RenderStage::Timeline,
+            RenderStage::Capture,
+            RenderStage::Encode,
+        ];
+        for stage in stages {
+            emit_event(
+                &cb,
+                RenderEvent::StageStarted {
+                    stage: stage.index(),
+                    total: 6,
+                    label: stage.label().to_string(),
+                },
+            );
+            let summary = if stage == RenderStage::Encode {
+                exact_path.to_string()
+            } else {
+                "ok".to_string()
+            };
+            emit_event(
+                &cb,
+                RenderEvent::StageCompleted {
+                    stage: stage.index(),
+                    summary,
+                    elapsed_ms: 10,
+                },
+            );
+        }
+        let log = events.lock().unwrap();
+        assert_eq!(log.len(), 12);
+        let started_indices: Vec<usize> = log
+            .iter()
+            .filter_map(|e| match e {
+                RenderEvent::StageStarted { stage, .. } => Some(*stage),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(started_indices, vec![1, 2, 3, 4, 5, 6]);
+        match log.last().unwrap() {
+            RenderEvent::StageCompleted { stage, summary, .. } => {
+                assert_eq!(*stage, 6);
+                assert_eq!(summary, exact_path);
+                assert!(!summary.contains("~/…/"));
+            }
+            other => panic!("expected final StageCompleted, got {other:?}"),
+        }
+    }
 }
