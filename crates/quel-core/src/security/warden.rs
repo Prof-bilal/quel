@@ -39,6 +39,12 @@ pub struct WardenPolicySpec {
     pub run_shell: bool,
     pub memory_mb: u32,
     pub timeout_s: u32,
+    #[serde(default)]
+    pub pids_max: Option<u32>,
+    #[serde(default)]
+    pub cpu_quota_pct: Option<u32>,
+    #[serde(default)]
+    pub tmpfs_mb: Option<u32>,
 }
 
 impl WardenPolicySpec {
@@ -62,6 +68,9 @@ impl WardenPolicySpec {
             run_shell: true,
             memory_mb: 2048,
             timeout_s: 3600,
+            pids_max: Some(256),
+            cpu_quota_pct: None,
+            tmpfs_mb: Some(64),
         }
     }
 
@@ -148,6 +157,9 @@ impl WardenPolicySpec {
             run_shell,
             memory_mb,
             timeout_s: 3600,
+            pids_max: Some(256),
+            cpu_quota_pct: None,
+            tmpfs_mb: Some(64),
         }
     }
 
@@ -224,6 +236,10 @@ impl WardenPolicySpec {
                 out.push_str(&format!("    - {}\n", q(&p.to_string_lossy())));
             }
         }
+        // NOTE: Do NOT emit `protect_secrets: true` here — Warden walks every
+        // granted filesystem root including `/usr` and fails closed on
+        // unreadable system dirs like `/usr/share/ollama`. Quel supplies
+        // explicit per-worktree `filesystem.deny` masks instead.
         out.push_str("network:\n");
         if self.allow_hosts.is_empty() {
             out.push_str("  allow: []\n");
@@ -255,6 +271,17 @@ impl WardenPolicySpec {
             "limits:\n  memory_mb: {}\n  timeout_s: {}\n",
             self.memory_mb, self.timeout_s
         ));
+        let pids = self.pids_max.unwrap_or(256);
+        if pids > 0 {
+            out.push_str(&format!("  pids_max: {pids}\n"));
+        }
+        if let Some(cpu) = self.cpu_quota_pct.filter(|&v| v > 0) {
+            out.push_str(&format!("  cpu_quota_pct: {cpu}\n"));
+        }
+        let tmpfs = self.tmpfs_mb.unwrap_or(64);
+        if tmpfs > 0 {
+            out.push_str(&format!("  tmpfs_mb: {tmpfs}\n"));
+        }
         out
     }
 }
@@ -664,14 +691,31 @@ impl WardenRunner {
             .unwrap_or_default()
     }
 
-    /// Write per-run `bot-policy.yaml` with `0600` permissions and return `(path, sha256_hex)`.
-    /// Rejects symlinked `policy_dir` to prevent `/tmp` TOCTOU policy swaps.
+    /// Strictly validate `run_id` so policy paths cannot escape `policy_dir`.
+    pub fn validate_run_id(run_id: &str) -> Result<(), WardenError> {
+        if run_id.is_empty()
+            || run_id.contains("..")
+            || !run_id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            return Err(WardenError::PolicyError(format!(
+                "invalid run_id `{run_id}` (must match [a-zA-Z0-9_-]+ without `..`)"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Write per-run `bot-policy.yaml` atomically with `0600` permissions and return `(path, sha256_hex)`.
+    /// Rejects symlinked `policy_dir` and unsafe `run_id` values to prevent TOCTOU/traversal attacks.
     pub fn write_policy_file_with_digest(
         &self,
         run_id: &str,
         spec: &WardenPolicySpec,
     ) -> Result<(PathBuf, String), WardenError> {
         use sha2::{Digest, Sha256};
+        use std::io::Write;
+        Self::validate_run_id(run_id)?;
         if let Ok(meta) = std::fs::symlink_metadata(&self.policy_dir)
             && meta.file_type().is_symlink()
         {
@@ -691,13 +735,18 @@ impl WardenRunner {
         let path = self.policy_dir.join(format!("{run_id}.yaml"));
         let yaml = spec.to_yaml();
         let digest = format!("{:x}", Sha256::digest(yaml.as_bytes()));
-        std::fs::write(&path, &yaml).map_err(|e| WardenError::PolicyError(e.to_string()))?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
-                .map_err(|e| WardenError::PolicyError(format!("chmod policy file: {e}")))?;
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
         }
+        let mut file = opts
+            .open(&path)
+            .map_err(|e| WardenError::PolicyError(format!("create policy file: {e}")))?;
+        file.write_all(yaml.as_bytes())
+            .map_err(|e| WardenError::PolicyError(format!("write policy file: {e}")))?;
         Ok((path, digest))
     }
 
@@ -1687,5 +1736,40 @@ mod tests {
         ));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn policy_yaml_parity_and_atomic_0600_write_with_run_id_validation() {
+        let mut spec = WardenPolicySpec::for_worktree(vec!["echo".into()], PathBuf::from("/tmp"));
+        spec.cpu_quota_pct = Some(75);
+        let yaml = spec.to_yaml();
+        assert!(!yaml.contains("protect_secrets: true"));
+        assert!(yaml.contains("audit:\n  strace: false\n"));
+        assert!(yaml.contains("pids_max: 256"));
+        assert!(yaml.contains("cpu_quota_pct: 75"));
+        assert!(yaml.contains("tmpfs_mb: 64"));
+
+        for bad in ["", "../escape", "a/b", "a\\b", "foo..bar", "bad\0id"] {
+            assert!(
+                WardenRunner::validate_run_id(bad).is_err(),
+                "must reject unsafe run_id: {bad:?}"
+            );
+        }
+        assert!(WardenRunner::validate_run_id("run-123_abc").is_ok());
+
+        let dir = std::env::temp_dir().join(format!("quel-warden-mode-{}", uuid::Uuid::new_v4()));
+        let runner = WardenRunner::new("warden", dir.clone());
+        let (path, digest) = runner
+            .write_policy_file_with_digest("run-safe_01", &spec)
+            .expect("atomic policy write");
+        assert_eq!(digest.len(), 64);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "policy file must have 0600 permissions");
+        }
+        assert!(runner.write_policy_file_with_digest("../bad", &spec).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

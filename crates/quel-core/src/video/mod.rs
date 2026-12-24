@@ -4,6 +4,8 @@ pub mod frame;
 pub mod grounding;
 pub mod linter;
 pub mod local_tts;
+pub mod modes;
+pub mod planner;
 pub mod product_context;
 pub mod render;
 pub mod storyboard;
@@ -21,13 +23,27 @@ pub use product_context::{
     build_product_context,
 };
 pub use render::{
-    BrandKit, QaFailure, QaReport, RenderOptions, RenderReport, RenderScene, RenderTimeline,
-    render_storyboard,
+    BrandKit, QaFailure, QaReport, RenderEvent, RenderEventCallback, RenderOptions, RenderProgress,
+    RenderReport, RenderScene, RenderStage, RenderTimeline, SCENE_TAIL_PAD_SEC, render_storyboard,
+    render_storyboard_with_progress,
+};
+pub use planner::{
+    DirectorLlmConfig, VideoDirectorPlan, build_director_system_prompt, build_director_user_prompt,
+    execute_director_captures, parse_director_plan_json, plan_video_with_llm,
 };
 pub use storyboard::{
-    MetricInput, Scene, SceneKind, SceneLayout, Storyboard, TtsProvider, VideoMode, VisualType,
+    BANNED_META_PROMPT_PHRASES, BoundaryRow, CompareSide, MetricInput, Scene, SceneKind,
+    SceneLayout, SpotlightCard, Storyboard, TtsProvider, VideoMode, VisualType,
+    check_meta_prompt_narration,
 };
-pub use local_tts::{LocalTtsBackend, detect_local_tts, load_alignment, split_sentences, synthesize_scene_voice};
+pub use modes::{
+    AudioPolicy, ModeBlueprint, SafeZones, all_builtin_blueprints, blueprint_id_for_mode,
+    load_blueprint, resolve_mode_alias, validate_storyboard_against_blueprint,
+};
+pub use local_tts::{
+    LocalTtsBackend, TtsLexicon, detect_local_tts, load_alignment, load_tts_lexicon,
+    normalize_tts_text, normalize_tts_text_with_lexicon, split_sentences, synthesize_scene_voice,
+};
 pub use tts::{CaptionBeat, WordTiming, build_caption_beats, ffprobe_duration_sec, word_timings};
 
 #[cfg(test)]

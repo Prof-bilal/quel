@@ -715,7 +715,13 @@ impl DesktopDriver {
         Ok(())
     }
 
-    fn prompt_step(&self, index: usize, total: usize, step: &CaptureStep) -> Result<()> {
+    async fn prompt_step(
+        &self,
+        index: usize,
+        total: usize,
+        step: &CaptureStep,
+        abort: &AbortFlag,
+    ) -> Result<()> {
         let label = step
             .label
             .clone()
@@ -727,11 +733,26 @@ impl DesktopDriver {
         );
         use std::io::Write;
         let _ = std::io::stdout().flush();
+        if abort.is_triggered() {
+            bail!("Capture aborted by kill switch (Ctrl+C / Esc).");
+        }
         if std::io::stdin().is_terminal() {
-            let mut line = String::new();
-            let _ = std::io::stdin().read_line(&mut line);
+            let mut reader = tokio::task::spawn_blocking(|| {
+                let mut line = String::new();
+                let _ = std::io::stdin().read_line(&mut line);
+            });
+            loop {
+                if abort.is_triggered() {
+                    reader.abort();
+                    bail!("Capture aborted by kill switch (Ctrl+C / Esc).");
+                }
+                tokio::select! {
+                    _ = &mut reader => break,
+                    _ = tokio::time::sleep(Duration::from_millis(40)) => {}
+                }
+            }
         } else {
-            self.wait_or_abort(step.ms.unwrap_or(3000), &AbortFlag::new())?;
+            self.wait_or_abort(step.ms.unwrap_or(3000), abort)?;
         }
         Ok(())
     }
@@ -957,7 +978,7 @@ impl CaptureDriver for DesktopDriver {
             let mut failed: Option<anyhow::Error> = None;
             for (idx, step) in steps.iter().enumerate() {
                 let step_start = started.elapsed().as_secs_f64();
-                if let Err(err) = self.prompt_step(idx, steps.len(), step) {
+                if let Err(err) = self.prompt_step(idx, steps.len(), step, abort).await {
                     failed = Some(err);
                     break;
                 }
@@ -998,7 +1019,7 @@ impl CaptureDriver for DesktopDriver {
         let mut entries = Vec::new();
         let mut failed: Option<anyhow::Error> = None;
         for (idx, step) in steps.iter().enumerate() {
-            if let Err(err) = self.prompt_step(idx, steps.len(), step) {
+            if let Err(err) = self.prompt_step(idx, steps.len(), step, abort).await {
                 failed = Some(err);
                 break;
             }
@@ -1161,5 +1182,22 @@ mod tests {
             .await
             .expect_err("triggered abort stops before capture");
         assert!(format!("{err:#}").to_lowercase().contains("abort"));
+    }
+
+    #[tokio::test]
+    async fn prompt_step_propagates_abort_flag_in_non_tty_branch() {
+        let driver = DesktopDriver::new(Box::new(HyprlandBackend));
+        let abort = AbortFlag::new();
+        abort.trigger();
+        let step = CaptureStep {
+            action: "wait".into(),
+            selector: None,
+            value: None,
+            ms: Some(5000),
+            label: Some("manual step".into()),
+        };
+        let res = driver.prompt_step(0, 1, &step, &abort).await;
+        assert!(res.is_err(), "pre-triggered abort must fail prompt_step");
+        assert!(format!("{:#}", res.unwrap_err()).to_lowercase().contains("abort"));
     }
 }

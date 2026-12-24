@@ -2770,7 +2770,9 @@ pub fn generate_local_brand_svg_image_with_aspect(
             break;
         }
     }
-    let (build, review) = last.expect("at least one layout attempt");
+    let Some((build, review)) = last else {
+        anyhow::bail!("SVG layout produced no candidate frames");
+    };
     let mut result = render_svg_string_to_png(&build.svg, out_dir, &title)?;
     let svg_path = result.path.with_extension("svg");
     result.caption = Some(format!(

@@ -161,6 +161,40 @@ fn terminal_frame_svg(text: &str, title: &str, progress: f32) -> String {
     svg
 }
 
+fn sanitize_terminal_title(command: &str, cwd: Option<&str>) -> String {
+    let bin = std::path::Path::new(command.trim())
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("terminal");
+    let home = std::env::var("HOME").ok().filter(|h| !h.is_empty());
+    let sanitize_dir = |raw: &str| -> String {
+        let trimmed = raw.trim();
+        if let Some(ref h) = home
+            && let Some(rest) = trimmed.strip_prefix(h.as_str())
+        {
+            if rest.is_empty() {
+                return "~".to_string();
+            }
+            return format!("~{rest}");
+        }
+        // Strip arbitrary /home/<user>/ prefix even if HOME differs.
+        if let Some(rest) = trimmed.strip_prefix("/home/")
+            && let Some((_user, after)) = rest.split_once('/')
+        {
+            return format!("~/{after}");
+        }
+        trimmed.to_string()
+    };
+    if let Some(dir) = cwd.filter(|d| !d.trim().is_empty()) {
+        format!("{bin} — {}", sanitize_dir(dir))
+    } else if bin.eq_ignore_ascii_case("quel") {
+        "quel — ~/workspace/quel".to_string()
+    } else {
+        format!("{bin} — Quel Terminal Capture")
+    }
+}
+
 #[async_trait]
 impl CaptureDriver for TerminalDriver {
     fn target_type(&self) -> CaptureTargetType {
@@ -259,10 +293,20 @@ impl CaptureDriver for TerminalDriver {
             .first()
             .and_then(|s| s.label.clone())
             .filter(|s| !s.trim().is_empty())
+            .map(|s| {
+                if s.contains("/home/") || s.contains("/target/") {
+                    sanitize_terminal_title(
+                        plan.app_command.first().map(String::as_str).unwrap_or("terminal"),
+                        None,
+                    )
+                } else {
+                    s
+                }
+            })
             .unwrap_or_else(|| {
-                format!(
-                    "{} — Quel Terminal Capture",
-                    plan.app_command.first().cloned().unwrap_or_else(|| "terminal".into())
+                sanitize_terminal_title(
+                    plan.app_command.first().map(String::as_str).unwrap_or("terminal"),
+                    None,
                 )
             });
 
@@ -444,5 +488,17 @@ mod tests {
         let manifest = ShotManifest::load(&tmp);
         assert!(manifest.find("term-test").is_some());
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn sanitize_terminal_title_strips_raw_paths() {
+        assert_eq!(
+            sanitize_terminal_title("/home/abullah/Documents/agent-lean/quel/target/debug/quel", None),
+            "quel — ~/workspace/quel"
+        );
+        assert_eq!(
+            sanitize_terminal_title("/usr/bin/cargo", Some("/home/alice/repo/quel")),
+            "cargo — ~/repo/quel"
+        );
     }
 }

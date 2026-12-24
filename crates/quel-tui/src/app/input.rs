@@ -397,6 +397,29 @@ impl App {
             && hit(Some(main_r))
         {
             self.focus = FocusPane::Main;
+            // Click on a `▸ / ▾` tool-call header row toggles expand/collapse.
+            let clicked_header = self
+                .tool_header_rects
+                .borrow()
+                .iter()
+                .find(|(r, _, _)| hit(Some(*r)))
+                .map(|(_, tid, idx)| (tid.clone(), *idx));
+            if let Some((tid, idx)) = clicked_header {
+                if let Some(msgs) = self.thread_messages_cache.get_mut(&tid)
+                    && let Some(msg) = msgs.get_mut(idx)
+                {
+                    msg.thinking_expanded = !msg.thinking_expanded;
+                }
+                let list = if tid == "team" {
+                    &mut self.state.team_messages
+                } else {
+                    &mut self.state.direct_messages
+                };
+                if let Some(msg) = list.get_mut(idx) {
+                    msg.thinking_expanded = !msg.thinking_expanded;
+                }
+                return true;
+            }
             // Begin drag selection scoped strictly inside the active main pane
             self.mouse_selection = Some(MouseTextSelection {
                 start_col: col,
@@ -1838,6 +1861,17 @@ impl App {
                     self.state.status_toast = Some(
                         "⏹ Capture abort requested (kill switch): stopping input automation and finalizing recorder".into(),
                     );
+                    return;
+                }
+                if let Some(job) = &mut self.active_studio_job
+                    && !job.finished
+                    && matches!(key.code, KeyCode::Char('x') | KeyCode::Char('X'))
+                {
+                    job.finished = true;
+                    job.ok = false;
+                    self.video_render_active = false;
+                    self.sync_studio_job_message();
+                    self.state.status_toast = Some("⏹ Studio job cancelled.".into());
                     return;
                 }
                 if let Some(plan) = self.capture_plan.clone() {

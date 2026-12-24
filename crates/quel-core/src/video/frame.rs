@@ -399,7 +399,9 @@ fn fit_blocks(
         }
         best = Some((blocks, clipped, height));
     }
-    let (blocks, mut clipped, height) = best.expect("at least one layout attempt");
+    let Some((blocks, mut clipped, height)) = best else {
+        return (Vec::new(), vec!["layout produced no blocks".to_string()]);
+    };
     if height > max_h + 0.5 {
         clipped.push(format!(
             "text block overflows its card ({height:.0}px needed, {max_h:.0}px available)"

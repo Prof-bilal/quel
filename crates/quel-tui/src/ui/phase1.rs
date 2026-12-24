@@ -471,10 +471,17 @@ pub fn format_tool_pills(tool_calls: &[quel_core::ToolCallRecord]) -> Vec<(bool,
                     .unwrap_or_default();
                 let arg = clean_phase_arg(tc);
                 let name = tc.name.trim();
-                let label = if arg.is_empty() {
+                let raw_label = if arg.is_empty() {
                     format!("{name}{dur}")
                 } else {
                     format!("{name} {arg}{dur}")
+                };
+                let label = if raw_label.chars().count() > 24 {
+                    let mut s: String = raw_label.chars().take(23).collect();
+                    s.push('…');
+                    s
+                } else {
+                    raw_label
                 };
                 pills.push((ok, label));
             }
@@ -622,7 +629,7 @@ fn push_activity_section<'a>(
         }
         for tc in tool_calls_for_display(&msg.tool_calls) {
             let (glyph, st) = match tc.ok {
-                None => ("·", theme::muted_style()),
+                None => (spinner, theme::amber_bold()),
                 Some(true) => ("✓", theme::emerald_style()),
                 Some(false) => ("✗", theme::coral_style()),
             };
@@ -642,12 +649,13 @@ fn push_activity_section<'a>(
     }
 }
 
-fn render_scrolled_chat<'a>(
+fn render_scrolled_chat_with_hits<'a>(
     frame: &mut Frame,
     app: &App,
     lines: Vec<Line<'a>>,
     area: Rect,
     block: Block<'_>,
+    header_hits: Vec<(usize, String, usize)>,
 ) {
     let full_inner = block.inner(area);
     let total_lines = crate::ui::word_wrapped_line_count(&lines, full_inner.width.max(1));
@@ -680,6 +688,25 @@ fn render_scrolled_chat<'a>(
     } else {
         app.main_scroll.min(max_scroll)
     };
+    {
+        let mut rects = app.tool_header_rects.borrow_mut();
+        rects.clear();
+        let inner = block.inner(chat_area);
+        let w = inner.width.max(1);
+        for (line_idx, tid, msg_idx) in header_hits {
+            let y_before = crate::ui::word_wrapped_line_count(&lines[..line_idx.min(lines.len())], w);
+            if y_before >= scroll_y as usize {
+                let rel_y = (y_before - scroll_y as usize) as u16;
+                if rel_y < inner.height {
+                    rects.push((
+                        Rect::new(inner.x, inner.y + rel_y, inner.width, 1),
+                        tid,
+                        msg_idx,
+                    ));
+                }
+            }
+        }
+    }
     frame.render_widget(
         Paragraph::new(lines)
             .wrap(Wrap { trim: false })
@@ -726,6 +753,7 @@ pub fn render_team_chat(frame: &mut Frame, app: &App, area: Rect, focused: bool)
             .split(area)
     };
 
+    let mut team_header_hits: Vec<(usize, String, usize)> = Vec::new();
     let mut lines = Vec::new();
     if app.state.team_messages.is_empty() {
         lines.push(Line::from(Span::styled(
@@ -791,12 +819,16 @@ pub fn render_team_chat(frame: &mut Frame, app: &App, area: Rect, focused: bool)
         }
         lines.push(Line::from(header_spans));
 
+        let activity_before = lines.len();
         push_activity_section(
             &mut lines,
             msg,
             if is_streaming { team_run } else { None },
             app.spinner_glyph(),
         );
+        if lines.len() > activity_before {
+            team_header_hits.push((activity_before, "team".to_string(), idx));
+        }
 
         if is_streaming {
             lines.extend(render_markdown(&msg.body, "  ", team_inner_w));
@@ -844,7 +876,7 @@ pub fn render_team_chat(frame: &mut Frame, app: &App, area: Rect, focused: bool)
         .borders(Borders::NONE)
         .padding(Padding::new(2, 2, 1, 0))
         .style(Style::default().bg(theme::BG));
-    render_scrolled_chat(frame, app, lines, chunks[0], block);
+    render_scrolled_chat_with_hits(frame, app, lines, chunks[0], block, team_header_hits);
 
     if has_approval && let Some(item) = app.state.approvals.get(app.state.selected_approval) {
         let mut diff_lines = vec![Line::from(vec![
@@ -959,6 +991,7 @@ pub fn render_direct_chat(
         ]));
         lines.push(Line::from(""));
     }
+    let mut dm_header_hits: Vec<(usize, String, usize)> = Vec::new();
     let dm_thread_id = app.active_thread_key_for_bot(bot_handle);
     let dm_msgs = app.direct_messages_for_thread(&dm_thread_id);
     if dm_msgs.is_empty() {
@@ -1026,12 +1059,16 @@ pub fn render_direct_chat(
         }
         lines.push(Line::from(header_spans));
 
+        let activity_before = lines.len();
         push_activity_section(
             &mut lines,
             msg,
             if is_streaming { dm_run } else { None },
             app.spinner_glyph(),
         );
+        if lines.len() > activity_before {
+            dm_header_hits.push((activity_before, dm_thread_id.clone(), idx));
+        }
 
         if is_streaming {
             lines.extend(render_markdown(&msg.body, "  ", dm_inner_w));
@@ -1080,7 +1117,7 @@ pub fn render_direct_chat(
         .borders(Borders::NONE)
         .padding(Padding::new(2, 2, 1, 0))
         .style(Style::default().bg(theme::BG));
-    render_scrolled_chat(frame, app, lines, area, block);
+    render_scrolled_chat_with_hits(frame, app, lines, area, block, dm_header_hits);
 }
 
 /// Render an inline Claude Code–style per-action approval selector directly inside the chat stream.
@@ -1456,6 +1493,45 @@ mod tests {
         assert!(rendered.iter().all(|l| !l.contains("0ms")));
         assert!(rendered.iter().all(|l| !l.contains("read · read")));
         assert!(rendered.iter().any(|l| l.contains("src/main.rs")));
+    }
+
+    #[test]
+    fn expanded_tool_dropdown_shows_spinner_for_running_and_check_for_done() {
+        let msg = ChatMessage {
+            sender: "Studio".into(),
+            handle: "@studio".into(),
+            timestamp: "now".into(),
+            body: "Working...".into(),
+            thinking: None,
+            thinking_expanded: true,
+            tool_calls: vec![
+                tool_call("local_tts", "scene s01", None, None),
+                tool_call("media", "resolved", Some(true), Some(40)),
+            ],
+            duration_ms: None,
+            ask_card: None,
+            is_user: false,
+        };
+        let mut lines = Vec::new();
+        push_activity_section(&mut lines, &msg, None, "⠹");
+        let rendered: Vec<String> = lines
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect();
+        assert!(
+            rendered.iter().any(|l| l.contains("⠹ local_tts")),
+            "running tool call must render animated spinner, got: {rendered:?}"
+        );
+        assert!(
+            rendered.iter().any(|l| l.contains("✓ media")),
+            "completed tool call must render checkmark, got: {rendered:?}"
+        );
+        assert!(rendered.iter().all(|l| !l.contains("· local_tts")));
     }
 
     #[test]

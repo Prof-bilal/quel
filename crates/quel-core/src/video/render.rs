@@ -26,7 +26,98 @@ use std::process::Command;
 
 const RENDERER_JS: &str = include_str!("../../assets/studio/renderer/quel_renderer.mjs");
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenderStage {
+    Storyboard,
+    CaptureMedia,
+    Voiceover,
+    Timeline,
+    Capture,
+    Encode,
+}
+
+impl RenderStage {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Storyboard => "Ground product & storyboard",
+            Self::CaptureMedia => "Resolve captured screens / CLI clips",
+            Self::Voiceover => "Synthesize local voiceover & word timings",
+            Self::Timeline => "Route visuals, layouts & phrase captions",
+            Self::Capture => "Render frames & Playwright overlap QA",
+            Self::Encode => "Encode 1080p MP4",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        match self {
+            Self::Storyboard => 1,
+            Self::CaptureMedia => 2,
+            Self::Voiceover => 3,
+            Self::Timeline => 4,
+            Self::Capture => 5,
+            Self::Encode => 6,
+        }
+    }
+}
+
+/// Structured live progress events emitted across the 6 video render stages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RenderEvent {
+    StageStarted {
+        stage: usize,
+        total: usize,
+        label: String,
+    },
+    StageProgress {
+        stage: usize,
+        detail: String,
+        done: usize,
+        total: usize,
+    },
+    StageCompleted {
+        stage: usize,
+        summary: String,
+        elapsed_ms: u64,
+    },
+    StageFailed {
+        stage: usize,
+        error: String,
+    },
+    ToolStarted {
+        name: String,
+        detail: String,
+    },
+    ToolFinished {
+        name: String,
+        detail: String,
+        ok: bool,
+        elapsed_ms: u64,
+    },
+}
+
+/// Optional structured event callback on `RenderOptions`.
+pub type RenderEventCallback = std::sync::Arc<dyn Fn(RenderEvent) + Send + Sync>;
+
+/// Silence tail appended to every scene WAV before concatenation so final
+/// spoken words (e.g. "with zero swap.") never clip.
+pub const SCENE_TAIL_PAD_SEC: f64 = 0.35;
+
+/// Optional progress callback for live status updates during a render.
+pub type RenderProgress = std::sync::Arc<dyn Fn(RenderStage, String) + Send + Sync>;
+
+fn emit_progress(progress: &Option<RenderProgress>, stage: RenderStage, detail: impl Into<String>) {
+    if let Some(callback) = progress {
+        callback(stage, detail.into());
+    }
+}
+
+fn emit_event(cb: &Option<RenderEventCallback>, event: RenderEvent) {
+    if let Some(callback) = cb {
+        callback(event);
+    }
+}
+
+#[derive(Clone, Default)]
 pub struct RenderOptions {
     pub project_dir: PathBuf,
     /// Final media output directory. Default: `<project>/.quel/media/videos`.
@@ -44,6 +135,24 @@ pub struct RenderOptions {
     pub target_url: Option<String>,
     /// Capture FPS for the HTML renderer frames (default: min(board.fps, 30)).
     pub capture_fps: Option<u32>,
+    /// Optional structured event callback for live auto-todo & tool-call UI.
+    pub on_progress: Option<RenderEventCallback>,
+}
+
+impl std::fmt::Debug for RenderOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RenderOptions")
+            .field("project_dir", &self.project_dir)
+            .field("out_dir", &self.out_dir)
+            .field("embed_subtitles", &self.embed_subtitles)
+            .field("keep_frames", &self.keep_frames)
+            .field("mode", &self.mode)
+            .field("shots_dir", &self.shots_dir)
+            .field("target_url", &self.target_url)
+            .field("capture_fps", &self.capture_fps)
+            .field("on_progress", &self.on_progress.is_some())
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -191,6 +300,8 @@ pub struct RenderScene {
     pub annotations: Vec<String>,
     pub cta: Option<String>,
     pub under_development: bool,
+    #[serde(default)]
+    pub status_badge: Option<String>,
     pub media: Option<RenderMedia>,
     pub presenter_media: Option<RenderMedia>,
     pub focus_rects: Vec<FocusRect>,
@@ -200,6 +311,20 @@ pub struct RenderScene {
     /// Optional chart variant hint (e.g. `horizontal_bars`).
     #[serde(default)]
     pub chart_variant: Option<String>,
+    #[serde(default)]
+    pub boundary_rows: Vec<crate::video::storyboard::BoundaryRow>,
+    #[serde(default)]
+    pub code_snippet: Option<String>,
+    #[serde(default)]
+    pub steps: Vec<String>,
+    #[serde(default)]
+    pub compare_left: Option<crate::video::storyboard::CompareSide>,
+    #[serde(default)]
+    pub compare_right: Option<crate::video::storyboard::CompareSide>,
+    #[serde(default)]
+    pub cards: Vec<crate::video::storyboard::SpotlightCard>,
+    #[serde(default)]
+    pub callout_pills: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -218,6 +343,8 @@ pub struct RenderTimeline {
     pub shots_dir: String,
     pub product_context_path: String,
     pub scenes: Vec<RenderScene>,
+    #[serde(default)]
+    pub status_badge: Option<String>,
 }
 
 fn slugify(raw: &str) -> String {
@@ -554,12 +681,14 @@ fn build_scene_wavs(
     let mut scene_wavs = Vec::new();
     for (idx, (voice, dur)) in voice_paths.iter().zip(durations.iter()).enumerate() {
         let wav = audio_dir.join(format!("scene-{idx:02}.wav"));
+        // Pad every scene clip with at least SCENE_TAIL_PAD_SEC trailing silence
+        // before trimming to the scene duration so final words never clip.
         let mut cmd = Command::new("ffmpeg");
         cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
             .arg(voice)
             .arg("-af")
             .arg(format!(
-                "apad=whole_dur={dur:.6},atrim=0:{dur:.6}"
+                "apad=pad_dur={SCENE_TAIL_PAD_SEC:.3},apad=whole_dur={dur:.6},atrim=0:{dur:.6}"
             ))
             .args(["-t", &format!("{dur:.6}"), "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le"])
             .arg(&wav);
@@ -589,6 +718,36 @@ fn concat_voiceover(scene_wavs: &[PathBuf], out: &Path) -> Result<()> {
     run_cmd(&mut cmd, "ffmpeg (concat voiceover)")
 }
 
+/// Deterministic SHA-256 fingerprint of a storyboard + mode used to scope
+/// resume checkpoints strictly to the exact same prompt/project content.
+/// Two different prompts (e.g. Warden vs ReposSpine) never share a checkpoint.
+pub fn storyboard_fingerprint(board: &Storyboard, mode: VideoMode) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(mode.as_str().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(board.title.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(board.aspect_ratio.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(board.brand.as_deref().unwrap_or("").as_bytes());
+    hasher.update(b"\0");
+    hasher.update(board.target_url.as_deref().unwrap_or("").as_bytes());
+    for scene in &board.scenes {
+        hasher.update(b"\n");
+        hasher.update(scene.id.as_bytes());
+        hasher.update(b"|");
+        hasher.update(scene.headline.as_bytes());
+        hasher.update(b"|");
+        hasher.update(scene.voiceover.as_deref().unwrap_or("").as_bytes());
+        hasher.update(b"|");
+        if let Some(m) = &scene.media {
+            hasher.update(m.path.as_deref().unwrap_or("").as_bytes());
+        }
+    }
+    format!("{:x}", hasher.finalize())
+}
+
 fn find_node() -> Result<String> {
     if crate::runtime::find_in_path("node").is_none() {
         bail!(
@@ -606,7 +765,25 @@ pub async fn render_storyboard(
     storyboard_path: &Path,
     options: RenderOptions,
 ) -> Result<RenderReport> {
+    render_storyboard_with_progress(storyboard_path, options, None).await
+}
+
+/// Render a storyboard and report coarse phase changes (storyboard, voiceover,
+/// timeline, capture, encode) through `progress`. Also holds a cross-process
+/// lock so only one video render can run in a project at a time.
+pub async fn render_storyboard_with_progress(
+    storyboard_path: &Path,
+    options: RenderOptions,
+    progress: Option<RenderProgress>,
+) -> Result<RenderReport> {
     let board = Storyboard::load(storyboard_path)?;
+    let meta_violations = crate::video::storyboard::check_meta_prompt_narration(&board);
+    if !meta_violations.is_empty() {
+        bail!(
+            "Meta-prompt guard rejected storyboard narration:\n  - {}",
+            meta_violations.join("\n  - ")
+        );
+    }
     let archetype = archetypes::load(&board.archetype)?;
     let layout = archetype.aspect(&board.aspect_ratio)?.clone();
     let mode = options.mode.or(board.mode).unwrap_or(VideoMode::Marketing);
@@ -623,21 +800,64 @@ pub async fn render_storyboard(
     // Canonicalize so Node (launched with `current_dir = work_dir`) and FFmpeg
     // receive absolute paths and never double-prefix relative work directories.
     let project_dir = std::fs::canonicalize(&project_dir).unwrap_or(project_dir);
+
+    // One render at a time per project, across all Quel windows and CLI runs.
+    let lock_dir = project_dir.join(".quel/media/video_work");
+    std::fs::create_dir_all(&lock_dir)?;
+    let lock_path = lock_dir.join(".render.lock");
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .with_context(|| format!("failed to open render lock {}", lock_path.display()))?;
+    if lock_file.try_lock().is_err() {
+        bail!("Another video render is already running. Wait for it to finish, then try again.");
+    }
+    let _render_lock = lock_file;
+
+    let on_event = options.on_progress.clone();
+    let s1_start = std::time::Instant::now();
+    emit_progress(&progress, RenderStage::Storyboard, "Ground product & storyboard");
+    emit_event(
+        &on_event,
+        RenderEvent::StageStarted {
+            stage: 1,
+            total: 6,
+            label: RenderStage::Storyboard.label().into(),
+        },
+    );
     let shots_dir = options
         .shots_dir
         .clone()
         .unwrap_or_else(|| board.shots_dir(&storyboard_base, &project_dir));
 
     let slug = slugify(&board.title);
-    let unique = &uuid::Uuid::new_v4().simple().to_string()[..6];
+    let fingerprint = storyboard_fingerprint(&board, mode);
+    let short_hash = &fingerprint[..12];
     let work_dir = project_dir
         .join(".quel/media/video_work")
-        .join(format!("{slug}-{unique}"));
+        .join(format!("{slug}-{short_hash}"));
     let assets_dir = work_dir.join("assets");
     let audio_dir = work_dir.join("audio");
     std::fs::create_dir_all(&assets_dir)?;
     std::fs::create_dir_all(&audio_dir)?;
     let work_dir = std::fs::canonicalize(&work_dir).unwrap_or(work_dir);
+    let checkpoint_path = work_dir.join("checkpoint.json");
+    let resume_matching = std::fs::read_to_string(&checkpoint_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|v| v.get("fingerprint")?.as_str().map(str::to_string))
+        .is_some_and(|saved| saved == fingerprint);
+    let _ = std::fs::write(
+        &checkpoint_path,
+        serde_json::json!({
+            "fingerprint": fingerprint,
+            "title": board.title,
+            "mode": mode.as_str(),
+        })
+        .to_string(),
+    );
 
     let palette = board_palette(&board, &archetype);
     let palette_hex = [
@@ -694,8 +914,26 @@ pub async fn render_storyboard(
     )?;
 
     let manifest = ShotManifest::load(&shots_dir);
+    emit_event(
+        &on_event,
+        RenderEvent::StageCompleted {
+            stage: 1,
+            summary: format!("{} · {} scenes", product_ctx.brand_name, board.scenes.len()),
+            elapsed_ms: s1_start.elapsed().as_millis() as u64,
+        },
+    );
 
-    // ---- Pass 1: media + voice + raw durations ----
+    // ---- Stage 2: capture/resolve media; Stage 3: voiceover + word timings ----
+    let s2_start = std::time::Instant::now();
+    emit_progress(&progress, RenderStage::CaptureMedia, "Capture screens / CLI clips");
+    emit_event(
+        &on_event,
+        RenderEvent::StageStarted {
+            stage: 2,
+            total: 6,
+            label: RenderStage::CaptureMedia.label().into(),
+        },
+    );
     struct ResolvedScene {
         media_path: Option<PathBuf>,
         media_is_video: bool,
@@ -708,24 +946,146 @@ pub async fn render_storyboard(
     }
     let mut resolved: Vec<ResolvedScene> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
-    for scene in &board.scenes {
+    let mut captured_count = 0usize;
+    let mut resolved_media_list = Vec::with_capacity(board.scenes.len());
+    for (scene_idx, scene) in board.scenes.iter().enumerate() {
+        let t_media = std::time::Instant::now();
         let (media_path, media_is_video, media_source) =
             resolve_non_prompt_media(scene, &manifest, &storyboard_base, &shots_dir, &work_dir)
                 .await?;
+        if media_path.is_some() {
+            captured_count += 1;
+        }
+        emit_event(
+            &on_event,
+            RenderEvent::StageProgress {
+                stage: 2,
+                detail: format!("{}/{} · {}", scene_idx + 1, board.scenes.len(), scene.id),
+                done: scene_idx + 1,
+                total: board.scenes.len(),
+            },
+        );
+        emit_event(
+            &on_event,
+            RenderEvent::ToolFinished {
+                name: "media".into(),
+                detail: format!("{} → {media_source}", scene.id),
+                ok: true,
+                elapsed_ms: t_media.elapsed().as_millis() as u64,
+            },
+        );
+        resolved_media_list.push((media_path, media_is_video, media_source));
+    }
+    let total_scenes_n = board.scenes.len();
+    let grounded_n = total_scenes_n.saturating_sub(captured_count);
+    let stage2_summary = if captured_count == 0 {
+        format!("0 pre-captured · {grounded_n} grounded visuals")
+    } else if grounded_n == 0 {
+        format!("{captured_count}/{total_scenes_n} pre-captured clips/shots")
+    } else {
+        format!("{captured_count}/{total_scenes_n} pre-captured · {grounded_n} grounded")
+    };
+    emit_event(
+        &on_event,
+        RenderEvent::StageCompleted {
+            stage: 2,
+            summary: stage2_summary,
+            elapsed_ms: s2_start.elapsed().as_millis() as u64,
+        },
+    );
+
+    let s3_start = std::time::Instant::now();
+    emit_event(
+        &on_event,
+        RenderEvent::StageStarted {
+            stage: 3,
+            total: 6,
+            label: RenderStage::Voiceover.label().into(),
+        },
+    );
+    for (scene_idx, scene) in board.scenes.iter().enumerate() {
+        emit_progress(
+            &progress,
+            RenderStage::Voiceover,
+            format!("Local voiceover ({}/{})", scene_idx + 1, board.scenes.len()),
+        );
+        emit_event(
+            &on_event,
+            RenderEvent::StageProgress {
+                stage: 3,
+                detail: format!("{}/{} · {}", scene_idx + 1, board.scenes.len(), scene.id),
+                done: scene_idx + 1,
+                total: board.scenes.len(),
+            },
+        );
+        emit_event(
+            &on_event,
+            RenderEvent::ToolStarted {
+                name: "local_tts".into(),
+                detail: format!("scene {}", scene.id),
+            },
+        );
+        let t_tts = std::time::Instant::now();
+        let (media_path, media_is_video, media_source) = resolved_media_list[scene_idx].clone();
         let media_is_image_prompt = scene
             .media
             .as_ref()
             .map(|m| m.kind == MediaKind::ImagePrompt)
             .unwrap_or(false);
-        let voice_path = resolve_voice_clip(
-            scene,
-            &board.tts,
-            &storyboard_base,
-            &shots_dir,
-            &audio_dir,
-        )
-        .await?;
+        let cached_wav = audio_dir.join(format!("{}-local.wav", scene.id));
+        let (voice_path, resumed) = if resume_matching
+            && cached_wav.is_file()
+            && ffprobe_duration_sec(&cached_wav).is_ok_and(|d| d > 0.1)
+        {
+            (cached_wav, true)
+        } else {
+            let p = match resolve_voice_clip(
+                scene,
+                &board.tts,
+                &storyboard_base,
+                &shots_dir,
+                &audio_dir,
+            )
+            .await
+            {
+                Ok(p) => p,
+                Err(err) => {
+                    let elapsed_ms = t_tts.elapsed().as_millis() as u64;
+                    emit_event(
+                        &on_event,
+                        RenderEvent::ToolFinished {
+                            name: "local_tts".into(),
+                            detail: format!("{err:#}"),
+                            ok: false,
+                            elapsed_ms,
+                        },
+                    );
+                    emit_event(
+                        &on_event,
+                        RenderEvent::StageFailed {
+                            stage: 3,
+                            error: format!("{err:#}"),
+                        },
+                    );
+                    return Err(err);
+                }
+            };
+            (p, false)
+        };
         let raw_duration = ffprobe_duration_sec(&voice_path)?;
+        emit_event(
+            &on_event,
+            RenderEvent::ToolFinished {
+                name: "local_tts".into(),
+                detail: if resumed {
+                    format!("{} ({raw_duration:.1}s · resumed)", scene.id)
+                } else {
+                    format!("{} ({raw_duration:.1}s)", scene.id)
+                },
+                ok: true,
+                elapsed_ms: t_tts.elapsed().as_millis() as u64,
+            },
+        );
         let alignment = local_tts::load_alignment(&voice_path).unwrap_or_default();
         let focus_rects = find_manifest_entry(&manifest, scene)
             .map(|e| e.focus_rects.clone())
@@ -741,9 +1101,21 @@ pub async fn render_storyboard(
             alignment,
         });
     }
+    emit_event(
+        &on_event,
+        RenderEvent::StageCompleted {
+            stage: 3,
+            summary: format!("{} clips synthesized", resolved.len()),
+            elapsed_ms: s3_start.elapsed().as_millis() as u64,
+        },
+    );
 
     // ---- Mode pacing (marketing 4–9s scenes, 45–75s default) ----
-    let raw_durations: Vec<f64> = resolved.iter().map(|r| r.raw_duration).collect();
+    // Add SCENE_TAIL_PAD_SEC to every scene duration so trailing silence never clips words.
+    let raw_durations: Vec<f64> = resolved
+        .iter()
+        .map(|r| r.raw_duration + SCENE_TAIL_PAD_SEC)
+        .collect();
     let (durations, pacing_warnings) =
         grounding::fit_scene_durations(&board.scenes, &raw_durations, mode);
     warnings.extend(pacing_warnings);
@@ -820,6 +1192,17 @@ pub async fn render_storyboard(
             bail!("layout rotation error: consecutive duplicate layout {:?}", pair[0]);
         }
     }
+
+    let s4_start = std::time::Instant::now();
+    emit_progress(&progress, RenderStage::Timeline, "Route visuals, layouts & phrase captions");
+    emit_event(
+        &on_event,
+        RenderEvent::StageStarted {
+            stage: 4,
+            total: 6,
+            label: RenderStage::Timeline.label().into(),
+        },
+    );
 
     // ---- Build RenderTimeline scenes ----
     let mut render_scenes: Vec<RenderScene> = Vec::new();
@@ -950,7 +1333,12 @@ pub async fn render_storyboard(
         if visual == VisualType::MetricChart && metrics.is_empty() {
             visual = VisualType::ProductDiagram;
         }
-        let under_development = scene.under_development || scene.kind == SceneKind::EndCard;
+        let under_development = scene.under_development;
+        let status_badge = scene
+            .status_badge
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| board.status_badge.clone().filter(|s| !s.trim().is_empty()));
 
         render_scenes.push(RenderScene {
             id: scene.id.clone(),
@@ -967,6 +1355,7 @@ pub async fn render_storyboard(
             annotations: scene.annotations.clone(),
             cta: scene.cta.clone(),
             under_development,
+            status_badge,
             media,
             presenter_media,
             focus_rects: r.focus_rects.clone(),
@@ -974,6 +1363,13 @@ pub async fn render_storyboard(
             metrics,
             features,
             chart_variant: scene.chart_variant.clone(),
+            boundary_rows: scene.boundary_rows.clone(),
+            code_snippet: scene.code_snippet.clone(),
+            steps: scene.steps.clone(),
+            compare_left: scene.compare_left.clone(),
+            compare_right: scene.compare_right.clone(),
+            cards: scene.cards.clone(),
+            callout_pills: scene.callout_pills.clone(),
         });
         scene_plans.push(ScenePlan {
             id: scene.id.clone(),
@@ -1010,6 +1406,7 @@ pub async fn render_storyboard(
         shots_dir: shots_dir.display().to_string(),
         product_context_path: product_context_path.display().to_string(),
         scenes: render_scenes,
+        status_badge: board.status_badge.clone().filter(|s| !s.trim().is_empty()),
     };
     let timeline_work = work_dir.join("timeline.json");
     std::fs::write(&timeline_work, serde_json::to_string_pretty(&timeline)?)?;
@@ -1020,6 +1417,14 @@ pub async fn render_storyboard(
     let scene_wavs = build_scene_wavs(&voice_paths, &durations, &audio_dir)?;
     let full_audio_path = audio_dir.join("voiceover.wav");
     concat_voiceover(&scene_wavs, &full_audio_path)?;
+    emit_event(
+        &on_event,
+        RenderEvent::StageCompleted {
+            stage: 4,
+            summary: format!("{} scenes · {total_duration:.1}s", timeline.scenes.len()),
+            elapsed_ms: s4_start.elapsed().as_millis() as u64,
+        },
+    );
 
     // ---- Caption sidecars ----
     let global_captions: Vec<(f64, f64, String)> = timeline
@@ -1053,14 +1458,48 @@ pub async fn render_storyboard(
     if let Some(chromium) = crate::studio::capture::find_chromium() {
         node_cmd.env("QUEL_CHROMIUM", chromium);
     }
+    let s5_start = std::time::Instant::now();
+    emit_progress(&progress, RenderStage::Capture, "Render frames & Playwright overlap QA");
+    emit_event(
+        &on_event,
+        RenderEvent::StageStarted {
+            stage: 5,
+            total: 6,
+            label: RenderStage::Capture.label().into(),
+        },
+    );
+    emit_event(
+        &on_event,
+        RenderEvent::ToolStarted {
+            name: "quel_renderer.mjs".into(),
+            detail: format!("{} scenes @ {capture_fps}fps + Playwright QA", timeline.scenes.len()),
+        },
+    );
     let node_output = node_cmd
         .output()
         .context("failed launching Node HTML renderer (is node installed?)")?;
+    let renderer_elapsed = s5_start.elapsed().as_millis() as u64;
     let qa_report_path = work_dir.join("qa-report.json");
     let qa_report: Option<QaReport> = std::fs::read_to_string(&qa_report_path)
         .ok()
         .and_then(|raw| serde_json::from_str(&raw).ok());
     if !node_output.status.success() {
+        emit_event(
+            &on_event,
+            RenderEvent::ToolFinished {
+                name: "quel_renderer.mjs".into(),
+                detail: format!("exit {:?}", node_output.status.code()),
+                ok: false,
+                elapsed_ms: renderer_elapsed,
+            },
+        );
+        emit_event(
+            &on_event,
+            RenderEvent::StageFailed {
+                stage: 5,
+                error: "Playwright QA / frame render failed".into(),
+            },
+        );
         if let Some(qa) = &qa_report
             && !qa.passed
         {
@@ -1108,12 +1547,36 @@ pub async fn render_storyboard(
     }
     let qa_report = qa_report.context("HTML renderer did not write qa-report.json")?;
     if !qa_report.passed {
+        emit_event(
+            &on_event,
+            RenderEvent::StageFailed {
+                stage: 5,
+                error: format!("QA failed ({} issue(s))", qa_report.failures.len()),
+            },
+        );
         bail!(
             "Pre-encode QA linter failed: {} issue(s). See {}.",
             qa_report.failures.len(),
             qa_report_path.display()
         );
     }
+    emit_event(
+        &on_event,
+        RenderEvent::ToolFinished {
+            name: "quel_renderer.mjs".into(),
+            detail: format!("QA pass ({} samples)", qa_report.samples_checked),
+            ok: true,
+            elapsed_ms: renderer_elapsed,
+        },
+    );
+    emit_event(
+        &on_event,
+        RenderEvent::StageCompleted {
+            stage: 5,
+            summary: format!("QA pass · {} samples", qa_report.samples_checked),
+            elapsed_ms: renderer_elapsed,
+        },
+    );
     let lint = crate::video::linter::LintReport {
         passed: qa_report.passed,
         width: layout.width,
@@ -1156,7 +1619,10 @@ pub async fn render_storyboard(
     if first_key.is_file() {
         std::fs::copy(&first_key, &poster_png_path)?;
     } else {
-        let _ = std::fs::copy(first_key, &poster_png_path);
+        warnings.push(format!(
+            "poster frame not found at {}; skipping poster copy",
+            first_key.display()
+        ));
     }
     let qa_copy = out_dir.join(format!("{slug}.qa.json"));
     std::fs::copy(&qa_report_path, &qa_copy)?;
@@ -1216,7 +1682,61 @@ pub async fn render_storyboard(
     cmd.args(["-t", &format!("{:.6}", total_duration)])
         .args(["-movflags", "+faststart"])
         .arg(&output_mp4);
-    run_cmd(&mut cmd, "ffmpeg (final video + voiceover mux)")?;
+    let s6_start = std::time::Instant::now();
+    emit_progress(&progress, RenderStage::Encode, "Encode 1080p MP4");
+    emit_event(
+        &on_event,
+        RenderEvent::StageStarted {
+            stage: 6,
+            total: 6,
+            label: RenderStage::Encode.label().into(),
+        },
+    );
+    emit_event(
+        &on_event,
+        RenderEvent::ToolStarted {
+            name: "ffmpeg".into(),
+            detail: format!("mux {frames_captured} frames + audio → {slug}.mp4"),
+        },
+    );
+    if let Err(err) = run_cmd(&mut cmd, "ffmpeg (final video + voiceover mux)") {
+        let elapsed_ms = s6_start.elapsed().as_millis() as u64;
+        emit_event(
+            &on_event,
+            RenderEvent::ToolFinished {
+                name: "ffmpeg".into(),
+                detail: format!("{err:#}"),
+                ok: false,
+                elapsed_ms,
+            },
+        );
+        emit_event(
+            &on_event,
+            RenderEvent::StageFailed {
+                stage: 6,
+                error: format!("{err:#}"),
+            },
+        );
+        return Err(err);
+    }
+    let encode_ms = s6_start.elapsed().as_millis() as u64;
+    emit_event(
+        &on_event,
+        RenderEvent::ToolFinished {
+            name: "ffmpeg".into(),
+            detail: format!("{slug}.mp4 ({total_duration:.1}s)"),
+            ok: true,
+            elapsed_ms: encode_ms,
+        },
+    );
+    emit_event(
+        &on_event,
+        RenderEvent::StageCompleted {
+            stage: 6,
+            summary: format!("{slug}.mp4 · {frames_captured} frames"),
+            elapsed_ms: encode_ms,
+        },
+    );
 
     if !options.keep_frames {
         let _ = std::fs::remove_dir_all(&frames_dir);
@@ -1266,5 +1786,27 @@ mod tests {
     fn slugify_is_filesystem_safe() {
         assert_eq!(slugify("Quel — Studio v2!"), "quel-studio-v2");
         assert_eq!(slugify("!!!"), "video");
+    }
+
+    #[test]
+    fn storyboard_fingerprint_resumes_same_prompt_and_isolates_different_projects() {
+        let warden_a = Storyboard::from_prompt("Explain Warden sandbox", VideoMode::Technical, Path::new("/tmp/warden"));
+        let warden_b = Storyboard::from_prompt("Explain Warden sandbox", VideoMode::Technical, Path::new("/tmp/warden"));
+        let repospine = Storyboard::from_prompt("Explain ReposSpine", VideoMode::Technical, Path::new("/tmp/repospine"));
+        assert_eq!(
+            storyboard_fingerprint(&warden_a, VideoMode::Technical),
+            storyboard_fingerprint(&warden_b, VideoMode::Technical),
+            "identical prompt and mode must share checkpoint fingerprint"
+        );
+        assert_ne!(
+            storyboard_fingerprint(&warden_a, VideoMode::Technical),
+            storyboard_fingerprint(&repospine, VideoMode::Technical),
+            "different prompts (Warden vs ReposSpine) must never share a checkpoint"
+        );
+        assert_ne!(
+            storyboard_fingerprint(&warden_a, VideoMode::Technical),
+            storyboard_fingerprint(&warden_a, VideoMode::Marketing),
+            "different render modes must not share a checkpoint"
+        );
     }
 }

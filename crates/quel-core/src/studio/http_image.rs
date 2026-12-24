@@ -306,7 +306,7 @@ pub async fn generate_gemini_nano_banana_3_image(
             });
         }
     }
-    Ok(first.expect("at least one raster layer"))
+    first.context("image provider returned no raster layers")
 }
 
 fn extract_svg(text: &str) -> Option<String> {

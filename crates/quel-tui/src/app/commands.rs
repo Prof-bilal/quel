@@ -538,6 +538,10 @@ impl App {
             is_user: true,
         };
         self.push_message_to_thread(&tid, user_msg);
+        let placeholder_idx = self.push_studio_job_placeholder(&tid, "Image Studio", "@studio");
+        let job = super::ActiveStudioJob::new_image(tid.clone(), placeholder_idx, provider.label());
+        self.active_studio_job = Some(job);
+        self.sync_studio_job_message();
         self.auto_follow = true;
         if let Some(tx) = self.dispatch_tx.clone() {
             let (turn_id, cancel) = self.allocate_turn_token();
@@ -943,6 +947,97 @@ impl App {
                     self.dispatch_local_or_http_image(&raw_args, "rawimage");
                 }
             }
+            cmd if cmd == "/videogen" || cmd.starts_with("/videogen:") => {
+                let rest: Vec<&str> = parts.collect();
+                let (raw_mode, raw_path) = if let Some(suffix) = cmd.strip_prefix("/videogen:") {
+                    let path = arg
+                        .map(|a| if rest.is_empty() { a.to_string() } else { format!("{a} {}", rest.join(" ")) })
+                        .unwrap_or_default();
+                    (suffix.to_string(), path)
+                } else if let Some(first) = arg {
+                    (first.to_string(), rest.join(" "))
+                } else {
+                    (String::new(), String::new())
+                };
+                let raw_mode = raw_mode.trim();
+                if raw_mode.is_empty() {
+                    self.focus = FocusPane::Composer;
+                    self.composer_lines = vec!["/videogen:".into()];
+                    self.composer_row = 0;
+                    self.slash_popup_open = false;
+                    keep_composer = true;
+                    self.state.status_toast = Some(
+                        "Usage: /videogen:<marketing|technical|presenter> [storyboard.json]".into(),
+                    );
+                } else if let Some(mode) = quel_core::VideoMode::from_str_loose(raw_mode) {
+                    if self.video_render_active {
+                        self.state.status_toast = Some(
+                            "Video render already running · wait for it to finish".into(),
+                        );
+                    } else {
+                        let current_project = self.active_project_dir();
+                        let analysis = analyze_video_prompt(raw_path.trim(), &current_project, &self.state.projects);
+                        let project_dir = analysis.project_dir.clone();
+                        match resolve_video_storyboard(&project_dir, raw_path.trim(), mode, analysis.target_url.clone()) {
+                            Ok(storyboard) => {
+                                if let Some(tx) = self.dispatch_tx.clone() {
+                                    let out_dir = project_dir.join(".quel/media/videos");
+                                    let sent = tx
+                                        .send(BackendDispatch::RenderVideo {
+                                            mode,
+                                            storyboard,
+                                            project_dir: project_dir.clone(),
+                                            out_dir,
+                                        })
+                                        .is_ok();
+                                    if sent {
+                                        self.video_render_active = true;
+                                        let tid = match &self.state.screen {
+                                            Screen::DirectChat { bot_handle } => {
+                                                self.active_thread_key_for_bot(bot_handle)
+                                            }
+                                            _ => "team".into(),
+                                        };
+                                        let msg_idx = self.push_studio_job_placeholder(
+                                            &tid,
+                                            "Video Studio",
+                                            "@studio",
+                                        );
+                                        let mut job = super::ActiveStudioJob::new_video(
+                                            tid,
+                                            msg_idx,
+                                            format!("{} video", mode.label()),
+                                        );
+                                        if let Some(step1) = job.steps.first_mut() {
+                                            step1.status = super::StudioStepStatus::Active;
+                                            step1.detail = Some(analysis.summary());
+                                        }
+                                        self.active_studio_job = Some(job);
+                                        self.sync_studio_job_message();
+                                        self.state.status_toast = Some(format!(
+                                            "Video: {} · {}",
+                                            mode.label(),
+                                            super::sanitize_footer_paths(&analysis.summary())
+                                        ));
+                                    } else {
+                                        self.state.status_toast =
+                                            Some("Video backend is not available".into());
+                                    }
+                                } else {
+                                    self.state.status_toast = Some(
+                                        "Video rendering is only available in the live TUI".into(),
+                                    );
+                                }
+                            }
+                            Err(err) => self.state.status_toast = Some(err),
+                        }
+                    }
+                } else {
+                    self.state.status_toast = Some(format!(
+                        "Unknown video mode `{raw_mode}` · use /videogen:marketing, /videogen:technical, or /videogen:presenter"
+                    ));
+                }
+            }
 
             "/lab" | "/arena" => {
                 self.state.screen = Screen::Lab;
@@ -1144,6 +1239,271 @@ impl App {
             }
         }
     }
+
+    fn push_studio_job_placeholder(&mut self, tid: &str, sender: &str, handle: &str) -> usize {
+        let msg = ChatMessage {
+            sender: sender.into(),
+            handle: handle.into(),
+            timestamp: "just now".into(),
+            body: String::new(),
+            thinking: None,
+            thinking_expanded: false,
+            tool_calls: Vec::new(),
+            duration_ms: None,
+            ask_card: None,
+            is_user: false,
+        };
+        let len_before = match &self.state.screen {
+            Screen::DirectChat { .. } => self.state.direct_messages.len(),
+            _ => self.state.team_messages.len(),
+        };
+        self.push_message_to_thread(tid, msg);
+        len_before
+    }
+
+    pub fn sync_studio_job_message(&mut self) {
+        let spinner = self.spinner_glyph();
+        let Some(job) = &self.active_studio_job else {
+            return;
+        };
+        let body = job.render_markdown(spinner);
+        let tool_calls = job.tool_calls.clone();
+        let tid = job.thread_id.clone();
+        let idx = job.msg_idx;
+        let elapsed = Some(job.started_at.elapsed().as_millis() as u64);
+        if let Some(msgs) = self.thread_messages_cache.get_mut(&tid)
+            && let Some(msg) = msgs.get_mut(idx)
+        {
+            msg.body = body.clone();
+            msg.tool_calls = tool_calls.clone();
+            msg.duration_ms = elapsed;
+        }
+        let target_list = if tid == "team" {
+            &mut self.state.team_messages
+        } else {
+            &mut self.state.direct_messages
+        };
+        if let Some(msg) = target_list.get_mut(idx) {
+            msg.body = body;
+            msg.tool_calls = tool_calls;
+            msg.duration_ms = elapsed;
+        }
+    }
+
+    pub fn apply_studio_event(&mut self, event: quel_core::RenderEvent) {
+        if let Some(job) = &mut self.active_studio_job {
+            job.apply_event(&event);
+            self.sync_studio_job_message();
+        }
+    }
+
+    pub fn on_video_render_finished(&mut self, ok: bool, message: String) {
+        self.video_render_active = false;
+        let clean_msg = super::sanitize_footer_paths(&message);
+        if let Some(job) = &mut self.active_studio_job
+            && job.kind == super::StudioJobKind::Video
+        {
+            job.finished = true;
+            job.ok = ok;
+            if ok {
+                if let Some(path) = message.split("saved to ").nth(1) {
+                    job.output_path = Some(path.trim().to_string());
+                }
+            } else {
+                for step in &mut job.steps {
+                    if step.status == super::StudioStepStatus::Active {
+                        step.status = super::StudioStepStatus::Failed;
+                        step.detail = Some(clean_msg.clone());
+                    }
+                }
+                for tc in &mut job.tool_calls {
+                    if tc.ok.is_none() {
+                        tc.ok = Some(false);
+                    }
+                }
+            }
+            self.sync_studio_job_message();
+        }
+        if ok {
+            self.refresh_studio_images();
+            self.open_modal(Screen::DevStudio);
+            self.state.status_toast = Some(format!("{clean_msg} · press [o] to open"));
+        } else {
+            self.state.status_toast = Some(clean_msg);
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PromptAnalysis {
+    pub project_dir: std::path::PathBuf,
+    pub matched_local_project: bool,
+    pub target_url: Option<String>,
+    pub github_url: Option<String>,
+}
+
+impl PromptAnalysis {
+    pub fn summary(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(name) = self.project_dir.file_name().and_then(|n| n.to_str()) {
+            let tag = if self.matched_local_project { "local" } else { "active" };
+            parts.push(format!("project={name} ({tag})"));
+        }
+        if let Some(gh) = &self.github_url {
+            parts.push(format!("github={gh}"));
+        } else if let Some(url) = &self.target_url {
+            parts.push(format!("url={url}"));
+        }
+        if parts.is_empty() {
+            "analyzed prompt".into()
+        } else {
+            parts.join(" · ")
+        }
+    }
+}
+
+/// Analyze a video prompt BEFORE rendering: extract any website/GitHub URL
+/// and match a local project folder on the user's PC or workspace list.
+pub fn analyze_video_prompt(
+    prompt: &str,
+    current_project: &std::path::Path,
+    known_projects: &[quel_core::Project],
+) -> PromptAnalysis {
+    let mut target_url: Option<String> = None;
+    let mut github_url: Option<String> = None;
+    for raw_tok in prompt.split_whitespace() {
+        let tok = raw_tok.trim_matches(|c: char| matches!(c, ',' | ';' | ')' | '(' | '"' | '\'' | '<' | '>'));
+        if tok.starts_with("http://") || tok.starts_with("https://") {
+            let trimmed = tok.trim_end_matches('.');
+            if trimmed.to_ascii_lowercase().contains("github.com/") && github_url.is_none() {
+                github_url = Some(trimmed.to_string());
+            }
+            if target_url.is_none() {
+                target_url = Some(trimmed.to_string());
+            }
+        }
+    }
+    let repo_hint = github_url.as_deref().and_then(|u| {
+        u.split("github.com/").nth(1).and_then(|rest| {
+            let mut segs = rest.split('/').filter(|s| !s.is_empty());
+            let _owner = segs.next()?;
+            let repo = segs.next()?.trim_end_matches(".git");
+            (!repo.is_empty()).then(|| repo.to_ascii_lowercase())
+        })
+    });
+    let low_prompt = prompt.to_ascii_lowercase();
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    for proj in known_projects {
+        candidates.push(std::path::PathBuf::from(&proj.path));
+    }
+    if let Some(parent) = current_project.parent()
+        && let Ok(entries) = std::fs::read_dir(parent)
+    {
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                candidates.push(p);
+            }
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) {
+        for base in ["Documents", "Projects", "projects", "code", "workspace"] {
+            let dir = home.join(base);
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                for e in entries.flatten() {
+                    let p = e.path();
+                    if p.is_dir() {
+                        candidates.push(p);
+                    }
+                }
+            }
+        }
+    }
+    // Prefer explicit GitHub repo name match, then known project name in prompt.
+    let mut matched_dir: Option<std::path::PathBuf> = None;
+    for dir in &candidates {
+        let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let low = name.to_ascii_lowercase();
+        if low.len() < 3 || matches!(low.as_str(), "src" | "app" | "out" | "tmp" | "docs" | "test" | "tests") {
+            continue;
+        }
+        if repo_hint.as_deref() == Some(low.as_str()) {
+            matched_dir = Some(dir.clone());
+            break;
+        }
+        if matched_dir.is_none()
+            && low_prompt
+                .split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_'))
+                .any(|w| w == low)
+        {
+            matched_dir = Some(dir.clone());
+        }
+    }
+    let matched_local_project = matched_dir.is_some();
+    let project_dir = matched_dir.unwrap_or_else(|| current_project.to_path_buf());
+    PromptAnalysis {
+        project_dir,
+        matched_local_project,
+        target_url,
+        github_url,
+    }
+}
+
+fn resolve_video_storyboard(
+    project_dir: &std::path::Path,
+    raw_path: &str,
+    _mode: quel_core::VideoMode,
+    _target_url: Option<String>,
+) -> std::result::Result<std::path::PathBuf, String> {
+    let raw_path = raw_path.trim();
+    if !raw_path.is_empty() {
+        let candidate = std::path::PathBuf::from(raw_path);
+        let resolved = if candidate.is_absolute() || candidate.exists() {
+            candidate
+        } else {
+            project_dir.join(candidate)
+        };
+        if resolved.is_file() {
+            return Ok(resolved);
+        }
+        if raw_path.ends_with(".json") {
+            return Err(format!("Storyboard not found: {raw_path}"));
+        }
+        return Err(
+            "Video Director LLM planning requires a configured model in /providers, or pass an explicit storyboard.json path. Refusing to slice raw prompt text into narration.".into(),
+        );
+    }
+    for rel in [".quel/video/storyboard.json", "storyboard.json"] {
+        let candidate = project_dir.join(rel);
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    let examples_dir = project_dir.join("examples/video");
+    let mut newest: Option<(std::time::SystemTime, std::path::PathBuf)> = None;
+    if let Ok(entries) = std::fs::read_dir(&examples_dir) {
+        for entry in entries.flatten() {
+            let candidate = entry.path().join("storyboard.json");
+            if candidate.is_file() {
+                let modified = candidate
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::UNIX_EPOCH);
+                if newest
+                    .as_ref()
+                    .is_none_or(|(best, _)| modified > *best)
+                {
+                    newest = Some((modified, candidate));
+                }
+            }
+        }
+    }
+    if let Some((_, path)) = newest {
+        return Ok(path);
+    }
+    Err("No storyboard found. Run /videogen:<mode> <prompt> or pass a storyboard.json path.".into())
 }
 
 /// Truncate `line` right after its last Unicode whitespace character (safe for multibyte

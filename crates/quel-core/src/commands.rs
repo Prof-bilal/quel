@@ -178,6 +178,30 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         destructive: false,
     },
     SlashCommand {
+        name: "/videogen:marketing",
+        aliases: &[],
+        args_hint: "<prompt|storyboard.json>",
+        description: "Render a marketing video from a prompt or storyboard into .quel/media/videos",
+        category: "Media",
+        destructive: false,
+    },
+    SlashCommand {
+        name: "/videogen:technical",
+        aliases: &[],
+        args_hint: "<prompt|storyboard.json>",
+        description: "Render a technical video from a prompt or storyboard into .quel/media/videos",
+        category: "Media",
+        destructive: false,
+    },
+    SlashCommand {
+        name: "/videogen:presenter",
+        aliases: &[],
+        args_hint: "<prompt|storyboard.json>",
+        description: "Render a presenter video from a prompt or storyboard into .quel/media/videos",
+        category: "Media",
+        destructive: false,
+    },
+    SlashCommand {
         name: "/dev-studio",
         aliases: &["/studio"],
         args_hint: "",
@@ -365,6 +389,16 @@ mod tests {
         let sub = filter_commands("/bot");
         assert!(sub[0].name.contains("bot"));
         assert!(command_match_rank(sub[0], "/bot").unwrap() <= 4);
+    }
+
+    #[test]
+    fn videogen_modes_resolve() {
+        for mode in ["marketing", "technical", "presenter"] {
+            let name = format!("/videogen:{mode}");
+            let cmd = find_command_exact(&name).expect("videogen mode must exist");
+            assert_eq!(cmd.name, name);
+        }
+        assert_eq!(filter_commands("/videogen").len(), 3);
     }
 
     #[test]

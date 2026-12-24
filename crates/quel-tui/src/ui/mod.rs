@@ -751,24 +751,6 @@ fn render_composer(frame: &mut Frame, app: &App, area: Rect) {
         bottom_hairline_row,
     );
 
-    // Bottom metadata strip: left = quiet toast/hints, right = @bot · model · effort
-    let meta = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(52), Constraint::Percentage(48)])
-        .split(meta_row);
-
-    let default_hint =
-        if app.focus == FocusPane::Main && matches!(app.state.screen, Screen::DirectChat { .. }) {
-            "y copy · c code · t thought · G bottom · Tab composer"
-        } else {
-            "F2 select-text · Ctrl+B sidebar · Tab focus · / cmd"
-        };
-    let left_text = app.state.status_toast.as_deref().unwrap_or(default_hint);
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(left_text, theme::muted_style()))),
-        meta[0],
-    );
-
     let mut right_spans = Vec::new();
     if let Some(bot) = app.resolved_active_bot() {
         right_spans.push(Span::styled(bot, theme::amber_bold()));
@@ -804,8 +786,52 @@ fn render_composer(frame: &mut Frame, app: &App, area: Rect) {
         right_spans.push(Span::styled(" ", theme::muted_style()));
         right_spans.push(Span::styled("[strict-net]", theme::amber_bold()));
     }
+    let right_line = Line::from(right_spans);
+    let right_w = (right_line.width() as u16)
+        .min(meta_row.width.saturating_sub(18))
+        .max(12);
+    let meta = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Min(16), Constraint::Length(right_w)])
+        .split(meta_row);
+
+    let default_hint =
+        if app.focus == FocusPane::Main && matches!(app.state.screen, Screen::DirectChat { .. }) {
+            "y copy · c code · t thought · G bottom · Tab composer"
+        } else {
+            "F2 select-text · Ctrl+B sidebar · Tab focus · / cmd"
+        };
+    let max_left = meta[0].width.saturating_sub(1) as usize;
+    let studio_ticker = app
+        .active_studio_job
+        .as_ref()
+        .filter(|j| !j.finished)
+        .map(|j| crate::app::format_studio_footer_ticker(j, app.spinner_glyph(), max_left));
+    let sanitized_toast = app.state.status_toast.as_deref().map(|t| {
+        let s = crate::app::sanitize_footer_paths(t);
+        if max_left > 1 && s.chars().count() > max_left {
+            let mut clipped: String = s.chars().take(max_left - 1).collect();
+            clipped.push('…');
+            clipped
+        } else {
+            s
+        }
+    });
+    let left_text = studio_ticker
+        .as_deref()
+        .or(sanitized_toast.as_deref())
+        .unwrap_or(default_hint);
+    let left_style = if studio_ticker.is_some() {
+        theme::amber_bold()
+    } else {
+        theme::muted_style()
+    };
     frame.render_widget(
-        Paragraph::new(Line::from(right_spans).right_aligned()),
+        Paragraph::new(Line::from(Span::styled(left_text, left_style))),
+        meta[0],
+    );
+    frame.render_widget(
+        Paragraph::new(right_line.right_aligned()),
         meta[1],
     );
 

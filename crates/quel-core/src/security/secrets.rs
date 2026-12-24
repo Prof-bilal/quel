@@ -48,6 +48,8 @@ pub struct SecretScan {
     pub extra_masks: Vec<PathBuf>,
     /// Count of files Warden masks natively (informational).
     pub native_masked: usize,
+    /// Native-blind directories (`node_modules`, `target`, `.venv`, `vendor`) skipped without walking.
+    pub blind_dirs_skipped: Vec<PathBuf>,
     /// `true` when the walk hit the entry budget (results are a lower bound).
     pub truncated: bool,
 }
@@ -179,10 +181,16 @@ fn walk(
             continue;
         }
         if ft.is_dir() {
+            // Check NATIVE_BLIND_DIRS before WALK_SKIP so blind-spot reporting stays
+            // accurate without walking huge dependency/build trees unnecessarily.
+            let is_blind_dir = NATIVE_BLIND_DIRS.contains(&name.as_str());
             if WALK_SKIP.contains(&name.as_str()) {
+                if is_blind_dir {
+                    scan.blind_dirs_skipped.push(path);
+                }
                 continue;
             }
-            let blind = native_blind || NATIVE_BLIND_DIRS.contains(&name.as_str());
+            let blind = native_blind || is_blind_dir;
             walk(&path, depth + 1, blind, scan, dirs, deny_masks, budget);
         } else {
             match classify_file(&path, &name, native_blind) {
@@ -640,5 +648,25 @@ mod keychain_secret_store_tests {
         assert_eq!(val.as_str(), "sk-test-123");
         store.delete("anthropic_api_key").await.unwrap();
         assert!(store.get("anthropic_api_key").await.unwrap().is_none());
+    }
+
+    #[test]
+    fn blind_dirs_are_recorded_before_walk_skip() {
+        let root = std::env::temp_dir().join(format!("quel-blind-dirs-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("node_modules")).unwrap();
+        std::fs::create_dir_all(root.join("target")).unwrap();
+        std::fs::create_dir_all(root.join(".venv")).unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        let scan = scan_worktree_secrets(&root);
+        let names: Vec<String> = scan
+            .blind_dirs_skipped
+            .iter()
+            .filter_map(|p| p.file_name()?.to_str().map(str::to_string))
+            .collect();
+        assert!(names.contains(&"node_modules".to_string()));
+        assert!(names.contains(&"target".to_string()));
+        assert!(names.contains(&".venv".to_string()));
+        assert!(!names.contains(&".git".to_string()));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

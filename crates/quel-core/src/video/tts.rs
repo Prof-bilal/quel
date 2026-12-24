@@ -118,7 +118,7 @@ pub async fn resolve_voice_clip(
         }
         TtsProvider::Local => {
             let backend = local_tts::detect_local_tts(storyboard_base, tts).context(
-                "tts.provider=local needs a local CPU TTS backend (Kokoro-82M ONNX,                  Piper, or espeak-ng/flite). Install one or use tts.provider=local_wav.",
+                "tts.provider=local needs a local CPU TTS backend (Kokoro-82M ONNX, Piper, or espeak-ng/flite). Install one or use tts.provider=local_wav.",
             )?;
             std::fs::create_dir_all(audio_work_dir)?;
             local_tts::synthesize_scene_voice(
@@ -341,7 +341,9 @@ fn split_clause_chunks(clause: &[&str], max_chars: usize) -> Vec<Vec<String>> {
             while groups[i].len() > 2
                 && groups[i].last().is_some_and(|w| is_dangling(w))
             {
-                let moved = groups[i].pop().expect("non-empty chunk");
+                let Some(moved) = groups[i].pop() else {
+                    break;
+                };
                 groups[i + 1].insert(0, moved);
                 changed = true;
             }

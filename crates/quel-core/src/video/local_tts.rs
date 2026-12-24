@@ -78,6 +78,171 @@ impl EspeakKind {
     }
 }
 
+const DEFAULT_LEXICON_JSON: &str = include_str!("../../assets/studio/tts/tts_lexicon.json");
+
+/// Silence tail pad appended to every synthesized narration clip so the final
+/// syllable never clips during encoding.
+pub const TTS_TAIL_PAD_SEC: f64 = 0.35;
+
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct TtsLexiconRules {
+    #[serde(default = "default_true")]
+    pub expand_semver: bool,
+    #[serde(default = "default_true")]
+    pub expand_decimals: bool,
+    #[serde(default = "default_true")]
+    pub strip_thousands_commas: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct TtsLexicon {
+    #[serde(default)]
+    pub acronyms: HashMap<String, String>,
+    #[serde(default)]
+    pub rules: TtsLexiconRules,
+}
+
+/// Load built-in `tts_lexicon.json`, merging optional user overrides from
+/// `<project>/.quel/tts_lexicon.json`.
+pub fn load_tts_lexicon(project_dir: Option<&Path>) -> TtsLexicon {
+    let mut lex: TtsLexicon = serde_json::from_str(DEFAULT_LEXICON_JSON).unwrap_or_default();
+    if let Some(proj) = project_dir {
+        let ov_path = proj.join(".quel/tts_lexicon.json");
+        if let Ok(raw) = std::fs::read_to_string(ov_path)
+            && let Ok(ov) = serde_json::from_str::<TtsLexicon>(&raw)
+        {
+            for (k, v) in ov.acronyms {
+                lex.acronyms.insert(k, v);
+            }
+            lex.rules = ov.rules;
+        }
+    }
+    lex
+}
+
+/// Normalize text before TTS synthesis using the built-in pronunciation lexicon.
+/// Display captions remain untouched.
+pub fn normalize_tts_text(text: &str) -> String {
+    normalize_tts_text_with_lexicon(text, &load_tts_lexicon(None))
+}
+
+/// Normalize text before TTS synthesis using an explicit `TtsLexicon`.
+pub fn normalize_tts_text_with_lexicon(text: &str, lexicon: &TtsLexicon) -> String {
+    let digit_word = |d: char| -> &'static str {
+        match d {
+            '0' => "zero",
+            '1' => "one",
+            '2' => "two",
+            '3' => "three",
+            '4' => "four",
+            '5' => "five",
+            '6' => "six",
+            '7' => "seven",
+            '8' => "eight",
+            '9' => "nine",
+            _ => "",
+        }
+    };
+    let int_to_words = |raw: &str| -> String {
+        match raw {
+            "0" => "zero".into(),
+            "1" => "one".into(),
+            "2" => "two".into(),
+            "3" => "three".into(),
+            "4" => "four".into(),
+            "5" => "five".into(),
+            "6" => "six".into(),
+            "7" => "seven".into(),
+            "8" => "eight".into(),
+            "9" => "nine".into(),
+            "10" => "ten".into(),
+            "11" => "eleven".into(),
+            "12" => "twelve".into(),
+            _ => raw.to_string(),
+        }
+    };
+    let expand_semver = |core: &str| -> Option<String> {
+        let stripped = core.strip_prefix('v').unwrap_or(core);
+        let has_v = core.starts_with('v');
+        let (ver, pre) = match stripped.split_once('-') {
+            Some((a, b)) => (a, Some(b)),
+            None => (stripped, None),
+        };
+        let parts: Vec<&str> = ver.split('.').collect();
+        if parts.len() != 3 || !parts.iter().all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())) {
+            return None;
+        }
+        let mut out = if has_v { "version ".to_string() } else { String::new() };
+        out.push_str(&format!(
+            "{} point {} point {}",
+            int_to_words(parts[0]),
+            int_to_words(parts[1]),
+            int_to_words(parts[2])
+        ));
+        if let Some(pre) = pre {
+            for seg in pre.split('.') {
+                out.push(' ');
+                if seg.chars().all(|c| c.is_ascii_digit()) {
+                    out.push_str(&int_to_words(seg));
+                } else {
+                    out.push_str(seg);
+                }
+            }
+        }
+        Some(out)
+    };
+    let out: Vec<String> = text
+        .split_whitespace()
+        .map(|tok| {
+            // Preserve leading/trailing punctuation around each token.
+            let lead_end = tok
+                .find(|c: char| c.is_alphanumeric())
+                .unwrap_or(tok.len());
+            let lead = &tok[..lead_end];
+            let rest = &tok[lead_end..];
+            let trail_start = rest
+                .rfind(|c: char| c.is_alphanumeric())
+                .map(|i| i + rest[i..].chars().next().map_or(1, char::len_utf8))
+                .unwrap_or(0);
+            let core = &rest[..trail_start];
+            let trail = &rest[trail_start..];
+            if core.is_empty() {
+                return tok.to_string();
+            }
+            let normalized = if let Some(spoken) = lexicon.acronyms.get(core) {
+                spoken.clone()
+            } else if lexicon.rules.expand_semver
+                && let Some(spoken) = expand_semver(core)
+            {
+                spoken
+            } else if lexicon.rules.strip_thousands_commas
+                && core.contains(',')
+                && core.chars().all(|c| c.is_ascii_digit() || c == ',')
+                && core.chars().any(|c| c.is_ascii_digit())
+            {
+                core.replace(',', "")
+            } else if lexicon.rules.expand_decimals
+                && let Some((lhs, rhs)) = core.split_once('.')
+                && !lhs.is_empty()
+                && !rhs.is_empty()
+                && lhs.chars().all(|c| c.is_ascii_digit())
+                && rhs.chars().all(|c| c.is_ascii_digit())
+            {
+                let spoken_rhs: Vec<&str> = rhs.chars().map(digit_word).collect();
+                format!("{} point {}", int_to_words(lhs), spoken_rhs.join(" "))
+            } else {
+                core.to_string()
+            };
+            format!("{lead}{normalized}{trail}")
+        })
+        .collect();
+    out.join(" ")
+}
+
 /// Split narration into sentence-ish chunks for per-sentence synthesis so
 /// real durations (and therefore word alignment) come from the audio itself.
 pub fn split_sentences(text: &str) -> Vec<String> {
@@ -130,6 +295,50 @@ const MODEL_SEARCH_DIRS: &[&str] = &[
     "models",
     "tts",
 ];
+
+/// Project roots that may contain a local `tools/` bundle. Includes the
+/// storyboard folder, nearby ancestor projects, and sibling examples under
+/// `examples/video/*/tools`, so a generated storyboard in `.quel/video/` can
+/// reuse the local Kokoro/Piper assets without copying them.
+fn nearby_tools_roots(base: &Path) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let push = |root: PathBuf, roots: &mut Vec<PathBuf>| {
+        if root.join("tools").is_dir() && !roots.contains(&root) {
+            roots.push(root);
+        }
+    };
+    let mut seeds = vec![base.to_path_buf()];
+    if let Ok(cwd) = std::env::current_dir()
+        && !seeds.contains(&cwd)
+    {
+        seeds.push(cwd);
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        seeds.push(dir.to_path_buf());
+    }
+    for seed in seeds {
+        push(seed.clone(), &mut roots);
+        for ancestor in seed.ancestors().skip(1).take(4) {
+            push(ancestor.to_path_buf(), &mut roots);
+            let examples = ancestor.join("examples/video");
+            let Ok(entries) = std::fs::read_dir(&examples) else {
+                continue;
+            };
+            let mut dirs: Vec<PathBuf> = entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| path.join("tools").is_dir())
+                .collect();
+            dirs.sort();
+            for dir in dirs {
+                push(dir, &mut roots);
+            }
+        }
+    }
+    roots
+}
 
 fn search_asset(base: &Path, exts: &[&str], prefer: &str) -> Option<PathBuf> {
     for rel in MODEL_SEARCH_DIRS {
@@ -199,6 +408,7 @@ pub fn kokoro_backend(
 }
 
 fn detect_kokoro(storyboard_base: &Path, tts: &TtsConfig) -> Option<LocalTtsBackend> {
+    let asset_roots = nearby_tools_roots(storyboard_base);
     // Python interpreter candidates.
     let mut pythons: Vec<PathBuf> = Vec::new();
     if let Ok(v) = std::env::var("QUEL_KOKORO_PYTHON") {
@@ -207,8 +417,14 @@ fn detect_kokoro(storyboard_base: &Path, tts: &TtsConfig) -> Option<LocalTtsBack
             pythons.push(p);
         }
     }
-    for rel in ["tools/venv/bin/python", "venv/bin/python", ".venv/bin/python"] {
+    for rel in ["venv/bin/python", ".venv/bin/python"] {
         let p = storyboard_base.join(rel);
+        if p.is_file() {
+            pythons.push(p);
+        }
+    }
+    for root in &asset_roots {
+        let p = root.join("tools/venv/bin/python");
         if p.is_file() {
             pythons.push(p);
         }
@@ -234,8 +450,16 @@ fn detect_kokoro(storyboard_base: &Path, tts: &TtsConfig) -> Option<LocalTtsBack
                 .map(PathBuf::from)
                 .filter(|p| p.is_file())
         })
-        .or_else(|| search_asset(storyboard_base, &["onnx"], "kokoro"))
-        .or_else(|| search_asset(storyboard_base, &["onnx"], ""))?;
+        .or_else(|| {
+            asset_roots
+                .iter()
+                .find_map(|root| search_asset(root, &["onnx"], "kokoro"))
+        })
+        .or_else(|| {
+            asset_roots
+                .iter()
+                .find_map(|root| search_asset(root, &["onnx"], ""))
+        })?;
     let voices = std::env::var("QUEL_KOKORO_VOICES")
         .ok()
         .map(PathBuf::from)
@@ -251,12 +475,22 @@ fn detect_kokoro(storyboard_base: &Path, tts: &TtsConfig) -> Option<LocalTtsBack
                         .unwrap_or(false)
                 }))
         })
-        .or_else(|| search_asset(storyboard_base, &["bin"], "voices"))?;
+        .or_else(|| {
+            asset_roots
+                .iter()
+                .find_map(|root| search_asset(root, &["bin"], "voices"))
+        })?;
     let script = std::env::var("QUEL_KOKORO_SCRIPT")
         .ok()
         .map(PathBuf::from)
         .filter(|p| p.is_file())
-        .unwrap_or_else(|| storyboard_base.join("tools/kokoro_say.py"));
+        .unwrap_or_else(|| {
+            asset_roots
+                .iter()
+                .map(|root| root.join("tools/kokoro_say.py"))
+                .find(|path| path.is_file())
+                .unwrap_or_else(|| storyboard_base.join("tools/kokoro_say.py"))
+        });
 
     for python in pythons {
         if let Some(b) = kokoro_backend(
@@ -578,7 +812,8 @@ pub fn synthesize_scene_voice(
     audio_work_dir: &Path,
     scene_id: &str,
 ) -> Result<PathBuf> {
-    let sentences = split_sentences(text);
+    let spoken = normalize_tts_text(text);
+    let sentences = split_sentences(&spoken);
     let sent_dir = audio_work_dir.join(format!("{scene_id}-tts"));
     std::fs::create_dir_all(&sent_dir)?;
     let sent_wavs = match backend {
@@ -614,7 +849,16 @@ pub fn synthesize_scene_voice(
         "ffmpeg (tts silence)",
     )?;
     let out_wav = audio_work_dir.join(format!("{scene_id}-local.wav"));
-    // Interleaved inputs: sentence, silence, sentence, ...
+    // Interleaved inputs: sentence, silence, sentence, ..., plus 0.35s tail pad.
+    let tail_pad = sent_dir.join("tail_pad.wav");
+    run_capture_cmd(
+        Command::new("ffmpeg")
+            .args(["-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i"])
+            .arg(format!("anullsrc=r={ALIGN_SR}:cl=mono"))
+            .args(["-t", &TTS_TAIL_PAD_SEC.to_string(), "-c:a", "pcm_s16le"])
+            .arg(&tail_pad),
+        "ffmpeg (tts tail pad)",
+    )?;
     let mut order: Vec<PathBuf> = Vec::new();
     for (i, w) in sent_wavs.iter().enumerate() {
         order.push(w.clone());
@@ -622,6 +866,7 @@ pub fn synthesize_scene_voice(
             order.push(silence.clone());
         }
     }
+    order.push(tail_pad);
     let mut cmd = Command::new("ffmpeg");
     cmd.args(["-y", "-hide_banner", "-loglevel", "error"]);
     for p in &order {
@@ -692,10 +937,12 @@ pub fn chunk_long_sentence(sentence: &str, max_words: usize) -> Vec<String> {
         out.push(cur.join(" "));
     }
     // Merge tiny tail back if it would orphan <3 words.
-    if out.len() > 1 {
-        let last = out.pop().unwrap();
-        if last.split_whitespace().count() < 3 {
-            let prev = out.pop().unwrap();
+    if out.len() > 1
+        && let Some(last) = out.pop()
+    {
+        if last.split_whitespace().count() < 3
+            && let Some(prev) = out.pop()
+        {
             out.push(format!("{prev} {last}"));
         } else {
             out.push(last);
@@ -707,6 +954,19 @@ pub fn chunk_long_sentence(sentence: &str, max_words: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalize_tts_text_fixes_acronyms_decimals_and_commas() {
+        assert_eq!(
+            normalize_tts_text("RAM drops on a 7.2 GiB box from 1,953 to 503 MiB."),
+            "ram drops on a seven point two gibibytes box from 1953 to 503 mebibytes."
+        );
+        assert_eq!(
+            normalize_tts_text("CLI uses MCP, YAML, SQLite, ASP.NET, ENOENT, and v0.2.0-beta.12."),
+            "C L I uses M C P, yammel, sequel-lite, A S P dot net, E-no-ent, and version zero point two point zero beta twelve."
+        );
+        assert!((TTS_TAIL_PAD_SEC - 0.35).abs() < 1e-9);
+    }
 
     #[test]
     fn sentences_split_on_terminal_punctuation() {
@@ -745,6 +1005,21 @@ mod tests {
             .join("tools/kokoro")
             .join("voices-v1.0.bin");
         assert!(voices.is_file());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn nearby_tools_roots_find_example_tools_from_generated_storyboard() {
+        let tmp = std::env::temp_dir().join(format!("quel-tts-roots-{}", uuid::Uuid::new_v4()));
+        let tools = tmp.join("examples/video/demo/tools/kokoro");
+        let generated = tmp.join(".quel/video");
+        std::fs::create_dir_all(&tools).unwrap();
+        std::fs::create_dir_all(&generated).unwrap();
+        let roots = nearby_tools_roots(&generated);
+        assert!(
+            roots.iter().any(|root| root.ends_with("examples/video/demo")),
+            "expected example tools root, got {roots:?}"
+        );
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

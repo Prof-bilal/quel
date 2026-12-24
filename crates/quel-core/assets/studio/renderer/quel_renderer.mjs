@@ -12,8 +12,10 @@
 // Exits non-zero (2) when QA fails, before any frame is captured.
 
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import { createRequire } from 'node:module';
+import { pathToFileURL } from 'node:url';
 
 const require = createRequire(import.meta.url);
 
@@ -23,6 +25,14 @@ const GROUNDED_TYPES = new Set([
   'live_tui_mockup',
   'product_diagram',
   'metric_chart',
+  'sprawl_collapse_diagram',
+  'boundary_matrix',
+  'yaml_code_card',
+  'scorecard_5row',
+  'presenter_with_side_callouts',
+  'compare_split_card',
+  'step_flow_diagram',
+  'spotlight_card_row',
 ]);
 const EDITORIAL_CAP = 2;
 const MIN_GROUNDED_RATIO = 0.7;
@@ -63,9 +73,125 @@ function findChromium() {
 }
 
 const pad = (n, w) => String(n).padStart(w, '0');
-const esc = (s) =>
+export const esc = (s) =>
   String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const fileUrl = (p) => 'file://' + encodeURI(String(p || '').replace(/\\/g, '/'));
+export function safeHex(value, fallback = '#000000') {
+  const s = String(value ?? '').trim();
+  return /^#[0-9a-fA-F]{3,8}$/.test(s) ? s : fallback;
+}
+export function safeFontFamily(value, fallback = 'Inter, sans-serif') {
+  const s = String(value ?? '').trim();
+  if (!s) return fallback;
+  const cleaned = s
+    .replace(/[<>{};\\()]/g, '')
+    .replace(/url\s*/gi, '')
+    .replace(/[^\w\s,'"-]/g, '')
+    .trim();
+  return cleaned || fallback;
+}
+function safePalette(raw = {}) {
+  return {
+    background: safeHex(raw.background, '#0a0b0e'),
+    surface: safeHex(raw.surface, '#12151c'),
+    primary: safeHex(raw.primary, '#f8fafc'),
+    muted: safeHex(raw.muted, '#94a3b8'),
+    accent: safeHex(raw.accent, '#f59e0b'),
+    accent_secondary: safeHex(raw.accent_secondary, '#38bdf8'),
+  };
+}
+const MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.svg': 'image/svg+xml',
+  '.gif': 'image/gif',
+  '.mp4': 'video/mp4',
+  '.webm': 'video/webm',
+  '.json': 'application/json; charset=utf-8',
+};
+let activeAssetServer = null;
+const allowedAssetFiles = new Map();
+const allowedAssetByPath = new Map();
+function registerAssetUrl(filePath) {
+  const raw = String(filePath || '').trim();
+  if (!raw) return '';
+  if (raw.startsWith('http://') || raw.startsWith('https://')) return raw;
+  const abs = path.resolve(raw);
+  if (!activeAssetServer) {
+    return 'file://' + encodeURI(abs.replace(/\\/g, '/'));
+  }
+  let token = allowedAssetByPath.get(abs);
+  if (!token) {
+    const ext = path.extname(abs).toLowerCase() || '.bin';
+    token = `a${allowedAssetFiles.size}${ext}`;
+    allowedAssetFiles.set(token, abs);
+    allowedAssetByPath.set(abs, token);
+  }
+  return `${activeAssetServer.origin}/asset/${encodeURIComponent(token)}`;
+}
+const fileUrl = (p) => registerAssetUrl(p);
+function startLocalAssetServer(htmlDir, extraAllowedRoots = []) {
+  const roots = [path.resolve(htmlDir), ...extraAllowedRoots.map((r) => path.resolve(r))];
+  const isInsideRoot = (candidate) =>
+    roots.some((root) => candidate === root || candidate.startsWith(root + path.sep));
+  return new Promise((resolve, reject) => {
+    const server = http.createServer((req, res) => {
+      try {
+        const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
+        if (req.method !== 'GET' && req.method !== 'HEAD') {
+          res.writeHead(405);
+          res.end();
+          return;
+        }
+        let target = null;
+        if (reqUrl.pathname.startsWith('/asset/')) {
+          const token = decodeURIComponent(reqUrl.pathname.slice('/asset/'.length));
+          const mapped = allowedAssetFiles.get(token);
+          if (mapped && fs.existsSync(mapped)) target = mapped;
+        } else if (reqUrl.pathname.startsWith('/scene/')) {
+          const rel = decodeURIComponent(reqUrl.pathname.slice('/scene/'.length));
+          if (!rel || rel.includes('\0') || rel.includes('..')) {
+            res.writeHead(403);
+            res.end();
+            return;
+          }
+          const candidate = path.resolve(htmlDir, rel);
+          if (isInsideRoot(candidate) && fs.existsSync(candidate)) target = candidate;
+        }
+        if (!target) {
+          res.writeHead(404);
+          res.end('Not found');
+          return;
+        }
+        const ext = path.extname(target).toLowerCase();
+        res.writeHead(200, {
+          'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
+          'Cache-Control': 'no-store',
+        });
+        if (req.method === 'HEAD') {
+          res.end();
+          return;
+        }
+        fs.createReadStream(target).pipe(res);
+      } catch {
+        res.writeHead(400);
+        res.end();
+      }
+    });
+    server.on('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const addr = server.address();
+      resolve({
+        server,
+        origin: `http://127.0.0.1:${addr.port}`,
+        sceneUrl: (file) => `http://127.0.0.1:${addr.port}/scene/${encodeURIComponent(path.basename(file))}`,
+        close: () => new Promise((r) => server.close(() => r())),
+      });
+    });
+  });
+}
 
 const ICON_PATHS = [
   // shield, terminal, layers, cpu, zap, check-circle, globe, box, git-branch, lock
@@ -81,9 +207,12 @@ const ICON_PATHS = [
   'M5 11h14v10H5zM7 11V7a5 5 0 0110 0v4',
 ];
 
-function sceneCss(timeline) {
-  const p = timeline.brand.palette;
-  const f = timeline.brand.fonts;
+export function sceneCss(timeline) {
+  const p = safePalette(timeline.brand?.palette);
+  const f = timeline.brand?.fonts || {};
+  const fontDisplay = safeFontFamily(f.display, 'Inter, sans-serif');
+  const fontBody = safeFontFamily(f.body, 'Inter, sans-serif');
+  const fontMono = safeFontFamily(f.mono, 'JetBrains Mono, monospace');
   const W = timeline.width;
   const H = timeline.height;
   const vertical = H > W;
@@ -91,7 +220,7 @@ function sceneCss(timeline) {
 :root{
   --bg:${p.background}; --surface:${p.surface}; --primary:${p.primary}; --muted:${p.muted};
   --accent:${p.accent}; --accent2:${p.accent_secondary};
-  --font-display:${f.display}; --font-body:${f.body}; --font-mono:${f.mono};
+  --font-display:${fontDisplay}; --font-body:${fontBody}; --font-mono:${fontMono};
   --top-pad:${vertical ? '8%' : '10.5%'}; --bottom-pad:${vertical ? '18%' : '20.5%'};
 }
 *{box-sizing:border-box}
@@ -132,17 +261,18 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:var(--bg);c
 .cap-beat{display:none}
 .cap-beat.active{display:inline}
 .word{color:#fff;opacity:.66}
-.word.active{color:var(--accent);opacity:1}
+.word.active{color:var(--accent);opacity:1;font-style:italic}
 /* Layouts */
 .layout-fullbleed{display:flex;align-items:center}
 .fullbleed-visual{position:absolute;inset:0;z-index:1;overflow:hidden}
-.fullbleed-visual::after{content:"";position:absolute;inset:0;background:linear-gradient(90deg,rgba(4,6,10,.92) 0%,rgba(4,6,10,.72) 44%,rgba(4,6,10,.25) 100%);z-index:2;pointer-events:none}
+.fullbleed-visual::after{content:"";position:absolute;inset:0;background:linear-gradient(90deg, rgba(10,11,14,0.96) 0%, rgba(10,11,14,0.72) 48%, rgba(10,11,14,0.18) 100%);z-index:2;pointer-events:none}
 .fullbleed-visual .visual-fill{position:absolute;inset:0;width:100%;height:100%}
 .fullbleed-visual .device-frame,.fullbleed-visual .media-slot{border-radius:0;width:100%;height:100%}
 .hero-copy{position:relative;z-index:5;max-width:56%;display:flex;flex-direction:column;gap:2vh}
 .layout-split{display:grid;grid-template-columns:46% 1fr;gap:2.2vw;align-items:stretch}
 .layout-split .copy-card{display:flex;flex-direction:column;justify-content:center}
-.layout-split .visual-card{min-height:0;position:relative;overflow:hidden;border-radius:24px}
+.layout-split .visual-card{min-height:0;position:relative;overflow:hidden;border-radius:24px;display:flex;align-items:center;justify-content:center}
+.layout-split .visual-card > .card{width:100%;height:100%;display:flex;align-items:center;justify-content:center}
 .layout-tui{grid-template-columns:36% 1fr}
 .layout-tui .visual-card-tui{display:flex;align-items:center}
 .layout-tui .visual-card-tui .device-frame{flex:0 1 auto;width:100%;height:auto}
@@ -181,7 +311,7 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:var(--bg);c
 .cursor{position:absolute;z-index:6;width:30px;height:30px;margin-left:-6px;margin-top:-3px;pointer-events:none;transform-origin:6px 3px;filter:drop-shadow(0 2px 5px rgba(0,0,0,.55));transition:none}
 .cursor svg{width:100%;height:100%;display:block}
 .cursor .ripple{position:absolute;left:-14px;top:-14px;width:44px;height:44px;border-radius:50%;border:3px solid var(--accent);opacity:0}
-.callout{position:absolute;z-index:7;max-width:42%;padding:.42em .78em;border-radius:10px;background:var(--accent);color:#FFFFFF;font:800 clamp(12px,1.75vh,22px) var(--font-body);line-height:1.18;text-align:center;box-shadow:0 8px 24px rgba(0,0,0,.4);white-space:normal;opacity:0;transform:translateY(6px)}
+.callout{margin-left:auto;flex:0 1 auto;max-width:46%;padding:.24em .72em;border-radius:999px;background:var(--accent);color:#0b0e14;font:800 clamp(11px,1.4vh,17px) var(--font-body);line-height:1.18;text-align:center;box-shadow:0 4px 12px rgba(0,0,0,.3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;opacity:0;transform:translateY(0)}
 .spotlight{position:absolute;inset:0;z-index:4;pointer-events:none;background:radial-gradient(circle at 50% 50%, rgba(255,255,255,.10) 0%, rgba(255,255,255,0) 38%)}
 .scanline{position:absolute;left:0;right:0;height:2px;top:0;background:linear-gradient(90deg,transparent,color-mix(in srgb,var(--accent) 55%,transparent),transparent);opacity:.35;z-index:5;pointer-events:none}
 /* Visual: live TUI mockup */
@@ -210,10 +340,41 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:var(--bg);c
 .btn-approve.pulse{box-shadow:0 0 0 4px rgba(16,185,129,.28)}
 .tui-status{flex:0 0 auto;height:clamp(22px,3.4vh,32px);display:flex;align-items:center;gap:14px;padding:0 16px;background:#0f141d;border-top:1px solid rgba(255,255,255,.07);font:600 clamp(9px,1.25vh,15px) var(--font-mono);color:#64748b;white-space:nowrap;overflow:hidden}
 /* Visual: diagram + chart SVG */
-.diagram-svg,.chart-svg{width:100%;height:100%;display:block}
+.diagram-svg,.chart-svg{width:100%;height:100%;max-height:100%;display:block;margin:auto}
 .diagram-svg text,.chart-svg text{font-family:var(--font-body)}
 .editorial-fallback{width:100%;height:100%;position:relative;overflow:hidden;background:radial-gradient(circle at 30% 30%, color-mix(in srgb,var(--accent) 28%, transparent), transparent 55%), radial-gradient(circle at 75% 70%, color-mix(in srgb,var(--accent2) 22%, transparent), transparent 55%), #0b0e14}
 .editorial-fallback svg{position:absolute;inset:0;width:100%;height:100%}
+/* Dedicated mode visualizers */
+.bm-grid{display:grid;grid-template-columns:1fr 1fr;gap:1.3vh 1.4vw;width:100%;padding:2vh 2vw;align-content:center}
+.bm-row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:1.25vh 1.2vw;border-radius:14px;background:rgba(255,255,255,.04);border:1px solid rgba(255,255,255,.09)}
+.bm-left{display:flex;flex-direction:column;gap:2px;min-width:0}
+.bm-label{font:700 clamp(13px,1.8vh,22px) var(--font-mono);color:var(--primary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.bm-detail{font:500 clamp(11px,1.4vh,17px) var(--font-body);color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.badge-ok,.badge-deny{flex:0 0 auto;padding:.3em .72em;border-radius:999px;font:800 clamp(10px,1.35vh,16px) var(--font-mono);letter-spacing:.06em;white-space:nowrap}
+.badge-ok{background:rgba(16,185,129,.18);color:#34d399;border:1px solid rgba(52,211,153,.45)}
+.badge-deny{background:rgba(244,63,94,.18);color:#fb7185;border:1px solid rgba(251,113,133,.45)}
+.yaml-split{display:grid;grid-template-columns:1.18fr .82fr;gap:1.6vw;width:100%;height:100%;padding:2vh 1.8vw;align-items:center}
+.yaml-pre{margin:0;padding:1.8vh 1.4vw;border-radius:16px;background:#070a10;border:1px solid rgba(255,255,255,.1);font:500 clamp(12px,1.7vh,20px)/1.5 var(--font-mono);color:#e2e8f0;overflow:hidden;white-space:pre-wrap;word-break:break-word}
+.yk{color:#38bdf8}.yv{color:#34d399}.yc{color:#64748b}
+.flow-col{display:flex;flex-direction:column;gap:1.2vh;justify-content:center}
+.flow-step{padding:1.2vh 1.2vw;border-radius:14px;background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.12);font:700 clamp(12px,1.7vh,20px) var(--font-body);color:var(--primary);display:flex;align-items:center;gap:10px}
+.flow-num{width:28px;height:28px;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;background:var(--accent);color:#0b0e14;font:800 14px var(--font-mono);flex:0 0 auto}
+.score-table{display:flex;flex-direction:column;gap:1vh;width:100%;padding:2vh 2vw;justify-content:center}
+.score-row{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:1.2vh 1.3vw;border-radius:14px;background:rgba(255,255,255,.04);border:1px solid rgba(255,255,255,.09)}
+.compare-grid{display:grid;grid-template-columns:1fr 1fr;gap:1.8vw;width:100%;height:100%;padding:1.5vh 1.5vw;align-items:stretch}
+.compare-col{border-radius:18px;padding:2.2vh 1.8vw;display:flex;flex-direction:column;gap:1.3vh;border:1px solid rgba(255,255,255,.1);background:rgba(255,255,255,.03)}
+.compare-col.after{border-color:color-mix(in srgb,var(--accent) 55%,transparent);background:color-mix(in srgb,var(--accent) 8%,transparent)}
+.compare-title{font:800 clamp(16px,2.4vh,30px) var(--font-display);color:var(--primary)}
+.compare-item{font:600 clamp(13px,1.9vh,23px) var(--font-body);color:var(--muted);display:flex;align-items:center;gap:10px}
+.step-row{display:flex;align-items:stretch;justify-content:center;gap:1vw;width:100%;padding:2vh 1.8vw}
+.step-node{flex:1 1 0;border-radius:16px;padding:2vh 1.1vw;background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.12);display:flex;flex-direction:column;gap:1vh;justify-content:center;align-items:center;text-align:center}
+.cards-row{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:1.4vh 1.2vw;width:100%;padding:2vh 1.6vw;align-items:stretch}
+.spot-card{border-radius:18px;padding:1.8vh 1.3vw;background:rgba(255,255,255,.04);border:1px solid rgba(255,255,255,.1);display:flex;flex-direction:column;gap:.8vh;min-width:0;overflow:hidden;overflow-wrap:anywhere}
+.spot-card.lit{border-color:var(--accent);background:color-mix(in srgb,var(--accent) 12%,transparent)}
+.presenter-stage{display:grid;grid-template-columns:38% 1fr;gap:2vw;width:100%;height:100%;padding:1.4vh 1.4vw;align-items:center}
+.presenter-pills{display:flex;flex-direction:column;gap:1.2vh}
+.presenter-pill{padding:1.1vh 1.2vw;border-radius:14px;background:rgba(255,255,255,.07);border:1px solid color-mix(in srgb,var(--accent) 45%,transparent);font:700 clamp(13px,1.9vh,23px) var(--font-body);color:var(--primary)}
+.presenter-box{width:100%;height:100%;min-height:260px;border-radius:20px;overflow:hidden;border:1px solid rgba(255,255,255,.14);background:linear-gradient(145deg,#111622,#090c12);display:flex;align-items:center;justify-content:center;flex-direction:column;gap:1vh}
 `;
 }
 
@@ -225,13 +386,14 @@ function chipsHtml(items, max = 4) {
     .join('')}</div>`;
 }
 
-function ctaRowHtml(scene, delay = 0.34) {
+function ctaRowHtml(scene, delay = 0.34, timeline = null) {
   const parts = [];
   if (scene.cta) {
     parts.push(`<div class="cta-btn" data-qa-text data-anim="scale" data-delay="${delay}">${esc(scene.cta)}</div>`);
   }
-  if (scene.under_development) {
-    parts.push(`<div class="pill-dev" data-qa-text data-anim="rise" data-delay="${(delay + 0.08).toFixed(2)}">Currently under development</div>`);
+  const badge = String(scene.status_badge || timeline?.status_badge || '').trim();
+  if (badge) {
+    parts.push(`<div class="pill-dev" data-qa-text data-anim="rise" data-delay="${(delay + 0.08).toFixed(2)}">${esc(badge)}</div>`);
   }
   if (!parts.length) return '';
   return `<div class="cta-row">${parts.join('')}</div>`;
@@ -266,12 +428,105 @@ function wrapLabel(raw, widthChars = 17) {
   return [first, rest].filter(Boolean);
 }
 
+function highlightYaml(raw) {
+  return String(raw || '')
+    .split('\n')
+    .map((line) => {
+      const trimmed = line.trim();
+      if (trimmed.startsWith('#')) return `<span class="yc">${esc(line)}</span>`;
+      const m = line.match(/^(\s*[- ]*[A-Za-z0-9_.-]+)(\s*:\s*)(.*)$/);
+      if (m) return `<span class="yk">${esc(m[1])}</span>${esc(m[2])}<span class="yv">${esc(m[3])}</span>`;
+      return esc(line);
+    })
+    .join('\n');
+}
+
 function buildVisual(timeline, scene, idx) {
   const type = scene.visual_type;
   const media = scene.media;
+  if (type === 'sprawl_collapse_diagram') {
+    return buildVisual(timeline, { ...scene, visual_type: 'product_diagram', chart_variant: 'collapse' }, idx);
+  }
+  if (type === 'boundary_matrix') {
+    const rows = (scene.boundary_rows && scene.boundary_rows.length
+      ? scene.boundary_rows
+      : [
+          { label: 'project workspace', status: 'ALLOWED', detail: 'scoped read/write' },
+          { label: '.env / ~/.ssh / ~/.aws', status: 'DENIED', detail: 'masked in kernel' },
+          { label: 'allowlisted hosts', status: 'ALLOWED', detail: 'declared in policy.yaml' },
+          { label: 'unlisted egress', status: 'DENIED', detail: 'fail-closed block' },
+        ]).slice(0, 6);
+    const items = rows.map((r, i) => {
+      const ok = /allow|pass|ok/i.test(String(r.status || ''));
+      const badgeCls = ok ? 'badge-ok' : 'badge-deny';
+      const badgeTxt = r.status ? String(r.status).toUpperCase() : (ok ? 'ALLOWED' : 'DENIED');
+      return `<div class="bm-row" data-anim="rise" data-delay="${(0.18 + i * 0.1).toFixed(2)}">
+        <div class="bm-left"><span class="bm-label">${esc(r.label)}</span>${r.detail ? `<span class="bm-detail">${esc(r.detail)}</span>` : ''}</div>
+        <span class="${badgeCls}">${esc(badgeTxt)}</span>
+      </div>`;
+    }).join('');
+    return `<div class="card" style="padding:0;width:100%;height:100%;display:flex;align-items:center" data-qa-visual><div class="bm-grid">${items}</div></div>`;
+  }
+  if (type === 'yaml_code_card') {
+    const snippet = scene.code_snippet || 'version: 1\nfs:\n  deny: ["~/.ssh", "~/.aws", ".env"]\nnetwork:\n  default: deny\n  allow: ["api.github.com"]';
+    const steps = (scene.steps && scene.steps.length
+      ? scene.steps
+      : ['Load & hash policy.yaml', 'Apply mount + network rules', 'Verify fail-closed exit']).slice(0, 5);
+    const flowHtml = steps.map((s, i) =>
+      `<div class="flow-step" data-anim="left" data-delay="${(0.28 + i * 0.14).toFixed(2)}"><span class="flow-num">${i + 1}</span><span>${esc(s)}</span></div>`
+    ).join('');
+    return `<div class="card" style="padding:0;width:100%;height:100%" data-qa-visual><div class="yaml-split"><pre class="yaml-pre" data-anim="fade" data-delay="0.1">${highlightYaml(snippet)}</pre><div class="flow-col">${flowHtml}</div></div></div>`;
+  }
+  if (type === 'scorecard_5row') {
+    const rows = (scene.boundary_rows && scene.boundary_rows.length
+      ? scene.boundary_rows
+      : (scene.points || []).map((p) => ({ label: p, status: 'PASS', detail: 'verified' }))
+    ).slice(0, 5);
+    const finalRows = rows.length ? rows : [
+      { label: 'Policy SHA-256 verified', status: 'PASS', detail: 'immutable' },
+      { label: 'Secret files hidden', status: 'BLOCKED', detail: '0 leaks' },
+      { label: 'Network fail-closed', status: 'BLOCKED', detail: 'enforced' },
+    ];
+    const html = finalRows.map((r, i) => {
+      const deny = /block|deny|fail/i.test(String(r.status || ''));
+      return `<div class="score-row" data-anim="rise" data-delay="${(0.18 + i * 0.1).toFixed(2)}">
+        <div class="bm-left"><span class="bm-label">${esc(r.label)}</span>${r.detail ? `<span class="bm-detail">${esc(r.detail)}</span>` : ''}</div>
+        <span class="${deny ? 'badge-deny' : 'badge-ok'}">${esc(String(r.status || 'PASS').toUpperCase())}</span>
+      </div>`;
+    }).join('');
+    return `<div class="card" style="padding:0;width:100%;height:100%;display:flex;align-items:center" data-qa-visual><div class="score-table">${html}</div></div>`;
+  }
+  if (type === 'presenter_with_side_callouts') {
+    const pills = (scene.callout_pills && scene.callout_pills.length ? scene.callout_pills : (scene.points || [])).slice(0, 4);
+    const pillsHtml = pills.map((p, i) => `<div class="presenter-pill" data-anim="left" data-delay="${(0.2 + i * 0.12).toFixed(2)}">${esc(p)}</div>`).join('');
+    const pMedia = scene.presenter_media || media;
+    const stageHtml = pMedia && pMedia.kind === 'image' && pMedia.image_path
+      ? `<img class="kb-media" src="${fileUrl(pMedia.image_path)}" alt="" style="width:100%;height:100%;object-fit:cover">`
+      : `<div style="font:800 clamp(22px,3.6vh,42px) var(--font-display);color:var(--primary)">${esc(timeline.brand?.brand_name || 'Presenter')}</div><div style="font:600 clamp(13px,1.9vh,22px) var(--font-mono);color:var(--accent)">LIVE WALKTHROUGH</div>`;
+    return `<div class="card" style="padding:0;width:100%;height:100%" data-qa-visual><div class="presenter-stage"><div class="presenter-pills">${pillsHtml}</div><div class="presenter-box">${stageHtml}</div></div></div>`;
+  }
+  if (type === 'compare_split_card') {
+    const left = scene.compare_left || { title: 'Before', items: (scene.points || []).slice(0, 2) };
+    const right = scene.compare_right || { title: 'After', items: (scene.features || []).slice(0, 2) };
+    const colHtml = (c, cls) => `<div class="compare-col ${cls}" data-anim="rise" data-delay="${cls ? '0.28' : '0.14'}"><div class="compare-title">${esc(c.title)}</div>${(c.items || []).slice(0, 4).map((it) => `<div class="compare-item"><span class="chip-dot"></span><span>${esc(it)}</span></div>`).join('')}</div>`;
+    return `<div class="card" style="padding:0;width:100%;height:100%" data-qa-visual><div class="compare-grid">${colHtml(left, '')}${colHtml(right, 'after')}</div></div>`;
+  }
+  if (type === 'step_flow_diagram') {
+    const steps = (scene.steps && scene.steps.length ? scene.steps : (scene.features || scene.points || [])).slice(0, 5);
+    const nodes = steps.map((s, i) => `<div class="step-node" data-anim="rise" data-delay="${(0.16 + i * 0.12).toFixed(2)}"><span class="flow-num">${i + 1}</span><div style="font:700 clamp(12px,1.75vh,21px) var(--font-body);color:var(--primary)">${esc(s)}</div></div>`).join('');
+    return `<div class="card" style="padding:0;width:100%;height:100%;display:flex;align-items:center" data-qa-visual><div class="step-row">${nodes}</div></div>`;
+  }
+  if (type === 'spotlight_card_row') {
+    const cards = (scene.cards && scene.cards.length
+      ? scene.cards
+      : (scene.features || scene.points || []).map((f) => ({ title: f, body: '', badge: null }))
+    ).slice(0, 4);
+    const html = cards.map((c, i) => `<div class="spot-card ${i === 0 ? 'lit' : ''}" data-spot-idx="${i}" data-anim="rise" data-delay="${(0.16 + i * 0.11).toFixed(2)}">${c.badge ? `<span class="badge-ok" style="align-self:flex-start">${esc(c.badge)}</span>` : ''}<div style="font:800 clamp(15px,2.2vh,26px) var(--font-display);color:var(--primary)">${esc(c.title)}</div>${c.body ? `<div style="font:500 clamp(12px,1.65vh,19px) var(--font-body);color:var(--muted)">${esc(c.body)}</div>` : ''}</div>`).join('');
+    return `<div class="card" style="padding:0;width:100%;height:100%;display:flex;align-items:center" data-qa-visual><div class="cards-row">${html}</div></div>`;
+  }
   if (scene.kind === 'end_card' || scene.layout === 'kinetic_cta') {
-    const p = timeline.brand.palette;
-    const brand = esc(timeline.brand.brand_name || 'Quel');
+    const p = safePalette(timeline.brand?.palette);
+    const brand = esc(timeline.brand?.brand_name || 'Quel');
     return `<div class="cta-backdrop" data-qa-visual><svg viewBox="0 0 1920 1080" preserveAspectRatio="xMidYMid slice" style="width:100%;height:100%;display:block">
       <defs>
         <radialGradient id="ctaGlow" cx="78%" cy="18%" r="75%">
@@ -304,12 +559,11 @@ function buildVisual(timeline, scene, idx) {
       const first = fileUrl(media.video_frames[0]);
       const title = (scene.features && scene.features[0]) || timeline.brand.brand_name;
       return `<div class="device-frame" data-qa-visual>
-        <div class="device-bar"><span class="dot" style="background:#ff5f57"></span><span class="dot" style="background:#febc2e"></span><span class="dot" style="background:#28c840"></span><span class="device-title">${esc(timeline.brand.brand_name)} · ${esc(title)} · captured clip</span></div>
+        <div class="device-bar"><span class="dot" style="background:#ff5f57"></span><span class="dot" style="background:#febc2e"></span><span class="dot" style="background:#28c840"></span><span class="device-title">${esc(timeline.brand.brand_name)} · ${esc(title)} · captured clip</span><span class="callout" id="callout"></span></div>
         <div class="device-body media-slot">
           <img id="videoFrame" class="kb-media" src="${first}" alt="">
           <div class="vignette"></div>
           <div class="cursor" id="cursor"><span class="ripple" id="ripple"></span><svg viewBox="0 0 24 24"><path d="M5 3l14 8-6 1.5L10 19 5 3z" fill="#FFFFFF" stroke="#0b0e14" stroke-width="1.4"/></svg></div>
-          <div class="callout" id="callout"></div>
         </div>
       </div>`;
     }
@@ -334,12 +588,11 @@ function buildVisual(timeline, scene, idx) {
       const first = fileUrl(media.video_frames[0]);
       const title = (scene.features && scene.features[0]) || timeline.brand.brand_name;
       return `<div class="device-frame" data-qa-visual>
-        <div class="device-bar"><span class="dot" style="background:#ff5f57"></span><span class="dot" style="background:#febc2e"></span><span class="dot" style="background:#28c840"></span><span class="device-title">${esc(timeline.brand.brand_name)} · ${esc(title)} · live TUI</span></div>
+        <div class="device-bar"><span class="dot" style="background:#ff5f57"></span><span class="dot" style="background:#febc2e"></span><span class="dot" style="background:#28c840"></span><span class="device-title">${esc(timeline.brand.brand_name)} · ${esc(title)} · live TUI</span><span class="callout" id="callout"></span></div>
         <div class="device-body media-slot">
           <img id="videoFrame" class="kb-media" src="${first}" alt="">
           <div class="vignette"></div>
           <div class="cursor" id="cursor"><span class="ripple" id="ripple"></span><svg viewBox="0 0 24 24"><path d="M5 3l14 8-6 1.5L10 19 5 3z" fill="#FFFFFF" stroke="#0b0e14" stroke-width="1.4"/></svg></div>
-          <div class="callout" id="callout"></div>
         </div>
       </div>`;
     }
@@ -377,7 +630,7 @@ function buildVisual(timeline, scene, idx) {
   }
   if (type === 'product_diagram' && String(scene.chart_variant || '').toLowerCase() === 'collapse') {
     const sources = (scene.features && scene.features.length ? scene.features : ['SaaS tab', 'Electron bloat']).filter(Boolean).slice(0, 7);
-    const palette = timeline.brand.palette;
+    const palette = safePalette(timeline.brand?.palette);
     const W = 900, H = 520;
     const hubX = 640, hubY = H / 2, hubW = 200, hubH = 120;
     const srcX = 70, srcW = 250, srcH = 56;
@@ -431,7 +684,7 @@ function buildVisual(timeline, scene, idx) {
     const cx = W / 2;
     const cy = H / 2;
     const brand = timeline.brand.brand_name;
-    const palette = timeline.brand.palette;
+    const palette = safePalette(timeline.brand?.palette);
     const positions = nodes.map((_, i) => {
       const angle = (-Math.PI / 2) + (i * 2 * Math.PI) / nodes.length;
       const rx = 290;
@@ -482,7 +735,7 @@ function buildVisual(timeline, scene, idx) {
     const chartVariant = String(scene.chart_variant || '').toLowerCase();
     if (chartVariant === 'horizontal_bars') {
       if (!metrics.length) metrics = [{ label: 'Scenes', value: String(timeline.scenes.length), numeric: timeline.scenes.length }];
-      const palette = timeline.brand.palette;
+      const palette = safePalette(timeline.brand?.palette);
       const W = 900, H = 520;
       const padT = 56, padB = 46;
       const chartH = H - padT - padB;
@@ -516,7 +769,7 @@ function buildVisual(timeline, scene, idx) {
       </svg></div>`;
     }
     if (!metrics.length) metrics = [{ label: 'Scenes', value: String(timeline.scenes.length), numeric: timeline.scenes.length }];
-    const palette = timeline.brand.palette;
+    const palette = safePalette(timeline.brand?.palette);
     const W = 900;
     const H = 520;
     const padL = 70;
@@ -558,7 +811,7 @@ function buildVisual(timeline, scene, idx) {
     if (media && media.kind === 'image' && media.image_path) {
       return `<div class="media-slot" data-qa-visual><img class="kb-media" id="uiShot" src="${fileUrl(media.image_path)}" alt=""><div class="spotlight" id="spotlight"></div></div>`;
     }
-    const palette = timeline.brand.palette;
+    const palette = safePalette(timeline.brand?.palette);
     return `<div class="editorial-fallback" data-qa-visual><svg viewBox="0 0 900 520" preserveAspectRatio="xMidYMid slice">
       <circle cx="680" cy="150" r="180" fill="none" stroke="${palette.accent}" stroke-width="3" opacity="0.55"/>
       <circle cx="680" cy="150" r="110" fill="none" stroke="${palette.accent_secondary}" stroke-width="3" opacity="0.5"/>
@@ -577,14 +830,38 @@ function buildLayout(timeline, scene, idx, visual) {
     ? `<p class="body" data-qa-text data-anim="rise" data-delay="0.2">${esc(scene.body)}</p>`
     : '';
   const layout = scene.layout;
+  if (layout === 'title_hook') {
+    return `<div class="safe layout-cta">
+      <div class="cta-inner" data-qa-visual>
+        <div class="cta-eyebrow" data-qa-text data-anim="fade" data-delay="0.06">${esc(scene.eyebrow || timeline.brand?.brand_name || '')}</div>
+        <h1 class="headline hl-hero" data-qa-text data-anim="rise" data-delay="0.12">${esc(scene.headline)}</h1>
+        ${body}
+        ${chipsHtml(scene.points, 3)}
+        ${ctaRowHtml(scene, 0.34, timeline)}
+      </div>
+    </div>`;
+  }
   if (layout === 'full_bleed_hero') {
+    // Prevent un-scrimmed body text over a centered diagram SVG (00:47 overlap bug).
+    const isDiagram = ['product_diagram', 'sprawl_collapse_diagram', 'metric_chart', 'boundary_matrix', 'yaml_code_card', 'scorecard_5row', 'compare_split_card', 'step_flow_diagram', 'spotlight_card_row'].includes(scene.visual_type);
+    if (isDiagram) {
+      return `<div class="safe layout-split">
+        <div class="card copy-card stack">
+          ${headline}
+          ${body}
+          ${chipsHtml(scene.points, 3)}
+          ${ctaRowHtml(scene, 0.34, timeline)}
+        </div>
+        <div class="visual-card">${visual}</div>
+      </div>`;
+    }
     return `<div class="fullbleed-visual"><div class="visual-fill">${visual}</div></div>
       <div class="safe layout-fullbleed">
         <div class="hero-copy stack">
           ${headline}
           ${body}
           ${chipsHtml(scene.points, 3)}
-          ${ctaRowHtml(scene)}
+          ${ctaRowHtml(scene, 0.34, timeline)}
         </div>
       </div>`;
   }
@@ -594,7 +871,7 @@ function buildLayout(timeline, scene, idx, visual) {
         ${headline}
         ${body}
         ${chipsHtml(scene.points, 4)}
-        ${ctaRowHtml(scene)}
+        ${ctaRowHtml(scene, 0.34, timeline)}
       </div>
       <div class="visual-card">${visual}</div>
     </div>`;
@@ -606,7 +883,7 @@ function buildLayout(timeline, scene, idx, visual) {
         ${headline}
         ${body}
         ${chipsHtml(scene.points, 4)}
-        ${ctaRowHtml(scene)}
+        ${ctaRowHtml(scene, 0.34, timeline)}
       </div>
     </div>`;
   }
@@ -625,8 +902,8 @@ function buildLayout(timeline, scene, idx, visual) {
       <div class="card bento-head">${headline}${body}</div>
       <div class="bento-visual">${visual}</div>
       <div class="card bento-points">
-        ${pointsRows(scene, 4)}
-        ${ctaRowHtml(scene, 0.4)}
+        ${pointsRows(scene, 5)}
+        ${ctaRowHtml(scene, 0.4, timeline)}
       </div>
     </div>`;
   }
@@ -636,16 +913,36 @@ function buildLayout(timeline, scene, idx, visual) {
         ${headline}
         ${body}
         ${chipsHtml(scene.points, 4)}
-        ${ctaRowHtml(scene)}
+        ${ctaRowHtml(scene, 0.34, timeline)}
       </div>
       <div class="visual-card visual-card-tui">${visual}</div>
     </div>`;
   }
   if (layout === 'metric_spotlight') {
-    const metrics = (scene.metrics && scene.metrics.length ? scene.metrics : timeline.product_context.metrics || []).slice(0, 1);
-    const stat = metrics.length
-      ? `<div class="stat-big" data-qa-text data-anim="scale" data-delay="0.26"><span class="num">${esc(metrics[0].value)}</span><span class="lbl">${esc(metrics[0].label)}</span></div>`
-      : '';
+    const metrics = (scene.metrics && scene.metrics.length ? scene.metrics : timeline.product_context.metrics || []).slice(0, 2);
+    let stat = '';
+    if (metrics.length >= 2) {
+      const parseNum = (m) => {
+        if (typeof m.numeric === 'number' && isFinite(m.numeric)) return m.numeric;
+        const n = parseFloat(String(m.value || '').replace(/,/g, '').replace(/[^0-9.-]/g, ''));
+        return isFinite(n) ? n : NaN;
+      };
+      const fromVal = parseNum(metrics[0]);
+      const toVal = parseNum(metrics[1]);
+      const unitMatch = String(metrics[0].value || '').match(/([A-Za-z%]+)\s*$/);
+      const unit = unitMatch ? ` ${unitMatch[1]}` : '';
+      const pct = fromVal > 0 && isFinite(toVal)
+        ? Math.round(((toVal - fromVal) / fromVal) * 100)
+        : null;
+      const lbl = String(metrics[0].label || '').replace(/·\s*before\s*$/i, '').trim() || metrics[0].label;
+      if (isFinite(fromVal) && isFinite(toVal) && fromVal !== toVal) {
+        stat = `<div class="stat-big" data-qa-text data-anim="scale" data-delay="0.26"><span class="num" id="heroCounter" data-from="${fromVal}" data-to="${toVal}" data-unit="${esc(unit)}">${esc(Math.round(fromVal).toLocaleString('en-US') + unit)}</span><span class="lbl" id="heroCounterLbl" data-base="${esc(lbl)}" data-delta="${pct !== null ? `${pct}%` : ''}">${esc(lbl)}${pct !== null ? ` · ${pct}%` : ''}</span></div>`;
+      } else {
+        stat = `<div class="stat-big" data-qa-text data-anim="scale" data-delay="0.26"><span class="num">${esc(metrics[0].value)}</span><span class="lbl">${esc(metrics[0].label)}</span></div>`;
+      }
+    } else if (metrics.length === 1) {
+      stat = `<div class="stat-big" data-qa-text data-anim="scale" data-delay="0.26"><span class="num">${esc(metrics[0].value)}</span><span class="lbl">${esc(metrics[0].label)}</span></div>`;
+    }
     return `<div class="safe layout-metric">
       <div class="metric-copy stack">${headline}${body}${stat}${ctaRowHtml(scene)}</div>
       <div class="metric-panel">${visual}</div>
@@ -660,7 +957,7 @@ function buildLayout(timeline, scene, idx, visual) {
         <h1 class="headline hl-hero" data-qa-text data-anim="scale" data-delay="0.14">${esc(scene.headline)}</h1>
         ${body}
         ${chipsHtml(points, 3)}
-        ${ctaRowHtml(scene, 0.4)}
+        ${ctaRowHtml(scene, 0.4, timeline)}
       </div>
     </div>`;
 }
@@ -683,13 +980,14 @@ function buildCaptions(scene) {
 
 function visualScript(timeline, scene, idx) {
   const frames = scene.media && scene.media.kind === 'video_frames' ? scene.media.video_frames : [];
+  const frameUrls = frames.map((f) => registerAssetUrl(f));
   const frameFps = scene.media ? scene.media.frame_fps || timeline.capture_fps : timeline.capture_fps;
   const rects = scene.focus_rects || [];
   const hasVideo = frames.length > 0;
   const hasUiShot = !!(scene.media && scene.media.image_path);
   return `
 (function(){
-  const FRAMES = ${JSON.stringify(frames)};
+  const FRAMES = ${JSON.stringify(frameUrls)};
   const FRAME_FPS = ${JSON.stringify(frameFps)};
   const RECTS = ${JSON.stringify(rects)};
   const IS_PRESENTER = ${JSON.stringify(timeline.mode === 'presenter')};
@@ -702,7 +1000,7 @@ function visualScript(timeline, scene, idx) {
     if (FRAMES.length) {
       const total = FRAMES.length;
       const f = Math.floor(t * FRAME_FPS) % total;
-      const src = 'file://' + encodeURI(FRAMES[f].replace(/\\\\/g, '/'));
+      const src = FRAMES[f];
       const img = document.getElementById('videoFrame');
       if (img && src !== lastFrameSrc) {
         lastFrameSrc = src;
@@ -755,8 +1053,6 @@ function visualScript(timeline, scene, idx) {
           if (hasFocus && label && p > 0.2) {
             callout.textContent = label;
             callout.style.opacity = String(clamp01((p - 0.2) * 2));
-            callout.style.left = Math.max(3, Math.min(50, cx - 4)) + '%';
-            callout.style.top = Math.max(4, Math.min(82, cy + 8)) + '%';
           } else {
             callout.style.opacity = '0';
           }
@@ -813,6 +1109,22 @@ function visualScript(timeline, scene, idx) {
       const cy = b.y + b.height / 2;
       el.setAttribute('transform', 'translate(' + cx + ' ' + cy + ') scale(' + (0.88 + 0.12 * p).toFixed(3) + ') translate(' + (-cx) + ' ' + (-cy) + ')');
     });
+    // Spotlight cards light up sequentially across the scene duration.
+    const spotCards = document.querySelectorAll('.spot-card[data-spot-idx]');
+    if (spotCards.length) {
+      const activeIdx = Math.min(spotCards.length - 1, Math.floor((t / Math.max(0.5, DUR)) * spotCards.length));
+      spotCards.forEach((card, i) => card.classList.toggle('lit', i === activeIdx));
+    }
+    // Animated hero stat counter (before -> after).
+    const heroCounter = document.getElementById('heroCounter');
+    if (heroCounter) {
+      const fromVal = parseFloat(heroCounter.dataset.from || '0');
+      const toVal = parseFloat(heroCounter.dataset.to || '0');
+      const unit = heroCounter.dataset.unit || '';
+      const p = easeOut(clamp01((t - 0.35) / 1.8));
+      const val = Math.round(fromVal + (toVal - fromVal) * p);
+      heroCounter.textContent = val.toLocaleString('en-US') + unit;
+    }
     // Metric chart bars grow from the baseline.
     document.querySelectorAll('.chart-bar').forEach((g, i) => {
       const p = easeOut(clamp01((t - 0.18 - i * 0.11) / 0.75));
@@ -838,7 +1150,7 @@ function visualScript(timeline, scene, idx) {
 `;
 }
 
-function buildSceneHtml(timeline, scene, idx) {
+export function buildSceneHtml(timeline, scene, idx) {
   const visual = buildVisual(timeline, scene, idx);
   const content = buildLayout(timeline, scene, idx, visual);
   const captions = buildCaptions(scene);
@@ -963,7 +1275,16 @@ function qaInPage({ sceneId }) {
     failures.push({ check: 'media_cover', scene: sceneId, message: `found ${contain.length} contain/letterbox slot(s)` });
   }
   const sig = visuals
-    .map((v) => (v.innerHTML || '').replace(/\s+/g, ' ').trim().slice(0, 1400))
+    .map((v) => {
+      const raw = (v.innerHTML || '').replace(/\s+/g, ' ').trim();
+      let h = 2166136261;
+      for (let i = 0; i < raw.length; i++) {
+        h ^= raw.charCodeAt(i);
+        h = Math.imul(h, 16777619);
+      }
+      const text = (v.textContent || '').replace(/\s+/g, ' ').trim();
+      return `${raw.length}:${(h >>> 0).toString(16)}:${text.slice(0, 240)}`;
+    })
     .join('|');
   return { failures, sig };
 }
@@ -984,133 +1305,156 @@ async function main() {
   fs.mkdirSync(framesDir, { recursive: true });
   fs.mkdirSync(keyDir, { recursive: true });
 
-  // Build scene HTML files.
-  const htmlFiles = [];
-  timeline.scenes.forEach((scene, idx) => {
-    const file = path.join(htmlDir, `scene-${pad(idx + 1, 2)}.html`);
-    fs.writeFileSync(file, buildSceneHtml(timeline, scene, idx));
-    htmlFiles.push(file);
-  });
+  const extraRoots = [path.resolve(workDir)];
+  if (timeline.shots_dir) extraRoots.push(path.resolve(timeline.shots_dir));
+  const assetServer = await startLocalAssetServer(htmlDir, extraRoots);
+  activeAssetServer = assetServer;
+  allowedAssetFiles.clear();
+  allowedAssetByPath.clear();
 
-  const { chromium } = loadPlaywright();
-  const browser = await chromium.launch({
-    headless: true,
-    executablePath: findChromium(),
-    args: ['--no-sandbox', '--disable-dev-shm-usage', '--allow-file-access-from-files', '--autoplay-policy=no-user-gesture-required'],
-  });
-  const page = await browser.newPage({ viewport: { width: timeline.width, height: timeline.height }, deviceScaleFactor: 1 });
-
-  // ---------- Pre-encode QA linter + keyframes ----------
-  const checksRun = ['text_overlap', 'fallback_svg', 'media_cover', 'product_relevance', 'editorial_cap'];
-  const failures = [];
-  let samplesChecked = 0;
-  const keyframes = [];
-  const signatures = new Map();
-  let grounded = 0;
-  let editorialCount = 0;
-  for (const scene of timeline.scenes) {
-    if (GROUNDED_TYPES.has(scene.visual_type)) grounded++;
-    if (scene.visual_type === 'editorial_art') editorialCount++;
-  }
-  const relevanceRatio = timeline.scenes.length ? grounded / timeline.scenes.length : 0;
-  if (relevanceRatio + 1e-9 < MIN_GROUNDED_RATIO) {
-    failures.push({
-      check: 'product_relevance',
-      scene: null,
-      message: `${grounded}/${timeline.scenes.length} product-grounded scenes (${(relevanceRatio * 100).toFixed(0)}%); minimum is ${(MIN_GROUNDED_RATIO * 100).toFixed(0)}%`,
+  let browser;
+  try {
+    // Build scene HTML files (with allowlisted local HTTP asset URLs).
+    const htmlFiles = [];
+    timeline.scenes.forEach((scene, idx) => {
+      const file = path.join(htmlDir, `scene-${pad(idx + 1, 2)}.html`);
+      fs.writeFileSync(file, buildSceneHtml(timeline, scene, idx));
+      htmlFiles.push(file);
     });
-  }
-  if (editorialCount > EDITORIAL_CAP) {
-    failures.push({
-      check: 'editorial_cap',
-      scene: null,
-      message: `${editorialCount} editorial_art scenes exceeds cap ${EDITORIAL_CAP}`,
-    });
-  }
 
-  for (let idx = 0; idx < timeline.scenes.length; idx++) {
-    const scene = timeline.scenes[idx];
-    await page.goto(fileUrl(htmlFiles[idx]), { waitUntil: 'load' });
-    await sleep(120);
-    const dur = scene.duration;
-    const times = new Set();
-    times.add(Math.min(1.25, Math.max(0.9, dur * 0.4)));
-    times.add(Math.min(dur - 0.15, Math.max(1.3, dur * 0.62)));
-    for (const c of scene.captions || []) {
-      times.add(Math.max(1.2, Math.min(dur - 0.1, (c.start + c.end) / 2)));
+    const { chromium } = loadPlaywright();
+    const launchArgs = ['--disable-dev-shm-usage', '--autoplay-policy=no-user-gesture-required'];
+    if (process.env.QUEL_CHROMIUM_NO_SANDBOX === '1' || (typeof process.getuid === 'function' && process.getuid() === 0)) {
+      launchArgs.unshift('--no-sandbox');
     }
-    for (const t of Array.from(times).sort((a, b) => a - b)) {
-      await page.evaluate(async (tt) => { await window.__renderAt(tt); }, t);
-      const res = await page.evaluate(qaInPage, { sceneId: scene.id });
-      samplesChecked++;
-      failures.push(...res.failures);
-      const isSvgVisual = ['product_diagram', 'metric_chart'].includes(scene.visual_type);
-      if (res.sig && res.sig.length > 20) {
-        if (signatures.has(res.sig) && signatures.get(res.sig) !== scene.id && isSvgVisual) {
-          failures.push({
-            check: 'fallback_svg',
-            scene: scene.id,
-            message: `duplicate SVG visual content matches scene ${signatures.get(res.sig)}`,
-          });
-        }
-        signatures.set(res.sig, scene.id);
+    try {
+      browser = await chromium.launch({ headless: true, executablePath: findChromium(), args: launchArgs });
+    } catch (err) {
+      if (!launchArgs.includes('--no-sandbox')) {
+        launchArgs.unshift('--no-sandbox');
+        browser = await chromium.launch({ headless: true, executablePath: findChromium(), args: launchArgs });
+      } else {
+        throw err;
       }
     }
-    // keyframe PNG for visual inspection
-    const keyT = Math.max(1.3, Math.min(dur - 0.35, dur * 0.58));
-    await page.evaluate(async (tt) => { await window.__renderAt(tt); }, keyT);
-    const keyPath = path.join(keyDir, `scene-${pad(idx + 1, 2)}.png`);
-    await page.screenshot({ path: keyPath, type: 'png' });
-    keyframes.push(keyPath);
-  }
+    const page = await browser.newPage({ viewport: { width: timeline.width, height: timeline.height }, deviceScaleFactor: 1 });
 
-  const qaReport = {
-    passed: failures.length === 0,
-    failures,
-    checks_run: checksRun,
-    samples_checked: samplesChecked,
-    product_relevance_ratio: Number(relevanceRatio.toFixed(4)),
-    grounded_scenes: grounded,
-    total_scenes: timeline.scenes.length,
-    editorial_art_scenes: editorialCount,
-    keyframes,
-    total_duration: timeline.total_duration,
-    capture_fps: timeline.capture_fps,
-    width: timeline.width,
-    height: timeline.height,
-  };
-  fs.writeFileSync(path.join(workDir, 'qa-report.json'), JSON.stringify(qaReport, null, 2));
-  if (!qaReport.passed) {
-    console.error(`QA FAILED: ${failures.length} issue(s)`);
-    for (const f of failures.slice(0, 20)) console.error(` - [${f.check}] ${f.scene || '-'}: ${f.message}`);
-    await browser.close();
-    process.exit(2);
-  }
-  console.log(`QA PASS: ${samplesChecked} samples, ${grounded}/${timeline.scenes.length} product-grounded scenes (${(relevanceRatio * 100).toFixed(0)}%)`);
-
-  // ---------- Frame capture at capture_fps ----------
-  const fps = timeline.capture_fps;
-  const totalFrames = Math.max(1, Math.round(timeline.total_duration * fps));
-  let frameIndex = 0;
-  for (let idx = 0; idx < timeline.scenes.length; idx++) {
-    const scene = timeline.scenes[idx];
-    await page.goto(fileUrl(htmlFiles[idx]), { waitUntil: 'load' });
-    const fStart = Math.round(scene.start * fps);
-    const fEnd = idx + 1 === timeline.scenes.length ? totalFrames : Math.round(timeline.scenes[idx + 1].start * fps);
-    for (let f = fStart; f < fEnd; f++) {
-      const t = Math.max(0, Math.min(scene.duration - 0.001, f / fps - scene.start));
-      await page.evaluate(async (tt) => { await window.__renderAt(tt); }, t);
-      const out = path.join(framesDir, `frame-${pad(f + 1, 5)}.jpg`);
-      await page.screenshot({ path: out, type: 'jpeg', quality: 90 });
-      frameIndex++;
+    // ---------- Pre-encode QA linter + keyframes ----------
+    const checksRun = ['text_overlap', 'fallback_svg', 'media_cover', 'product_relevance', 'editorial_cap', 'unique_visuals'];
+    const failures = [];
+    let samplesChecked = 0;
+    const keyframes = [];
+    const signatures = new Map();
+    let grounded = 0;
+    let editorialCount = 0;
+    for (const scene of timeline.scenes) {
+      if (GROUNDED_TYPES.has(scene.visual_type)) grounded++;
+      if (scene.visual_type === 'editorial_art') editorialCount++;
     }
-    console.log(`scene ${idx + 1}/${timeline.scenes.length} (${scene.id}) frames ${fStart + 1}-${fEnd}`);
+    const relevanceRatio = timeline.scenes.length ? grounded / timeline.scenes.length : 0;
+    if (relevanceRatio + 1e-9 < MIN_GROUNDED_RATIO) {
+      failures.push({
+        check: 'product_relevance',
+        scene: null,
+        message: `${grounded}/${timeline.scenes.length} product-grounded scenes (${(relevanceRatio * 100).toFixed(0)}%); minimum is ${(MIN_GROUNDED_RATIO * 100).toFixed(0)}%`,
+      });
+    }
+    if (editorialCount > EDITORIAL_CAP) {
+      failures.push({
+        check: 'editorial_cap',
+        scene: null,
+        message: `${editorialCount} editorial_art scenes exceeds cap ${EDITORIAL_CAP}`,
+      });
+    }
+
+    for (let idx = 0; idx < timeline.scenes.length; idx++) {
+      const scene = timeline.scenes[idx];
+      await page.goto(assetServer.sceneUrl(htmlFiles[idx]), { waitUntil: 'load' });
+      await sleep(120);
+      const dur = scene.duration;
+      const times = new Set();
+      times.add(Math.min(1.25, Math.max(0.9, dur * 0.4)));
+      times.add(Math.min(dur - 0.15, Math.max(1.3, dur * 0.62)));
+      for (const c of scene.captions || []) {
+        times.add(Math.max(1.2, Math.min(dur - 0.1, (c.start + c.end) / 2)));
+      }
+      for (const t of Array.from(times).sort((a, b) => a - b)) {
+        await page.evaluate(async (tt) => { await window.__renderAt(tt); }, t);
+        const res = await page.evaluate(qaInPage, { sceneId: scene.id });
+        samplesChecked++;
+        failures.push(...res.failures);
+        if (res.sig && res.sig.length > 20) {
+          if (signatures.has(res.sig) && signatures.get(res.sig) !== scene.id && scene.kind !== 'end_card') {
+            failures.push({
+              check: 'unique_visuals',
+              scene: scene.id,
+              message: `duplicate visual signature matches scene ${signatures.get(res.sig)} (recycled fallback forbidden)`,
+            });
+          }
+          signatures.set(res.sig, scene.id);
+        }
+      }
+      // keyframe PNG for visual inspection
+      const keyT = Math.max(1.3, Math.min(dur - 0.35, dur * 0.58));
+      await page.evaluate(async (tt) => { await window.__renderAt(tt); }, keyT);
+      const keyPath = path.join(keyDir, `scene-${pad(idx + 1, 2)}.png`);
+      await page.screenshot({ path: keyPath, type: 'png' });
+      keyframes.push(keyPath);
+    }
+
+    const qaReport = {
+      passed: failures.length === 0,
+      failures,
+      checks_run: checksRun,
+      samples_checked: samplesChecked,
+      product_relevance_ratio: Number(relevanceRatio.toFixed(4)),
+      grounded_scenes: grounded,
+      total_scenes: timeline.scenes.length,
+      editorial_art_scenes: editorialCount,
+      keyframes,
+      total_duration: timeline.total_duration,
+      capture_fps: timeline.capture_fps,
+      width: timeline.width,
+      height: timeline.height,
+    };
+    fs.writeFileSync(path.join(workDir, 'qa-report.json'), JSON.stringify(qaReport, null, 2));
+    if (!qaReport.passed) {
+      console.error(`QA FAILED: ${failures.length} issue(s)`);
+      for (const f of failures.slice(0, 20)) console.error(` - [${f.check}] ${f.scene || '-'}: ${f.message}`);
+      process.exitCode = 2;
+      return;
+    }
+    console.log(`QA PASS: ${samplesChecked} samples, ${grounded}/${timeline.scenes.length} product-grounded scenes (${(relevanceRatio * 100).toFixed(0)}%)`);
+
+    // ---------- Frame capture at capture_fps ----------
+    const fps = timeline.capture_fps;
+    const totalFrames = Math.max(1, Math.round(timeline.total_duration * fps));
+    let frameIndex = 0;
+    for (let idx = 0; idx < timeline.scenes.length; idx++) {
+      const scene = timeline.scenes[idx];
+      await page.goto(assetServer.sceneUrl(htmlFiles[idx]), { waitUntil: 'load' });
+      const fStart = Math.round(scene.start * fps);
+      const fEnd = idx + 1 === timeline.scenes.length ? totalFrames : Math.round(timeline.scenes[idx + 1].start * fps);
+      for (let f = fStart; f < fEnd; f++) {
+        const t = Math.max(0, Math.min(scene.duration - 0.001, f / fps - scene.start));
+        await page.evaluate(async (tt) => { await window.__renderAt(tt); }, t);
+        const out = path.join(framesDir, `frame-${pad(f + 1, 5)}.jpg`);
+        await page.screenshot({ path: out, type: 'jpeg', quality: 90 });
+        frameIndex++;
+      }
+      console.log(`scene ${idx + 1}/${timeline.scenes.length} (${scene.id}) frames ${fStart + 1}-${fEnd}`);
+    }
+    console.log(`captured ${frameIndex} frames at ${fps}fps`);
+  } finally {
+    activeAssetServer = null;
+    if (browser) await browser.close().catch(() => {});
+    await assetServer.close().catch(() => {});
   }
-  console.log(`captured ${frameIndex} frames at ${fps}fps`);
-  await browser.close();
 }
 
-main().catch((err) => {
-  console.error(err?.stack || String(err));
-  process.exit(1);
-});
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+  main().catch((err) => {
+    console.error(err?.stack || String(err));
+    process.exit(1);
+  });
+}

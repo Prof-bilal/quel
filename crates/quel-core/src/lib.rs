@@ -151,12 +151,17 @@ pub use studio::capture::{
 pub use video::{
     ArchetypeSpec, BANNED_STOCK_TROPES, BrandKit, BrandPalette, CaptionBeat, LintFailure,
     LintReport, MetricInput, PRODUCT_RELEVANCE_MIN_RATIO, ProductContext, ProductContextInput,
-    ProductMetric, ProductRelevance, ProductType, QaFailure, QaReport, RenderOptions,
-    RenderReport, RenderScene, RenderTimeline, Scene, SceneKind, SceneLayout, Storyboard,
+    ProductMetric, ProductRelevance, ProductType, QaFailure, QaReport, RenderEvent,
+    RenderEventCallback, RenderOptions, RenderProgress, RenderReport, RenderScene, RenderStage,
+    RenderTimeline, SCENE_TAIL_PAD_SEC, Scene, SceneKind,
+    SceneLayout, SpotlightCard, Storyboard, BoundaryRow, CompareSide, DirectorLlmConfig,
+    BANNED_META_PROMPT_PHRASES, VideoDirectorPlan,
     TtsProvider, VideoMode, VisualType, WordTiming, all_archetypes, assign_layouts,
-    build_caption_beats, build_product_context, check_frames, editorial_prompt_violation,
-    enforce_product_relevance, ffprobe_duration_sec, fit_scene_durations, load_archetype,
-    render_storyboard, route_visual_type, screen_editorial_prompt, word_timings,
+    build_caption_beats, build_product_context, check_frames, check_meta_prompt_narration,
+    editorial_prompt_violation, enforce_product_relevance, execute_director_captures,
+    ffprobe_duration_sec, fit_scene_durations, load_archetype, normalize_tts_text,
+    parse_director_plan_json, plan_video_with_llm, render_storyboard,
+    render_storyboard_with_progress, route_visual_type, screen_editorial_prompt, word_timings,
 };
 pub use traits::{ScheduledJob, SecretBackendKind, SecretError, SecretStore, TurnEvent};
 pub use workflows::{

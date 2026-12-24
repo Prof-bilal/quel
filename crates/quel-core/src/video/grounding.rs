@@ -500,6 +500,7 @@ mod tests {
             annotations: vec![],
             cta: None,
             under_development: false,
+            status_badge: None,
             caption: Some("A different caption line.".into()),
             voiceover: None,
             voice_wav: None,
@@ -512,6 +513,13 @@ mod tests {
             duration_sec: None,
             chart_variant: None,
             presenter_media: None,
+            boundary_rows: Vec::new(),
+            code_snippet: None,
+            steps: Vec::new(),
+            compare_left: None,
+            compare_right: None,
+            cards: Vec::new(),
+            callout_pills: Vec::new(),
         }
     }
 

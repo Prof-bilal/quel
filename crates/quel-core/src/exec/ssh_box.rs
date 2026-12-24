@@ -124,6 +124,9 @@ impl ExecutionBackend for SshQuelBox {
             run_shell: req.policy.run_shell,
             memory_mb: req.policy.memory_mb,
             timeout_s: req.policy.timeout_secs.min(u32::MAX as u64) as u32,
+            pids_max: Some(256),
+            cpu_quota_pct: None,
+            tmpfs_mb: Some(64),
         };
         if !policy_spec.read_paths.contains(&req.policy.worktree) {
             policy_spec.read_paths.push(req.policy.worktree.clone());

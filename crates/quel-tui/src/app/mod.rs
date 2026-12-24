@@ -151,6 +151,357 @@ pub struct DelegationOrigin {
     pub to_handle: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StudioJobKind {
+    Video,
+    Image,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StudioStepStatus {
+    Pending,
+    Active,
+    Done,
+    Failed,
+}
+
+#[derive(Debug, Clone)]
+pub struct StudioTodoStep {
+    pub label: String,
+    pub status: StudioStepStatus,
+    pub detail: Option<String>,
+    pub elapsed_ms: Option<u64>,
+    pub done_count: usize,
+    pub total_count: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct ActiveStudioJob {
+    pub kind: StudioJobKind,
+    pub title: String,
+    pub thread_id: String,
+    pub msg_idx: usize,
+    pub started_at: std::time::Instant,
+    pub steps: Vec<StudioTodoStep>,
+    pub scenes: Vec<(String, StudioStepStatus)>,
+    pub tool_calls: Vec<ToolCallRecord>,
+    pub output_path: Option<String>,
+    pub finished: bool,
+    pub ok: bool,
+}
+
+impl ActiveStudioJob {
+    pub fn new_video(thread_id: String, msg_idx: usize, title: impl Into<String>) -> Self {
+        let labels = [
+            "Ground product & storyboard",
+            "Resolve captured screens / CLI clips",
+            "Synthesize local voiceover & word timings",
+            "Route visuals, layouts & phrase captions",
+            "Render frames & Playwright overlap QA",
+            "Encode 1080p MP4",
+        ];
+        Self {
+            kind: StudioJobKind::Video,
+            title: title.into(),
+            thread_id,
+            msg_idx,
+            started_at: std::time::Instant::now(),
+            steps: labels
+                .into_iter()
+                .map(|l| StudioTodoStep {
+                    label: l.to_string(),
+                    status: StudioStepStatus::Pending,
+                    detail: None,
+                    elapsed_ms: None,
+                    done_count: 0,
+                    total_count: 0,
+                })
+                .collect(),
+            scenes: Vec::new(),
+            tool_calls: Vec::new(),
+            output_path: None,
+            finished: false,
+            ok: false,
+        }
+    }
+
+    pub fn new_image(thread_id: String, msg_idx: usize, provider_label: &str) -> Self {
+        let labels = [
+            "Load brand kit".to_string(),
+            "Validate prompt & cliché guard".to_string(),
+            format!("Generate via {provider_label}"),
+            "Save & inspect dimensions".to_string(),
+        ];
+        Self {
+            kind: StudioJobKind::Image,
+            title: provider_label.to_string(),
+            thread_id,
+            msg_idx,
+            started_at: std::time::Instant::now(),
+            steps: labels
+                .into_iter()
+                .map(|l| StudioTodoStep {
+                    label: l,
+                    status: StudioStepStatus::Pending,
+                    detail: None,
+                    elapsed_ms: None,
+                    done_count: 0,
+                    total_count: 0,
+                })
+                .collect(),
+            scenes: Vec::new(),
+            tool_calls: Vec::new(),
+            output_path: None,
+            finished: false,
+            ok: false,
+        }
+    }
+
+    pub fn apply_event(&mut self, event: &quel_core::RenderEvent) {
+        match event {
+            quel_core::RenderEvent::StageStarted { stage, label, .. } => {
+                if let Some(step) = self.steps.get_mut(stage.saturating_sub(1)) {
+                    step.status = StudioStepStatus::Active;
+                    if !label.is_empty() {
+                        step.label = label.clone();
+                    }
+                }
+            }
+            quel_core::RenderEvent::StageProgress {
+                stage,
+                detail,
+                done,
+                total,
+            } => {
+                if let Some(step) = self.steps.get_mut(stage.saturating_sub(1)) {
+                    step.status = StudioStepStatus::Active;
+                    step.detail = Some(detail.clone());
+                    step.done_count = *done;
+                    step.total_count = *total;
+                }
+                // Update horizontal scene strip on voiceover/media stages.
+                if *total > 0 && (*stage == 2 || *stage == 3) {
+                    if self.scenes.len() < *total {
+                        for i in self.scenes.len()..*total {
+                            self.scenes.push((format!("S{}", i + 1), StudioStepStatus::Pending));
+                        }
+                    }
+                    let idx = done.saturating_sub(1);
+                    for (i, (_, st)) in self.scenes.iter_mut().enumerate() {
+                        if i < idx {
+                            *st = StudioStepStatus::Done;
+                        } else if i == idx {
+                            *st = StudioStepStatus::Active;
+                        }
+                    }
+                }
+            }
+            quel_core::RenderEvent::StageCompleted {
+                stage,
+                summary,
+                elapsed_ms,
+            } => {
+                if let Some(step) = self.steps.get_mut(stage.saturating_sub(1)) {
+                    step.status = StudioStepStatus::Done;
+                    step.detail = Some(summary.clone());
+                    step.elapsed_ms = Some(*elapsed_ms);
+                }
+                if *stage == 3 {
+                    for (_, st) in &mut self.scenes {
+                        *st = StudioStepStatus::Done;
+                    }
+                }
+            }
+            quel_core::RenderEvent::StageFailed { stage, error } => {
+                if let Some(step) = self.steps.get_mut(stage.saturating_sub(1)) {
+                    step.status = StudioStepStatus::Failed;
+                    step.detail = Some(error.clone());
+                }
+                self.finished = true;
+                self.ok = false;
+            }
+            quel_core::RenderEvent::ToolStarted { name, detail } => {
+                self.tool_calls.push(ToolCallRecord {
+                    name: name.clone(),
+                    summary: detail.clone(),
+                    ok: None,
+                    duration_ms: None,
+                });
+            }
+            quel_core::RenderEvent::ToolFinished {
+                name,
+                detail,
+                ok,
+                elapsed_ms,
+            } => {
+                if let Some(tc) = self
+                    .tool_calls
+                    .iter_mut()
+                    .rev()
+                    .find(|t| t.ok.is_none() && t.name == *name)
+                {
+                    tc.summary = detail.clone();
+                    tc.ok = Some(*ok);
+                    tc.duration_ms = Some(*elapsed_ms);
+                } else {
+                    self.tool_calls.push(ToolCallRecord {
+                        name: name.clone(),
+                        summary: detail.clone(),
+                        ok: Some(*ok),
+                        duration_ms: Some(*elapsed_ms),
+                    });
+                }
+            }
+        }
+    }
+
+    pub fn active_stage_index(&self) -> usize {
+        if let Some(idx) = self
+            .steps
+            .iter()
+            .position(|s| s.status == StudioStepStatus::Active)
+        {
+            return idx + 1;
+        }
+        let done = self
+            .steps
+            .iter()
+            .filter(|s| s.status == StudioStepStatus::Done)
+            .count();
+        done.min(self.steps.len()).max(1)
+    }
+
+    pub fn completion_pct(&self) -> u8 {
+        if self.steps.is_empty() {
+            return 0;
+        }
+        let done = self
+            .steps
+            .iter()
+            .filter(|s| s.status == StudioStepStatus::Done)
+            .count() as f64;
+        let partial: f64 = self
+            .steps
+            .iter()
+            .filter(|s| s.status == StudioStepStatus::Active && s.total_count > 0)
+            .map(|s| (s.done_count as f64 / s.total_count as f64).clamp(0.0, 1.0))
+            .sum();
+        (((done + partial) / self.steps.len() as f64) * 100.0).round() as u8
+    }
+
+    pub fn render_markdown(&self, spinner: &str) -> String {
+        let heading = match self.kind {
+            StudioJobKind::Video => format!("**Video Pipeline** · `{}`", self.title),
+            StudioJobKind::Image => format!("**Image Pipeline** · `{}`", self.title),
+        };
+        let mut lines = vec![heading];
+        for (idx, step) in self.steps.iter().enumerate() {
+            let glyph = match step.status {
+                StudioStepStatus::Done => "✓",
+                StudioStepStatus::Active => spinner,
+                StudioStepStatus::Pending => "○",
+                StudioStepStatus::Failed => "✗",
+            };
+            let timing = step
+                .elapsed_ms
+                .map(|ms| format!(" ({:.1}s)", ms as f64 / 1000.0))
+                .unwrap_or_default();
+            let detail = step
+                .detail
+                .as_deref()
+                .filter(|d| !d.trim().is_empty())
+                .map(|d| format!(" · {}", sanitize_footer_paths(d)))
+                .unwrap_or_default();
+            lines.push(format!("{glyph} {}. {}{timing}{detail}", idx + 1, step.label));
+        }
+        if let Some(out) = &self.output_path {
+            lines.push(format!("\nOutput: `{}`", sanitize_footer_paths(out)));
+        }
+        lines.join("\n")
+    }
+}
+
+/// Strip raw `/home/<user>/...` prefixes from user-facing footer/timeline text.
+pub fn sanitize_footer_paths(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(pos) = rest.find("/home/") {
+        out.push_str(&rest[..pos]);
+        let after_home = &rest[pos + "/home/".len()..];
+        let seg_end = after_home
+            .find(|c: char| c.is_whitespace() || c == ')' || c == ']' || c == ',')
+            .unwrap_or(after_home.len());
+        let path_tail = &after_home[..seg_end];
+        if let Some((_user, inner)) = path_tail.split_once('/') {
+            let base = inner.rsplit('/').next().unwrap_or(inner);
+            out.push_str("~/…/");
+            out.push_str(base);
+        } else {
+            out.push_str("~");
+        }
+        rest = &after_home[seg_end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Width-aware single-line footer ticker with zero `/home/` path leaks.
+pub fn format_studio_footer_ticker(
+    job: &ActiveStudioJob,
+    spinner: &str,
+    max_width: usize,
+) -> String {
+    let kind = match job.kind {
+        StudioJobKind::Video => "Video",
+        StudioJobKind::Image => "Image",
+    };
+    let stage = job.active_stage_index();
+    let total = job.steps.len().max(1);
+    let step = &job.steps[stage.saturating_sub(1).min(total - 1)];
+    let short_label = match job.kind {
+        StudioJobKind::Video => match stage {
+            1 => "Ground storyboard",
+            2 => "Capture clips",
+            3 => "Local voiceover",
+            4 => "Route & captions",
+            5 => "Render & QA",
+            _ => "Encode MP4",
+        },
+        StudioJobKind::Image => match stage {
+            1 => "Load brand kit",
+            2 => "Validate prompt",
+            3 => "Generating",
+            _ => "Save & inspect",
+        },
+    };
+    let count_suffix = if step.total_count > 0 {
+        format!(" ({}/{})", step.done_count, step.total_count)
+    } else if job.kind == StudioJobKind::Image && stage == 3 {
+        format!(" via {}", job.title)
+    } else {
+        String::new()
+    };
+    let secs = job.started_at.elapsed().as_secs();
+    let clock = format!("{:02}:{:02}", secs / 60, secs % 60);
+    let tail = match job.kind {
+        StudioJobKind::Video => " · [t] tools · /dev-studio",
+        StudioJobKind::Image => " · [t] tools",
+    };
+    let full = sanitize_footer_paths(&format!(
+        "{spinner} {kind} [{stage}/{total}] {short_label}{count_suffix} · {clock}{tail}"
+    ));
+    let char_count = full.chars().count();
+    if max_width == 0 || char_count <= max_width {
+        return full;
+    }
+    if max_width <= 1 {
+        return "…".to_string();
+    }
+    let mut clipped: String = full.chars().take(max_width - 1).collect();
+    clipped.push('…');
+    clipped
+}
+
 #[derive(Debug, Clone)]
 pub struct ThreadRunState {
     pub thread_id: String,
@@ -482,6 +833,13 @@ pub enum BackendDispatch {
         approval: quel_core::CaptureApproval,
         abort: quel_core::AbortFlag,
     },
+    /// Render a storyboard through the local video engine into Dev Studio media.
+    RenderVideo {
+        mode: quel_core::VideoMode,
+        storyboard: std::path::PathBuf,
+        project_dir: std::path::PathBuf,
+        out_dir: std::path::PathBuf,
+    },
 }
 
 
@@ -687,6 +1045,10 @@ pub struct App {
     pub capture_plan: Option<quel_core::CapturePlan>,
     /// Kill-switch handle for the running capture job (`Esc`/`x` triggers it).
     pub capture_abort: Option<quel_core::AbortFlag>,
+    /// True while this TUI window has an active video render job.
+    pub video_render_active: bool,
+    /// Active live auto-todo studio pipeline (video or image).
+    pub active_studio_job: Option<ActiveStudioJob>,
     pub connected_cloud_providers: std::collections::HashSet<CloudProviderId>,
     /// Native HTTP providers whose API key was found in the OS keychain (`openai`, `anthropic`, ...).
     pub native_keychain_providers: std::collections::HashSet<String>,
@@ -704,6 +1066,8 @@ pub struct App {
     pub btn_sidebar_add_project: std::cell::Cell<Option<ratatui::layout::Rect>>,
     pub btn_folder_choose: std::cell::Cell<Option<ratatui::layout::Rect>>,
     pub folder_list_rect: std::cell::Cell<Option<ratatui::layout::Rect>>,
+    /// Clickable `▸ / ▾` tool-call header rows: `(rect, thread_id, msg_idx)`.
+    pub tool_header_rects: std::cell::RefCell<Vec<(ratatui::layout::Rect, String, usize)>>,
     pub composer_rect: std::cell::Cell<Option<ratatui::layout::Rect>>,
     pub main_rect: std::cell::Cell<Option<ratatui::layout::Rect>>,
     pub sidebar_rect: std::cell::Cell<Option<ratatui::layout::Rect>>,
@@ -817,6 +1181,8 @@ impl App {
             studio_image_provider: ImageGenProvider::LocalSvg,
             capture_plan: None,
             capture_abort: None,
+            video_render_active: false,
+            active_studio_job: None,
             studio_images: Vec::new(),
             connected_cloud_providers: std::collections::HashSet::new(),
             native_keychain_providers: std::collections::HashSet::new(),
@@ -830,6 +1196,7 @@ impl App {
             btn_sidebar_add_project: std::cell::Cell::new(None),
             btn_folder_choose: std::cell::Cell::new(None),
             folder_list_rect: std::cell::Cell::new(None),
+            tool_header_rects: std::cell::RefCell::new(Vec::new()),
             composer_rect: std::cell::Cell::new(None),
             main_rect: std::cell::Cell::new(None),
             sidebar_rect: std::cell::Cell::new(None),
@@ -1076,6 +1443,8 @@ impl App {
             studio_image_provider: saved_studio_image_provider,
             capture_plan: None,
             capture_abort: None,
+            video_render_active: false,
+            active_studio_job: None,
             studio_images: Vec::new(),
             connected_cloud_providers: std::collections::HashSet::new(),
             native_keychain_providers: std::collections::HashSet::new(),
@@ -1089,6 +1458,7 @@ impl App {
             btn_sidebar_add_project: std::cell::Cell::new(None),
             btn_folder_choose: std::cell::Cell::new(None),
             folder_list_rect: std::cell::Cell::new(None),
+            tool_header_rects: std::cell::RefCell::new(Vec::new()),
             composer_rect: std::cell::Cell::new(None),
             main_rect: std::cell::Cell::new(None),
             sidebar_rect: std::cell::Cell::new(None),
@@ -1383,6 +1753,9 @@ impl App {
 
     pub fn is_busy(&self) -> bool {
         !self.thread_runs.is_empty()
+            || self.active_studio_job.as_ref().is_some_and(|j| !j.finished)
+            || self.video_render_active
+            || self.capture_abort.is_some()
     }
 
     pub fn has_running_turn_in_thread(&self, thread_id: &str) -> bool {
@@ -1823,6 +2196,9 @@ impl App {
         self.spinner_tick = self.spinner_tick.wrapping_add(1);
         for run in self.thread_runs.values_mut() {
             run.spinner_tick = run.spinner_tick.wrapping_add(1);
+        }
+        if self.active_studio_job.as_ref().is_some_and(|j| !j.finished) {
+            self.sync_studio_job_message();
         }
     }
 
@@ -4077,6 +4453,112 @@ mod tests {
     }
 
     #[test]
+    fn videogen_prompt_refuses_mechanical_slicing_without_llm_and_accepts_storyboard_json() {
+        let mut app = App::new_demo();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.dispatch_tx = Some(tx);
+        app.execute_slash_command("/videogen:technical make a video about Warden in 1080p 30fps");
+        assert!(
+            rx.try_recv().is_err(),
+            "raw prompt must NOT bypass LLM planning to slice narration mechanically"
+        );
+        let toast = app.state.status_toast.unwrap_or_default();
+        assert!(toast.contains("/providers"), "expected clear error toast, got: {toast}");
+    }
+
+    #[test]
+    fn videogen_slash_commands_dispatch_all_modes() {
+        let mut app = App::new_demo();
+        let (tx, mut rx) = mpsc::unbounded_channel::<BackendDispatch>();
+        app.dispatch_tx = Some(tx);
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "quel-videogen-test-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let storyboard = dir.join("storyboard.json");
+        std::fs::write(&storyboard, "{}").unwrap();
+        app.state.projects[0].path = dir.to_string_lossy().into_owned();
+
+        for (cmd, expected) in [
+            ("/videogen:marketing", quel_core::VideoMode::Marketing),
+            ("/videogen:technical", quel_core::VideoMode::Technical),
+            ("/videogen:presenter", quel_core::VideoMode::Presenter),
+        ] {
+            app.execute_slash_command(cmd);
+            match rx.try_recv().expect("expected RenderVideo") {
+                BackendDispatch::RenderVideo {
+                    mode,
+                    storyboard: picked,
+                    out_dir,
+                    ..
+                } => {
+                    assert_eq!(mode, expected);
+                    assert_eq!(picked, storyboard);
+                    assert_eq!(out_dir, dir.join(".quel/media/videos"));
+                }
+                other => panic!("expected RenderVideo for {cmd}, got {other:?}"),
+            }
+            assert!(app.video_render_active, "render must mark itself active");
+            app.video_render_active = false;
+        }
+
+        app.execute_slash_command("/videogen:bogus");
+        assert!(rx.try_recv().is_err());
+        assert!(
+            app.state
+                .status_toast
+                .as_deref()
+                .is_some_and(|t| t.contains("Unknown video mode")),
+            "invalid video mode must show a clean usage hint"
+        );
+
+        // Raw free-form prompt without an LLM must fail cleanly (never slice prompt into narration).
+        app.execute_slash_command(
+            "/videogen:technical Render a 70-second, 1080p 30fps technical video about local agents",
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "raw prompt without LLM must not start mechanical prompt slicing"
+        );
+        assert!(
+            app.state
+                .status_toast
+                .as_deref()
+                .is_some_and(|t| t.contains("/providers")),
+            "must tell user to select a model in /providers or pass storyboard.json"
+        );
+
+        // Explicit storyboard.json dispatches and blocks a second concurrent render.
+        app.execute_slash_command(&format!("/videogen:technical {}", storyboard.display()));
+        match rx.try_recv().expect("expected RenderVideo for storyboard.json") {
+            BackendDispatch::RenderVideo { mode, .. } => {
+                assert_eq!(mode, quel_core::VideoMode::Technical);
+            }
+            other => panic!("expected RenderVideo, got {other:?}"),
+        }
+        assert!(app.video_render_active, "storyboard render must mark itself active");
+        app.execute_slash_command(&format!("/videogen:technical {}", storyboard.display()));
+        assert!(
+            rx.try_recv().is_err(),
+            "a second video render must not start while one is active"
+        );
+        assert!(
+            app.state
+                .status_toast
+                .as_deref()
+                .is_some_and(|t| t.contains("already running")),
+            "second render must show a clean already-running status"
+        );
+        app.video_render_active = false;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn bot_create_action_in_finish_stream_turn_persists_to_sqlite_and_renders_inline_card() {
         let store = QuelStore::open_in_memory().unwrap();
         let (tx, _rx) = mpsc::unbounded_channel();
@@ -4972,6 +5454,106 @@ mod tests {
             app.synced_models.get("openai"),
             Some(&vec!["newer-model".to_string()])
         );
+    }
+
+    #[test]
+    fn video_and_image_studio_pipeline_state_transitions() {
+        let mut video = ActiveStudioJob::new_video("team".into(), 1, "marketing video");
+        assert_eq!(video.steps.len(), 6);
+        video.apply_event(&quel_core::RenderEvent::StageStarted {
+            stage: 1,
+            total: 6,
+            label: "Ground product & storyboard".into(),
+        });
+        assert_eq!(video.steps[0].status, StudioStepStatus::Active);
+        video.apply_event(&quel_core::RenderEvent::StageCompleted {
+            stage: 1,
+            summary: "Quel · 6 scenes".into(),
+            elapsed_ms: 420,
+        });
+        assert_eq!(video.steps[0].status, StudioStepStatus::Done);
+        video.apply_event(&quel_core::RenderEvent::StageProgress {
+            stage: 3,
+            detail: "4/6 · s04".into(),
+            done: 4,
+            total: 6,
+        });
+        assert_eq!(video.active_stage_index(), 3);
+        assert_eq!(video.scenes.len(), 6);
+        assert_eq!(video.scenes[2].1, StudioStepStatus::Done);
+        assert_eq!(video.scenes[3].1, StudioStepStatus::Active);
+        video.apply_event(&quel_core::RenderEvent::ToolStarted {
+            name: "local_tts".into(),
+            detail: "s04".into(),
+        });
+        assert_eq!(video.tool_calls.last().unwrap().ok, None);
+        video.apply_event(&quel_core::RenderEvent::ToolFinished {
+            name: "local_tts".into(),
+            detail: "s04 (6.1s)".into(),
+            ok: true,
+            elapsed_ms: 910,
+        });
+        assert_eq!(video.tool_calls.last().unwrap().ok, Some(true));
+
+        let mut img = ActiveStudioJob::new_image("team".into(), 2, "Cloudflare");
+        assert_eq!(img.steps.len(), 4);
+        img.apply_event(&quel_core::RenderEvent::StageStarted {
+            stage: 3,
+            total: 4,
+            label: "Generate via Cloudflare".into(),
+        });
+        let img_ticker = format_studio_footer_ticker(&img, "⠹", 80);
+        assert!(img_ticker.contains("Image [3/4]"));
+        assert!(img_ticker.contains("Generating via Cloudflare"));
+        assert!(!img_ticker.contains("/home/"));
+    }
+
+    #[test]
+    fn footer_ticker_width_safe_and_strips_home_paths() {
+        let mut job = ActiveStudioJob::new_video(
+            "team".into(),
+            0,
+            "/home/alice/secret/project/storyboard.json",
+        );
+        job.apply_event(&quel_core::RenderEvent::StageProgress {
+            stage: 3,
+            detail: "/home/alice/secret/storyboard.json".into(),
+            done: 4,
+            total: 6,
+        });
+        let wide = format_studio_footer_ticker(&job, "⠹", 120);
+        assert!(!wide.contains("/home/"));
+        assert!(wide.contains("Video [3/6] Local voiceover (4/6)"));
+        let narrow = format_studio_footer_ticker(&job, "⠹", 24);
+        assert!(narrow.chars().count() <= 24);
+        assert!(narrow.ends_with('…'));
+        assert!(!sanitize_footer_paths("Rendering /home/alice/work/storyboard.json").contains("/home/"));
+    }
+
+    #[test]
+    fn studio_job_animates_spinner_and_prompt_analyzer_finds_urls_and_repo() {
+        let mut app = App::new_demo();
+        assert!(!app.is_busy());
+        app.active_studio_job = Some(ActiveStudioJob::new_video("team".into(), 0, "demo"));
+        assert!(app.is_busy(), "active studio job must mark app busy for animation ticks");
+        let before = app.spinner_tick;
+        app.advance_spinner();
+        assert_eq!(app.spinner_tick, before.wrapping_add(1));
+
+        let analysis = commands::analyze_video_prompt(
+            "Make a technical video for https://github.com/acme/demo-app and https://demo.example.com",
+            std::path::Path::new("/tmp"),
+            &[],
+        );
+        assert_eq!(
+            analysis.github_url.as_deref(),
+            Some("https://github.com/acme/demo-app")
+        );
+        assert_eq!(
+            analysis.target_url.as_deref(),
+            Some("https://github.com/acme/demo-app")
+        );
+        assert!(analysis.summary().contains("github=https://github.com/acme/demo-app"));
     }
 
     fn uuid_like() -> String {

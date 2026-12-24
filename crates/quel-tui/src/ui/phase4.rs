@@ -127,6 +127,57 @@ pub fn render_dev_studio(frame: &mut Frame, app: &App, area: Rect, focused: bool
         head.extend(lines);
         lines = head;
     }
+    if let Some(job) = &app.active_studio_job {
+        let stage = job.active_stage_index();
+        let total = job.steps.len().max(1);
+        let pct = job.completion_pct();
+        let filled = ((pct as usize) * 16 / 100).min(16);
+        let bar = format!("{}{}", "█".repeat(filled), "░".repeat(16 - filled));
+        let secs = job.started_at.elapsed().as_secs();
+        let clock = format!("{:02}:{:02}", secs / 60, secs % 60);
+        let kind = match job.kind {
+            crate::app::StudioJobKind::Video => "VIDEO",
+            crate::app::StudioJobKind::Image => "IMAGE",
+        };
+        let spinner = app.spinner_glyph();
+        let state_glyph = if job.finished {
+            if job.ok { "✓" } else { "✗" }
+        } else {
+            spinner
+        };
+        let state_style = if job.finished {
+            if job.ok {
+                theme::emerald_style().add_modifier(Modifier::BOLD)
+            } else {
+                theme::coral_style().add_modifier(Modifier::BOLD)
+            }
+        } else {
+            theme::amber_bold()
+        };
+        let mut head = vec![Line::from(vec![
+            Span::styled(format!("  {state_glyph} {kind} JOB "), state_style),
+            Span::styled(format!("[{bar}] {pct:>3}% · [{stage}/{total}] · {clock}"), Style::default().fg(theme::PRIMARY)),
+            Span::styled("   [x] cancel · [o] open output", theme::muted_style()),
+        ])];
+        if !job.scenes.is_empty() {
+            let mut scene_spans = vec![Span::styled("  Scenes: ", theme::muted_style())];
+            for (label, st) in &job.scenes {
+                let (g, style) = match st {
+                    crate::app::StudioStepStatus::Done => ("✓", theme::emerald_style()),
+                    crate::app::StudioStepStatus::Active => (spinner, theme::amber_bold()),
+                    crate::app::StudioStepStatus::Pending => ("○", theme::muted_style()),
+                    crate::app::StudioStepStatus::Failed => ("✗", theme::coral_style()),
+                };
+                scene_spans.push(Span::styled("[", theme::muted_style()));
+                scene_spans.push(Span::styled(format!("{g} {label}"), style));
+                scene_spans.push(Span::styled("] ", theme::muted_style()));
+            }
+            head.push(Line::from(scene_spans));
+        }
+        head.push(Line::from(""));
+        head.extend(lines);
+        lines = head;
+    }
     if app.capture_abort.is_some() {
         lines.insert(
             0,

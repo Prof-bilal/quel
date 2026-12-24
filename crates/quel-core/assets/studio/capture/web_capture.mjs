@@ -7,6 +7,47 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
+import { pathToFileURL } from 'node:url';
+
+const BLOCKED_METADATA_HOSTS = new Set([
+  '169.254.169.254',
+  '100.100.100.200',
+  'metadata.google.internal',
+  'metadata.goog',
+  'metadata',
+]);
+
+export function validateCaptureUrl(rawUrl) {
+  const s = String(rawUrl || '').trim();
+  if (!s) throw new Error('Blocked empty capture URL');
+  let parsed;
+  try {
+    parsed = new URL(s);
+  } catch {
+    throw new Error(`Blocked invalid capture URL: ${s}`);
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`Blocked disallowed URL scheme "${parsed.protocol}" (only http:/https: allowed)`);
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (
+    BLOCKED_METADATA_HOSTS.has(host) ||
+    host.startsWith('169.254.') ||
+    host.startsWith('fe80:')
+  ) {
+    throw new Error(`Blocked link-local or metadata host "${host}"`);
+  }
+  return parsed.toString();
+}
+
+function chromiumLaunchArgs() {
+  const args = ['--disable-dev-shm-usage', '--autoplay-policy=no-user-gesture-required'];
+  const needNoSandbox =
+    process.env.QUEL_CHROMIUM_NO_SANDBOX === '1' ||
+    (typeof process.getuid === 'function' && process.getuid() === 0);
+  if (needNoSandbox) args.unshift('--no-sandbox');
+  return args;
+}
 
 const require = createRequire(import.meta.url);
 
@@ -74,12 +115,24 @@ async function main() {
   const videoDir = path.join(workDir, 'video');
   fs.mkdirSync(videoDir, { recursive: true });
 
+  const initialUrl = validateCaptureUrl(plan.url);
   const { chromium } = loadPlaywright();
-  const browser = await chromium.launch({
+  const launchOpts = {
     headless: true,
     executablePath: findChromium(),
-    args: ['--no-sandbox', '--disable-dev-shm-usage', '--autoplay-policy=no-user-gesture-required'],
-  });
+    args: chromiumLaunchArgs(),
+  };
+  let browser;
+  try {
+    browser = await chromium.launch(launchOpts);
+  } catch (err) {
+    if (!launchOpts.args.includes('--no-sandbox')) {
+      launchOpts.args.unshift('--no-sandbox');
+      browser = await chromium.launch(launchOpts);
+    } else {
+      throw err;
+    }
+  }
   const context = await browser.newContext({
     viewport: { width: 1920, height: 1080 },
     recordVideo: { dir: videoDir, size: { width: 1920, height: 1080 } },
@@ -90,8 +143,8 @@ async function main() {
   const focusRects = [];
   const images = [];
 
-  await page.goto(plan.url, { waitUntil: 'networkidle', timeout: 45000 }).catch(async () => {
-    await page.goto(plan.url, { waitUntil: 'domcontentloaded', timeout: 45000 });
+  await page.goto(initialUrl, { waitUntil: 'networkidle', timeout: 45000 }).catch(async () => {
+    await page.goto(initialUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
   });
   await sleep(600);
 
@@ -105,7 +158,8 @@ async function main() {
     let rect = null;
     try {
       if (action === 'goto' && step.value) {
-        await page.goto(step.value, { waitUntil: 'domcontentloaded', timeout: 45000 });
+        const nextUrl = validateCaptureUrl(step.value);
+        await page.goto(nextUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
       } else if (action === 'click' && selector) {
         rect = await rectOf(page, selector);
         focusRects.push({ t: elapsed(), ...(rect || { x: 0, y: 0, w: 0, h: 0 }), label });
@@ -181,7 +235,9 @@ async function main() {
   fs.writeFileSync(resultPath, JSON.stringify({ shots }, null, 2));
 }
 
-main().catch((err) => {
-  console.error(err?.stack || String(err));
-  process.exit(1);
-});
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+  main().catch((err) => {
+    console.error(err?.stack || String(err));
+    process.exit(1);
+  });
+}
