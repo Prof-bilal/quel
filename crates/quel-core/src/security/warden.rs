@@ -544,6 +544,34 @@ const PREFLIGHT_FAIL_TTL: Duration = Duration::from_secs(5);
 static PREFLIGHT_CACHE: LazyLock<RwLock<HashMap<PathBuf, Instant>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
 
+static SECRET_SCAN_CACHE: LazyLock<RwLock<HashMap<PathBuf, (u64, Result<(), String>)>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+
+fn worktree_mtime_fingerprint(root: &Path) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let hash_meta = |p: &Path, h: &mut std::collections::hash_map::DefaultHasher| {
+        if let Ok(meta) = std::fs::symlink_metadata(p) {
+            meta.len().hash(h);
+            if let Ok(m) = meta.modified()
+                && let Ok(dur) = m.duration_since(std::time::UNIX_EPOCH)
+            {
+                dur.as_nanos().hash(h);
+            }
+        }
+    };
+    hash_meta(root, &mut h);
+    if let Ok(rd) = std::fs::read_dir(root) {
+        let mut names: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|x| x.path())).collect();
+        names.sort();
+        for p in names {
+            p.file_name().hash(&mut h);
+            hash_meta(&p, &mut h);
+        }
+    }
+    h.finish()
+}
+
 /// Short-lived failure cache so parallel agent launches do not each block serially on a broken
 /// `warden doctor`. Cleared by `invalidate_preflight_cache` on launch failures.
 static PREFLIGHT_FAILURES: LazyLock<RwLock<HashMap<PathBuf, (Instant, String)>>> =
@@ -660,12 +688,42 @@ impl WardenRunner {
     /// Belt-and-suspenders worktree secret scan before launching Warden:
     /// rejects any `.env*`, `*.pem`, `*.key`, `id_rsa*`, `id_ed25519*`, or symlinks pointing to
     /// sensitive files or outside the canonicalized worktree root.
+    /// Results are mtime-fingerprinted per canonical root so repeated turns in an unchanged
+    /// worktree skip full recursive re-walks.
     pub fn scan_worktree_for_secrets(worktree: &Path) -> Result<(), WardenError> {
+        Self::scan_worktree_for_secrets_with_refresh(worktree, false)
+    }
+
+    /// Same as [`Self::scan_worktree_for_secrets`] with an explicit cache-bypass flag.
+    pub fn scan_worktree_for_secrets_with_refresh(
+        worktree: &Path,
+        force_refresh: bool,
+    ) -> Result<(), WardenError> {
         if !worktree.exists() {
             return Ok(());
         }
         let root = std::fs::canonicalize(worktree).unwrap_or_else(|_| worktree.to_path_buf());
-        scan_dir_recursive(&root, 0)
+        let fp = worktree_mtime_fingerprint(&root);
+        if !force_refresh
+            && let Ok(cache) = SECRET_SCAN_CACHE.read()
+            && let Some((cached_fp, cached_res)) = cache.get(&root)
+            && *cached_fp == fp
+        {
+            return match cached_res {
+                Ok(()) => Ok(()),
+                Err(msg) => Err(WardenError::SensitiveFileInWorktree(msg.clone())),
+            };
+        }
+        let res = scan_dir_recursive(&root, 0);
+        if let Ok(mut cache) = SECRET_SCAN_CACHE.write() {
+            let stored = match &res {
+                Ok(()) => Ok(()),
+                Err(WardenError::SensitiveFileInWorktree(msg)) => Err(msg.clone()),
+                Err(other) => Err(other.to_string()),
+            };
+            cache.insert(root, (fp, stored));
+        }
+        res
     }
 
     /// Async wrapper for [`Self::scan_worktree_for_secrets`] running off the Tokio reactor via
@@ -815,7 +873,6 @@ impl WardenRunner {
         run_id: &str,
         spec: &WardenPolicySpec,
     ) -> Result<WardenExecResult, WardenError> {
-        self.preflight().await?;
         let mut sanitized = spec.clone();
         sanitized.sanitize_mount_paths();
         sanitized.read_paths.retain(|p| p.exists());
@@ -826,21 +883,31 @@ impl WardenRunner {
         }
         sanitized.mask_secrets = true;
         let home = dirs::home_dir();
-        for wt in &sanitized.write_paths {
-            for mask in Self::collect_worktree_secret_masks_async(wt.clone()).await {
-                if !sanitized.mask_paths.contains(&mask) {
-                    sanitized.mask_paths.push(mask);
-                }
+        let mut scan_targets: Vec<PathBuf> = sanitized.write_paths.clone();
+        for rp in &sanitized.read_paths {
+            if !is_system_read_path(rp)
+                && !is_ambient_home_read_path(rp, home.as_deref())
+                && !scan_targets.contains(rp)
+            {
+                scan_targets.push(rp.clone());
             }
         }
-        for rp in &sanitized.read_paths {
-            if is_system_read_path(rp) || is_ambient_home_read_path(rp, home.as_deref()) {
-                continue;
-            }
-            for mask in Self::collect_worktree_secret_masks_async(rp.clone()).await {
-                if !sanitized.mask_paths.contains(&mask) {
-                    sanitized.mask_paths.push(mask);
+        // Run `warden doctor` preflight and worktree secret-mask collection in parallel.
+        let mask_fut = async {
+            let mut collected = Vec::new();
+            for target in scan_targets {
+                for mask in Self::collect_worktree_secret_masks_async(target).await {
+                    if !collected.contains(&mask) {
+                        collected.push(mask);
+                    }
                 }
+            }
+            Ok::<Vec<PathBuf>, WardenError>(collected)
+        };
+        let ((), extra_masks) = tokio::try_join!(self.preflight(), mask_fut)?;
+        for mask in extra_masks {
+            if !sanitized.mask_paths.contains(&mask) {
+                sanitized.mask_paths.push(mask);
             }
         }
         if sanitized.command.is_empty() {
@@ -1770,6 +1837,27 @@ mod tests {
             assert_eq!(mode, 0o600, "policy file must have 0600 permissions");
         }
         assert!(runner.write_policy_file_with_digest("../bad", &spec).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scan_worktree_for_secrets_caches_unchanged_and_invalidates_on_change() {
+        let dir = std::env::temp_dir().join(format!("quel-sec-cache-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("README.md"), "clean repo\n").unwrap();
+
+        assert!(WardenRunner::scan_worktree_for_secrets(&dir).is_ok());
+        let canon = std::fs::canonicalize(&dir).unwrap();
+        assert!(SECRET_SCAN_CACHE.read().unwrap().contains_key(&canon));
+        // Second call on unchanged worktree hits cache cleanly.
+        assert!(WardenRunner::scan_worktree_for_secrets(&dir).is_ok());
+
+        // Adding a `.env` file changes the worktree fingerprint and invalidates cache.
+        std::fs::write(dir.join(".env"), "API_KEY=secret\n").unwrap();
+        assert!(
+            WardenRunner::scan_worktree_for_secrets(&dir).is_err(),
+            "adding .env must invalidate mtime cache and fail closed"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

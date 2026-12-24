@@ -1185,7 +1185,8 @@ function visualScript(timeline, scene, idx) {
   window.__visualAt = async (t) => {
     if (FRAMES.length) {
       const total = FRAMES.length;
-      const f = Math.floor(t * FRAME_FPS) % total;
+      // No blank-loop rule: clamp onto the last clean frame instead of wrapping back to t=0.
+      const f = Math.min(total - 1, Math.max(0, Math.floor(t * FRAME_FPS)));
       const src = FRAMES[f];
       const img = document.getElementById('videoFrame');
       if (img && src !== lastFrameSrc) {
@@ -1336,8 +1337,17 @@ function visualScript(timeline, scene, idx) {
 `;
 }
 
+export function resolveDir(timeline) {
+  const explicit = String(timeline?.dir || '').trim().toLowerCase();
+  if (explicit === 'rtl' || explicit === 'ltr') return explicit;
+  const lang = String(timeline?.lang || '').trim().toLowerCase().split(/[-_]/)[0];
+  return ['ur', 'ar', 'fa', 'he'].includes(lang) ? 'rtl' : 'ltr';
+}
+
 export function buildSceneHtml(timeline, scene, idx) {
   const styleKit = resolveStyleKit(timeline);
+  const lang = String(timeline?.lang || 'en').trim() || 'en';
+  const dir = resolveDir(timeline);
   const visual = buildVisual(timeline, scene, idx);
   const content = buildLayout(timeline, scene, idx, visual);
   const captions = buildCaptions(scene, timeline);
@@ -1346,11 +1356,14 @@ export function buildSceneHtml(timeline, scene, idx) {
   const brandLabel = styleKit === 'swiss-mono'
     ? counterLabel
     : `${esc((timeline.brand?.brand_name || '').toUpperCase())} · ${esc((timeline.mode || '').toUpperCase())}`;
+  const rtlFontCss = dir === 'rtl'
+    ? ':root{--font-display:"Noto Nastaliq Urdu","Noto Sans Arabic","Noto Sans",sans-serif;--font-body:"Noto Nastaliq Urdu","Noto Sans Arabic","Noto Sans",sans-serif;}'
+    : 'body{font-family:var(--font-body),"Noto Sans Devanagari","Noto Sans CJK SC","Noto Sans CJK JP",sans-serif;}';
   return `<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><title>${esc(scene.id)}</title>
-<style>${sceneCss(timeline)}</style></head>
+<html lang="${esc(lang)}" dir="${esc(dir)}"><head><meta charset="utf-8"><title>${esc(scene.id)}</title>
+<style>${sceneCss(timeline)}${rtlFontCss}</style></head>
 <body>
-<div class="stage" id="stage" data-style="${esc(styleKit)}">
+<div class="stage" id="stage" data-style="${esc(styleKit)}" dir="${esc(dir)}" lang="${esc(lang)}">
   <div class="bg-glow"></div>
   <div class="progress"><i id="progressBar"></i></div>
   <div class="topbar">
@@ -1473,15 +1486,58 @@ window.__renderAt(0).catch(() => {});
 </body></html>`;
 }
 
-function qaInPage({ sceneId }) {
+export function qaInPage({ sceneId }) {
   const failures = [];
+  const vw = window.innerWidth || document.documentElement.clientWidth || 1920;
+  const vh = window.innerHeight || document.documentElement.clientHeight || 1080;
+  const vertical = vh > vw;
   const visible = (el) => {
     const cs = getComputedStyle(el);
     const r = el.getBoundingClientRect();
     return cs.display !== 'none' && cs.visibility !== 'hidden' && parseFloat(cs.opacity || '1') > 0.15 && r.width > 2 && r.height > 2;
   };
-  // (a) zero bounding-box text overlaps
-  const texts = Array.from(document.querySelectorAll('[data-qa-text]')).filter(visible);
+  const pushBox = (el) => {
+    const r = el.getBoundingClientRect();
+    return [Math.round(r.left), Math.round(r.top), Math.round(r.width), Math.round(r.height)];
+  };
+  // (a) strict DOM overflow, vertical clipping, viewport clip & 9:16 safe zones
+  const texts = Array.from(document.querySelectorAll('[data-qa-text], h1, h2, h3, button')).filter(visible);
+  for (const el of texts) {
+    if (el.scrollWidth > el.clientWidth + 1 && el.clientWidth > 0) {
+      failures.push({
+        check: 'horizontal_overflow',
+        scene: sceneId,
+        bbox_px: pushBox(el),
+        message: `horizontal overflow (${el.scrollWidth}px > ${el.clientWidth}px): "${(el.textContent || '').trim().slice(0, 36)}"`,
+      });
+    }
+    if (el.scrollHeight > el.clientHeight + 1 && el.clientHeight > 0) {
+      failures.push({
+        check: 'vertical_clip',
+        scene: sceneId,
+        bbox_px: pushBox(el),
+        message: `vertical clipping (${el.scrollHeight}px > ${el.clientHeight}px): "${(el.textContent || '').trim().slice(0, 36)}"`,
+      });
+    }
+    const r = el.getBoundingClientRect();
+    if (r.left < -1 || r.top < -1 || r.right > vw + 1 || r.bottom > vh + 1) {
+      failures.push({
+        check: 'viewport_clip',
+        scene: sceneId,
+        bbox_px: pushBox(el),
+        message: `element clipped outside viewport [${vw}x${vh}]: "${(el.textContent || '').trim().slice(0, 36)}"`,
+      });
+    }
+    if (vertical && (r.bottom > vh * 0.78 + 1 || r.right > vw * 0.85 + 1)) {
+      failures.push({
+        check: 'safe_zone',
+        scene: sceneId,
+        bbox_px: pushBox(el),
+        message: `9:16 safe-zone violation (bottom 22% / right 15%): "${(el.textContent || '').trim().slice(0, 36)}"`,
+      });
+    }
+  }
+  // (a2) zero pairwise sibling bounding-box collisions
   for (let i = 0; i < texts.length; i++) {
     for (let j = i + 1; j < texts.length; j++) {
       const a = texts[i], b = texts[j];
@@ -1496,6 +1552,7 @@ function qaInPage({ sceneId }) {
           failures.push({
             check: 'text_overlap',
             scene: sceneId,
+            bbox_px: pushBox(a),
             message: `text overlap ${Math.round(ix)}x${Math.round(iy)}px between "${(a.textContent || '').trim().slice(0, 32)}" and "${(b.textContent || '').trim().slice(0, 32)}"`,
           });
         }

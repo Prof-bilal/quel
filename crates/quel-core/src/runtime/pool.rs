@@ -1176,8 +1176,9 @@ fn launch_generic_protocol_daemon_with_args(
         };
 
         if protocol == DaemonProtocol::AcpJsonRpc {
-            // Health: process must stay alive after the startup grace window.
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            // Readiness-driven check instead of a blind 200ms sleep: yield once so immediate
+            // spawn errors surface without stalling healthy ACP startups.
+            tokio::task::yield_now().await;
             if let Ok(Some(status)) = child.try_wait() {
                 let _ = std::fs::remove_file(&policy_path);
                 let tail = logs_tail(&logs);
@@ -1193,6 +1194,7 @@ fn launch_generic_protocol_daemon_with_args(
             let health_timeout = Duration::from_secs(30);
             let deadline = Instant::now() + health_timeout;
             let mut ready = false;
+            let mut poll_attempt: u32 = 0;
             loop {
                 if let Ok(Some(status)) = child.try_wait() {
                     if let Some(s) = &socket_path {
@@ -1219,7 +1221,8 @@ fn launch_generic_protocol_daemon_with_args(
                 if Instant::now() >= deadline {
                     break;
                 }
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                tokio::time::sleep(super::adaptive_health_backoff(poll_attempt)).await;
+                poll_attempt = poll_attempt.saturating_add(1);
             }
             if !ready {
                 quel_mux::kill_process_group(pid);

@@ -625,6 +625,7 @@ async fn run_video_cli(args: &[String]) -> Result<()> {
                 target_url,
                 capture_fps,
                 on_progress: None,
+                grain: false,
             };
             let report = quel_core::render_storyboard(&storyboard_path, options).await?;
             println!("{}", serde_json::to_string_pretty(&report)?);
@@ -1140,6 +1141,7 @@ async fn main() -> Result<()> {
                             target_url: None,
                             capture_fps: None,
                             on_progress: Some(on_progress),
+                            grain: false,
                         };
                         let tx_progress = tx_out.clone();
                         let progress: quel_core::RenderProgress = std::sync::Arc::new(

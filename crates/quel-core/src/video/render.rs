@@ -137,6 +137,9 @@ pub struct RenderOptions {
     pub capture_fps: Option<u32>,
     /// Optional structured event callback for live auto-todo & tool-call UI.
     pub on_progress: Option<RenderEventCallback>,
+    /// Optional subtle film grain applied via FFmpeg's fast `noise` filter during encode
+    /// instead of heavy per-frame CSS/SVG filters inside Chromium.
+    pub grain: bool,
 }
 
 impl std::fmt::Debug for RenderOptions {
@@ -1651,7 +1654,7 @@ pub async fn render_storyboard_with_progress(
             .map(|bp| bp.audio_policy),
         Ok(crate::video::modes::AudioPolicy::MutedLoop)
     );
-    let mp4_args = build_mp4_encode_args(
+    let mp4_args = build_mp4_encode_args_with_grain(
         &frames_glob,
         if muted_loop { None } else { Some(&full_audio_path) },
         if muted_loop || !options.embed_subtitles {
@@ -1663,6 +1666,7 @@ pub async fn render_storyboard_with_progress(
         timeline.fps,
         total_duration,
         muted_loop,
+        options.grain,
         &output_mp4,
     );
     let mut cmd = Command::new("ffmpeg");
@@ -1758,6 +1762,11 @@ pub async fn render_storyboard_with_progress(
     })
 }
 
+/// Cap Playwright concurrent pages to `1` on hosts with `<= 8 GiB` total RAM.
+pub fn max_playwright_pages_for_ram_gib(total_ram_gib: f64) -> usize {
+    if total_ram_gib <= 8.0 { 1 } else { 2 }
+}
+
 /// Build FFmpeg arguments for final MP4 encoding. When `muted_loop` is true
 /// (`landing-loop`), emits zero audio stream (`-an`), zero captions, CRF 26,
 /// and `+faststart` targeting `< 4 MB` for 15s 1080p.
@@ -1770,6 +1779,31 @@ pub fn build_mp4_encode_args(
     output_fps: u32,
     duration_sec: f64,
     muted_loop: bool,
+    output_mp4: &Path,
+) -> Vec<String> {
+    build_mp4_encode_args_with_grain(
+        frames_glob,
+        audio_path,
+        srt_path,
+        capture_fps,
+        output_fps,
+        duration_sec,
+        muted_loop,
+        false,
+        output_mp4,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_mp4_encode_args_with_grain(
+    frames_glob: &Path,
+    audio_path: Option<&Path>,
+    srt_path: Option<&Path>,
+    capture_fps: u32,
+    output_fps: u32,
+    duration_sec: f64,
+    muted_loop: bool,
+    grain: bool,
     output_mp4: &Path,
 ) -> Vec<String> {
     let mut args = vec![
@@ -1792,8 +1826,13 @@ pub fn build_mp4_encode_args(
         args.push("-i".into());
         args.push(srt.display().to_string());
     }
+    let vf = if grain {
+        format!("fps={output_fps},noise=alls=6:allf=t+u,format=yuv420p")
+    } else {
+        format!("fps={output_fps},format=yuv420p")
+    };
     args.push("-vf".into());
-    args.push(format!("fps={output_fps},format=yuv420p"));
+    args.push(vf);
     args.push("-map".into());
     args.push("0:v:0".into());
     if !muted_loop && audio_path.is_some() {
@@ -1976,5 +2015,11 @@ mod tests {
         assert!(webm_args.windows(2).any(|w| w == ["-c:v", "libvpx-vp9"]));
         assert!(webm_args.windows(2).any(|w| w == ["-crf", "33"]));
         assert_eq!(webm_args.last().unwrap(), "/tmp/hero-loop.webm");
+
+        let grain_args =
+            build_mp4_encode_args_with_grain(frames, None, None, 30, 30, 10.0, true, true, mp4);
+        assert!(grain_args.iter().any(|a| a.contains("noise=alls=6:allf=t+u")));
+        assert_eq!(max_playwright_pages_for_ram_gib(7.2), 1);
+        assert_eq!(max_playwright_pages_for_ram_gib(16.0), 2);
     }
 }

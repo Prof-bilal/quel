@@ -15,7 +15,13 @@ const BUILTIN_MODE_JSONS: &[(&str, &str)] = &[
     ("technical", include_str!("../../assets/studio/modes/technical.json")),
     ("documentary", include_str!("../../assets/studio/modes/documentary.json")),
     ("changelog", include_str!("../../assets/studio/modes/changelog.json")),
+    ("concept", include_str!("../../assets/studio/modes/concept.json")),
 ];
+
+/// `concept` mode skips `TerminalDriver`/`WebDriver` capture when no project path is supplied.
+pub fn mode_skips_cli_capture(mode_id: &str, has_project_path: bool) -> bool {
+    mode_id.trim().eq_ignore_ascii_case("concept") && !has_project_path
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -108,7 +114,7 @@ pub fn load_blueprint(id_or_alias: &str, project_dir: Option<&Path>) -> Result<M
         }
     }
     bail!(
-        "unknown video mode blueprint `{id_or_alias}` (available: x-launch, reels-short, landing-loop, youtube-explainer, technical, documentary, changelog)"
+        "unknown video mode blueprint `{id_or_alias}` (available: x-launch, reels-short, landing-loop, youtube-explainer, technical, documentary, changelog, concept)"
     )
 }
 
@@ -219,7 +225,7 @@ mod tests {
     #[test]
     fn loads_all_seven_builtin_blueprints_and_respects_project_overrides() {
         let all = all_builtin_blueprints();
-        assert_eq!(all.len(), 7);
+        assert_eq!(all.len(), 8);
         for id in [
             "x-launch",
             "reels-short",
@@ -228,6 +234,7 @@ mod tests {
             "technical",
             "documentary",
             "changelog",
+            "concept",
         ] {
             let bp = load_blueprint(id, None).expect("builtin blueprint loads");
             assert_eq!(bp.id, id);
@@ -248,6 +255,13 @@ mod tests {
         let loop_bp = load_blueprint("landing-loop", None).unwrap();
         assert_eq!(loop_bp.audio_policy, AudioPolicy::MutedLoop);
         assert!(!loop_bp.caption_default);
+
+        // Concept mode skips CLI capture when no project path is set.
+        let concept = load_blueprint("concept", None).unwrap();
+        assert_eq!(concept.style_default, "editorial-concept");
+        assert!(mode_skips_cli_capture("concept", false));
+        assert!(!mode_skips_cli_capture("concept", true));
+        assert!(!mode_skips_cli_capture("technical", false));
 
         // User override precedence under .quel/video-modes/
         let tmp = std::env::temp_dir().join(format!("quel-bp-override-{}", uuid::Uuid::new_v4()));

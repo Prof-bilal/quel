@@ -227,6 +227,7 @@ fn real_launch_daemon(
         let health_timeout = Duration::from_secs(30);
         let deadline = Instant::now() + health_timeout;
         let mut ready = false;
+        let mut poll_attempt: u32 = 0;
         loop {
             if let Ok(Some(status)) = child.try_wait() {
                 let tail = logs
@@ -258,7 +259,8 @@ fn real_launch_daemon(
             if Instant::now() >= deadline {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            tokio::time::sleep(super::adaptive_health_backoff(poll_attempt)).await;
+            poll_attempt = poll_attempt.saturating_add(1);
         }
 
         if !ready {

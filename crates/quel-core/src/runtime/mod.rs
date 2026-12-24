@@ -40,9 +40,14 @@ where
     F: Fn(&str) -> bool,
 {
     let safe_jobs = safe_build_jobs().to_string();
-    let defaults: [(&'static str, String); 4] = [
+    let defaults: [(&'static str, String); 6] = [
         ("CARGO_BUILD_JOBS", safe_jobs),
-        ("NODE_OPTIONS", "--max-old-space-size=1536".to_string()),
+        (
+            "NODE_OPTIONS",
+            "--max-old-space-size=512 --optimize-for-size".to_string(),
+        ),
+        ("MALLOC_ARENA_MAX", "2".to_string()),
+        ("GOGC", "20".to_string()),
         ("OPENCODE_DISABLE_LSP_DOWNLOAD", "true".to_string()),
         ("OPENCODE_DISABLE_LSP", "true".to_string()),
     ];
@@ -50,6 +55,17 @@ where
         .into_iter()
         .filter(|(key, _)| !is_set(key))
         .collect()
+}
+
+/// Stepped adaptive health-poll backoff (`5ms -> 10ms -> 20ms -> 50ms`) so warm/fast
+/// daemon spawns return in milliseconds instead of burning a flat `50ms` tick.
+pub fn adaptive_health_backoff(attempt: u32) -> Duration {
+    match attempt {
+        0 => Duration::from_millis(5),
+        1 => Duration::from_millis(10),
+        2 => Duration::from_millis(20),
+        _ => Duration::from_millis(50),
+    }
 }
 
 /// Inject protective defaults into an agent child process unless the user already set them.
@@ -5518,8 +5534,19 @@ warden run: resource limit exceeded: memory (2048MB)"#;
         let keys: Vec<&str> = defaults.iter().map(|(k, _)| *k).collect();
         assert!(keys.contains(&"CARGO_BUILD_JOBS"));
         assert!(keys.contains(&"NODE_OPTIONS"));
+        assert!(keys.contains(&"MALLOC_ARENA_MAX"));
+        assert!(keys.contains(&"GOGC"));
         assert!(keys.contains(&"OPENCODE_DISABLE_LSP_DOWNLOAD"));
         assert!(keys.contains(&"OPENCODE_DISABLE_LSP"));
+        assert!(defaults.iter().any(|(k, v)| *k == "NODE_OPTIONS"
+            && v == "--max-old-space-size=512 --optimize-for-size"));
+        assert!(defaults.iter().any(|(k, v)| *k == "MALLOC_ARENA_MAX" && v == "2"));
+        assert!(defaults.iter().any(|(k, v)| *k == "GOGC" && v == "20"));
+        assert_eq!(adaptive_health_backoff(0), Duration::from_millis(5));
+        assert_eq!(adaptive_health_backoff(1), Duration::from_millis(10));
+        assert_eq!(adaptive_health_backoff(2), Duration::from_millis(20));
+        assert_eq!(adaptive_health_backoff(3), Duration::from_millis(50));
+        assert_eq!(adaptive_health_backoff(9), Duration::from_millis(50));
         let jobs = defaults
             .iter()
             .find(|(k, _)| *k == "CARGO_BUILD_JOBS")

@@ -1,6 +1,8 @@
 pub mod archetypes;
+pub mod audio_mix;
 pub mod avatar;
 pub mod brand;
+pub mod critic;
 pub mod frame;
 pub mod grounding;
 pub mod linter;
@@ -9,13 +11,31 @@ pub mod modes;
 pub mod planner;
 pub mod product_context;
 pub mod render;
+pub mod sfx;
+pub mod stock_media;
 pub mod storyboard;
 pub mod tts;
 
 pub use archetypes::{ArchetypeSpec, all as all_archetypes, load as load_archetype};
+pub use audio_mix::{
+    AudioCredit, AudioMixPlan, BGM_MOODS, CreditsFile, KOKORO_SUPPORTED_LANGS, LOUDNORM_FILTER,
+    NORMALIZE_BRANCH_FILTER, RegionalTtsProvider, SIDECHAIN_DUCK_FILTER, TARGET_LRA, TARGET_LUFS,
+    TARGET_TP_DB, build_audio_mix_plan, build_freesound_cc0_search_url, direction_for_lang,
+    execute_audio_mix, load_lexicon_json_for_lang, resolve_voice_preset,
+};
+pub use sfx::{
+    ALL_SFX_IDS, DEFAULT_SFX_GAIN_DB, SfxEvent, auto_sfx_for_primitive, enforce_sfx_budget,
+    ensure_cached_sfx_wav, synthesize_sfx_wav,
+};
 pub use brand::{
     BrandColors, BrandFonts, CaptionMode, ProjectBrandFile, ResolvedStyleTokens, StyleKitId,
     load_project_brand, safe_font_family, safe_hex, style_kit_defaults,
+};
+pub use critic::{
+    CriticFixAction, CriticIssue, CriticReport, CriticSeverity, MAX_AUTO_HEAL_RETRIES,
+    PublishVerdict, SceneHealPatch, compute_heal_patch, detect_near_blank_uniform_ratio,
+    draw_red_box_overlay, finalize_verdict, is_near_blank_frame, parse_tier2_critic_json,
+    scan_terminal_capture, stitch_contact_sheet,
 };
 pub use grounding::{
     BANNED_STOCK_TROPES, PRODUCT_RELEVANCE_MIN_RATIO, ProductRelevance,
@@ -43,7 +63,14 @@ pub use storyboard::{
 };
 pub use modes::{
     AudioPolicy, ModeBlueprint, SafeZones, all_builtin_blueprints, blueprint_id_for_mode,
-    load_blueprint, resolve_mode_alias, validate_storyboard_against_blueprint,
+    load_blueprint, mode_skips_cli_capture, resolve_mode_alias,
+    validate_storyboard_against_blueprint,
+};
+pub use stock_media::{
+    MIN_STOCK_WIDTH_PX, STOCK_CACHE_TTL, StockCredit, StockCreditsFile, WIKIMEDIA_USER_AGENT,
+    build_openverse_search_url, build_pixabay_photo_url, build_pixabay_video_url,
+    build_wikimedia_search_url, is_cache_fresh, is_safe_stock_url, is_verified_free_license,
+    stock_media_allowed_for_mode,
 };
 pub use local_tts::{
     LocalTtsBackend, TtsLexicon, detect_local_tts, load_alignment, load_tts_lexicon,

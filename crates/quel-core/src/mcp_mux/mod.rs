@@ -28,6 +28,17 @@ pub struct CapabilityMeta {
     pub server_id: Option<String>,
 }
 
+/// Default idle TTL for lazily spawned MCP servers (120s; `0` disables reaping).
+pub const DEFAULT_MCP_IDLE_TTL_SECS: u64 = 120;
+
+#[derive(Debug, Clone)]
+pub struct McpServerProcessState {
+    pub server_id: String,
+    pub pid: Option<u32>,
+    pub spawned: bool,
+    pub last_used: std::time::Instant,
+}
+
 /// Shared Unix-socket MCP & `aisskills` 4-tool Progressive-Disclosure Multiplexer:
 /// 1. `discover_capabilities`
 /// 2. `load_skill` (SHA-256 verified)
@@ -37,6 +48,7 @@ pub struct CapabilityMeta {
 pub struct QuelMcpMux {
     catalog: Arc<RwLock<Vec<CapabilityMeta>>>,
     bot_allowlist: Arc<RwLock<HashMap<String, Vec<String>>>>,
+    servers: Arc<RwLock<HashMap<String, McpServerProcessState>>>,
 }
 
 impl Default for QuelMcpMux {
@@ -50,7 +62,73 @@ impl QuelMcpMux {
         Self {
             catalog: Arc::new(RwLock::new(Vec::new())),
             bot_allowlist: Arc::new(RwLock::new(HashMap::new())),
+            servers: Arc::new(RwLock::new(HashMap::new())),
         }
+    }
+
+    /// Register an MCP server lazily (does NOT spawn on startup; spawns on first tool call).
+    pub fn register_lazy_server(&self, server_id: impl Into<String>) {
+        let id = server_id.into();
+        self.servers
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(id.clone())
+            .or_insert_with(|| McpServerProcessState {
+                server_id: id,
+                pid: None,
+                spawned: false,
+                last_used: std::time::Instant::now(),
+            });
+    }
+
+    /// Mark an MCP server as spawned/active on tool call and refresh its `last_used` timestamp.
+    pub fn mark_server_used(&self, server_id: &str, pid: Option<u32>, now: std::time::Instant) {
+        let mut guard = self.servers.write().unwrap_or_else(|e| e.into_inner());
+        let entry = guard
+            .entry(server_id.to_string())
+            .or_insert_with(|| McpServerProcessState {
+                server_id: server_id.to_string(),
+                pid,
+                spawned: true,
+                last_used: now,
+            });
+        entry.spawned = true;
+        if pid.is_some() {
+            entry.pid = pid;
+        }
+        entry.last_used = now;
+    }
+
+    pub fn is_server_spawned(&self, server_id: &str) -> bool {
+        self.servers
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(server_id)
+            .is_some_and(|s| s.spawned)
+    }
+
+    /// Reap spawned MCP servers idle for at least `idle_ttl` (disabled when `idle_ttl.is_zero()`).
+    /// Returns the list of reaped server IDs.
+    pub fn reap_idle_servers(
+        &self,
+        now: std::time::Instant,
+        idle_ttl: std::time::Duration,
+    ) -> Vec<String> {
+        if idle_ttl.is_zero() {
+            return Vec::new();
+        }
+        let mut guard = self.servers.write().unwrap_or_else(|e| e.into_inner());
+        let mut reaped = Vec::new();
+        for state in guard.values_mut() {
+            if state.spawned && now.saturating_duration_since(state.last_used) >= idle_ttl {
+                if let Some(pid) = state.pid.take() {
+                    quel_mux::kill_process_group(pid);
+                }
+                state.spawned = false;
+                reaped.push(state.server_id.clone());
+            }
+        }
+        reaped
     }
 
     pub fn default_socket_path() -> PathBuf {
@@ -395,5 +473,31 @@ mod tests {
         drop(reader);
         let _ = server.await;
         let _ = std::fs::remove_file(&sock);
+    }
+
+    #[test]
+    fn lazy_mcp_spawn_and_idle_ttl_reaper_keep_active_and_reap_expired() {
+        let mux = QuelMcpMux::new();
+        mux.register_lazy_server("github");
+        mux.register_lazy_server("postgres");
+        assert!(!mux.is_server_spawned("github"), "must not spawn eagerly on startup");
+
+        let t0 = std::time::Instant::now();
+        mux.mark_server_used("github", None, t0);
+        mux.mark_server_used("postgres", None, t0 + std::time::Duration::from_secs(100));
+        assert!(mux.is_server_spawned("github"));
+        assert!(mux.is_server_spawned("postgres"));
+
+        // Disabled TTL (0s) reaps nothing.
+        assert!(mux.reap_idle_servers(t0 + std::time::Duration::from_secs(500), std::time::Duration::ZERO).is_empty());
+
+        // At t0 + 130s with 120s TTL: `github` (idle 130s) is reaped; `postgres` (idle 30s) stays alive.
+        let reaped = mux.reap_idle_servers(
+            t0 + std::time::Duration::from_secs(130),
+            std::time::Duration::from_secs(DEFAULT_MCP_IDLE_TTL_SECS),
+        );
+        assert_eq!(reaped, vec!["github".to_string()]);
+        assert!(!mux.is_server_spawned("github"));
+        assert!(mux.is_server_spawned("postgres"));
     }
 }
