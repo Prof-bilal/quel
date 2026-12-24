@@ -1646,42 +1646,27 @@ pub async fn render_storyboard_with_progress(
     if frames_captured == 0 {
         bail!("HTML renderer produced no frames in {}", frames_dir.display());
     }
+    let muted_loop = matches!(
+        crate::video::modes::load_blueprint(mode.as_str(), Some(&options.project_dir))
+            .map(|bp| bp.audio_policy),
+        Ok(crate::video::modes::AudioPolicy::MutedLoop)
+    );
+    let mp4_args = build_mp4_encode_args(
+        &frames_glob,
+        if muted_loop { None } else { Some(&full_audio_path) },
+        if muted_loop || !options.embed_subtitles {
+            None
+        } else {
+            Some(&srt_work)
+        },
+        capture_fps,
+        timeline.fps,
+        total_duration,
+        muted_loop,
+        &output_mp4,
+    );
     let mut cmd = Command::new("ffmpeg");
-    cmd.args(["-y", "-hide_banner", "-loglevel", "error"])
-        .args(["-framerate", &capture_fps.to_string(), "-start_number", "1", "-i"])
-        .arg(&frames_glob)
-        .arg("-i")
-        .arg(&full_audio_path);
-    if options.embed_subtitles {
-        cmd.arg("-i").arg(&srt_work);
-    }
-    cmd.args(["-vf", &format!("fps={},format=yuv420p", timeline.fps)])
-        .args(["-map", "0:v:0", "-map", "1:a:0"]);
-    if options.embed_subtitles {
-        cmd.args(["-map", "2:s:0"]);
-    }
-    cmd.args([
-        "-c:v",
-        "libx264",
-        "-preset",
-        "veryfast",
-        "-x264-params",
-        "threads=4",
-        "-crf",
-        "20",
-        "-pix_fmt",
-        "yuv420p",
-        "-c:a",
-        "aac",
-        "-b:a",
-        "160k",
-    ]);
-    if options.embed_subtitles {
-        cmd.args(["-c:s", "mov_text", "-metadata:s:s:0", "language=eng"]);
-    }
-    cmd.args(["-t", &format!("{:.6}", total_duration)])
-        .args(["-movflags", "+faststart"])
-        .arg(&output_mp4);
+    cmd.args(mp4_args);
     let s6_start = std::time::Instant::now();
     emit_progress(&progress, RenderStage::Encode, "Encode 1080p MP4");
     emit_event(
@@ -1771,6 +1756,107 @@ pub async fn render_storyboard_with_progress(
         lint,
         warnings,
     })
+}
+
+/// Build FFmpeg arguments for final MP4 encoding. When `muted_loop` is true
+/// (`landing-loop`), emits zero audio stream (`-an`), zero captions, CRF 26,
+/// and `+faststart` targeting `< 4 MB` for 15s 1080p.
+#[allow(clippy::too_many_arguments)]
+pub fn build_mp4_encode_args(
+    frames_glob: &Path,
+    audio_path: Option<&Path>,
+    srt_path: Option<&Path>,
+    capture_fps: u32,
+    output_fps: u32,
+    duration_sec: f64,
+    muted_loop: bool,
+    output_mp4: &Path,
+) -> Vec<String> {
+    let mut args = vec![
+        "-y".into(),
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-framerate".into(),
+        capture_fps.to_string(),
+        "-start_number".into(),
+        "1".into(),
+        "-i".into(),
+        frames_glob.display().to_string(),
+    ];
+    if !muted_loop && let Some(audio) = audio_path {
+        args.push("-i".into());
+        args.push(audio.display().to_string());
+    }
+    if !muted_loop && let Some(srt) = srt_path {
+        args.push("-i".into());
+        args.push(srt.display().to_string());
+    }
+    args.push("-vf".into());
+    args.push(format!("fps={output_fps},format=yuv420p"));
+    args.push("-map".into());
+    args.push("0:v:0".into());
+    if !muted_loop && audio_path.is_some() {
+        args.push("-map".into());
+        args.push("1:a:0".into());
+    }
+    if !muted_loop && srt_path.is_some() {
+        args.push("-map".into());
+        args.push("2:s:0".into());
+    }
+    args.extend([
+        "-c:v".into(),
+        "libx264".into(),
+        "-preset".into(),
+        "veryfast".into(),
+        "-x264-params".into(),
+        "threads=4".into(),
+        "-crf".into(),
+        if muted_loop { "26" } else { "20" }.into(),
+        "-pix_fmt".into(),
+        "yuv420p".into(),
+    ]);
+    if muted_loop || audio_path.is_none() {
+        args.push("-an".into());
+    } else {
+        args.extend(["-c:a".into(), "aac".into(), "-b:a".into(), "160k".into()]);
+    }
+    if !muted_loop && srt_path.is_some() {
+        args.extend([
+            "-c:s".into(),
+            "mov_text".into(),
+            "-metadata:s:s:0".into(),
+            "language=eng".into(),
+        ]);
+    }
+    args.extend([
+        "-t".into(),
+        format!("{duration_sec:.6}"),
+        "-movflags".into(),
+        "+faststart".into(),
+        output_mp4.display().to_string(),
+    ]);
+    args
+}
+
+/// Build FFmpeg arguments for companion muted VP9 `.webm` output on `landing-loop`.
+pub fn build_webm_loop_encode_args(input_mp4: &Path, output_webm: &Path) -> Vec<String> {
+    vec![
+        "-y".into(),
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-i".into(),
+        input_mp4.display().to_string(),
+        "-an".into(),
+        "-c:v".into(),
+        "libvpx-vp9".into(),
+        "-b:v".into(),
+        "0".into(),
+        "-crf".into(),
+        "33".into(),
+        output_webm.display().to_string(),
+    ]
 }
 
 /// Probe a clip for tests/tools.
@@ -1868,5 +1954,27 @@ mod tests {
             }
             other => panic!("expected final StageCompleted, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn landing_loop_encode_args_emit_an_and_companion_webm() {
+        let frames = Path::new("/tmp/frames/frame-%05d.jpg");
+        let audio = Path::new("/tmp/full.wav");
+        let srt = Path::new("/tmp/sub.srt");
+        let mp4 = Path::new("/tmp/hero-loop.mp4");
+        let webm = Path::new("/tmp/hero-loop.webm");
+
+        let mp4_args = build_mp4_encode_args(frames, Some(audio), Some(srt), 30, 30, 12.0, true, mp4);
+        assert!(mp4_args.contains(&"-an".to_string()));
+        assert!(!mp4_args.iter().any(|a| a.contains("full.wav")));
+        assert!(!mp4_args.iter().any(|a| a.contains("sub.srt")));
+        assert!(mp4_args.windows(2).any(|w| w == ["-crf", "26"]));
+        assert!(mp4_args.windows(2).any(|w| w == ["-movflags", "+faststart"]));
+
+        let webm_args = build_webm_loop_encode_args(mp4, webm);
+        assert!(webm_args.contains(&"-an".to_string()));
+        assert!(webm_args.windows(2).any(|w| w == ["-c:v", "libvpx-vp9"]));
+        assert!(webm_args.windows(2).any(|w| w == ["-crf", "33"]));
+        assert_eq!(webm_args.last().unwrap(), "/tmp/hero-loop.webm");
     }
 }

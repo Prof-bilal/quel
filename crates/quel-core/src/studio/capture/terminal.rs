@@ -5,7 +5,7 @@ use crate::studio::capture::{
 use crate::studio::render_svg_to_png_file;
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 const PTY_DRIVER_PY: &str = include_str!("../../../assets/studio/capture/pty_driver.py");
@@ -22,6 +22,67 @@ struct TerminalResult {
     #[serde(default)]
     exit_code: i32,
     snapshots: Vec<TerminalSnapshot>,
+}
+
+/// Text cue matched strictly against the visible terminal viewport (scrollback == 0).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TerminalCue {
+    pub id: String,
+    pub pattern: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default = "default_cue_pad_rows")]
+    pub pad_rows: usize,
+    #[serde(default = "default_cue_hold_sec")]
+    pub hold_sec: f64,
+}
+
+fn default_cue_pad_rows() -> usize {
+    1
+}
+
+fn default_cue_hold_sec() -> f64 {
+    2.0
+}
+
+/// Match `cues` strictly against the visible viewport rows (never scrolled-off history)
+/// and emit normalized `[0.0..=1.0]` `FocusRect`s covering the matched row ± `pad_rows`.
+pub fn match_visible_terminal_cues(
+    visible_rows: &[String],
+    cues: &[TerminalCue],
+    at_sec: f64,
+) -> Vec<FocusRect> {
+    let total_rows = visible_rows.len();
+    if total_rows == 0 || cues.is_empty() {
+        return Vec::new();
+    }
+    let mut hits = Vec::new();
+    for cue in cues {
+        let needle = cue.pattern.trim();
+        if needle.is_empty() {
+            continue;
+        }
+        if let Some(row_idx) = visible_rows.iter().position(|row| row.contains(needle)) {
+            let start = row_idx.saturating_sub(cue.pad_rows);
+            let end = (row_idx + cue.pad_rows + 1).min(total_rows);
+            let y = start as f32 / total_rows as f32;
+            let h = ((end - start) as f32 / total_rows as f32).clamp(0.05, 1.0 - y);
+            let label = if cue.label.trim().is_empty() {
+                cue.id.clone()
+            } else {
+                cue.label.clone()
+            };
+            hits.push(FocusRect {
+                t: at_sec,
+                x: 0.0,
+                y,
+                w: 1.0,
+                h,
+                label,
+            });
+        }
+    }
+    hits
 }
 
 /// Controlled-PTY TerminalDriver. Launches the target CLI/TUI in a real PTY,
@@ -500,5 +561,47 @@ mod tests {
             sanitize_terminal_title("/usr/bin/cargo", Some("/home/alice/repo/quel")),
             "cargo — ~/repo/quel"
         );
+    }
+
+    #[test]
+    fn terminal_cue_matches_only_visible_rows_and_emits_normalized_rects() {
+        // Simulated full history + visible viewport slice (scrollback == 0).
+        let history_and_screen = vec![
+            "OLD_SCROLLED_OFF_ERROR".to_string(),
+            "header".to_string(),
+            "warden doctor: OK".to_string(),
+            "policy.yaml loaded".to_string(),
+            "ready>".to_string(),
+        ];
+        let visible_viewport = &history_and_screen[1..];
+        let cues = vec![
+            TerminalCue {
+                id: "stale".into(),
+                pattern: "OLD_SCROLLED_OFF_ERROR".into(),
+                label: "Should not match".into(),
+                pad_rows: 1,
+                hold_sec: 1.5,
+            },
+            TerminalCue {
+                id: "doctor".into(),
+                pattern: "warden doctor: OK".into(),
+                label: "Doctor check".into(),
+                pad_rows: 1,
+                hold_sec: 2.0,
+            },
+        ];
+        let rects = match_visible_terminal_cues(visible_viewport, &cues, 1.25);
+        assert_eq!(rects.len(), 1, "scrolled-off cue must be ignored");
+        let r = &rects[0];
+        assert_eq!(r.label, "Doctor check");
+        assert!((r.t - 1.25).abs() < 1e-6);
+        assert!((0.0..=1.0).contains(&r.x));
+        assert!((0.0..=1.0).contains(&r.y));
+        assert!((0.0..=1.0).contains(&r.w));
+        assert!((0.0..=1.0).contains(&r.h));
+        assert!(r.y + r.h <= 1.0001);
+        // Row 1 ± 1 pad over 4 visible rows => rows 0..3 => y=0.0, h=0.75.
+        assert!((r.y - 0.0).abs() < 1e-5);
+        assert!((r.h - 0.75).abs() < 1e-5);
     }
 }

@@ -207,37 +207,139 @@ const ICON_PATHS = [
   'M5 11h14v10H5zM7 11V7a5 5 0 0110 0v4',
 ];
 
+export function spring(t, stiffness = 220, damping = 18) {
+  if (t <= 0) return 0;
+  const omega0 = Math.sqrt(Math.max(1, stiffness));
+  const zeta = damping / (2 * omega0);
+  if (zeta < 1) {
+    const omegaD = omega0 * Math.sqrt(1 - zeta * zeta);
+    const decay = Math.exp(-zeta * omega0 * t);
+    return 1 - decay * (Math.cos(omegaD * t) + (zeta * omega0 / omegaD) * Math.sin(omegaD * t));
+  }
+  const decay = Math.exp(-omega0 * t);
+  return 1 - decay * (1 + omega0 * t);
+}
+
+const STYLE_KIT_DEFAULTS = {
+  'swiss-mono': {
+    background: '#080808',
+    surface: '#101010',
+    primary: '#FFFFFF',
+    muted: '#8C8C8C',
+    accent: '#FFFFFF',
+    accent_secondary: '#A3A3A3',
+  },
+  'terminal-noir': {
+    background: '#0B0E14',
+    surface: '#121722',
+    primary: '#F8FAFC',
+    muted: '#94A3B8',
+    accent: '#F59E0B',
+    accent_secondary: '#38BDF8',
+  },
+  'editorial-concept': {
+    background: '#0D0D10',
+    surface: '#16161C',
+    primary: '#F4F4F5',
+    muted: '#A1A1AA',
+    accent: '#E4C580',
+    accent_secondary: '#93C5FD',
+  },
+  'mascot-2d': {
+    background: '#0F1117',
+    surface: '#191C26',
+    primary: '#FFFFFF',
+    muted: '#A1A7B5',
+    accent: '#34D399',
+    accent_secondary: '#FBBF24',
+  },
+};
+
+export function resolveStyleKit(timeline) {
+  const raw = String(timeline.style_kit || timeline.brand?.style || 'terminal-noir')
+    .trim()
+    .toLowerCase()
+    .replace(/_/g, '-');
+  return STYLE_KIT_DEFAULTS[raw] ? raw : 'terminal-noir';
+}
+
 export function sceneCss(timeline) {
-  const p = safePalette(timeline.brand?.palette);
+  const styleKit = resolveStyleKit(timeline);
+  const kitPalette = STYLE_KIT_DEFAULTS[styleKit];
+  const p = safePalette({ ...kitPalette, ...(timeline.brand?.palette || {}) });
   const f = timeline.brand?.fonts || {};
-  const fontDisplay = safeFontFamily(f.display, 'Inter, sans-serif');
+  const fontDisplay = safeFontFamily(f.display, styleKit === 'swiss-mono' ? 'Inter, Helvetica Neue, Arial, sans-serif' : 'Inter, sans-serif');
   const fontBody = safeFontFamily(f.body, 'Inter, sans-serif');
   const fontMono = safeFontFamily(f.mono, 'JetBrains Mono, monospace');
   const W = timeline.width;
   const H = timeline.height;
   const vertical = H > W;
+  const safeLeft = vertical ? '6%' : '5%';
+  const safeRight = vertical ? '15%' : '5%';
+  const safeTop = vertical ? '8%' : '10.5%';
+  const safeBottom = vertical ? '22%' : '18%';
+  const stageBg = styleKit === 'swiss-mono'
+    ? 'var(--bg)'
+    : `radial-gradient(1200px 700px at 82% 10%, color-mix(in srgb, var(--accent) 16%, transparent), transparent 62%),
+    radial-gradient(900px 600px at 6% 92%, color-mix(in srgb, var(--accent2) 13%, transparent), transparent 58%),
+    var(--bg)`;
   return `
 :root{
   --bg:${p.background}; --surface:${p.surface}; --primary:${p.primary}; --muted:${p.muted};
   --accent:${p.accent}; --accent2:${p.accent_secondary};
   --font-display:${fontDisplay}; --font-body:${fontBody}; --font-mono:${fontMono};
-  --top-pad:${vertical ? '8%' : '10.5%'}; --bottom-pad:${vertical ? '18%' : '20.5%'};
+  --top-pad:${safeTop}; --bottom-pad:${safeBottom}; --left-pad:${safeLeft}; --right-pad:${safeRight};
 }
 *{box-sizing:border-box}
 html,body{margin:0;width:100%;height:100%;overflow:hidden;background:var(--bg);color:var(--primary);font-family:var(--font-body);-webkit-font-smoothing:antialiased}
-.stage{position:relative;width:100vw;height:100vh;overflow:hidden;
-  background:
-    radial-gradient(1200px 700px at 82% 10%, color-mix(in srgb, var(--accent) 16%, transparent), transparent 62%),
-    radial-gradient(900px 600px at 6% 92%, color-mix(in srgb, var(--accent2) 13%, transparent), transparent 58%),
-    var(--bg);}
+.stage{position:relative;width:100vw;height:100vh;overflow:hidden;background:${stageBg};}
+.stage[data-style="swiss-mono"] .bg-glow{display:none}
+.stage[data-style="swiss-mono"] .topbar{border-bottom:1px solid rgba(255,255,255,.18);padding-bottom:1.1vh}
+.stage[data-style="swiss-mono"] .progress{top:auto;bottom:0;height:4px;background:rgba(255,255,255,.12)}
+.stage[data-style="swiss-mono"] .progress i{background:#FFFFFF}
 .bg-glow{position:absolute;inset:-25%;pointer-events:none;opacity:.10;filter:blur(70px);
   background:conic-gradient(from 100deg at 50% 50%, transparent 0deg, var(--accent) 90deg, transparent 180deg, var(--accent2) 270deg, transparent 360deg);}
 .progress{position:absolute;left:0;right:0;top:0;height:5px;background:rgba(255,255,255,.06);z-index:60}
 .progress i{display:block;height:100%;width:0;background:linear-gradient(90deg,var(--accent),var(--accent2));}
-.topbar{position:absolute;left:5%;right:5%;top:2.6%;display:flex;align-items:center;justify-content:space-between;z-index:30}
+.topbar{position:absolute;left:var(--left-pad);right:var(--right-pad);top:2.6%;display:flex;align-items:center;justify-content:space-between;z-index:30}
 .eyebrow{font:700 clamp(14px,2vh,28px) var(--font-mono);letter-spacing:.16em;color:var(--accent);text-transform:uppercase;white-space:nowrap}
 .brandmark{font:600 clamp(13px,1.8vh,24px) var(--font-mono);letter-spacing:.12em;color:var(--muted);white-space:nowrap}
-.safe{position:absolute;left:5%;right:5%;top:var(--top-pad);bottom:var(--bottom-pad);z-index:10;min-height:0}
+.safe{position:absolute;left:var(--left-pad);right:var(--right-pad);top:var(--top-pad);bottom:var(--bottom-pad);z-index:10;min-height:0}
+/* Step 4 borderless motion primitives */
+.mp-kinetic{display:flex;flex-direction:column;justify-content:center;align-items:flex-start;height:100%;gap:2vh}
+.mp-kinetic-mask{overflow:hidden;width:100%}
+.mp-kinetic-line{font-family:var(--font-display);font-weight:900;text-transform:uppercase;letter-spacing:-.04em;line-height:.96;
+  font-size:${vertical ? 'clamp(44px,8.2vh,96px)' : 'clamp(54px,11vh,148px)'};color:var(--primary);margin:0;will-change:transform,opacity}
+.mp-kinetic-sub{font:500 clamp(16px,2.4vh,28px) var(--font-mono);color:var(--muted);letter-spacing:.04em;margin:0}
+.mp-tilted-wrap{position:relative;width:100%;height:100%;display:flex;align-items:center;justify-content:center;perspective:1400px}
+.mp-tilted-stage{width:94%;height:90%;border-radius:14px;overflow:hidden;background:#0b0e14;border:1px solid rgba(255,255,255,.16);
+  box-shadow:0 36px 90px rgba(0,0,0,.78);transform-origin:50% 50%;will-change:transform}
+.mp-tilted-scrim{position:absolute;inset:0;background:linear-gradient(90deg,rgba(8,8,8,.78) 0%,rgba(8,8,8,.18) 52%,rgba(8,8,8,0) 100%);pointer-events:none}
+.mp-spot-wrap{position:relative;width:100%;height:100%;display:flex;align-items:center;justify-content:center}
+.mp-spot-bg{position:absolute;inset:0;opacity:.25;overflow:hidden;filter:grayscale(.4);display:flex;align-items:center;justify-content:center}
+.mp-spot-modal{position:relative;z-index:4;width:min(820px,90%);padding:4vh 3.2vw;background:#0e1015;border:1px solid rgba(255,255,255,.22);
+  border-radius:12px;box-shadow:0 40px 100px rgba(0,0,0,.85);will-change:transform,opacity}
+.mp-cursor-wrap{position:relative;width:100%;height:100%;display:flex;align-items:center;justify-content:center}
+.mp-cursor-panel{position:relative;width:min(760px,88%);padding:4vh 3vw;background:var(--surface);border:1px solid rgba(255,255,255,.16);border-radius:12px}
+.mp-action-btn{display:inline-flex;align-items:center;justify-content:center;padding:14px 28px;border-radius:8px;font:800 clamp(16px,2.2vh,26px) var(--font-mono);
+  letter-spacing:.08em;background:var(--primary);color:#080808;border:1px solid var(--primary);margin-top:2.4vh}
+.mp-action-btn.approved{background:#10b981;color:#052e16;border-color:#10b981}
+.mp-vector-cursor{position:absolute;width:28px;height:28px;pointer-events:none;z-index:8;will-change:transform}
+.mp-action-ripple{position:absolute;width:44px;height:44px;border-radius:50%;border:2px solid var(--accent);pointer-events:none;opacity:0;z-index:7}
+.mp-action-toast{position:absolute;right:24px;bottom:24px;padding:12px 18px;background:#111827;border:1px solid #10b981;color:#ecfdf5;
+  font:700 clamp(13px,1.8vh,20px) var(--font-mono);border-radius:8px;opacity:0;will-change:transform,opacity}
+.mp-deck{display:flex;flex-direction:column;justify-content:center;gap:2.2vh;height:100%}
+.mp-deck-strip{display:flex;align-items:center;gap:2.4vw;padding:2.4vh 2.6vw;background:var(--surface);border:1px solid rgba(255,255,255,.16);
+  box-shadow:0 22px 48px rgba(0,0,0,.55);will-change:transform,opacity}
+.mp-deck-num{font:900 clamp(28px,4.8vh,56px) var(--font-mono);color:var(--accent);min-width:2.4em}
+.mp-flow-wrap{display:flex;flex-direction:column;justify-content:center;gap:2vh;height:100%}
+.mp-kb-wrap{position:relative;width:100%;height:100%;overflow:hidden;border-radius:10px}
+.mp-kb-vignette{position:absolute;inset:0;background:radial-gradient(circle at 50% 45%,transparent 48%,rgba(0,0,0,.74) 100%);pointer-events:none}
+.mp-kb-meta{position:absolute;left:3vw;bottom:3.5vh;font:600 clamp(13px,1.9vh,22px) var(--font-mono);color:var(--primary);letter-spacing:.12em;text-transform:uppercase}
+.mp-quote{display:flex;flex-direction:column;justify-content:center;height:100%;gap:3vh;max-width:92%}
+.mp-quote-rule{height:2px;background:var(--primary);width:0;will-change:width}
+.mp-quote-text{font-family:var(--font-display);font-weight:700;font-size:${vertical ? 'clamp(30px,5.2vh,58px)' : 'clamp(34px,5.8vh,74px)'};line-height:1.15;letter-spacing:-.02em;margin:0;color:var(--primary)}
+.mp-quote-attr{font:600 clamp(14px,2vh,24px) var(--font-mono);color:var(--muted);letter-spacing:.08em;text-transform:uppercase;margin:0}
 .card{background:color-mix(in srgb, var(--surface) 90%, transparent);border:1px solid rgba(255,255,255,.09);border-radius:24px;padding:3vh 2.4vw;position:relative;overflow:hidden;min-height:0;min-width:0}
 .headline{font-family:var(--font-display);font-weight:800;letter-spacing:-.025em;line-height:1.04;margin:0;text-wrap:balance}
 .hl-hero{font-size:clamp(40px,8.4vh,116px)}
@@ -677,7 +779,7 @@ function buildVisual(timeline, scene, idx) {
     </svg></div>`;
   }
   if (type === 'product_diagram') {
-    let nodes = (scene.features && scene.features.length ? scene.features : timeline.product_context.feature_names || []).filter(Boolean).slice(0, 4);
+    let nodes = (scene.features && scene.features.length ? scene.features : timeline.product_context?.feature_names || []).filter(Boolean).slice(0, 4);
     if (!nodes.length) nodes = [timeline.brand.brand_name + ' core', 'Agents', 'Sandbox'];
     const W = 900;
     const H = 520;
@@ -841,6 +943,82 @@ function buildLayout(timeline, scene, idx, visual) {
       </div>
     </div>`;
   }
+  if (layout === 'kinetic_headline_caption') {
+    const words = String(scene.headline || '').trim().split(/\s+/).slice(0, 6).join(' ');
+    return `<div class="safe mp-kinetic">
+      <div class="mp-kinetic-mask"><h1 class="mp-kinetic-line" id="kineticLine" data-qa-text>${esc(words)}</h1></div>
+      ${scene.body ? `<p class="mp-kinetic-sub" data-qa-text data-anim="fade" data-delay="0.25">${esc(scene.body)}</p>` : ''}
+    </div>`;
+  }
+  if (layout === 'tilted_stage_pan') {
+    return `<div class="safe mp-tilted-wrap">
+      <div class="mp-tilted-stage" id="tiltedStage" data-qa-visual>${visual}<div class="mp-tilted-scrim"></div></div>
+    </div>`;
+  }
+  if (layout === 'spotlight_modal') {
+    return `<div class="safe mp-spot-wrap">
+      <div class="mp-spot-bg">${visual}</div>
+      <div class="mp-spot-modal" id="spotModal" data-qa-visual>
+        ${headline}
+        ${body}
+      </div>
+    </div>`;
+  }
+  if (layout === 'cursor_action_toast') {
+    const actionLabel = esc(scene.cta_label || 'APPROVE');
+    return `<div class="safe mp-cursor-wrap">
+      <div class="mp-cursor-panel" data-qa-visual>
+        ${headline}
+        ${body}
+        <button class="mp-action-btn" id="mpActionBtn" type="button">${actionLabel}</button>
+        <div class="mp-action-ripple" id="mpActionRipple"></div>
+        <svg class="mp-vector-cursor" id="mpVectorCursor" viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M4 2l16 10-7 2-3 7z" fill="#FFFFFF" stroke="#080808" stroke-width="1.5"/>
+        </svg>
+        <div class="mp-action-toast" id="mpActionToast">✓ APPROVED</div>
+      </div>
+    </div>`;
+  }
+  if (layout === 'stacked_deck') {
+    const items = (scene.points && scene.points.length ? scene.points : [scene.headline, scene.body || 'Step two', 'Verified']).slice(0, 3);
+    const strips = items.map((pt, i) => `
+      <div class="mp-deck-strip" data-deck-idx="${i}" data-tilt="${i % 2 === 0 ? '-1.4' : '1.4'}">
+        <span class="mp-deck-num">0${i + 1}</span>
+        <span class="body" style="color:var(--primary);font-weight:700" data-qa-text>${esc(pt)}</span>
+      </div>`).join('');
+    return `<div class="safe mp-deck">${strips}</div>`;
+  }
+  if (layout === 'svg_flow_draw') {
+    const steps = (scene.points && scene.points.length ? scene.points : ['Capture', 'Plan', 'Render', 'Verify']).slice(0, 4);
+    const nodes = steps.map((label, i) => {
+      const cx = 160 + i * 240;
+      return `<line class="mp-flow-edge" x1="${cx + 56}" y1="180" x2="${cx + 184}" y2="180" stroke="var(--accent)" stroke-width="3" stroke-dasharray="140" stroke-dashoffset="140" ${i === steps.length - 1 ? 'style="display:none"' : ''}/>
+        <g class="mp-flow-node" data-flow-idx="${i}" opacity="0">
+          <circle cx="${cx}" cy="180" r="52" fill="var(--surface)" stroke="var(--primary)" stroke-width="2"/>
+          <text x="${cx}" y="185" text-anchor="middle" fill="var(--primary)" font-family="var(--font-mono)" font-size="18" font-weight="700">${esc(label.slice(0, 10))}</text>
+        </g>`;
+    }).join('');
+    return `<div class="safe mp-flow-wrap">
+      ${headline}
+      <svg viewBox="0 0 1040 360" width="100%" height="62%" data-qa-visual aria-label="Flow diagram">${nodes}</svg>
+    </div>`;
+  }
+  if (layout === 'ken_burns_archival') {
+    const meta = esc(scene.eyebrow || timeline.brand?.brand_name || 'ARCHIVE');
+    return `<div class="safe mp-kb-wrap" data-qa-visual>
+      <div class="kb-media" id="mpKbMedia" style="width:100%;height:100%">${visual}</div>
+      <div class="mp-kb-vignette"></div>
+      <div class="mp-kb-meta" data-qa-text>${meta}</div>
+    </div>`;
+  }
+  if (layout === 'quote_pull') {
+    const attr = esc(scene.eyebrow || timeline.brand?.brand_name || '');
+    return `<div class="safe mp-quote">
+      <div class="mp-quote-rule" id="mpQuoteRule"></div>
+      <blockquote class="mp-quote-text" data-qa-text data-anim="rise" data-delay="0.14">“${esc(scene.headline)}”</blockquote>
+      ${attr ? `<p class="mp-quote-attr" data-qa-text data-anim="fade" data-delay="0.32">— ${attr}</p>` : ''}
+    </div>`;
+  }
   if (layout === 'full_bleed_hero') {
     // Prevent un-scrimmed body text over a centered diagram SVG (00:47 overlap bug).
     const isDiagram = ['product_diagram', 'sprawl_collapse_diagram', 'metric_chart', 'boundary_matrix', 'yaml_code_card', 'scorecard_5row', 'compare_split_card', 'step_flow_diagram', 'spotlight_card_row'].includes(scene.visual_type);
@@ -962,7 +1140,15 @@ function buildLayout(timeline, scene, idx, visual) {
     </div>`;
 }
 
-function buildCaptions(scene) {
+function buildCaptions(scene, timeline) {
+  const capMode = String(timeline?.caption_mode || timeline?.brand?.caption_mode || '').toLowerCase();
+  if (
+    capMode === 'none' ||
+    capMode === 'kinetic_headline' ||
+    scene.layout === 'kinetic_headline_caption'
+  ) {
+    return '';
+  }
   if (!scene.captions || !scene.captions.length) return '';
   const beats = scene.captions
     .map(
@@ -1151,30 +1337,37 @@ function visualScript(timeline, scene, idx) {
 }
 
 export function buildSceneHtml(timeline, scene, idx) {
+  const styleKit = resolveStyleKit(timeline);
   const visual = buildVisual(timeline, scene, idx);
   const content = buildLayout(timeline, scene, idx, visual);
-  const captions = buildCaptions(scene);
+  const captions = buildCaptions(scene, timeline);
+  const sceneCount = Math.max(1, (timeline.scenes || []).length);
+  const counterLabel = String(idx + 1).padStart(2, '0') + ' / ' + String(sceneCount).padStart(2, '0');
+  const brandLabel = styleKit === 'swiss-mono'
+    ? counterLabel
+    : `${esc((timeline.brand?.brand_name || '').toUpperCase())} · ${esc((timeline.mode || '').toUpperCase())}`;
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><title>${esc(scene.id)}</title>
 <style>${sceneCss(timeline)}</style></head>
 <body>
-<div class="stage" id="stage">
+<div class="stage" id="stage" data-style="${esc(styleKit)}">
   <div class="bg-glow"></div>
   <div class="progress"><i id="progressBar"></i></div>
   <div class="topbar">
     <div class="eyebrow" data-qa-text data-anim="left" data-delay="0.08">${esc(scene.eyebrow)}</div>
-    <div class="brandmark" data-qa-text data-anim="fade" data-delay="0.08">${esc(timeline.brand.brand_name.toUpperCase())} · ${esc(timeline.mode.toUpperCase())}</div>
+    <div class="brandmark" data-qa-text data-anim="fade" data-delay="0.08">${brandLabel}</div>
   </div>
   ${content}
   ${captions}
 </div>
 <script>
 const SCENE = ${JSON.stringify(scene)};
-const META = { width: ${timeline.width}, height: ${timeline.height}, duration: ${scene.duration}, mode: ${JSON.stringify(timeline.mode)} };
+const META = { width: ${timeline.width}, height: ${timeline.height}, duration: ${scene.duration}, mode: ${JSON.stringify(timeline.mode)}, style_kit: ${JSON.stringify(styleKit)} };
 (function(){
   const clamp01 = (v) => Math.max(0, Math.min(1, v));
   const easeOut = (t) => 1 - Math.pow(1 - clamp01(t), 3);
-  window.__clamp01 = clamp01; window.__easeOut = easeOut;
+  const spring = ${spring.toString()};
+  window.__clamp01 = clamp01; window.__easeOut = easeOut; window.__spring = spring;
   window.__renderAt = async (t) => {
     document.querySelectorAll('[data-anim]').forEach((el) => {
       const delay = parseFloat(el.dataset.delay || '0');
@@ -1187,6 +1380,75 @@ const META = { width: ${timeline.width}, height: ${timeline.height}, duration: $
       else if (kind === 'right') el.style.transform = 'translateX(' + ((1 - p) * 40).toFixed(1) + 'px)';
       else if (kind === 'scale') el.style.transform = 'scale(' + (0.93 + 0.07 * p).toFixed(4) + ')';
     });
+    // Step 4 deterministic primitive animations (zero Math.random / rAF / CSS transitions)
+    const kl = document.getElementById('kineticLine');
+    if (kl) {
+      const sp = spring(Math.max(0, t - 0.05), 240, 20);
+      kl.style.opacity = String(clamp01(sp * 1.15));
+      kl.style.transform = 'translateY(' + ((1 - sp) * 84).toFixed(1) + 'px)';
+    }
+    const ts = document.getElementById('tiltedStage');
+    if (ts) {
+      const sp = spring(Math.max(0, t - 0.05), 140, 18);
+      const rot = -1.8 * (1 - clamp01(sp));
+      const scale = 1.0 + 0.05 * easeOut(t / Math.max(0.5, META.duration));
+      ts.style.transform = 'rotate(' + rot.toFixed(3) + 'deg) scale(' + scale.toFixed(4) + ')';
+    }
+    const sm = document.getElementById('spotModal');
+    if (sm) {
+      const sp = spring(Math.max(0, t - 0.08), 260, 18);
+      sm.style.opacity = String(clamp01(sp * 1.2));
+      sm.style.transform = 'scale(' + (0.86 + 0.14 * sp).toFixed(4) + ') translateY(' + ((1 - sp) * 28).toFixed(1) + 'px)';
+    }
+    const cur = document.getElementById('mpVectorCursor');
+    const btn = document.getElementById('mpActionBtn');
+    const rip = document.getElementById('mpActionRipple');
+    const tst = document.getElementById('mpActionToast');
+    if (cur && btn) {
+      const moveP = easeOut(t / 0.85);
+      const cx = 80 + moveP * 90;
+      const cy = 240 - moveP * 55;
+      const clicked = t >= 1.0;
+      const pressScale = clicked && t < 1.18 ? 0.88 : 1.0;
+      cur.style.transform = 'translate(' + cx.toFixed(1) + 'px,' + cy.toFixed(1) + 'px) scale(' + pressScale.toFixed(3) + ')';
+      btn.classList.toggle('approved', clicked);
+      btn.textContent = clicked ? '✓ APPROVED' : 'APPROVE';
+      if (rip) {
+        const rp = clamp01((t - 1.0) / 0.55);
+        rip.style.left = (cx - 10).toFixed(1) + 'px';
+        rip.style.top = (cy - 10).toFixed(1) + 'px';
+        rip.style.opacity = clicked ? String((1 - rp) * 0.9) : '0';
+        rip.style.transform = 'scale(' + (0.4 + rp * 1.6).toFixed(3) + ')';
+      }
+      if (tst) {
+        const tp = spring(Math.max(0, t - 1.05), 220, 18);
+        tst.style.opacity = clicked ? String(clamp01(tp)) : '0';
+        tst.style.transform = 'translateY(' + ((1 - tp) * 18).toFixed(1) + 'px)';
+      }
+    }
+    document.querySelectorAll('.mp-deck-strip').forEach((el, i) => {
+      const sp = spring(Math.max(0, t - 0.12 - i * 0.18), 210, 18);
+      const tilt = parseFloat(el.dataset.tilt || '0');
+      el.style.opacity = String(clamp01(sp * 1.2));
+      el.style.transform = 'translateX(' + ((1 - sp) * -60).toFixed(1) + 'px) rotate(' + (tilt * (1 - clamp01(sp * 0.6))).toFixed(2) + 'deg)';
+    });
+    document.querySelectorAll('.mp-flow-edge').forEach((el, i) => {
+      const p = easeOut((t - 0.25 - i * 0.22) / 0.55);
+      el.setAttribute('stroke-dashoffset', String((140 * (1 - p)).toFixed(1)));
+    });
+    document.querySelectorAll('.mp-flow-node').forEach((el, i) => {
+      const p = spring(Math.max(0, t - 0.1 - i * 0.22), 200, 18);
+      el.setAttribute('opacity', String(clamp01(p)));
+    });
+    const kb = document.getElementById('mpKbMedia');
+    if (kb) {
+      const p = clamp01(t / Math.max(0.5, META.duration));
+      kb.style.transform = 'scale(' + (1.0 + 0.08 * p).toFixed(4) + ') translate(' + (-p * 1.4).toFixed(2) + '%, ' + (-p * 0.8).toFixed(2) + '%)';
+    }
+    const qr = document.getElementById('mpQuoteRule');
+    if (qr) {
+      qr.style.width = (easeOut(t / 0.7) * 140).toFixed(1) + 'px';
+    }
     const bar = document.getElementById('progressBar');
     if (bar) bar.style.width = (clamp01(t / META.duration) * 100).toFixed(2) + '%';
     const glow = document.querySelector('.bg-glow');

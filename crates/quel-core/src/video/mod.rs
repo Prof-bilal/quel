@@ -1,5 +1,6 @@
 pub mod archetypes;
 pub mod avatar;
+pub mod brand;
 pub mod frame;
 pub mod grounding;
 pub mod linter;
@@ -12,6 +13,10 @@ pub mod storyboard;
 pub mod tts;
 
 pub use archetypes::{ArchetypeSpec, all as all_archetypes, load as load_archetype};
+pub use brand::{
+    BrandColors, BrandFonts, CaptionMode, ProjectBrandFile, ResolvedStyleTokens, StyleKitId,
+    load_project_brand, safe_font_family, safe_hex, style_kit_defaults,
+};
 pub use grounding::{
     BANNED_STOCK_TROPES, PRODUCT_RELEVANCE_MIN_RATIO, ProductRelevance,
     assign_layouts, editorial_prompt_violation, enforce_product_relevance,
