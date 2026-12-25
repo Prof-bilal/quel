@@ -137,11 +137,7 @@ pub use store::QuelStore;
 pub use studio::{
     GEMINI_NANO_BANANA_3_MODEL, ImageCredentials, ImageGenOptions, ImageGenProvider,
     ImageGenRequest, MediaInboxImport, NanoBananaResult, OPENAI_GPT_IMAGE_MODEL, StudioReview,
-    create_manual_web_pack, generate_cloudflare_flux_image_with_creds, generate_gemini_nano_banana_3_image,
-    generate_huggingface_flux_image, generate_image, generate_local_brand_svg_image,
-    generate_local_brand_svg_image_with_aspect, generate_openai_gpt_image, image_dimensions_for_aspect,
-    import_media_inbox, manual_web_pack_text, prompt_prefers_vector_template,
-    render_svg_string_to_png, render_svg_to_png_file,
+    generate_image, image_dimensions_for_aspect, import_media_inbox, prompt_prefers_vector_template,
 };
 pub use studio::capture::{
     AbortFlag, CaptureApproval, CaptureDriver, CapturePlan, CaptureStep, CaptureTargetType,
@@ -149,19 +145,16 @@ pub use studio::capture::{
     driver_for, install_ctrl_c_abort, plan_digest, require_approval, run_capture,
 };
 pub use video::{
-    ArchetypeSpec, BANNED_STOCK_TROPES, BrandKit, BrandPalette, CaptionBeat, LintFailure,
-    LintReport, MetricInput, PRODUCT_RELEVANCE_MIN_RATIO, ProductContext, ProductContextInput,
-    ProductMetric, ProductRelevance, ProductType, QaFailure, QaReport, RenderEvent,
+    ArchetypeSpec, BANNED_META_PROMPT_PHRASES, BANNED_STOCK_TROPES, BrandKit, BrandPalette,
+    BoundaryRow, CompareSide, DirectorLlmConfig, MetricInput, PRODUCT_RELEVANCE_MIN_RATIO,
+    ProductContext, ProductContextInput, ProductMetric, ProductRelevance, ProductType, RenderEvent,
     RenderEventCallback, RenderOptions, RenderProgress, RenderReport, RenderScene, RenderStage,
-    RenderTimeline, SCENE_TAIL_PAD_SEC, Scene, SceneKind,
-    SceneLayout, SpotlightCard, Storyboard, BoundaryRow, CompareSide, DirectorLlmConfig,
-    BANNED_META_PROMPT_PHRASES, VideoDirectorPlan,
-    TtsProvider, VideoMode, VisualType, WordTiming, all_archetypes, assign_layouts,
-    build_caption_beats, build_product_context, check_frames, check_meta_prompt_narration,
-    editorial_prompt_violation, enforce_product_relevance, execute_director_captures,
-    ffprobe_duration_sec, fit_scene_durations, load_archetype, normalize_tts_text,
-    parse_director_plan_json, plan_video_with_llm, render_storyboard,
-    render_storyboard_with_progress, route_visual_type, screen_editorial_prompt, word_timings,
+    RenderTimeline, SCENE_TAIL_PAD_SEC, Scene, SceneKind, SceneLayout, SpotlightCard, Storyboard,
+    TtsProvider, VideoDirectorPlan, VideoMode, VisualType, all_archetypes, assign_layouts,
+    build_product_context, check_meta_prompt_narration, editorial_prompt_violation,
+    enforce_product_relevance, execute_director_captures, fit_scene_durations, load_archetype,
+    parse_director_plan_json, plan_video_with_llm, render_storyboard, render_storyboard_with_progress,
+    route_visual_type, screen_editorial_prompt,
 };
 pub use traits::{ScheduledJob, SecretBackendKind, SecretError, SecretStore, TurnEvent};
 pub use workflows::{

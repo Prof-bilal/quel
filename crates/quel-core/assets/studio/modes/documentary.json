@@ -11,5 +11,5 @@
   "safe_zones": { "top_pct": 7, "bottom_pct": 16, "left_pct": 6, "right_pct": 6 },
   "slot_skeleton": ["title_hook", "captured_video_zoom", "step_flow_diagram", "captured_ui_zoom", "product_diagram", "kinetic_cta"],
   "allowed_primitives": ["title_hook", "captured_video_zoom", "captured_ui_zoom", "step_flow_diagram", "product_diagram", "metric_chart", "kinetic_cta"],
-  "banned_primitives": ["saas_card", "callout_pills", "spotlight_card_row", "stock_photo"]
+  "banned_primitives": ["saas_card", "callout_pills", "spotlight_card_row"]
 }

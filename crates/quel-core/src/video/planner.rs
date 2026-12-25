@@ -6,7 +6,7 @@
 
 use crate::studio::capture::{
     AbortFlag, CaptureApproval, CapturePlan, CaptureStep, CaptureTargetType, ShotEntry,
-    driver_for,
+    run_capture,
 };
 use crate::video::product_context::ProductContext;
 use crate::video::storyboard::{Storyboard, VideoMode, check_meta_prompt_narration};
@@ -84,7 +84,7 @@ fn build_director_system_prompt_for_blueprint_json(bp_id: &str, bp_json: &str) -
         }
         _ => "",
     };
-    let stock_note = if crate::video::stock_media::stock_media_allowed_for_mode(bp_id) {
+    let stock_note = if matches!(bp_id, "concept" | "documentary") {
         "\n5. Stock media (CC0/PD only via Openverse, Wikimedia Commons, or Pixabay when configured) is permitted for this mode; keep license metadata intact for `credits.json`."
     } else {
         "\n5. Do NOT use external stock imagery for this mode; keep all visuals 100% product-grounded."
@@ -877,8 +877,7 @@ pub async fn execute_director_captures(
         }
         std::fs::create_dir_all(&plan.shots_dir)?;
         let approval = CaptureApproval::grant(plan);
-        let driver = driver_for(plan.target_type);
-        let entries = driver.capture(plan, &approval, abort).await?;
+        let entries = run_capture(plan, &approval, abort).await?;
         captured.extend(entries);
     }
     Ok((captured, needs_approval))

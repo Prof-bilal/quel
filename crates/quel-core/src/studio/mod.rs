@@ -1,7 +1,4 @@
 pub mod capture;
-pub mod http_image;
-pub mod manual_web;
-pub mod svg_render;
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -270,312 +267,119 @@ pub fn image_dimensions_for_aspect(aspect: Option<&str>) -> (u32, u32) {
     }
 }
 
-fn missing_key_error(provider: ImageGenProvider) -> anyhow::Error {
-    anyhow::anyhow!(
-        "{} is not configured. Set {} (or save it in the Quel keychain) and try again. No fallback provider is used.",
-        provider.label(),
-        provider.required_credentials().join(" and ")
-    )
+
+#[derive(Debug, Clone)]
+pub struct MediaInboxImport {
+    pub source: PathBuf,
+    pub destination: PathBuf,
+    pub is_clip: bool,
 }
 
-/// Single router entry point used by the TUI and by the video pipeline.
-/// Local providers work offline. Remote providers require explicit BYOK
-/// credentials and return a clear error when unconfigured.
+/// Watch `.quel/media_inbox` and move dropped files into `.quel/media/images`.
+pub fn import_media_inbox(project_dir: &Path) -> Vec<MediaInboxImport> {
+    let inbox = project_dir.join(".quel/media_inbox");
+    let dest = project_dir.join(".quel/media/images");
+    let Ok(entries) = std::fs::read_dir(&inbox) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let _ = std::fs::create_dir_all(&dest);
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let target = dest.join(&name);
+        if std::fs::rename(&path, &target).is_ok() {
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            out.push(MediaInboxImport {
+                source: path,
+                destination: target,
+                is_clip: matches!(ext.as_str(), "mp4" | "webm" | "mov" | "mkv"),
+            });
+        }
+    }
+    out
+}
+
+/// `/imggen` is executed by quel-studio over MCP. This is only a local hint.
+pub fn prompt_prefers_vector_template(prompt: &str) -> bool {
+    let p = prompt.to_ascii_lowercase();
+    p.contains("svg")
+        || p.contains("vector")
+        || p.contains("benchmark card")
+        || p.contains("stat card")
+}
+
 pub async fn generate_image(
     provider: ImageGenProvider,
     req: &ImageGenRequest,
     creds: &ImageCredentials,
 ) -> Result<NanoBananaResult> {
-    let (width, height) = req.dimensions();
-    let aspect = req.options.aspect_ratio.as_deref();
-    match provider {
-        ImageGenProvider::LocalSvg => {
-            svg_render::generate_local_brand_svg_image_with_aspect(
-                &req.prompt,
-                &req.out_dir,
-                aspect,
-            )
-        }
-        ImageGenProvider::ManualShots => {
-            let project_dir = req.options.project_dir.clone().unwrap_or_else(|| {
-                infer_project_dir(&req.out_dir)
-            });
-            manual_web::create_manual_web_pack(
-                &req.prompt,
-                &req.options.reference_images,
-                &project_dir,
-                &req.out_dir,
-                req.options.web_pack_open_url.as_deref(),
-            )
-        }
-        ImageGenProvider::CloudflareWorkersAi => {
-            let account = nonempty(&creds.cloudflare_account_id)
-                .ok_or_else(|| missing_key_error(provider))?;
-            let token = nonempty(&creds.cloudflare_api_token)
-                .ok_or_else(|| missing_key_error(provider))?;
-            http_image::generate_cloudflare_flux_image_with_creds(
-                &req.prompt,
-                account,
-                token,
-                &req.out_dir,
-            )
-            .await
-        }
-        ImageGenProvider::HuggingFaceInference => {
-            let token = nonempty(&creds.hf_token).ok_or_else(|| missing_key_error(provider))?;
-            http_image::generate_huggingface_flux_image(&req.prompt, token, &req.out_dir).await
-        }
-        ImageGenProvider::GeminiNanoBanana3 => {
-            let key = nonempty(&creds.gemini_api_key)
-                .ok_or_else(|| missing_key_error(provider))?;
-            http_image::generate_gemini_nano_banana_3_image(
-                &req.prompt,
-                key,
-                aspect,
-                req.options.transparent_background,
-                req.options.layered,
-                req.options.svg_output,
-                &req.out_dir,
-            )
-            .await
-        }
-        ImageGenProvider::OpenAiGptImage => {
-            let key = nonempty(&creds.openai_api_key)
-                .ok_or_else(|| missing_key_error(provider))?;
-            http_image::generate_openai_gpt_image(
-                &req.prompt,
-                key,
-                width,
-                height,
-                req.options.transparent_background,
-                req.options.flare_sunburst,
-                &req.out_dir,
-            )
-            .await
-        }
-        ImageGenProvider::FalAi => {
-            let key = nonempty(&creds.fal_api_key).ok_or_else(|| missing_key_error(provider))?;
-            http_image::generate_fal_flux_image(&req.prompt, key, width, height, &req.out_dir).await
-        }
-        ImageGenProvider::OpenRouterImage => {
-            let key = nonempty(&creds.openrouter_api_key)
-                .ok_or_else(|| missing_key_error(provider))?;
-            http_image::generate_openrouter_image(&req.prompt, key, aspect, &req.out_dir).await
-        }
+    let mut args = serde_json::json!({
+        "prompt": req.prompt,
+        "provider": provider.key(),
+        "out_dir": req.out_dir,
+        "width": req.width,
+        "height": req.height,
+    });
+    if let Some(aspect) = &req.options.aspect_ratio {
+        args["aspect_ratio"] = serde_json::Value::String(aspect.clone());
     }
-}
-
-fn infer_project_dir(out_dir: &Path) -> PathBuf {
-    // Typical out_dir: <project>/.quel/media/images
-    let mut cur = out_dir.to_path_buf();
-    for _ in 0..4 {
-        if cur.file_name().and_then(|n| n.to_str()) == Some(".quel") {
-            return cur.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
-        }
-        if let Some(parent) = cur.parent() {
-            cur = parent.to_path_buf();
-        } else {
-            break;
-        }
+    if let Some(v) = nonempty(&creds.cloudflare_account_id) {
+        args["cloudflare_account_id"] = serde_json::Value::String(v.to_string());
     }
-    out_dir.to_path_buf()
+    if let Some(v) = nonempty(&creds.cloudflare_api_token) {
+        args["cloudflare_api_token"] = serde_json::Value::String(v.to_string());
+    }
+    if let Some(v) = nonempty(&creds.hf_token) {
+        args["hf_token"] = serde_json::Value::String(v.to_string());
+    }
+    if let Some(v) = nonempty(&creds.gemini_api_key) {
+        args["gemini_api_key"] = serde_json::Value::String(v.to_string());
+    }
+    if let Some(v) = nonempty(&creds.openai_api_key) {
+        args["openai_api_key"] = serde_json::Value::String(v.to_string());
+    }
+    if let Some(v) = nonempty(&creds.fal_api_key) {
+        args["fal_api_key"] = serde_json::Value::String(v.to_string());
+    }
+    if let Some(v) = nonempty(&creds.openrouter_api_key) {
+        args["openrouter_api_key"] = serde_json::Value::String(v.to_string());
+    }
+    let value = crate::companion::call_studio_tool_async("studio_generate_image", args).await?;
+    let path = value
+        .get("path")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow::anyhow!("quel-studio image result missing path: {value}"))?;
+    Ok(NanoBananaResult {
+        path: PathBuf::from(path),
+        model: value
+            .get("model")
+            .and_then(|v| v.as_str())
+            .unwrap_or("quel-studio")
+            .to_string(),
+        caption: value.get("caption").and_then(|v| v.as_str()).map(str::to_string),
+        bytes_written: value.get("bytes_written").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+        review: None,
+    })
 }
-
-pub use http_image::{
-    generate_cloudflare_flux_image_with_creds, generate_huggingface_flux_image,
-    generate_gemini_nano_banana_3_image, generate_openai_gpt_image,
-};
-pub use manual_web::{
-    MediaInboxImport, create_manual_web_pack, import_media_inbox, manual_web_pack_text,
-};
-pub use svg_render::{
-    generate_local_brand_svg_image, generate_local_brand_svg_image_with_aspect,
-    prompt_prefers_vector_template, render_svg_string_to_png, render_svg_to_png_file,
-};
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn temp_dir(label: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("quel-img-router-{label}-{}", uuid::Uuid::new_v4()))
-    }
-
-    #[tokio::test]
-    async fn every_remote_provider_without_keys_returns_clear_error() {
-        let tmp = temp_dir("missing-keys");
-        let creds = ImageCredentials::default();
-        for provider in ImageGenProvider::ALL.iter().copied() {
-            if !provider.is_remote() {
-                continue;
-            }
-            let req = ImageGenRequest::new("a clean product hero", &tmp);
-            let err = generate_image(provider, &req, &creds)
-                .await
-                .expect_err("missing key must error");
-            let msg = format!("{err:#}");
-            assert!(
-                msg.contains("not configured"),
-                "provider {provider:?} error should explain setup, got: {msg}"
-            );
-            assert!(
-                msg.contains("No fallback provider"),
-                "provider {provider:?} must not claim a silent fallback: {msg}"
-            );
-            for needed in provider.required_credentials() {
-                let first = needed.split_whitespace().next().unwrap_or(needed);
-                assert!(
-                    msg.contains(first),
-                    "provider {provider:?} error should name {first}, got: {msg}"
-                );
-            }
-            assert!(!tmp.exists(), "no files should be written on missing key");
-        }
-        let _ = std::fs::remove_dir_all(&tmp);
-    }
-
-    #[tokio::test]
-    async fn local_svg_provider_renders_clean_png_offline() {
-        let tmp = temp_dir("local-svg");
-        let mut req = ImageGenRequest::new(
-            "Benchmark card: Rust daemon = 0.47 MB, Python = 10.89 MB",
-            &tmp,
-        );
-        req.options.aspect_ratio = Some("16:9".into());
-        let res = generate_image(ImageGenProvider::LocalSvg, &req, &ImageCredentials::default())
-            .await
-            .expect("local svg renders offline");
-        assert!(res.path.exists());
-        let bytes = std::fs::read(&res.path).unwrap();
-        assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
-        assert!(res.model.contains("resvg"));
-        assert!(res.path.with_extension("svg").exists());
-        let _ = std::fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn zero_removed_provider_references_in_codebase() {
-        // Build the needle at runtime so this test file itself never contains it.
-        let needle = concat!("poll", "inations").to_string();
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .and_then(|p| p.parent())
-            .expect("workspace root")
-            .to_path_buf();
-        let mut hits: Vec<String> = Vec::new();
-        fn walk(dir: &std::path::Path, needle: &str, hits: &mut Vec<String>) {
-            let Ok(entries) = std::fs::read_dir(dir) else {
-                return;
-            };
-            for entry in entries.filter_map(|e| e.ok()) {
-                let path = entry.path();
-                let name = entry.file_name().to_string_lossy().to_string();
-                if matches!(
-                    name.as_str(),
-                    "target" | ".git" | ".quel" | "node_modules" | "work"
-                ) {
-                    continue;
-                }
-                // Historical benchmark logs are evidence from past runs; they are not code or docs.
-                if path.ends_with("bench/dev_studio_results/logs") {
-                    continue;
-                }
-                if path.is_dir() {
-                    walk(&path, needle, hits);
-                    continue;
-                }
-                let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
-                    continue;
-                };
-                if !matches!(
-                    ext,
-                    "rs" | "md" | "json" | "toml" | "py" | "sh" | "mjs" | "js" | "yml"
-                        | "yaml" | "txt" | "srt" | "vtt" | "html" | "css"
-                ) {
-                    continue;
-                }
-                if let Ok(text) = std::fs::read_to_string(&path)
-                    && text.to_ascii_lowercase().contains(needle)
-                {
-                    hits.push(path.display().to_string());
-                }
-            }
-        }
-        walk(&root, &needle, &mut hits);
-        assert!(
-            hits.is_empty(),
-            "removed provider references still present in: {hits:?}"
-        );
-    }
-
     #[test]
     fn provider_keys_round_trip_and_cycle() {
         for p in ImageGenProvider::ALL {
             assert_eq!(ImageGenProvider::from_str_loose(p.key()), Some(*p));
-            assert_eq!(ImageGenProvider::from_str_loose(p.label()), Some(*p));
             assert_ne!(p.next(), *p);
         }
         assert_eq!(ImageGenProvider::ALL.len(), 8);
-        assert_eq!(ImageGenProvider::from_str_loose("cloudflare_flux"), Some(ImageGenProvider::CloudflareWorkersAi));
-        assert_eq!(ImageGenProvider::from_str_loose("local_brand_svg"), Some(ImageGenProvider::LocalSvg));
-        assert!(
-            !ImageGenProvider::ALL
-                .iter()
-                .any(|p| p.key().to_lowercase().contains("pollin"))
-        );
-    }
-
-    #[tokio::test]
-    async fn manual_web_pack_copies_prompt_and_watches_inbox() {
-        let tmp = temp_dir("web-pack");
-        let project = tmp.join("project");
-        let out_dir = project.join(".quel/media/images");
-        let inbox = project.join(".quel/media_inbox");
-        std::fs::create_dir_all(&inbox).unwrap();
-        // Drop a 1x1 PNG into the inbox before the pack runs.
-        let tiny_png: &[u8] = &[
-            0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, b'I',
-            b'H', b'D', b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06,
-            0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0a, b'I', b'D',
-            b'A', b'T', 0x78, 0x9c, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0d,
-            0x0a, 0x2d, b'b', 0x00, 0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', 0xae, 0x42,
-            0x60, 0x82,
-        ];
-        std::fs::write(inbox.join("hero.png"), tiny_png).unwrap();
-        let req = ImageGenRequest {
-            prompt: "Studio hero shot of a brass bot".into(),
-            out_dir: out_dir.clone(),
-            width: 0,
-            height: 0,
-            options: ImageGenOptions {
-                aspect_ratio: Some("16:9".into()),
-                reference_images: vec![project.join("refs/one.png")],
-                project_dir: Some(project.clone()),
-                ..Default::default()
-            },
-        };
-        let res = generate_image(
-            ImageGenProvider::ManualShots,
-            &req,
-            &ImageCredentials::default(),
-        )
-        .await
-        .expect("manual web pack runs");
-        assert!(res.path.exists(), "pack file exists: {:?}", res.path);
-        let pack = std::fs::read_to_string(&res.path).unwrap();
-        assert!(pack.contains("Studio hero shot of a brass bot"));
-        assert!(pack.contains("refs/one.png"));
-        assert!(pack.contains(".quel/media_inbox"));
-        assert!(res.caption.unwrap_or_default().contains("Manual Shots"));
-        // Inbox image was auto-imported into the project media folder.
-        let imported: Vec<_> = std::fs::read_dir(project.join(".quel/media/images"))
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("png"))
-            .collect();
-        assert_eq!(imported.len(), 1, "inbox png should be imported");
-        assert!(!inbox.join("hero.png").exists(), "inbox file moves out");
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -715,6 +715,8 @@ async fn run_video_cli(args: &[String]) -> Result<()> {
                 on_progress: None,
                 grain,
                 blueprint_id,
+                style_kit: None,
+                mascot_path: None,
             };
             let report = quel_core::render_storyboard(&storyboard_path, options).await?;
             println!("{}", serde_json::to_string_pretty(&report)?);
@@ -902,11 +904,13 @@ async fn main() -> Result<()> {
     let (dispatch_tx, mut dispatch_rx) = mpsc::unbounded_channel::<BackendDispatch>();
 
     // Start shared Unix-socket MCP multiplexer with periodic idle-server reaping.
+    // quel-studio is registered lazily and is not spawned until /imggen or /videogen.
     if !demo_mode {
         let mux_sock = quel_core::QuelMcpMux::default_socket_path();
+        let mux = quel_core::QuelMcpMux::new();
+        quel_core::companion::set_mux(mux.clone());
         tokio::spawn(async move {
             if let Ok(listener) = quel_core::QuelMcpMux::bind_listener(&mux_sock).await {
-                let mux = quel_core::QuelMcpMux::new();
                 let idle_ttl = std::time::Duration::from_secs(
                     quel_core::mcp_mux::DEFAULT_MCP_IDLE_TTL_SECS,
                 );
@@ -1347,6 +1351,8 @@ async fn main() -> Result<()> {
                             on_progress: Some(on_progress),
                             grain: blueprint_id == "documentary",
                             blueprint_id: Some(blueprint_id),
+                            style_kit: None,
+                            mascot_path: None,
                         };
                         let tx_progress = tx_out.clone();
                         let progress: quel_core::RenderProgress = std::sync::Arc::new(
