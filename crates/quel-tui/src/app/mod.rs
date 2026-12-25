@@ -1022,6 +1022,76 @@ pub struct StudioImageEntry {
     pub modified: std::time::SystemTime,
 }
 
+impl StudioImageEntry {
+    pub fn ext(&self) -> String {
+        self.path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default()
+    }
+
+    pub fn is_video(&self) -> bool {
+        matches!(self.ext().as_str(), "mp4" | "webm" | "mov")
+    }
+
+    pub fn is_clip(&self) -> bool {
+        self.name.contains("clips/") || self.name.starts_with("clips")
+    }
+
+    pub fn is_image(&self) -> bool {
+        matches!(
+            self.ext().as_str(),
+            "png" | "jpg" | "jpeg" | "webp" | "svg" | "gif"
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StudioMediaFilter {
+    #[default]
+    FinalVideos,
+    Images,
+    Clips,
+    All,
+}
+
+impl StudioMediaFilter {
+    pub const ALL: [StudioMediaFilter; 4] = [
+        StudioMediaFilter::FinalVideos,
+        StudioMediaFilter::Images,
+        StudioMediaFilter::Clips,
+        StudioMediaFilter::All,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            StudioMediaFilter::FinalVideos => "Final Videos",
+            StudioMediaFilter::Images => "Images",
+            StudioMediaFilter::Clips => "Clips",
+            StudioMediaFilter::All => "All",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            StudioMediaFilter::FinalVideos => StudioMediaFilter::Images,
+            StudioMediaFilter::Images => StudioMediaFilter::Clips,
+            StudioMediaFilter::Clips => StudioMediaFilter::All,
+            StudioMediaFilter::All => StudioMediaFilter::FinalVideos,
+        }
+    }
+
+    pub fn matches(self, entry: &StudioImageEntry) -> bool {
+        match self {
+            StudioMediaFilter::FinalVideos => entry.is_video() && !entry.is_clip(),
+            StudioMediaFilter::Images => entry.is_image(),
+            StudioMediaFilter::Clips => entry.is_clip(),
+            StudioMediaFilter::All => true,
+        }
+    }
+}
+
 fn collect_studio_images(
     dir: &std::path::Path,
     root: &std::path::Path,
@@ -1157,6 +1227,7 @@ pub struct App {
     pub lesson_domain_idx: usize,
     pub studio_image_provider: ImageGenProvider,
     pub studio_images: Vec<StudioImageEntry>,
+    pub studio_media_filter: StudioMediaFilter,
     /// Capture plan waiting for explicit user approval in Dev Studio (`y` approve, `m` manual-guided, `n`/Esc reject).
     pub capture_plan: Option<quel_core::CapturePlan>,
     /// Kill-switch handle for the running capture job (`Esc`/`x` triggers it).
@@ -1306,6 +1377,7 @@ impl App {
             lessons: starter_lessons(),
             lesson_domain_idx: 0,
             studio_image_provider: ImageGenProvider::LocalSvg,
+            studio_media_filter: StudioMediaFilter::FinalVideos,
             capture_plan: None,
             capture_abort: None,
             video_render_active: false,
@@ -1576,6 +1648,7 @@ impl App {
             lessons: starter_lessons(),
             lesson_domain_idx: 0,
             studio_image_provider: saved_studio_image_provider,
+            studio_media_filter: StudioMediaFilter::FinalVideos,
             capture_plan: None,
             capture_abort: None,
             video_render_active: false,
@@ -2172,9 +2245,12 @@ impl App {
 
     /// Open a utility screen as a floating modal over the chat canvas.
     pub fn open_modal(&mut self, screen: Screen) {
-        self.active_modal = Some(screen);
         self.focus = FocusPane::Main;
         self.list_cursor = 0;
+        if screen == Screen::DevStudio {
+            self.studio_media_filter = StudioMediaFilter::FinalVideos;
+        }
+        self.active_modal = Some(screen);
         self.slash_popup_open = false;
         self.slash_explicitly_selected = false;
     }
@@ -2588,9 +2664,34 @@ impl App {
                 .then_with(|| a.name.cmp(&b.name))
         });
         self.studio_images = entries;
-        if self.list_cursor >= self.studio_images.len() {
+        self.clamp_studio_cursor();
+    }
+
+    pub fn filtered_studio_images(&self) -> Vec<&StudioImageEntry> {
+        self.studio_images
+            .iter()
+            .filter(|e| self.studio_media_filter.matches(e))
+            .collect()
+    }
+
+    pub fn selected_studio_image(&self) -> Option<&StudioImageEntry> {
+        self.filtered_studio_images()
+            .into_iter()
+            .nth(self.list_cursor)
+    }
+
+    fn clamp_studio_cursor(&mut self) {
+        let len = self.filtered_studio_images().len();
+        if len == 0 {
             self.list_cursor = 0;
+        } else if self.list_cursor >= len {
+            self.list_cursor = len - 1;
         }
+    }
+
+    pub fn cycle_studio_media_filter(&mut self) {
+        self.studio_media_filter = self.studio_media_filter.next();
+        self.list_cursor = 0;
     }
 
     pub fn is_action_auto_allowed(&self, kind: &PendingActionKind) -> bool {
@@ -5582,6 +5683,8 @@ mod tests {
         app.execute_slash_command("/dev-studio");
         assert_eq!(app.active_modal, Some(Screen::DevStudio));
         assert_eq!(app.studio_images.len(), 4);
+        assert_eq!(app.studio_media_filter, StudioMediaFilter::FinalVideos);
+        assert_eq!(app.filtered_studio_images().len(), 1);
         assert!(app.studio_images.iter().any(|i| i.name == "images/a.jpg"));
         assert!(app.studio_images.iter().any(|i| i.name == "images/b.png"));
         assert!(
@@ -5597,6 +5700,9 @@ mod tests {
 
         app.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
         assert_eq!(app.studio_image_provider, before.next());
+        app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+        assert_eq!(app.studio_media_filter, StudioMediaFilter::Images);
+        assert_eq!(app.filtered_studio_images().len(), 3);
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert_eq!(app.active_modal, None);
         let _ = std::fs::remove_dir_all(&dir);

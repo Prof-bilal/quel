@@ -1568,7 +1568,7 @@ impl App {
                     return;
                 }
                 Screen::DevStudio => {
-                    let max_i = self.studio_images.len().saturating_sub(1);
+                    let max_i = self.filtered_studio_images().len().saturating_sub(1);
                     self.list_cursor = if is_up {
                         self.list_cursor.saturating_sub(1)
                     } else {
@@ -2054,6 +2054,13 @@ impl App {
                         self.set_studio_image_provider(next);
                         self.state.status_toast = Some(format!("Image model -> {}", next.label()));
                     }
+                    KeyCode::Char('f') | KeyCode::Char('F') => {
+                        self.cycle_studio_media_filter();
+                        self.state.status_toast = Some(format!(
+                            "Dev Studio filter -> {}",
+                            self.studio_media_filter.label()
+                        ));
+                    }
                     KeyCode::Char('r') | KeyCode::Char('R') => {
                         self.refresh_studio_images();
                         self.state.status_toast = Some(format!(
@@ -2091,7 +2098,7 @@ impl App {
                             self.open_active_studio_output();
                             return;
                         }
-                        let selected = self.studio_images.get(self.list_cursor).cloned();
+                        let selected = self.selected_studio_image().cloned();
                         match selected {
                             Some(img) => {
                                 let path = img.path.to_string_lossy().to_string();
