@@ -186,18 +186,66 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         destructive: false,
     },
     SlashCommand {
-        name: "/videogen:technical",
+        name: "/videogen:x-launch",
         aliases: &[],
         args_hint: "<prompt|storyboard.json>",
-        description: "Render a technical video from a prompt or storyboard into .quel/media/videos",
+        description: "16:9/4:5 · 30–60s · swiss-mono launch reel",
         category: "Media",
         destructive: false,
     },
     SlashCommand {
-        name: "/videogen:presenter",
+        name: "/videogen:reels-short",
         aliases: &[],
         args_hint: "<prompt|storyboard.json>",
-        description: "Render a presenter video from a prompt or storyboard into .quel/media/videos",
+        description: "9:16 · 20–45s · vertical HUD-safe reel",
+        category: "Media",
+        destructive: false,
+    },
+    SlashCommand {
+        name: "/videogen:landing-loop",
+        aliases: &[],
+        args_hint: "<prompt|storyboard.json>",
+        description: "16:9 · 10–20s · muted seamless hero loop",
+        category: "Media",
+        destructive: false,
+    },
+    SlashCommand {
+        name: "/videogen:technical",
+        aliases: &[],
+        args_hint: "<prompt|storyboard.json>",
+        description: "16:9 · 45–90s · real CLI/code walkthrough",
+        category: "Media",
+        destructive: false,
+    },
+    SlashCommand {
+        name: "/videogen:youtube-explainer",
+        aliases: &[],
+        args_hint: "<prompt|storyboard.json>",
+        description: "16:9 · 90–240s · chaptered explainer",
+        category: "Media",
+        destructive: false,
+    },
+    SlashCommand {
+        name: "/videogen:changelog",
+        aliases: &[],
+        args_hint: "<prompt|storyboard.json>",
+        description: "16:9/1:1 · 15–25s · max 3 features",
+        category: "Media",
+        destructive: false,
+    },
+    SlashCommand {
+        name: "/videogen:documentary",
+        aliases: &[],
+        args_hint: "<prompt|storyboard.json>",
+        description: "16:9 · 60–180s · archival CC0 + grain",
+        category: "Media",
+        destructive: false,
+    },
+    SlashCommand {
+        name: "/videogen:concept",
+        aliases: &[],
+        args_hint: "<prompt|storyboard.json>",
+        description: "16:9 · idea-only · CC0 stock/concept pitch",
         category: "Media",
         destructive: false,
     },
@@ -393,12 +441,22 @@ mod tests {
 
     #[test]
     fn videogen_modes_resolve() {
-        for mode in ["marketing", "technical", "presenter"] {
+        for mode in [
+            "marketing",
+            "x-launch",
+            "reels-short",
+            "landing-loop",
+            "technical",
+            "youtube-explainer",
+            "changelog",
+            "documentary",
+            "concept",
+        ] {
             let name = format!("/videogen:{mode}");
             let cmd = find_command_exact(&name).expect("videogen mode must exist");
             assert_eq!(cmd.name, name);
         }
-        assert_eq!(filter_commands("/videogen").len(), 3);
+        assert_eq!(filter_commands("/videogen").len(), 9);
     }
 
     #[test]

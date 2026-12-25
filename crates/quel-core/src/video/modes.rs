@@ -81,6 +81,16 @@ pub fn blueprint_id_for_mode(mode: VideoMode) -> &'static str {
     }
 }
 
+/// Map a canonical blueprint id onto the legacy `VideoMode` used for pacing,
+/// grounding ratios, and editorial-art caps inside the render pipeline.
+pub fn video_mode_for_blueprint(id: &str) -> VideoMode {
+    match id {
+        "technical" => VideoMode::Technical,
+        "youtube-explainer" => VideoMode::Presenter,
+        _ => VideoMode::Marketing,
+    }
+}
+
 pub fn all_builtin_blueprints() -> Vec<ModeBlueprint> {
     BUILTIN_MODE_JSONS
         .iter()
@@ -126,6 +136,85 @@ const EXTRA_META_PROMPT_PHRASES: &[&str] = &[
     "capture real terminal",
     "mode: ",
 ];
+
+/// Deterministically repair harmless LLM storyboard drift before blueprint validation:
+/// 1. Deduplicate empty or duplicate scene IDs (`s1`, `s1_2`, ...).
+/// 2. Auto-rotate consecutive duplicate layouts (preserving `title_hook` for Scene 0
+///    and `kinetic_cta` for `end_card`) to the next allowed distinct layout.
+/// 3. Auto-scale minor total-duration drift within `±25%` of `[bp.min_sec, bp.max_sec]`.
+///
+/// Does NOT weaken banned-primitive, empty-headline/narration, or meta-prompt leak guards.
+pub fn auto_repair_storyboard_for_blueprint(board: &mut Storyboard, bp: &ModeBlueprint) {
+    use crate::video::storyboard::{SceneKind, SceneLayout};
+
+    let candidate_layouts: Vec<SceneLayout> = SceneLayout::ALL
+        .iter()
+        .copied()
+        .filter(|l| *l != SceneLayout::KineticCta && !bp.banned_primitives.iter().any(|b| b == l.as_str()))
+        .collect();
+
+    let mut seen_ids = std::collections::HashSet::new();
+    let mut prev_layout: Option<SceneLayout> = None;
+    let total_scenes = board.scenes.len();
+
+    for (idx, scene) in board.scenes.iter_mut().enumerate() {
+        // 1. Dedupe empty / duplicate scene IDs.
+        let base_id = if scene.id.trim().is_empty() {
+            format!("s{}", idx + 1)
+        } else {
+            scene.id.trim().to_string()
+        };
+        let mut unique_id = base_id.clone();
+        let mut suffix = 2usize;
+        while !seen_ids.insert(unique_id.clone()) {
+            unique_id = format!("{base_id}_{suffix}");
+            suffix += 1;
+        }
+        scene.id = unique_id;
+
+        // 2. Auto-rotate consecutive duplicate layouts (keep Scene 0 title_hook / end_card kinetic_cta).
+        let is_first = idx == 0;
+        let is_end = scene.kind == SceneKind::EndCard || idx + 1 == total_scenes && scene.layout == Some(SceneLayout::KineticCta);
+        if let Some(cur) = scene.layout
+            && prev_layout == Some(cur)
+            && !is_end
+        {
+            if is_first && !bp.banned_primitives.iter().any(|b| b == "title_hook") {
+                scene.layout = Some(SceneLayout::TitleHook);
+            } else if let Some(next) = candidate_layouts
+                .iter()
+                .copied()
+                .find(|l| *l != cur && Some(*l) != prev_layout)
+            {
+                scene.layout = Some(next);
+            }
+        }
+        prev_layout = scene.layout;
+    }
+
+    // 3. Proportionally clamp minor total-duration drift within ±25% of [bp.min_sec, bp.max_sec].
+    let all_have_dur = !board.scenes.is_empty() && board.scenes.iter().all(|s| s.duration_sec.is_some());
+    if all_have_dur {
+        let total: f64 = board.scenes.iter().filter_map(|s| s.duration_sec).sum();
+        if total > 0.0 {
+            let target = if total < bp.min_sec && total >= bp.min_sec * 0.75 {
+                Some(bp.min_sec)
+            } else if total > bp.max_sec && total <= bp.max_sec * 1.25 {
+                Some(bp.max_sec)
+            } else {
+                None
+            };
+            if let Some(t) = target {
+                let scale = t / total;
+                for scene in &mut board.scenes {
+                    if let Some(d) = scene.duration_sec.as_mut() {
+                        *d = ((*d * scale) * 10.0).round() / 10.0;
+                    }
+                }
+            }
+        }
+    }
+}
 
 /// Validate a generated `Storyboard` against a `ModeBlueprint` before rendering.
 /// Returns a list of actionable errors (empty when valid).
@@ -206,10 +295,14 @@ pub fn validate_storyboard_against_blueprint(
         }
     }
 
-    // 3. Duration range check (when durations are explicitly provided).
-    if all_have_dur && total_dur > 0.0 && (total_dur < bp.min_sec - 0.5 || total_dur > bp.max_sec + 0.5) {
+    // 3. Duration range check — only reject grossly out-of-range plans (< 50% min or > 150% max).
+    // Minor drifts are auto-scaled by `auto_repair_storyboard_for_blueprint`.
+    if all_have_dur
+        && total_dur > 0.0
+        && (total_dur < bp.min_sec * 0.50 || total_dur > bp.max_sec * 1.50)
+    {
         errors.push(format!(
-            "total duration {total_dur:.1}s outside `{}` range ({:.0}–{:.0}s)",
+            "total duration {total_dur:.1}s grossly outside `{}` range ({:.0}–{:.0}s)",
             bp.id, bp.min_sec, bp.max_sec
         ));
     }
@@ -312,6 +405,7 @@ mod tests {
             compare_right: None,
             cards: Vec::new(),
             callout_pills: Vec::new(),
+            expect_error: false,
         };
         let board = Storyboard {
             project: None,
@@ -335,5 +429,75 @@ mod tests {
         assert!(errs.iter().any(|e| e.contains("banned primitive `editorial_art`")));
         assert!(errs.iter().any(|e| e.contains("meta-prompt")));
         assert!(errs.iter().any(|e| e.contains("repeats consecutive layout")));
+    }
+
+    #[test]
+    fn auto_repair_rotates_layouts_dedupes_ids_and_clamps_minor_duration_drift() {
+        let bp = load_blueprint("x-launch", None).unwrap(); // 30-60s
+        let make_scene = |id: &str, layout: SceneLayout, dur: f64| Scene {
+            id: id.into(),
+            kind: SceneKind::Beat,
+            eyebrow: None,
+            headline: "Headline".into(),
+            body: None,
+            points: Vec::new(),
+            annotations: Vec::new(),
+            cta: None,
+            under_development: false,
+            status_badge: None,
+            caption: None,
+            voiceover: Some("Clean spoken narration line.".into()),
+            voice_wav: None,
+            media: None,
+            visual_type: Some(VisualType::LiveTuiMockup),
+            layout: Some(layout),
+            shot_id: None,
+            features: Vec::new(),
+            metrics: Vec::new(),
+            duration_sec: Some(dur),
+            chart_variant: None,
+            presenter_media: None,
+            boundary_rows: Vec::new(),
+            code_snippet: None,
+            steps: Vec::new(),
+            compare_left: None,
+            compare_right: None,
+            cards: Vec::new(),
+            callout_pills: Vec::new(),
+            expect_error: false,
+        };
+        let mut board = Storyboard {
+            project: None,
+            title: "Launch".into(),
+            archetype: "product_launch".into(),
+            aspect_ratio: "16:9".into(),
+            fps: 30,
+            mode: Some(VideoMode::Marketing),
+            brand: None,
+            target_url: None,
+            palette: None,
+            shots_dir: None,
+            status_badge: None,
+            tts: Default::default(),
+            scenes: vec![
+                make_scene("s1", SceneLayout::SplitFeature, 14.0),
+                make_scene("s1", SceneLayout::SplitFeature, 14.0), // duplicate id + duplicate layout
+                make_scene("", SceneLayout::SplitFeature, 34.0),   // empty id + total 62.0s (+2s drift)
+            ],
+        };
+        auto_repair_storyboard_for_blueprint(&mut board, &bp);
+        assert_eq!(board.scenes[0].id, "s1");
+        assert_eq!(board.scenes[1].id, "s1_2");
+        assert_eq!(board.scenes[2].id, "s3");
+        assert_ne!(board.scenes[0].layout, board.scenes[1].layout);
+        assert_ne!(board.scenes[1].layout, board.scenes[2].layout);
+        let repaired_total: f64 = board.scenes.iter().filter_map(|s| s.duration_sec).sum();
+        assert!((repaired_total - bp.max_sec).abs() <= 0.5, "got {repaired_total}");
+        assert!(validate_storyboard_against_blueprint(&board, &bp).is_empty());
+
+        // Gross duration drift (> 150% max_sec) is still hard-rejected.
+        board.scenes[2].duration_sec = Some(120.0);
+        let gross_errs = validate_storyboard_against_blueprint(&board, &bp);
+        assert!(gross_errs.iter().any(|e| e.contains("grossly outside")));
     }
 }

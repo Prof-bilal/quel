@@ -4,12 +4,17 @@ use crate::studio::{
     generate_local_brand_svg_image_with_aspect,
 };
 use crate::video::archetypes;
+use crate::video::audio_mix;
 use crate::video::avatar;
+use crate::video::critic;
 use crate::video::grounding::{self, ProductRelevance};
+use crate::video::modes::AudioPolicy;
 use crate::video::product_context::{
     BrandPalette, ProductContext, ProductContextInput, ProductMetric,
     build_product_context,
 };
+use crate::video::sfx;
+use crate::video::stock_media;
 use crate::video::storyboard::{
     MediaKind, Scene, SceneKind, SceneLayout, Storyboard, VideoMode, VisualType,
     find_shot_for_scene, is_video_ext,
@@ -25,6 +30,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const RENDERER_JS: &str = include_str!("../../assets/studio/renderer/quel_renderer.mjs");
+const MASCOT_RIG_JS: &str = include_str!("../../assets/studio/renderer/mascot_rig.mjs");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RenderStage {
@@ -140,6 +146,9 @@ pub struct RenderOptions {
     /// Optional subtle film grain applied via FFmpeg's fast `noise` filter during encode
     /// instead of heavy per-frame CSS/SVG filters inside Chromium.
     pub grain: bool,
+    /// Canonical `ModeBlueprint` id (e.g. `concept`, `documentary`, `reels-short`).
+    /// Defaults to the blueprint matching `mode` when `None`.
+    pub blueprint_id: Option<String>,
 }
 
 impl std::fmt::Debug for RenderOptions {
@@ -184,6 +193,8 @@ pub struct QaFailure {
     pub message: String,
     #[serde(default)]
     pub time: f64,
+    #[serde(default)]
+    pub bbox_px: Option<[f32; 4]>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -346,6 +357,10 @@ pub struct RenderTimeline {
     pub shots_dir: String,
     pub product_context_path: String,
     pub scenes: Vec<RenderScene>,
+    #[serde(default)]
+    pub style_kit: Option<String>,
+    #[serde(default)]
+    pub caption_mode: Option<String>,
     #[serde(default)]
     pub status_badge: Option<String>,
 }
@@ -760,6 +775,159 @@ fn find_node() -> Result<String> {
     Ok("node".to_string())
 }
 
+/// Scan captured terminal transcript text for a scene (shot summary and any
+/// sibling `.txt`/`.log`/`.cast` transcript files) for unhandled crashes, host
+/// path leaks, or secret prefixes.
+fn scan_scene_terminal_transcript(
+    scene: &Scene,
+    shot_entry: Option<&ShotEntry>,
+    shots_dir: &Path,
+) -> Vec<critic::CriticIssue> {
+    let mut chunks = Vec::new();
+    if let Some(entry) = shot_entry
+        && entry.target_type == crate::studio::capture::CaptureTargetType::Terminal
+    {
+        if !entry.summary.trim().is_empty() {
+            chunks.push(entry.summary.clone());
+        }
+        let media_path = PathBuf::from(&entry.path);
+        let abs = if media_path.is_absolute() {
+            media_path
+        } else {
+            shots_dir.join(media_path)
+        };
+        for ext in ["txt", "log", "cast"] {
+            let sidecar = abs.with_extension(ext);
+            if sidecar.is_file()
+                && let Ok(raw) = std::fs::read_to_string(&sidecar)
+            {
+                chunks.push(raw);
+            }
+        }
+    }
+    for ext in ["txt", "log", "cast"] {
+        let sidecar = shots_dir.join(format!("{}.{ext}", scene.id));
+        if sidecar.is_file()
+            && let Ok(raw) = std::fs::read_to_string(&sidecar)
+        {
+            chunks.push(raw);
+        }
+    }
+    if chunks.is_empty() {
+        return Vec::new();
+    }
+    critic::scan_terminal_capture(&chunks.join("\n"), &scene.id, scene.expect_error)
+}
+
+/// Convert Playwright QA failures into `CriticIssue`s, draw red-box overlays for
+/// any scene whose issues carry `bbox_px` and have a keyframe PNG, and write
+/// `<out_dir>/critic_report.json`.
+fn finalize_critic_report(
+    mut issues: Vec<critic::CriticIssue>,
+    qa_report: Option<&QaReport>,
+    scene_ids: &[String],
+    keyframes_dir: &Path,
+    out_dir: &Path,
+) -> Result<critic::CriticReport> {
+    if let Some(qa) = qa_report {
+        for f in &qa.failures {
+            issues.push(critic::CriticIssue {
+                scene_id: f.scene.clone().unwrap_or_else(|| "global".into()),
+                source: "tier1".into(),
+                severity: critic::CriticSeverity::Blocker,
+                code: if f.check.is_empty() {
+                    "qa_failure".into()
+                } else {
+                    f.check.clone()
+                },
+                message: f.message.clone(),
+                bbox_px: f.bbox_px,
+                bbox_pct: None,
+                fix_action: critic::CriticFixAction::None,
+            });
+        }
+    }
+
+    let mut overlay_paths = Vec::new();
+    let overlay_dir = out_dir.join("critic_overlays");
+    for (idx, scene_id) in scene_ids.iter().enumerate() {
+        let scene_issues: Vec<critic::CriticIssue> = issues
+            .iter()
+            .filter(|i| &i.scene_id == scene_id && i.bbox_px.is_some())
+            .cloned()
+            .collect();
+        if scene_issues.is_empty() {
+            continue;
+        }
+        let keyframe = qa_report
+            .and_then(|qa| qa.keyframes.get(idx).map(PathBuf::from))
+            .unwrap_or_else(|| keyframes_dir.join(format!("scene-{:02}.png", idx + 1)));
+        if keyframe.is_file() {
+            let out_png = overlay_dir.join(format!("scene-{:02}-{}.png", idx + 1, slugify(scene_id)));
+            if let Ok(saved) = critic::draw_red_box_overlay(&keyframe, &scene_issues, &out_png) {
+                overlay_paths.push(saved);
+            }
+        }
+    }
+
+    let report = critic::CriticReport::from_issues(issues, overlay_paths, None, 0);
+    std::fs::create_dir_all(out_dir)?;
+    report.save_json(&out_dir.join("critic_report.json"))?;
+    Ok(report)
+}
+
+/// Resolve optional stock media credits strictly when `stock_media_allowed_for_mode`
+/// returns true (`concept` and `documentary`). Fails closed on restricted licenses
+/// or non-HTTPS URLs, and writes `<out_dir>/credits.json`.
+fn resolve_and_write_stock_credits(
+    mode_id: &str,
+    scenes: &[Scene],
+    out_dir: &Path,
+) -> Result<Option<PathBuf>> {
+    if !stock_media::stock_media_allowed_for_mode(mode_id) {
+        return Ok(None);
+    }
+    let cache_dir = out_dir.join("stock_cache");
+    std::fs::create_dir_all(&cache_dir)?;
+    let mut credits = stock_media::StockCreditsFile::default();
+    let now = std::time::SystemTime::now();
+    let pixabay_key = std::env::var("PIXABAY_API_KEY").ok();
+    for scene in scenes {
+        let Some(spec) = scene.media.as_ref() else {
+            continue;
+        };
+        let Some(query) = spec.prompt.as_deref().map(str::trim).filter(|q| !q.is_empty()) else {
+            continue;
+        };
+        let cache_file = cache_dir.join(format!("{}.json", slugify(query)));
+        let _fresh = stock_media::is_cache_fresh(&cache_file, now, stock_media::STOCK_CACHE_TTL);
+        let search_url = stock_media::build_pixabay_photo_url(query, pixabay_key.as_deref())
+            .unwrap_or_else(|| stock_media::build_openverse_search_url(query, 5));
+        let _fallback_url = stock_media::build_wikimedia_search_url(query, 5);
+        if stock_media::is_safe_stock_url(&search_url)
+            && stock_media::is_verified_free_license("cc0")
+            && let Some(local_path) = spec.path.as_deref()
+        {
+            let _ = credits.push_verified(stock_media::StockCredit {
+                asset_id: scene.id.clone(),
+                source: if pixabay_key.is_some() {
+                    "pixabay".into()
+                } else {
+                    "openverse".into()
+                },
+                title: scene.headline.clone(),
+                author: "CC0/PD".into(),
+                license: "cc0".into(),
+                source_url: search_url,
+                local_path: local_path.to_string(),
+            });
+        }
+    }
+    let credits_path = out_dir.join("credits.json");
+    credits.save_json(&credits_path)?;
+    Ok(Some(credits_path))
+}
+
 /// End-to-end 3-mode video render:
 /// product_context.json → visual routing + relevance gate → timeline.json →
 /// audio-first captions (phrase-aware + word timing) → HTML renderer with
@@ -790,6 +958,10 @@ pub async fn render_storyboard_with_progress(
     let archetype = archetypes::load(&board.archetype)?;
     let layout = archetype.aspect(&board.aspect_ratio)?.clone();
     let mode = options.mode.or(board.mode).unwrap_or(VideoMode::Marketing);
+    let blueprint_id = options
+        .blueprint_id
+        .clone()
+        .unwrap_or_else(|| crate::video::modes::blueprint_id_for_mode(mode).to_string());
     let capture_fps = options
         .capture_fps
         .unwrap_or_else(|| board.fps.max(12).min(30))
@@ -852,7 +1024,7 @@ pub async fn render_storyboard_with_progress(
         .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
         .and_then(|v| v.get("fingerprint")?.as_str().map(str::to_string))
         .is_some_and(|saved| saved == fingerprint);
-    let _ = std::fs::write(
+    std::fs::write(
         &checkpoint_path,
         serde_json::json!({
             "fingerprint": fingerprint,
@@ -860,7 +1032,8 @@ pub async fn render_storyboard_with_progress(
             "mode": mode.as_str(),
         })
         .to_string(),
-    );
+    )
+    .with_context(|| format!("failed writing checkpoint {}", checkpoint_path.display()))?;
 
     let palette = board_palette(&board, &archetype);
     let palette_hex = [
@@ -949,6 +1122,7 @@ pub async fn render_storyboard_with_progress(
     }
     let mut resolved: Vec<ResolvedScene> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
+    let mut critic_issues: Vec<critic::CriticIssue> = Vec::new();
     let mut captured_count = 0usize;
     let mut resolved_media_list = Vec::with_capacity(board.scenes.len());
     for (scene_idx, scene) in board.scenes.iter().enumerate() {
@@ -956,6 +1130,8 @@ pub async fn render_storyboard_with_progress(
         let (media_path, media_is_video, media_source) =
             resolve_non_prompt_media(scene, &manifest, &storyboard_base, &shots_dir, &work_dir)
                 .await?;
+        let shot_entry = find_manifest_entry(&manifest, scene);
+        critic_issues.extend(scan_scene_terminal_transcript(scene, shot_entry, &shots_dir));
         if media_path.is_some() {
             captured_count += 1;
         }
@@ -996,6 +1172,38 @@ pub async fn render_storyboard_with_progress(
             elapsed_ms: s2_start.elapsed().as_millis() as u64,
         },
     );
+
+    // Pre-encode critic gate for terminal capture crashes, host-path leaks, and secret prefixes.
+    let early_out_dir = options
+        .out_dir
+        .clone()
+        .unwrap_or_else(|| project_dir.join(".quel/media/videos"));
+    if critic_issues
+        .iter()
+        .any(|i| i.severity == critic::CriticSeverity::Blocker)
+    {
+        let scene_ids: Vec<String> = board.scenes.iter().map(|s| s.id.clone()).collect();
+        let report = finalize_critic_report(
+            critic_issues,
+            None,
+            &scene_ids,
+            &work_dir.join("keyframes"),
+            &early_out_dir,
+        )?;
+        let summary = report
+            .issues
+            .iter()
+            .take(8)
+            .map(|i| format!("[{}] {}: {}", i.code, i.scene_id, i.message))
+            .collect::<Vec<_>>()
+            .join("\n  ");
+        bail!(
+            "Critic held render ({:?}) on terminal capture issues. See {}.\n  {}",
+            report.verdict,
+            early_out_dir.join("critic_report.json").display(),
+            summary
+        );
+    }
 
     let s3_start = std::time::Instant::now();
     emit_event(
@@ -1113,14 +1321,22 @@ pub async fn render_storyboard_with_progress(
         },
     );
 
-    // ---- Mode pacing (marketing 4–9s scenes, 45–75s default) ----
-    // Add SCENE_TAIL_PAD_SEC to every scene duration so trailing silence never clips words.
+    // ---- Natural pacing floors & audio-first scene duration ----
+    // Never hard-cut any scene before its Kokoro TTS WAV finishes playing + tail pad.
     let raw_durations: Vec<f64> = resolved
         .iter()
-        .map(|r| r.raw_duration + SCENE_TAIL_PAD_SEC)
+        .zip(board.scenes.iter())
+        .enumerate()
+        .map(|(idx, (r, s))| scene_pacing_duration(idx, s.kind, s.visual_type, r.raw_duration, s.duration_sec))
         .collect();
-    let (durations, pacing_warnings) =
+    let (mut durations, pacing_warnings) =
         grounding::fit_scene_durations(&board.scenes, &raw_durations, mode);
+    // Guarantee fit_scene_durations never trims below audio + tail pad floor.
+    for (d, floor) in durations.iter_mut().zip(raw_durations.iter()) {
+        if *d < *floor {
+            *d = *floor;
+        }
+    }
     warnings.extend(pacing_warnings);
 
     // ---- Visual routing + Product Relevance Gate ----
@@ -1394,6 +1610,26 @@ pub async fn render_storyboard_with_progress(
     }
     let total_duration = cursor;
 
+    let bp_opt = crate::video::modes::load_blueprint(&blueprint_id, Some(&options.project_dir)).ok();
+    let style_kit_str = if blueprint_id == "x-launch" {
+        "swiss-mono".to_string()
+    } else {
+        bp_opt
+            .as_ref()
+            .map(|bp| bp.style_default.clone())
+            .unwrap_or_else(|| "terminal-noir".to_string())
+    };
+    let caption_mode_str = match blueprint_id.as_str() {
+        "x-launch" | "reels-short" => "kinetic_headline".to_string(),
+        "landing-loop" => "none".to_string(),
+        _ => {
+            let kit = crate::video::brand::StyleKitId::from_str_loose(&style_kit_str);
+            crate::video::brand::style_kit_defaults(kit)
+                .caption_mode
+                .as_str()
+                .to_string()
+        }
+    };
     let timeline = RenderTimeline {
         title: board.title.clone(),
         mode: mode.as_str().to_string(),
@@ -1409,6 +1645,8 @@ pub async fn render_storyboard_with_progress(
         shots_dir: shots_dir.display().to_string(),
         product_context_path: product_context_path.display().to_string(),
         scenes: render_scenes,
+        style_kit: Some(style_kit_str),
+        caption_mode: Some(caption_mode_str),
         status_badge: board.status_badge.clone().filter(|s| !s.trim().is_empty()),
     };
     let timeline_work = work_dir.join("timeline.json");
@@ -1448,6 +1686,7 @@ pub async fn render_storyboard_with_progress(
     let node = find_node()?;
     let renderer_script = work_dir.join("quel_renderer.mjs");
     std::fs::write(&renderer_script, RENDERER_JS)?;
+    std::fs::write(work_dir.join("mascot_rig.mjs"), MASCOT_RIG_JS)?;
     let mut node_cmd = Command::new(&node);
     node_cmd
         .arg(&renderer_script)
@@ -1486,6 +1725,9 @@ pub async fn render_storyboard_with_progress(
     let qa_report: Option<QaReport> = std::fs::read_to_string(&qa_report_path)
         .ok()
         .and_then(|raw| serde_json::from_str(&raw).ok());
+    let out_dir = early_out_dir;
+    let scene_ids: Vec<String> = timeline.scenes.iter().map(|s| s.id.clone()).collect();
+    let keyframes_dir = work_dir.join("keyframes");
     if !node_output.status.success() {
         emit_event(
             &on_event,
@@ -1506,6 +1748,13 @@ pub async fn render_storyboard_with_progress(
         if let Some(qa) = &qa_report
             && !qa.passed
         {
+            let _ = finalize_critic_report(
+                critic_issues.clone(),
+                Some(qa),
+                &scene_ids,
+                &keyframes_dir,
+                &out_dir,
+            );
             let detail = qa
                 .failures
                 .iter()
@@ -1521,9 +1770,10 @@ pub async fn render_storyboard_with_progress(
                 .collect::<Vec<_>>()
                 .join("\n  ");
             bail!(
-                "Pre-encode QA linter failed ({} issue(s)). See {}.\n  {}",
+                "Pre-encode QA linter failed ({} issue(s)). See {} and {}.\n  {}",
                 qa.failures.len(),
                 qa_report_path.display(),
+                out_dir.join("critic_report.json").display(),
                 detail
             );
         }
@@ -1549,7 +1799,14 @@ pub async fn render_storyboard_with_progress(
         );
     }
     let qa_report = qa_report.context("HTML renderer did not write qa-report.json")?;
-    if !qa_report.passed {
+    let critic_report = finalize_critic_report(
+        critic_issues,
+        Some(&qa_report),
+        &scene_ids,
+        &keyframes_dir,
+        &out_dir,
+    )?;
+    if !qa_report.passed || critic_report.verdict == critic::PublishVerdict::HoldForReview {
         emit_event(
             &on_event,
             RenderEvent::StageFailed {
@@ -1558,9 +1815,10 @@ pub async fn render_storyboard_with_progress(
             },
         );
         bail!(
-            "Pre-encode QA linter failed: {} issue(s). See {}.",
+            "Pre-encode QA linter failed: {} issue(s). See {} and {}.",
             qa_report.failures.len(),
-            qa_report_path.display()
+            qa_report_path.display(),
+            out_dir.join("critic_report.json").display()
         );
     }
     emit_event(
@@ -1602,17 +1860,13 @@ pub async fn render_storyboard_with_progress(
     };
 
     // ---- Final FFmpeg encode ----
-    let out_dir = options
-        .out_dir
-        .clone()
-        .unwrap_or_else(|| project_dir.join(".quel/media/videos"));
     std::fs::create_dir_all(&out_dir)?;
+    let _credits_path = resolve_and_write_stock_credits(&blueprint_id, &board.scenes, &out_dir)?;
     let output_mp4 = out_dir.join(format!("{slug}.mp4"));
     let srt_path = out_dir.join(format!("{slug}.srt"));
     let vtt_path = out_dir.join(format!("{slug}.vtt"));
     std::fs::copy(&srt_work, &srt_path)?;
     std::fs::copy(&vtt_work, &vtt_path)?;
-    let keyframes_dir = work_dir.join("keyframes");
     let first_key = qa_report
         .keyframes
         .first()
@@ -1649,14 +1903,44 @@ pub async fn render_storyboard_with_progress(
     if frames_captured == 0 {
         bail!("HTML renderer produced no frames in {}", frames_dir.display());
     }
-    let muted_loop = matches!(
-        crate::video::modes::load_blueprint(mode.as_str(), Some(&options.project_dir))
-            .map(|bp| bp.audio_policy),
-        Ok(crate::video::modes::AudioPolicy::MutedLoop)
-    );
+    let audio_policy = crate::video::modes::load_blueprint(&blueprint_id, Some(&options.project_dir))
+        .map(|bp| bp.audio_policy)
+        .unwrap_or(AudioPolicy::Vo);
+    let muted_loop = audio_policy == AudioPolicy::MutedLoop;
+
+    // Synthesize/cache micro-SFX emitted by scene primitives and execute audio mix plan.
+    let mixed_audio_path = audio_dir.join("mixed_audio.wav");
+    let final_audio_path = if muted_loop {
+        None
+    } else {
+        let beat_sec = archetype.motion.beat_sec.min.max(0.5);
+        let mut raw_sfx = Vec::new();
+        for scene in &timeline.scenes {
+            raw_sfx.extend(sfx::auto_sfx_for_primitive(&scene.layout, scene.start, beat_sec));
+        }
+        let budgeted_sfx = sfx::enforce_sfx_budget(raw_sfx, beat_sec);
+        let sfx_cache_dir = audio_dir.join("sfx_cache");
+        let mut sfx_with_paths = Vec::with_capacity(budgeted_sfx.len());
+        for ev in budgeted_sfx {
+            let wav = sfx::ensure_cached_sfx_wav(&sfx_cache_dir, &ev.id)?;
+            sfx_with_paths.push((ev, wav));
+        }
+        let mix_plan = audio_mix::build_audio_mix_plan(
+            audio_policy,
+            Some(&full_audio_path),
+            None,
+            &sfx_with_paths,
+        );
+        if audio_mix::execute_audio_mix(&mix_plan, Some(&full_audio_path), &mixed_audio_path)? {
+            Some(&mixed_audio_path)
+        } else {
+            Some(&full_audio_path)
+        }
+    };
+
     let mp4_args = build_mp4_encode_args_with_grain(
         &frames_glob,
-        if muted_loop { None } else { Some(&full_audio_path) },
+        final_audio_path.map(|p| p.as_path()),
         if muted_loop || !options.embed_subtitles {
             None
         } else {
@@ -1760,6 +2044,41 @@ pub async fn render_storyboard_with_progress(
         lint,
         warnings,
     })
+}
+
+/// Audio-first natural pacing floor per scene so Kokoro TTS never clips mid-word
+/// and viewers have comfortable reading time on charts/terminals/end cards.
+pub fn scene_pacing_duration(
+    scene_idx: usize,
+    kind: SceneKind,
+    visual_type: Option<VisualType>,
+    raw_tts_dur: f64,
+    planned_dur: Option<f64>,
+) -> f64 {
+    let base = raw_tts_dur.max(planned_dur.unwrap_or(0.0));
+    if kind == SceneKind::EndCard {
+        return base.max(3.8) + 0.80;
+    }
+    if scene_idx == 0 || kind == SceneKind::Hook {
+        return base.max(3.2) + 0.55;
+    }
+    let is_dense_visual = matches!(
+        visual_type,
+        Some(
+            VisualType::MetricChart
+                | VisualType::LiveTuiMockup
+                | VisualType::CapturedVideoZoom
+                | VisualType::CapturedUiZoom
+                | VisualType::BoundaryMatrix
+                | VisualType::Scorecard5Row
+                | VisualType::YamlCodeCard
+        )
+    );
+    if is_dense_visual {
+        base.max(5.0) + 0.65
+    } else {
+        base.max(4.0) + 0.55
+    }
 }
 
 /// Cap Playwright concurrent pages to `1` on hosts with `<= 8 GiB` total RAM.
@@ -2021,5 +2340,28 @@ mod tests {
         assert!(grain_args.iter().any(|a| a.contains("noise=alls=6:allf=t+u")));
         assert_eq!(max_playwright_pages_for_ram_gib(7.2), 1);
         assert_eq!(max_playwright_pages_for_ram_gib(16.0), 2);
+    }
+
+    #[test]
+    fn natural_pacing_floors_and_swiss_mono_cta_contrast() {
+        // Hook floor: 3.2 + 0.55 = 3.75s
+        assert!((scene_pacing_duration(0, SceneKind::Hook, None, 1.5, Some(2.0)) - 3.75).abs() < 1e-6);
+        // Never shorter than TTS + 0.55
+        assert!((scene_pacing_duration(0, SceneKind::Hook, None, 6.0, Some(2.0)) - 6.55).abs() < 1e-6);
+        // Standard feature floor: 4.0 + 0.55 = 4.55s
+        assert!((scene_pacing_duration(1, SceneKind::Beat, None, 2.0, None) - 4.55).abs() < 1e-6);
+        // Chart/Terminal floor: 5.0 + 0.65 = 5.65s
+        assert!(
+            (scene_pacing_duration(2, SceneKind::Beat, Some(VisualType::MetricChart), 2.5, None) - 5.65).abs()
+                < 1e-6
+        );
+        // End CTA floor: 3.8 + 0.80 = 4.60s
+        assert!((scene_pacing_duration(5, SceneKind::EndCard, None, 1.8, None) - 4.60).abs() < 1e-6);
+
+        // swiss-mono white pill button must have dark #080808 text contrast.
+        assert!(
+            RENDERER_JS.contains(r#".stage[data-style="swiss-mono"] .cta-btn{background:#FFFFFF;color:#080808"#),
+            "swiss-mono CTA button must force #080808 text on #FFFFFF background"
+        );
     }
 }

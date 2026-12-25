@@ -193,12 +193,12 @@ pub struct ActiveStudioJob {
 impl ActiveStudioJob {
     pub fn new_video(thread_id: String, msg_idx: usize, title: impl Into<String>) -> Self {
         let labels = [
-            "Ground product & storyboard",
-            "Resolve captured screens / CLI clips",
-            "Synthesize local voiceover & word timings",
-            "Route visuals, layouts & phrase captions",
-            "Render frames & Playwright overlap QA",
-            "Encode 1080p MP4",
+            "Grounding",
+            "Director Plan",
+            "Capture",
+            "Voiceover",
+            "Render & QA",
+            "Encode",
         ];
         Self {
             kind: StudioJobKind::Video,
@@ -460,9 +460,8 @@ pub fn sanitize_footer_paths(raw: &str) -> String {
             .unwrap_or(after_home.len());
         let path_tail = &after_home[..seg_end];
         if let Some((_user, inner)) = path_tail.split_once('/') {
-            let base = inner.rsplit('/').next().unwrap_or(inner);
-            out.push_str("~/…/");
-            out.push_str(base);
+            out.push_str("~/");
+            out.push_str(inner);
         } else {
             out.push_str("~");
         }
@@ -873,9 +872,13 @@ pub enum BackendDispatch {
     /// Render a storyboard through the local video engine into Dev Studio media.
     RenderVideo {
         mode: quel_core::VideoMode,
+        blueprint_id: String,
         storyboard: std::path::PathBuf,
         project_dir: std::path::PathBuf,
         out_dir: std::path::PathBuf,
+        shots_dir: Option<std::path::PathBuf>,
+        capture_plan: Vec<quel_core::CapturePlan>,
+        abort: quel_core::AbortFlag,
     },
 }
 
@@ -1010,6 +1013,22 @@ fn collect_studio_images(
     }
 }
 
+/// A `/videogen:<mode> <prompt>` Director planning turn running through the
+/// active provider / agent runtime; its reply is parsed + validated on finish.
+#[derive(Debug, Clone)]
+pub struct PendingVideoPlan {
+    pub thread_id: String,
+    pub mode: quel_core::VideoMode,
+    pub blueprint: quel_core::video::ModeBlueprint,
+    pub project_dir: std::path::PathBuf,
+    pub user_prompt: String,
+    pub route_label: String,
+    pub attempt: u8,
+    /// Short text shown as the user bubble instead of the long Director contract.
+    pub display_text: String,
+    pub summary: String,
+}
+
 pub struct App {
     pub state: QuelState,
     pub focus: FocusPane,
@@ -1084,6 +1103,7 @@ pub struct App {
     pub capture_abort: Option<quel_core::AbortFlag>,
     /// True while this TUI window has an active video render job.
     pub video_render_active: bool,
+    pub pending_video_plan: Option<PendingVideoPlan>,
     /// Active live auto-todo studio pipeline (video or image).
     pub active_studio_job: Option<ActiveStudioJob>,
     pub connected_cloud_providers: std::collections::HashSet<CloudProviderId>,
@@ -1219,6 +1239,7 @@ impl App {
             capture_plan: None,
             capture_abort: None,
             video_render_active: false,
+            pending_video_plan: None,
             active_studio_job: None,
             studio_images: Vec::new(),
             connected_cloud_providers: std::collections::HashSet::new(),
@@ -1481,6 +1502,7 @@ impl App {
             capture_plan: None,
             capture_abort: None,
             video_render_active: false,
+            pending_video_plan: None,
             active_studio_job: None,
             studio_images: Vec::new(),
             connected_cloud_providers: std::collections::HashSet::new(),
@@ -4494,13 +4516,222 @@ mod tests {
         let mut app = App::new_demo();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         app.dispatch_tx = Some(tx);
+        // No /providers key and no active @bot: must refuse mechanical slicing and explain both options.
+        app.active_provider = "unconfigured-test-provider".into();
+        app.native_keychain_providers.clear();
+        app.connected_cloud_providers.clear();
+        app.active_bot = None;
+        app.state.bots.clear();
+        app.state.screen = Screen::TeamChat;
         app.execute_slash_command("/videogen:technical make a video about Warden in 1080p 30fps");
         assert!(
             rx.try_recv().is_err(),
             "raw prompt must NOT bypass LLM planning to slice narration mechanically"
         );
         let toast = app.state.status_toast.unwrap_or_default();
-        assert!(toast.contains("/providers"), "expected clear error toast, got: {toast}");
+        assert!(toast.contains("/providers"), "expected /providers hint, got: {toast}");
+        assert!(toast.contains("@bot"), "expected @bot hint, got: {toast}");
+
+        // With no /providers key BUT an active CLI bot selected: routes Director planning through the agent.
+        let mut app_with_bot = App::new_demo();
+        let (tx2, mut rx2) = tokio::sync::mpsc::unbounded_channel();
+        app_with_bot.dispatch_tx = Some(tx2);
+        app_with_bot.active_provider = "unconfigured-test-provider".into();
+        app_with_bot.native_keychain_providers.clear();
+        app_with_bot.connected_cloud_providers.clear();
+        assert!(
+            app_with_bot.resolved_active_bot().is_some(),
+            "demo app should have an active bot for fallback"
+        );
+        app_with_bot.execute_slash_command("/videogen:technical make a video about Warden");
+        match rx2.try_recv().expect("expected ChatTurn for active-agent Director planning") {
+            BackendDispatch::ChatTurn { user_prompt, .. } => {
+                assert!(
+                    user_prompt.contains("ModeBlueprint"),
+                    "agent fallback must include the ModeBlueprint contract"
+                );
+            }
+            other => panic!("expected ChatTurn, got {other:?}"),
+        }
+        assert!(
+            app_with_bot.pending_video_plan.is_some(),
+            "pending_video_plan must be tracked until TurnFinished validates JSON"
+        );
+
+        // Agent-routed /videogen:x-launch shows the 6-step Todo Card without raw JSON in chat.
+        let mut app_launch = App::new_demo();
+        let (tx3, mut rx3) = tokio::sync::mpsc::unbounded_channel();
+        app_launch.dispatch_tx = Some(tx3);
+        app_launch.active_provider = "unconfigured-test-provider".into();
+        app_launch.native_keychain_providers.clear();
+        app_launch.connected_cloud_providers.clear();
+        app_launch.execute_slash_command("/videogen:x-launch launch reel for quel");
+        assert!(matches!(rx3.try_recv(), Ok(BackendDispatch::ChatTurn { .. })));
+        let job = app_launch
+            .active_studio_job
+            .as_ref()
+            .expect("6-step Live Todo Card must appear immediately");
+        assert_eq!(job.steps.len(), 6);
+        assert_eq!(job.steps[0].label, "Grounding");
+        assert_eq!(job.steps[0].status, StudioStepStatus::Done);
+        assert_eq!(job.steps[1].label, "Director Plan");
+        assert_eq!(job.steps[1].status, StudioStepStatus::Active);
+        assert_eq!(job.steps[2].label, "Capture");
+        assert_eq!(job.steps[3].label, "Voiceover");
+        assert_eq!(job.steps[4].label, "Render & QA");
+        assert_eq!(job.steps[5].label, "Encode");
+        for m in app_launch.state.direct_messages.iter().chain(app_launch.state.team_messages.iter()) {
+            assert!(
+                !m.body.contains("\"capture_plan\""),
+                "raw Director JSON must never be dumped into chat messages"
+            );
+        }
+        // Chronological order: user's `/videogen:x-launch` prompt MUST precede the `@studio` card.
+        let msgs = if !app_launch.state.direct_messages.is_empty() {
+            &app_launch.state.direct_messages
+        } else {
+            &app_launch.state.team_messages
+        };
+        let user_pos = msgs
+            .iter()
+            .position(|m| m.is_user && m.body.contains("/videogen:x-launch"))
+            .expect("user prompt message must be in transcript");
+        let studio_pos = msgs
+            .iter()
+            .position(|m| m.handle == "@studio")
+            .expect("@studio todo card must be in transcript");
+        assert!(
+            user_pos < studio_pos,
+            "user prompt (idx {user_pos}) must appear before @studio todo card (idx {studio_pos})"
+        );
+        // Live activity status reflects planning stage & retry & video step instead of static "Thinking...".
+        let mut run = ThreadRunState::new("t".into(), None, false);
+        assert_eq!(
+            crate::ui::phase1::live_activity_label(
+                &run,
+                "",
+                app_launch.pending_video_plan.as_ref(),
+                app_launch.active_studio_job.as_ref()
+            ),
+            "Drafting x-launch storyboard"
+        );
+        if let Some(plan) = app_launch.pending_video_plan.as_mut() {
+            plan.attempt = 1;
+        }
+        assert_eq!(
+            crate::ui::phase1::live_activity_label(
+                &run,
+                "",
+                app_launch.pending_video_plan.as_ref(),
+                app_launch.active_studio_job.as_ref()
+            ),
+            "Retrying plan schema (1/1)"
+        );
+        run.tool_calls.push(quel_core::ToolCallRecord {
+            name: "read".into(),
+            summary: "README.md".into(),
+            ok: None,
+            duration_ms: None,
+        });
+        assert_eq!(
+            crate::ui::phase1::live_activity_label(
+                &run,
+                "",
+                app_launch.pending_video_plan.as_ref(),
+                app_launch.active_studio_job.as_ref()
+            ),
+            "Reading README.md…"
+        );
+        run.tool_calls.clear();
+        app_launch.pending_video_plan = None;
+        if let Some(job) = app_launch.active_studio_job.as_mut() {
+            job.steps[1].status = StudioStepStatus::Done;
+            job.steps[3].status = StudioStepStatus::Active;
+            job.steps[3].detail = Some("3/8".into());
+        }
+        assert_eq!(
+            crate::ui::phase1::live_activity_label(
+                &run,
+                "",
+                None,
+                app_launch.active_studio_job.as_ref()
+            ),
+            "Voiceover · 3/8"
+        );
+
+        // Director final validation failure marks step 2 Failed (finished = true), zero `~/…/`, no "Planning complete".
+        let mut app_fail = App::new_demo();
+        let (tx4, _rx4) = tokio::sync::mpsc::unbounded_channel();
+        app_fail.dispatch_tx = Some(tx4);
+        app_fail.active_provider = "unconfigured-test-provider".into();
+        app_fail.native_keychain_providers.clear();
+        app_fail.connected_cloud_providers.clear();
+        app_fail.execute_slash_command("/videogen:x-launch launch reel");
+        let tid = app_fail
+            .pending_video_plan
+            .as_ref()
+            .unwrap()
+            .thread_id
+            .clone();
+        // Force final retry attempt so failure path executes immediately.
+        app_fail.pending_video_plan.as_mut().unwrap().attempt = 1;
+        app_fail.on_video_plan_turn_finished(&tid, "not valid json at all{{{");
+        let failed_job = app_fail.active_studio_job.as_ref().unwrap();
+        assert!(failed_job.finished, "failed Director plan must stop spinner");
+        assert!(!failed_job.ok);
+        assert_eq!(failed_job.steps[1].status, StudioStepStatus::Failed);
+        let toast = app_fail.state.status_toast.unwrap_or_default();
+        assert!(
+            toast.contains(".quel/video/last_failed_director_plan.json"),
+            "toast must contain openable path, got: {toast}"
+        );
+        assert!(!toast.contains("~/…/"), "toast must never use ~/…/ truncation");
+        assert!(
+            !toast.contains("Planning complete"),
+            "failed turn must never emit Planning complete"
+        );
+        // Verify sanitize_footer_paths never emits `~/…/`.
+        assert!(!sanitize_footer_paths("/home/alice/proj/.quel/video/last_failed_director_plan.json").contains("~/…/"));
+
+        // Non-empty capture_plan passes shots_dir: Some(<project>/.quel/video/shots) into RenderVideo.
+        let mut app_cap = App::new_demo();
+        let (tx5, mut rx5) = tokio::sync::mpsc::unbounded_channel();
+        app_cap.dispatch_tx = Some(tx5);
+        app_cap.active_provider = "unconfigured-test-provider".into();
+        app_cap.native_keychain_providers.clear();
+        app_cap.connected_cloud_providers.clear();
+        let tmp_dir = std::env::temp_dir().join(format!("quel-cap-dir-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        app_cap.state.projects[0].path = tmp_dir.to_string_lossy().into_owned();
+        let plan_json = r#"{
+          "capture_plan": [
+            { "id": "shot_1", "target_type": "terminal", "app_command": ["quel", "--version"] }
+          ],
+          "storyboard": {
+            "title": "Quel Capture Test",
+            "scenes": [
+              { "id": "s1", "kind": "hook", "headline": "One terminal.", "voiceover": "Run ten agents locally.", "visual_type": "live_tui_mockup", "layout": "title_hook", "duration_sec": 15 },
+              { "id": "s2", "kind": "end_card", "headline": "Try Quel.", "voiceover": "Clone the repo today.", "layout": "kinetic_cta", "duration_sec": 18 }
+            ]
+          }
+        }"#;
+        app_cap.execute_slash_command("/videogen:x-launch launch video");
+        let _ = rx5.try_recv(); // consume ChatTurn
+        let cap_tid = app_cap.pending_video_plan.as_ref().unwrap().thread_id.clone();
+        app_cap.on_video_plan_turn_finished(&cap_tid, plan_json);
+        match rx5.try_recv().expect("expected RenderVideo with shots_dir") {
+            BackendDispatch::RenderVideo {
+                shots_dir,
+                capture_plan,
+                ..
+            } => {
+                assert_eq!(shots_dir, Some(tmp_dir.join(".quel/video/shots")));
+                assert_eq!(capture_plan.len(), 1);
+                assert_eq!(capture_plan[0].id, "shot_1");
+            }
+            other => panic!("expected RenderVideo, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
     #[test]
@@ -4521,20 +4752,31 @@ mod tests {
         std::fs::write(&storyboard, "{}").unwrap();
         app.state.projects[0].path = dir.to_string_lossy().into_owned();
 
-        for (cmd, expected) in [
-            ("/videogen:marketing", quel_core::VideoMode::Marketing),
-            ("/videogen:technical", quel_core::VideoMode::Technical),
-            ("/videogen:presenter", quel_core::VideoMode::Presenter),
+        use quel_core::VideoMode::{Marketing, Presenter, Technical};
+        for (cmd, expected_id, expected_mode) in [
+            ("/videogen:x-launch", "x-launch", Marketing),
+            ("/videogen:reels-short", "reels-short", Marketing),
+            ("/videogen:landing-loop", "landing-loop", Marketing),
+            ("/videogen:technical", "technical", Technical),
+            ("/videogen:youtube-explainer", "youtube-explainer", Presenter),
+            ("/videogen:changelog", "changelog", Marketing),
+            ("/videogen:documentary", "documentary", Marketing),
+            ("/videogen:concept", "concept", Marketing),
+            // Legacy aliases resolve to the canonical blueprints.
+            ("/videogen:marketing", "x-launch", Marketing),
+            ("/videogen:presenter", "youtube-explainer", Presenter),
         ] {
             app.execute_slash_command(cmd);
             match rx.try_recv().expect("expected RenderVideo") {
                 BackendDispatch::RenderVideo {
                     mode,
+                    blueprint_id,
                     storyboard: picked,
                     out_dir,
                     ..
                 } => {
-                    assert_eq!(mode, expected);
+                    assert_eq!(mode, expected_mode, "{cmd}");
+                    assert_eq!(blueprint_id, expected_id, "{cmd}");
                     assert_eq!(picked, storyboard);
                     assert_eq!(out_dir, dir.join(".quel/media/videos"));
                 }
@@ -4546,29 +4788,37 @@ mod tests {
 
         app.execute_slash_command("/videogen:bogus");
         assert!(rx.try_recv().is_err());
-        assert!(
-            app.state
-                .status_toast
-                .as_deref()
-                .is_some_and(|t| t.contains("Unknown video mode")),
-            "invalid video mode must show a clean usage hint"
-        );
+        let toast = app.state.status_toast.clone().unwrap_or_default();
+        assert!(toast.contains("Unknown video mode"), "got: {toast}");
+        for id in [
+            "x-launch", "reels-short", "landing-loop", "technical",
+            "youtube-explainer", "changelog", "documentary", "concept",
+        ] {
+            assert!(toast.contains(id), "unknown-mode hint must list `{id}`: {toast}");
+        }
 
-        // Raw free-form prompt without an LLM must fail cleanly (never slice prompt into narration).
+        // Raw free-form prompt without a /providers key AND without any @bot must fail cleanly (never slice prompt).
+        let saved_bots = std::mem::take(&mut app.state.bots);
+        let saved_active = app.active_bot.take();
+        let saved_prov = std::mem::replace(&mut app.active_provider, "unconfigured-test-provider".into());
+        app.state.screen = Screen::TeamChat;
         app.execute_slash_command(
             "/videogen:technical Render a 70-second, 1080p 30fps technical video about local agents",
         );
         assert!(
             rx.try_recv().is_err(),
-            "raw prompt without LLM must not start mechanical prompt slicing"
+            "raw prompt without LLM or @bot must not start mechanical prompt slicing"
         );
         assert!(
             app.state
                 .status_toast
                 .as_deref()
-                .is_some_and(|t| t.contains("/providers")),
-            "must tell user to select a model in /providers or pass storyboard.json"
+                .is_some_and(|t| t.contains("/providers") && t.contains("@bot")),
+            "must tell user to select a model in /providers or an active @bot"
         );
+        app.state.bots = saved_bots;
+        app.active_bot = saved_active;
+        app.active_provider = saved_prov;
 
         // Explicit storyboard.json dispatches and blocks a second concurrent render.
         app.execute_slash_command(&format!("/videogen:technical {}", storyboard.display()));

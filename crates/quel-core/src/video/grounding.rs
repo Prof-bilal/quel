@@ -418,7 +418,35 @@ pub fn fit_scene_durations(
 }
 
 /// Pick metrics for a scene: explicit scene metrics first, then product context.
-pub fn scene_metrics(scene: &Scene, ctx: &ProductContext, max: usize) -> Vec<ProductMetric> {
+/// Strict display metric filter: keeps only explicit finite numeric values with
+/// concise labels (`<= 28 chars`), rejecting scraped README regex junk such as
+/// chmod modes (`0700`), prose fragments, or `A -> B` ranges.
+pub fn is_valid_display_metric(m: &ProductMetric) -> bool {
+    let label = m.label.trim();
+    let val = m.value.trim();
+    if label.is_empty() || label.chars().count() > 28 {
+        return false;
+    }
+    let low_label = label.to_ascii_lowercase();
+    let low_val = val.to_ascii_lowercase();
+    if low_label.contains("seconds")
+        || low_label.contains("tools that")
+        || low_label.contains("lockfile")
+        || low_val.contains("lockfile")
+        || val.contains("->")
+        || val.contains('→')
+    {
+        return false;
+    }
+    for mode_tok in ["0700", "0600", "0644", "0755"] {
+        if label.contains(mode_tok) || val.contains(mode_tok) {
+            return false;
+        }
+    }
+    m.numeric.is_some_and(|n| n.is_finite())
+}
+
+pub fn scene_metrics(scene: &Scene, _ctx: &ProductContext, max: usize) -> Vec<ProductMetric> {
     let mut out: Vec<ProductMetric> = scene
         .metrics
         .iter()
@@ -437,18 +465,8 @@ pub fn scene_metrics(scene: &Scene, ctx: &ProductContext, max: usize) -> Vec<Pro
             }),
             source: Some("storyboard".into()),
         })
+        .filter(is_valid_display_metric)
         .collect();
-    if out.len() < max {
-        for m in &ctx.metrics {
-            if out.iter().any(|e| e.label.eq_ignore_ascii_case(&m.label)) {
-                continue;
-            }
-            out.push(m.clone());
-            if out.len() >= max {
-                break;
-            }
-        }
-    }
     out.truncate(max);
     out
 }
@@ -520,6 +538,7 @@ mod tests {
             compare_right: None,
             cards: Vec::new(),
             callout_pills: Vec::new(),
+            expect_error: false,
         }
     }
 
@@ -651,5 +670,27 @@ mod tests {
         };
         let v4 = route_visual_type(&s4, VideoMode::Marketing, 0, &ctx(), &manifest, Some(std::path::Path::new("x.mp4")), true, false, 0);
         assert_eq!(v4, VisualType::CapturedVideoZoom);
+    }
+
+    #[test]
+    fn metric_filter_rejects_lockfile_and_chmod_junk_and_ignores_ctx_metrics() {
+        let mut s = scene("m1", SceneKind::Beat);
+        s.metrics = vec![
+            MetricInput { label: "Idle RAM".into(), value: "18 MB".into(), numeric: Some(18.0) },
+            MetricInput { label: "256 lockfile".into(), value: "256".into(), numeric: Some(256.0) },
+            MetricInput { label: "0700 and".into(), value: "0700".into(), numeric: Some(700.0) },
+            MetricInput { label: "3600 seconds".into(), value: "3600".into(), numeric: Some(3600.0) },
+            MetricInput { label: "Growth".into(), value: "386 GB -> 693 GB".into(), numeric: Some(693.0) },
+        ];
+        let mut c = ctx();
+        c.metrics.push(ProductMetric {
+            label: "Scraped".into(),
+            value: "99".into(),
+            numeric: Some(99.0),
+            source: Some("readme".into()),
+        });
+        let kept = scene_metrics(&s, &c, 4);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].label, "Idle RAM");
     }
 }

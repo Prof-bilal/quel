@@ -70,6 +70,176 @@ def clean(raw: str) -> str:
     return raw
 
 
+class _MiniCursor:
+    def __init__(self) -> None:
+        self.x = 0
+        self.y = 0
+
+
+class _MiniVT100Screen:
+    """Zero-dependency fixed cols×rows virtual terminal grid fallback for ratatui/crossterm TUIs.
+
+    Replaces raw ANSI-stripping concatenation so alternate-screen redraws render
+    as clean, readable frames even when `pyte` is not installed.
+    """
+
+    def __init__(self, cols: int, rows: int) -> None:
+        self.cols = max(1, cols)
+        self.rows = max(1, rows)
+        self._main = [[" "] * self.cols for _ in range(self.rows)]
+        self._alt = [[" "] * self.cols for _ in range(self.rows)]
+        self._grid = self._main
+        self.cursor = _MiniCursor()
+        self._saved = (0, 0)
+        self._state = "text"
+        self._esc_buf = ""
+
+    @property
+    def display(self):
+        return ["".join(row).rstrip() for row in self._grid]
+
+    def _clear_grid(self) -> None:
+        for r in range(self.rows):
+            self._grid[r] = [" "] * self.cols
+
+    def _scroll_up(self) -> None:
+        self._grid.pop(0)
+        self._grid.append([" "] * self.cols)
+
+    def _put_char(self, ch: str) -> None:
+        if ch == "\r":
+            self.cursor.x = 0
+        elif ch == "\n":
+            self.cursor.y += 1
+            if self.cursor.y >= self.rows:
+                self.cursor.y = self.rows - 1
+                self._scroll_up()
+        elif ch == "\b":
+            if self.cursor.x > 0:
+                self.cursor.x -= 1
+        elif ch == "\t":
+            nxt = min(self.cols - 1, ((self.cursor.x // 8) + 1) * 8)
+            self.cursor.x = nxt
+        elif ord(ch) >= 32:
+            if self.cursor.x >= self.cols:
+                self.cursor.x = 0
+                self.cursor.y += 1
+                if self.cursor.y >= self.rows:
+                    self.cursor.y = self.rows - 1
+                    self._scroll_up()
+            self._grid[self.cursor.y][self.cursor.x] = ch
+            self.cursor.x += 1
+
+    def _handle_csi(self, params: str, final: str) -> None:
+        priv = params.startswith("?")
+        if priv:
+            p_str = params[1:]
+            nums = [int(p) for p in p_str.split(";") if p.isdigit()]
+            if final in ("h", "l"):
+                for n in nums:
+                    if n in (1049, 47, 1047):
+                        if final == "h":
+                            self._grid = self._alt
+                            self._clear_grid()
+                            self.cursor.x = 0
+                            self.cursor.y = 0
+                        else:
+                            self._grid = self._main
+            return
+
+        parts = params.split(";") if params else []
+        def p(i: int, default: int = 1) -> int:
+            if i < len(parts) and parts[i].isdigit():
+                v = int(parts[i])
+                return v if v > 0 else default
+            return default
+
+        if final in ("H", "f"):
+            self.cursor.y = max(0, min(self.rows - 1, p(0, 1) - 1))
+            self.cursor.x = max(0, min(self.cols - 1, p(1, 1) - 1))
+        elif final == "A":
+            self.cursor.y = max(0, self.cursor.y - p(0, 1))
+        elif final == "B":
+            self.cursor.y = min(self.rows - 1, self.cursor.y + p(0, 1))
+        elif final == "C":
+            self.cursor.x = min(self.cols - 1, self.cursor.x + p(0, 1))
+        elif final == "D":
+            self.cursor.x = max(0, self.cursor.x - p(0, 1))
+        elif final == "G":
+            self.cursor.x = max(0, min(self.cols - 1, p(0, 1) - 1))
+        elif final == "d":
+            self.cursor.y = max(0, min(self.rows - 1, p(0, 1) - 1))
+        elif final == "s":
+            self._saved = (self.cursor.x, self.cursor.y)
+        elif final == "u":
+            self.cursor.x, self.cursor.y = self._saved
+        elif final == "J":
+            mode = int(parts[0]) if parts and parts[0].isdigit() else 0
+            if mode == 2 or mode == 3:
+                self._clear_grid()
+            elif mode == 0:
+                for c in range(self.cursor.x, self.cols):
+                    self._grid[self.cursor.y][c] = " "
+                for r in range(self.cursor.y + 1, self.rows):
+                    self._grid[r] = [" "] * self.cols
+            elif mode == 1:
+                for r in range(0, self.cursor.y):
+                    self._grid[r] = [" "] * self.cols
+                for c in range(0, min(self.cursor.x + 1, self.cols)):
+                    self._grid[self.cursor.y][c] = " "
+        elif final == "K":
+            mode = int(parts[0]) if parts and parts[0].isdigit() else 0
+            if mode == 2:
+                self._grid[self.cursor.y] = [" "] * self.cols
+            elif mode == 0:
+                for c in range(self.cursor.x, self.cols):
+                    self._grid[self.cursor.y][c] = " "
+            elif mode == 1:
+                for c in range(0, min(self.cursor.x + 1, self.cols)):
+                    self._grid[self.cursor.y][c] = " "
+
+    def feed(self, data: str) -> None:
+        for ch in data:
+            if self._state == "text":
+                if ch == "\x1b":
+                    self._state = "esc"
+                    self._esc_buf = ""
+                else:
+                    self._put_char(ch)
+            elif self._state == "esc":
+                if ch == "[":
+                    self._state = "csi"
+                    self._esc_buf = ""
+                elif ch == "]":
+                    self._state = "osc"
+                    self._esc_buf = ""
+                else:
+                    self._state = "text"
+            elif self._state == "osc":
+                if ch == "\x07":
+                    self._state = "text"
+                elif ch == "\x1b":
+                    self._state = "osc_esc"
+            elif self._state == "osc_esc":
+                self._state = "text"
+            elif self._state == "csi":
+                if "@" <= ch <= "~":
+                    self._handle_csi(self._esc_buf, ch)
+                    self._state = "text"
+                else:
+                    self._esc_buf += ch
+                    if len(self._esc_buf) > 64:
+                        self._state = "text"
+
+
+class _MiniStream:
+    def __init__(self, screen: _MiniVT100Screen) -> None:
+        self._screen = screen
+
+    def feed(self, data: str) -> None:
+        self._screen.feed(data)
+
+
 def set_winsize(fd: int, rows: int, cols: int) -> None:
     winsize = struct.pack("HHHH", rows, cols, 0, 0)
     fcntl.ioctl(fd, termios.TIOCSWINSZ, winsize)
@@ -146,6 +316,9 @@ def main() -> int:
         except Exception:
             screen = None
             stream = None
+    if screen is None or stream is None:
+        screen = _MiniVT100Screen(cols, rows)
+        stream = _MiniStream(screen)
 
     def snapshot_text() -> str:
         if screen is not None:

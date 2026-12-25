@@ -333,28 +333,100 @@ pub fn live_phase_label(run: &crate::app::ThreadRunState, msg_body: &str) -> Str
     }
 }
 
+/// Truncate text to fit `max_w` terminal display columns using `unicode_width`
+/// so the live activity header row never wraps or breaks borders.
+fn truncate_unicode_width(text: &str, max_w: usize) -> String {
+    use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+    if max_w == 0 {
+        return String::new();
+    }
+    if text.width() <= max_w {
+        return text.to_string();
+    }
+    if max_w == 1 {
+        return "…".to_string();
+    }
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in text.chars() {
+        let cw = ch.width().unwrap_or(0);
+        if used + cw >= max_w {
+            break;
+        }
+        out.push(ch);
+        used += cw;
+    }
+    out.push('…');
+    out
+}
+
+/// Event-driven Claude Code-style live activity label:
+/// 1. Active tool call (verb + target, e.g. `Reading README.md…`)
+/// 2. Active Director planning stage (e.g. `Drafting x-launch storyboard`)
+/// 3. Active Video Studio step + detail (e.g. `Voiceover · 3/8`)
+/// 4. Fallback to `live_phase_label` (`Writing…` / `Thinking…`).
+pub fn live_activity_label(
+    run: &crate::app::ThreadRunState,
+    msg_body: &str,
+    pending_plan: Option<&crate::app::PendingVideoPlan>,
+    studio_job: Option<&crate::app::ActiveStudioJob>,
+) -> String {
+    if run.tool_calls.iter().any(|tc| tc.ok.is_none()) {
+        return live_phase_label(run, msg_body);
+    }
+    if let Some(plan) = pending_plan {
+        return if plan.attempt > 0 {
+            "Retrying plan schema (1/1)".to_string()
+        } else {
+            format!("Drafting {} storyboard", plan.blueprint.id)
+        };
+    }
+    if let Some(job) = studio_job.filter(|j| !j.finished)
+        && let Some(step) = job
+            .steps
+            .iter()
+            .find(|s| s.status == crate::app::StudioStepStatus::Active)
+    {
+        return match step.detail.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
+            Some(detail) => format!("{} · {detail}", step.label),
+            None => step.label.clone(),
+        };
+    }
+    live_phase_label(run, msg_body)
+}
+
 fn push_live_header_status<'a>(
     spans: &mut Vec<Span<'a>>,
     run: &crate::app::ThreadRunState,
     msg_body: &str,
     spinner: &'static str,
+    pending_plan: Option<&crate::app::PendingVideoPlan>,
+    studio_job: Option<&crate::app::ActiveStudioJob>,
+    max_width: usize,
 ) {
-    let phase = live_phase_label(run, msg_body);
+    let elapsed_txt = format!(" · {:.1}s", run.started_at.elapsed().as_secs_f32());
+    let live_summary = format_live_tool_summary(&run.tool_calls);
+    let summary_txt = if live_summary.is_empty() {
+        String::new()
+    } else {
+        format!(" · {live_summary}")
+    };
+    let used_cols = spans.iter().map(|s| s.width()).sum::<usize>()
+        + 5 // " · " + spinner + " "
+        + elapsed_txt.len();
+    let phase_raw = live_activity_label(run, msg_body, pending_plan, studio_job);
+    let avail = max_width.saturating_sub(used_cols).max(12);
+    let phase = truncate_unicode_width(&phase_raw, avail);
     spans.push(Span::styled(
         format!(" · {spinner} {phase}"),
         theme::amber_bold(),
     ));
-    let live_summary = format_live_tool_summary(&run.tool_calls);
-    if !live_summary.is_empty() {
-        spans.push(Span::styled(
-            format!(" · {live_summary}"),
-            theme::muted_style(),
-        ));
+    if !summary_txt.is_empty()
+        && used_cols + phase.len() + summary_txt.len() <= max_width
+    {
+        spans.push(Span::styled(summary_txt, theme::muted_style()));
     }
-    spans.push(Span::styled(
-        format!(" · {:.1}s", run.started_at.elapsed().as_secs_f32()),
-        theme::amber_bold(),
-    ));
+    spans.push(Span::styled(elapsed_txt, theme::amber_bold()));
 }
 
 #[derive(Default)]
@@ -620,7 +692,19 @@ fn push_activity_section<'a>(
 
     if msg.thinking_expanded {
         if let Some(thinking) = &msg.thinking {
-            for tl in thinking.lines() {
+            const MAX_EXPANDED_THOUGHT_LINES: usize = 24;
+            let all_lines: Vec<&str> = thinking.lines().collect();
+            let hidden = all_lines.len().saturating_sub(MAX_EXPANDED_THOUGHT_LINES);
+            if hidden > 0 {
+                lines.push(Line::from(Span::styled(
+                    format!(
+                        "    │ … showing last {MAX_EXPANDED_THOUGHT_LINES} of {} lines",
+                        all_lines.len()
+                    ),
+                    theme::muted_style(),
+                )));
+            }
+            for tl in all_lines.into_iter().skip(hidden) {
                 lines.push(Line::from(Span::styled(
                     format!("    │ {tl}"),
                     theme::muted_style(),
@@ -810,7 +894,15 @@ pub fn render_team_chat(frame: &mut Frame, app: &App, area: Rect, focused: bool)
             Span::styled(msg.handle.clone(), theme::amber_bold()),
         ];
         if let Some(run) = team_run.filter(|_| is_streaming) {
-            push_live_header_status(&mut header_spans, run, &msg.body, app.spinner_glyph());
+            push_live_header_status(
+                &mut header_spans,
+                run,
+                &msg.body,
+                app.spinner_glyph(),
+                app.pending_video_plan.as_ref(),
+                app.active_studio_job.as_ref(),
+                area.width.saturating_sub(4) as usize,
+            );
         } else {
             header_spans.push(Span::styled(
                 format!(" · {}", msg.timestamp),
@@ -1050,7 +1142,15 @@ pub fn render_direct_chat(
             Span::styled(msg.handle.clone(), theme::amber_bold()),
         ];
         if let Some(run) = dm_run.filter(|_| is_streaming) {
-            push_live_header_status(&mut header_spans, run, &msg.body, app.spinner_glyph());
+            push_live_header_status(
+                &mut header_spans,
+                run,
+                &msg.body,
+                app.spinner_glyph(),
+                app.pending_video_plan.as_ref(),
+                app.active_studio_job.as_ref(),
+                area.width.saturating_sub(4) as usize,
+            );
         } else {
             header_spans.push(Span::styled(
                 format!(" · {}", msg.timestamp),

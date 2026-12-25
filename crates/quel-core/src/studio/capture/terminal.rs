@@ -295,8 +295,43 @@ impl CaptureDriver for TerminalDriver {
         let script_path = work_dir.join("pty_driver.py");
         std::fs::write(&script_path, PTY_DRIVER_PY)?;
 
+        // Resolve relative `app_command[0]` (e.g. `target/debug/quel`) against ancestor
+        // project directories since `pty_driver.py` runs with `cwd = shots_dir`.
+        let mut resolved_command = plan.app_command.clone();
+        if let Some(bin) = resolved_command.first_mut() {
+            let bin_path = Path::new(bin.as_str());
+            if !bin_path.is_absolute() {
+                let mut found: Option<PathBuf> = None;
+                let mut cursor = Some(shots_dir.as_path());
+                for _ in 0..6 {
+                    let Some(dir) = cursor else { break };
+                    let cand = dir.join(bin_path);
+                    if cand.is_file() {
+                        found = Some(cand);
+                        break;
+                    }
+                    if bin == "quel" {
+                        for rel in ["target/release/quel", "target/debug/quel"] {
+                            let c2 = dir.join(rel);
+                            if c2.is_file() {
+                                found = Some(c2);
+                                break;
+                            }
+                        }
+                        if found.is_some() {
+                            break;
+                        }
+                    }
+                    cursor = dir.parent();
+                }
+                if let Some(abs) = found {
+                    *bin = abs.display().to_string();
+                }
+            }
+        }
+
         let mut pty_plan = serde_json::json!({
-            "app_command": plan.app_command,
+            "app_command": resolved_command,
             "steps": plan.steps,
             "min_duration_s": plan.min_duration_s.unwrap_or(3.5),
             "terminal_cols": plan.terminal_cols,

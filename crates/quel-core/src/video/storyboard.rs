@@ -472,6 +472,9 @@ pub struct Scene {
     /// Kinetic callout pills anchored outside code or beside presenter.
     #[serde(default)]
     pub callout_pills: Vec<String>,
+    /// Allow expected error/crash output in captured terminal transcripts for this scene.
+    #[serde(default)]
+    pub expect_error: bool,
 }
 
 impl Scene {
@@ -726,6 +729,7 @@ impl Storyboard {
                 compare_right: None,
                 cards: Vec::new(),
                 callout_pills: Vec::new(),
+                expect_error: false,
             });
         }
         let end_voice = format!(
@@ -771,6 +775,7 @@ impl Storyboard {
             compare_right: None,
             cards: Vec::new(),
             callout_pills: Vec::new(),
+            expect_error: false,
         });
         Storyboard {
             project: project_dir
@@ -1104,6 +1109,7 @@ fn build_prompt_scenes(
             compare_right: None,
             cards: Vec::new(),
             callout_pills: Vec::new(),
+            expect_error: false,
         });
     }
     Some(scenes)
@@ -2363,6 +2369,7 @@ mod tests {
             compare_right: None,
             cards: Vec::new(),
             callout_pills: Vec::new(),
+            expect_error: false,
         };
         assert_eq!(hook.render_caption_text(), "One clean pipeline for real product footage.");
         let mut no_body = hook.clone();

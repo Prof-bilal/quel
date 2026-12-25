@@ -131,6 +131,50 @@ impl QuelMcpMux {
         reaped
     }
 
+    /// Spawn a background task that periodically reaps spawned MCP servers idle
+    /// for at least `idle_ttl`. Disabled when `idle_ttl.is_zero()`.
+    pub fn spawn_idle_reaper(
+        &self,
+        interval: std::time::Duration,
+        idle_ttl: std::time::Duration,
+    ) -> tokio::task::JoinHandle<()> {
+        let mux = self.clone();
+        tokio::spawn(async move {
+            if idle_ttl.is_zero() || interval.is_zero() {
+                return;
+            }
+            let mut ticker = tokio::time::interval(interval);
+            ticker.tick().await; // skip immediate tick
+            loop {
+                ticker.tick().await;
+                let _reaped = mux.reap_idle_servers(std::time::Instant::now(), idle_ttl);
+            }
+        })
+    }
+
+    /// Run the Unix-socket accept loop with periodic idle MCP server reaping.
+    pub async fn serve_listener(
+        self,
+        listener: UnixListener,
+        idle_ttl: std::time::Duration,
+    ) -> Result<()> {
+        let reaper_interval = std::time::Duration::from_secs(30);
+        let reaper = self.spawn_idle_reaper(reaper_interval, idle_ttl);
+        let res = loop {
+            match listener.accept().await {
+                Ok((stream, _)) => {
+                    let mux = self.clone();
+                    tokio::spawn(async move {
+                        let _ = mux.serve_connection(stream).await;
+                    });
+                }
+                Err(err) => break Err(err.into()),
+            }
+        };
+        reaper.abort();
+        res
+    }
+
     pub fn default_socket_path() -> PathBuf {
         if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR") {
             return PathBuf::from(runtime_dir).join("quel").join("mcp-mux.sock");

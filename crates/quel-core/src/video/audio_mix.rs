@@ -142,10 +142,12 @@ pub fn build_audio_mix_plan(
     bgm_path: Option<&Path>,
     sfx_events: &[(SfxEvent, PathBuf)],
 ) -> AudioMixPlan {
-    if audio_policy == AudioPolicy::MutedLoop || voice_wav.is_none() {
+    if audio_policy == AudioPolicy::MutedLoop {
         return AudioMixPlan::MutedNoAudio;
     }
-    let vo = voice_wav.unwrap();
+    let Some(vo) = voice_wav else {
+        return AudioMixPlan::MutedNoAudio;
+    };
     if bgm_path.is_none() && sfx_events.is_empty() {
         return AudioMixPlan::PassThroughVoice;
     }

@@ -399,7 +399,8 @@ pub fn kokoro_backend(
         voices,
         voice: tts
             .voice
-            .clone()
+            .as_deref()
+            .map(crate::video::audio_mix::resolve_voice_preset)
             .filter(|v| !v.trim().is_empty())
             .unwrap_or_else(|| "af_heart".into()),
         speed: KOKORO_SPEED,

@@ -53,7 +53,9 @@ pub fn render(frame: &mut Frame, app: &App) {
     } else {
         1
     };
-    let composer_total_h = (5 + input_h + chips_h).min(area.height.saturating_sub(8).max(6));
+    let notice_h = composer_notice_lines(app, composer_inner_w).len() as u16;
+    let composer_total_h =
+        (5 + input_h + chips_h + notice_h).min(area.height.saturating_sub(8).max(6));
     let right_rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -594,6 +596,26 @@ pub fn wrap_composer_lines(text: &str, inner_width: u16) -> Vec<String> {
 }
 
 /// Auto-grow composer input height from 1 up to 6 lines as text wraps or newlines are added.
+/// Status/error toast wrapped to at most 2 lines, shown ABOVE the chat bar
+/// (never truncated into the bottom meta row).
+fn composer_notice_lines(app: &App, width: u16) -> Vec<String> {
+    let Some(raw) = app.state.status_toast.as_deref() else {
+        return Vec::new();
+    };
+    let text = crate::app::sanitize_footer_paths(raw);
+    if text.trim().is_empty() {
+        return Vec::new();
+    }
+    let mut lines = wrap_composer_lines(&text, width.saturating_sub(2));
+    if lines.len() > 2 {
+        lines.truncate(2);
+        if let Some(last) = lines.last_mut() {
+            last.push('…');
+        }
+    }
+    lines
+}
+
 pub fn composer_input_height(text: &str, inner_width: u16) -> u16 {
     (wrap_composer_lines(text, inner_width).len().clamp(1, 6)) as u16
 }
@@ -618,11 +640,19 @@ fn render_composer(frame: &mut Frame, app: &App, area: Rect) {
     let raw_text = app.composer_text();
     let has_chips = !app.composer_attachments.is_empty();
     let chips_h: u16 = if has_chips { 1 } else { 0 };
-    let max_input_h = inner.height.saturating_sub(4 + chips_h).clamp(1, 6);
+    let notice_lines = composer_notice_lines(app, inner.width);
+    let notice_h = notice_lines.len() as u16;
+    let max_input_h = inner
+        .height
+        .saturating_sub(4 + chips_h + notice_h)
+        .clamp(1, 6);
     let wrapped = wrap_composer_lines(&raw_text, inner.width.saturating_sub(2));
     let input_h = (wrapped.len() as u16).clamp(1, max_input_h);
 
-    let mut constraints = Vec::with_capacity(7);
+    let mut constraints = Vec::with_capacity(8);
+    if notice_h > 0 {
+        constraints.push(Constraint::Length(notice_h)); // Status / error notice above chat bar
+    }
     if has_chips {
         constraints.push(Constraint::Length(1)); // Attachment chips bar
     }
@@ -639,6 +669,20 @@ fn render_composer(frame: &mut Frame, app: &App, area: Rect) {
         .split(inner);
 
     let mut row_idx = 0usize;
+    if notice_h > 0 {
+        let notice_area = rows[row_idx];
+        row_idx += 1;
+        let lines: Vec<Line> = notice_lines
+            .iter()
+            .map(|l| {
+                Line::from(vec![
+                    Span::styled("⚠ ", theme::amber_bold()),
+                    Span::styled(l.clone(), Style::default().fg(theme::PRIMARY)),
+                ])
+            })
+            .collect();
+        frame.render_widget(Paragraph::new(lines), notice_area);
+    }
     {
         let mut rects = app.attachment_chip_rects.borrow_mut();
         rects.clear();
@@ -807,20 +851,8 @@ fn render_composer(frame: &mut Frame, app: &App, area: Rect) {
         .as_ref()
         .filter(|j| !j.finished)
         .map(|j| crate::app::format_studio_footer_ticker(j, app.spinner_glyph(), max_left));
-    let sanitized_toast = app.state.status_toast.as_deref().map(|t| {
-        let s = crate::app::sanitize_footer_paths(t);
-        if max_left > 1 && s.chars().count() > max_left {
-            let mut clipped: String = s.chars().take(max_left - 1).collect();
-            clipped.push('…');
-            clipped
-        } else {
-            s
-        }
-    });
-    let left_text = studio_ticker
-        .as_deref()
-        .or(sanitized_toast.as_deref())
-        .unwrap_or(default_hint);
+    // Status/error toasts render above the chat bar (see `composer_notice_lines`).
+    let left_text = studio_ticker.as_deref().unwrap_or(default_hint);
     let left_style = if studio_ticker.is_some() {
         theme::amber_bold()
     } else {

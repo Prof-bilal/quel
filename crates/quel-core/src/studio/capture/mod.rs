@@ -311,6 +311,73 @@ pub fn require_approval(plan: &CapturePlan, approval: &CaptureApproval) -> Resul
     Ok(())
 }
 
+/// Default per-shot hard timeout during automated capture-before-render.
+pub const DEFAULT_SHOT_TIMEOUT_SECS: u64 = 30;
+
+/// Execute a single capture shot with a hard timeout and fail-soft warning.
+/// Propagates `parent_abort` (e.g. TUI `[x] cancel` / `Esc`) and guarantees the
+/// child process group is killed via `AbortFlag` on timeout or cancellation.
+pub async fn capture_shot_with_timeout(
+    plan: &CapturePlan,
+    parent_abort: &AbortFlag,
+    timeout: Duration,
+) -> (Vec<ShotEntry>, Option<String>) {
+    if parent_abort.is_triggered() {
+        return (
+            Vec::new(),
+            Some(format!("{} cancelled before start", plan.id)),
+        );
+    }
+    let shot_abort = AbortFlag::new();
+    let plan_clone = plan.clone();
+    let shot_abort_task = shot_abort.clone();
+    let mut handle = tokio::spawn(async move {
+        let approval = CaptureApproval::grant(&plan_clone);
+        let driver = driver_for(plan_clone.target_type);
+        driver.capture(&plan_clone, &approval, &shot_abort_task).await
+    });
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        tokio::select! {
+            res = &mut handle => {
+                return match res {
+                    Ok(Ok(entries)) => (entries, None),
+                    Ok(Err(err)) => (
+                        Vec::new(),
+                        Some(format!("{} failed ({err:#}) — skipping capture", plan.id)),
+                    ),
+                    Err(join_err) => (
+                        Vec::new(),
+                        Some(format!("{} task failed ({join_err}) — skipping capture", plan.id)),
+                    ),
+                };
+            }
+            _ = tokio::time::sleep(Duration::from_millis(50)) => {
+                if parent_abort.is_triggered() {
+                    shot_abort.trigger();
+                    let _ = tokio::time::timeout(Duration::from_secs(2), &mut handle).await;
+                    return (
+                        Vec::new(),
+                        Some(format!("{} cancelled", plan.id)),
+                    );
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    shot_abort.trigger();
+                    let _ = tokio::time::timeout(Duration::from_secs(2), &mut handle).await;
+                    return (
+                        Vec::new(),
+                        Some(format!(
+                            "{} timed out after {}s — skipping capture",
+                            plan.id,
+                            timeout.as_secs()
+                        )),
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// Immediate abort kill-switch (`Ctrl+C` / `Esc`). Cloneable and shared by
 /// the CLI signal handler, TUI key handler, and every driver child process.
 #[derive(Debug, Clone, Default)]
@@ -786,6 +853,64 @@ mod tests {
         changed.app_command = vec!["rm".into(), "-rf".into(), "/".into()];
         let err = require_approval(&changed, &approval).expect_err("changed plan must fail");
         assert!(format!("{err:#}").contains("does not match"));
+    }
+
+    #[tokio::test]
+    async fn run_abortable_cmd_kills_sleeping_process_on_abort_flag() {
+        let abort = AbortFlag::new();
+        let abort_trigger = abort.clone();
+        let log_path = std::env::temp_dir().join(format!("quel-cap-abort-{}.log", std::process::id()));
+        let start = std::time::Instant::now();
+        let trigger_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            abort_trigger.trigger();
+        });
+        let args = vec!["-c".to_string(), "sleep 5".to_string()];
+        let res = run_cancelable("sh", &args, &[], None, &log_path, &abort).await;
+        let _ = trigger_task.await;
+        let _ = std::fs::remove_file(&log_path);
+        assert!(res.is_err(), "sleeping command must abort when AbortFlag triggers");
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "abort must kill process promptly (took {:?})",
+            start.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn capture_shot_with_timeout_skips_slow_shot_without_hanging() {
+        let tmp = std::env::temp_dir().join(format!("quel-cap-to-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let plan = CapturePlan {
+            id: "shot_sleep".into(),
+            target_type: CaptureTargetType::Terminal,
+            shots_dir: tmp.clone(),
+            app_command: vec!["sh".into(), "-c".into(), "sleep 5".into()],
+            url: None,
+            steps: Vec::new(),
+            window: None,
+            input_actions: Vec::new(),
+            output_path: None,
+            manual_guided: false,
+            min_duration_s: None,
+            terminal_cols: None,
+            terminal_rows: None,
+        };
+        let abort = AbortFlag::new();
+        let start = std::time::Instant::now();
+        let (entries, warn) =
+            capture_shot_with_timeout(&plan, &abort, Duration::from_secs(1)).await;
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert!(entries.is_empty());
+        assert!(
+            warn.as_deref().is_some_and(|w| w.contains("timed out after 1s")),
+            "expected clear timeout warning, got {warn:?}"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(4),
+            "capture_shot_with_timeout must return promptly (took {:?})",
+            start.elapsed()
+        );
     }
 
     #[test]

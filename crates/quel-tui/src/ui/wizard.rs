@@ -378,7 +378,7 @@ fn render_step_warden(frame: &mut Frame, w: &CreateBotWizard, area: Rect) {
             None,
         ),
         (
-            "Creative Power: videogen (Veo/Kling/Wan)",
+            "Creative Power: videogen (local Kokoro + Chromium + FFmpeg)",
             w.powers.videogen,
             None,
         ),

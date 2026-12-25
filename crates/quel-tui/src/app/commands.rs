@@ -967,9 +967,15 @@ impl App {
                     self.slash_popup_open = false;
                     keep_composer = true;
                     self.state.status_toast = Some(
-                        "Usage: /videogen:<marketing|technical|presenter> [storyboard.json]".into(),
+                        "Usage: /videogen:<x-launch|reels-short|landing-loop|technical|youtube-explainer|changelog|documentary|concept> [storyboard.json]".into(),
                     );
-                } else if let Some(mode) = quel_core::VideoMode::from_str_loose(raw_mode) {
+                } else if let Some(blueprint) = {
+                    // Canonicalize aliases first so load_blueprint never eprintln!s into the TUI.
+                    let (canonical, _) = quel_core::video::resolve_mode_alias(raw_mode);
+                    quel_core::video::load_blueprint(&canonical, Some(&self.active_project_dir())).ok()
+                } {
+                    let mode = quel_core::video::video_mode_for_blueprint(&blueprint.id);
+                    let blueprint_id = blueprint.id.clone();
                     if self.video_render_active {
                         self.state.status_toast = Some(
                             "Video render already running · wait for it to finish".into(),
@@ -978,63 +984,32 @@ impl App {
                         let current_project = self.active_project_dir();
                         let analysis = analyze_video_prompt(raw_path.trim(), &current_project, &self.state.projects);
                         let project_dir = analysis.project_dir.clone();
-                        match resolve_video_storyboard(&project_dir, raw_path.trim(), mode, analysis.target_url.clone()) {
-                            Ok(storyboard) => {
-                                if let Some(tx) = self.dispatch_tx.clone() {
-                                    let out_dir = project_dir.join(".quel/media/videos");
-                                    let sent = tx
-                                        .send(BackendDispatch::RenderVideo {
-                                            mode,
-                                            storyboard,
-                                            project_dir: project_dir.clone(),
-                                            out_dir,
-                                        })
-                                        .is_ok();
-                                    if sent {
-                                        self.video_render_active = true;
-                                        let tid = match &self.state.screen {
-                                            Screen::DirectChat { bot_handle } => {
-                                                self.active_thread_key_for_bot(bot_handle)
-                                            }
-                                            _ => "team".into(),
-                                        };
-                                        let msg_idx = self.push_studio_job_placeholder(
-                                            &tid,
-                                            "Video Studio",
-                                            "@studio",
-                                        );
-                                        let mut job = super::ActiveStudioJob::new_video(
-                                            tid,
-                                            msg_idx,
-                                            format!("{} video", mode.label()),
-                                        );
-                                        if let Some(step1) = job.steps.first_mut() {
-                                            step1.status = super::StudioStepStatus::Active;
-                                            step1.detail = Some(analysis.summary());
-                                        }
-                                        self.active_studio_job = Some(job);
-                                        self.sync_studio_job_message();
-                                        self.state.status_toast = Some(format!(
-                                            "Video: {} · {}",
-                                            mode.label(),
-                                            super::sanitize_footer_paths(&analysis.summary())
-                                        ));
-                                    } else {
-                                        self.state.status_toast =
-                                            Some("Video backend is not available".into());
-                                    }
-                                } else {
-                                    self.state.status_toast = Some(
-                                        "Video rendering is only available in the live TUI".into(),
-                                    );
-                                }
+                        if video_arg_is_prompt(&project_dir, raw_path.trim()) {
+                            self.start_video_planning(
+                                mode,
+                                blueprint.clone(),
+                                raw_path.trim(),
+                                project_dir,
+                                analysis.target_url.clone(),
+                                analysis.summary(),
+                            );
+                        } else {
+                            match resolve_video_storyboard(&project_dir, raw_path.trim(), mode, analysis.target_url.clone()) {
+                                Ok(storyboard) => self.dispatch_video_render(
+                                    mode,
+                                    &blueprint_id,
+                                    storyboard,
+                                    project_dir,
+                                    Vec::new(),
+                                    &analysis.summary(),
+                                ),
+                                Err(err) => self.state.status_toast = Some(err),
                             }
-                            Err(err) => self.state.status_toast = Some(err),
                         }
                     }
                 } else {
                     self.state.status_toast = Some(format!(
-                        "Unknown video mode `{raw_mode}` · use /videogen:marketing, /videogen:technical, or /videogen:presenter"
+                        "Unknown video mode `{raw_mode}` · use /videogen:x-launch, reels-short, landing-loop, technical, youtube-explainer, changelog, documentary, or concept (aliases: marketing, presenter)"
                     ));
                 }
             }
@@ -1504,9 +1479,7 @@ fn resolve_video_storyboard(
         if raw_path.ends_with(".json") {
             return Err(format!("Storyboard not found: {raw_path}"));
         }
-        return Err(
-            "Video Director LLM planning requires a configured model in /providers, or pass an explicit storyboard.json path. Refusing to slice raw prompt text into narration.".into(),
-        );
+        return Err(quel_core::video::VIDEO_PLANNER_UNAVAILABLE_MSG.into());
     }
     for rel in [".quel/video/storyboard.json", "storyboard.json"] {
         let candidate = project_dir.join(rel);
@@ -1537,6 +1510,388 @@ fn resolve_video_storyboard(
         return Ok(path);
     }
     Err("No storyboard found. Run /videogen:<mode> <prompt> or pass a storyboard.json path.".into())
+}
+
+/// True when the `/videogen` argument is free-form prompt text rather than a
+/// storyboard path (existing file or `*.json`).
+fn video_arg_is_prompt(project_dir: &std::path::Path, raw: &str) -> bool {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.ends_with(".json") {
+        return false;
+    }
+    let candidate = std::path::PathBuf::from(raw);
+    let resolved = if candidate.is_absolute() || candidate.exists() {
+        candidate
+    } else {
+        project_dir.join(candidate)
+    };
+    !resolved.is_file()
+}
+
+impl App {
+    /// `/providers` API key / local model ready for the active provider?
+    fn active_provider_ready_for_planning(&self) -> bool {
+        let prov = self
+            .active_provider
+            .split('/')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        self.native_provider_configured(&prov)
+    }
+
+    pub(super) fn video_planner_route(&self) -> quel_core::video::VideoPlannerRoute {
+        quel_core::video::choose_video_planner_route(
+            self.active_provider_ready_for_planning(),
+            self.resolved_active_bot(),
+        )
+    }
+
+    /// Dispatch the final render once a storyboard.json is ready.
+    pub(super) fn dispatch_video_render(
+        &mut self,
+        mode: quel_core::VideoMode,
+        blueprint_id: &str,
+        storyboard: std::path::PathBuf,
+        project_dir: std::path::PathBuf,
+        mut capture_plan: Vec<quel_core::CapturePlan>,
+        summary: &str,
+    ) {
+        let Some(tx) = self.dispatch_tx.clone() else {
+            self.state.status_toast =
+                Some("Video rendering is only available in the live TUI".into());
+            return;
+        };
+        let out_dir = project_dir.join(".quel/media/videos");
+        let shots_dir = if capture_plan.is_empty() {
+            None
+        } else {
+            let dir = project_dir.join(".quel/video/shots");
+            for item in &mut capture_plan {
+                item.shots_dir = dir.clone();
+            }
+            Some(dir)
+        };
+        let abort = quel_core::AbortFlag::new();
+        self.capture_abort = Some(abort.clone());
+        let sent = tx
+            .send(BackendDispatch::RenderVideo {
+                mode,
+                blueprint_id: blueprint_id.to_string(),
+                storyboard,
+                project_dir,
+                out_dir,
+                shots_dir,
+                capture_plan,
+                abort,
+            })
+            .is_ok();
+        if !sent {
+            self.state.status_toast = Some("Video backend is not available".into());
+            return;
+        }
+        self.video_render_active = true;
+        let tid = match &self.state.screen {
+            Screen::DirectChat { bot_handle } => self.active_thread_key_for_bot(bot_handle),
+            _ => "team".into(),
+        };
+        let msg_idx = self.push_studio_job_placeholder(&tid, "Video Studio", "@studio");
+        let mut job =
+            super::ActiveStudioJob::new_video(tid, msg_idx, format!("{blueprint_id} video"));
+        if let Some(step1) = job.steps.first_mut() {
+            step1.status = super::StudioStepStatus::Active;
+            step1.detail = Some(summary.to_string());
+        }
+        self.active_studio_job = Some(job);
+        self.sync_studio_job_message();
+        self.state.status_toast = Some(format!(
+            "Video: {blueprint_id} · {}",
+            super::sanitize_footer_paths(summary)
+        ));
+    }
+
+    /// Plan `/videogen:<mode> <prompt>` through the `/providers` model or, as a
+    /// fallback, the active CLI agent bot. Never slices raw prompt text.
+    pub(super) fn start_video_planning(
+        &mut self,
+        mode: quel_core::VideoMode,
+        blueprint: quel_core::video::ModeBlueprint,
+        prompt: &str,
+        project_dir: std::path::PathBuf,
+        target_url: Option<String>,
+        summary: String,
+    ) {
+        use quel_core::video::VideoPlannerRoute as Route;
+        let route = self.video_planner_route();
+        let route_label = match &route {
+            Route::DirectProvider => format!("provider {}", self.active_provider),
+            Route::ActiveAgent(bot) => format!("agent {bot}"),
+            Route::Unavailable => {
+                self.state.status_toast =
+                    Some(quel_core::video::VIDEO_PLANNER_UNAVAILABLE_MSG.into());
+                return;
+            }
+        };
+        if self.dispatch_tx.is_none() {
+            self.state.status_toast =
+                Some("Video planning is only available in the live TUI".into());
+            return;
+        }
+        let mut ctx = match quel_core::build_product_context(&quel_core::ProductContextInput {
+            project_dir: project_dir.clone(),
+            shots_dir: project_dir.join(".quel/media/shots"),
+            brand_override: None,
+            target_url,
+            palette: None,
+            extra_metrics: Vec::new(),
+        }) {
+            Ok(c) => c,
+            Err(err) => {
+                self.state.status_toast = Some(format!("Product grounding failed: {err:#}"));
+                return;
+            }
+        };
+        if let Some(git_url) = quel_core::video::detect_git_origin_url(&project_dir) {
+            ctx.repo_url = Some(git_url);
+        }
+        // Keep `@mentions` / `$skills` in the user's brief from hijacking routing.
+        let safe_prompt = prompt.replace('@', "(at)").replace('$', "(dollar)");
+        let director_prompt =
+            quel_core::video::build_director_chat_prompt(&blueprint, &safe_prompt, &ctx);
+
+        if let Route::ActiveAgent(bot) = &route
+            && !matches!(self.state.screen, Screen::DirectChat { .. } | Screen::TeamChat)
+        {
+            self.active_bot = Some(bot.clone());
+        }
+        let thread_id = match self.state.screen.clone() {
+            Screen::DirectChat { bot_handle } => self.active_thread_key_for_bot(&bot_handle),
+            Screen::Entry if self.active_bot.is_some() => {
+                let bh = self.active_bot.clone().unwrap_or_default();
+                self.active_thread_key_for_bot(&bh)
+            }
+            _ => "team".to_string(),
+        };
+        // Push user prompt FIRST so chronological order is always `user prompt -> @studio todo card`.
+        self.pending_video_plan = Some(super::PendingVideoPlan {
+            thread_id: thread_id.clone(),
+            mode,
+            blueprint: blueprint.clone(),
+            project_dir,
+            user_prompt: prompt.to_string(),
+            route_label: route_label.clone(),
+            attempt: 0,
+            display_text: format!("/videogen:{} {prompt}", blueprint.id),
+            summary,
+        });
+        self.send_chat_message(director_prompt);
+
+        // Immediately show the 6-step Live Todo Timeline Card BELOW the user's prompt.
+        let msg_idx = self.push_studio_job_placeholder(&thread_id, "Video Studio", "@studio");
+        let mut job = super::ActiveStudioJob::new_video(
+            thread_id,
+            msg_idx,
+            format!("{} video", blueprint.id),
+        );
+        if let Some(step1) = job.steps.first_mut() {
+            step1.status = super::StudioStepStatus::Done;
+            step1.detail = Some(format!(
+                "{}{}",
+                ctx.brand_name,
+                ctx.repo_url
+                    .as_deref()
+                    .map(|u| format!(" · {u}"))
+                    .unwrap_or_default()
+            ));
+        }
+        if let Some(step2) = job.steps.get_mut(1) {
+            step2.status = super::StudioStepStatus::Active;
+            step2.detail = Some(format!("Planning via {route_label}"));
+        }
+        self.active_studio_job = Some(job);
+        self.sync_studio_job_message();
+        self.state.status_toast = Some(format!(
+            "Planning {} video via {route_label}… (live 6-step card active)",
+            blueprint.id
+        ));
+    }
+
+    /// Called when a chat turn finishes: parses/validates a pending Director
+    /// reply (1 targeted retry) and dispatches the render.
+    pub fn on_video_plan_turn_finished(&mut self, thread_id: &str, full_text: &str) {
+        let Some(pending) = self.pending_video_plan.clone() else {
+            return;
+        };
+        if pending.thread_id != thread_id {
+            return;
+        }
+        // Quietly persist raw Director reply to `.quel/video/last_director_plan.json`
+        // so it never floods main chat; inspect via `[t]` tool dropdown summary.
+        let last_plan_dir = pending.project_dir.join(".quel/video");
+        let last_plan_path = last_plan_dir.join("last_director_plan.json");
+        let _ = std::fs::create_dir_all(&last_plan_dir)
+            .and_then(|_| std::fs::write(&last_plan_path, full_text));
+        match quel_core::video::validate_director_reply(
+            full_text,
+            pending.mode,
+            &pending.blueprint,
+            &pending.project_dir,
+        ) {
+            Ok(plan) => {
+                self.pending_video_plan = None;
+                let dir = pending.project_dir.join(".quel/video");
+                let board_path = dir.join("storyboard.json");
+                let capture_path = dir.join("capture_plan.json");
+                let written = std::fs::create_dir_all(&dir)
+                    .and_then(|_| {
+                        std::fs::write(
+                            &board_path,
+                            serde_json::to_string_pretty(&plan.storyboard).unwrap_or_default(),
+                        )
+                    })
+                    .and_then(|_| {
+                        std::fs::write(
+                            &capture_path,
+                            serde_json::to_string_pretty(&plan.capture_plan).unwrap_or_default(),
+                        )
+                    });
+                if let Err(err) = written {
+                    self.fail_active_studio_director_step(&format!("save error: {err}"));
+                    self.set_last_assistant_message_body(
+                        thread_id,
+                        &format!("Director plan failed — could not save storyboard: {err}"),
+                    );
+                    self.state.status_toast =
+                        Some(format!("Could not save planned storyboard: {err}"));
+                    return;
+                }
+                if let Some(job) = &mut self.active_studio_job {
+                    if let Some(step2) = job.steps.get_mut(1) {
+                        step2.status = super::StudioStepStatus::Done;
+                        step2.detail = Some(format!(
+                            "{} scenes · {} captures",
+                            plan.storyboard.scenes.len(),
+                            plan.capture_plan.len()
+                        ));
+                    }
+                    job.tool_calls.push(quel_core::ToolCallRecord {
+                        name: "director_plan".into(),
+                        summary: ".quel/video/last_director_plan.json".into(),
+                        ok: Some(true),
+                        duration_ms: None,
+                    });
+                }
+                self.sync_studio_job_message();
+                self.set_last_assistant_message_body(
+                    thread_id,
+                    "Planning complete — see the 6-step Video Studio card and `.quel/video/last_director_plan.json` (`[t]` tools).",
+                );
+                if self.video_render_active {
+                    self.state.status_toast = Some(
+                        "Plan saved to .quel/video/storyboard.json · a render is already running"
+                            .into(),
+                    );
+                    return;
+                }
+                let summary = format!("{} · planned via {}", pending.summary, pending.route_label);
+                self.dispatch_video_render(
+                    pending.mode,
+                    &pending.blueprint.id,
+                    board_path,
+                    pending.project_dir.clone(),
+                    plan.capture_plan,
+                    &summary,
+                );
+            }
+            Err(err) if pending.attempt == 0 => {
+                let mut retry = pending.clone();
+                retry.attempt = 1;
+                retry.display_text = "↻ Fixing Director plan (1 retry)…".into();
+                self.pending_video_plan = Some(retry);
+                if let Some(job) = &mut self.active_studio_job
+                    && let Some(step2) = job.steps.get_mut(1)
+                {
+                    step2.status = super::StudioStepStatus::Active;
+                    step2.detail = Some("Retrying plan schema (1/1)".into());
+                }
+                self.sync_studio_job_message();
+                self.set_last_assistant_message_body(
+                    thread_id,
+                    "Retrying Director plan (1/1)…",
+                );
+                self.state.status_toast =
+                    Some("Director plan failed validation · retrying once…".into());
+                self.send_chat_message(quel_core::video::build_director_retry_prompt(&err));
+            }
+            Err(err) => {
+                self.pending_video_plan = None;
+                let _saved = quel_core::video::save_failed_director_plan(&pending.project_dir, full_text);
+                let first_err = err.lines().next().unwrap_or(&err);
+                self.fail_active_studio_director_step(first_err);
+                self.set_last_assistant_message_body(
+                    thread_id,
+                    "Director plan failed — see `.quel/video/last_failed_director_plan.json`.",
+                );
+                self.state.status_toast = Some(format!(
+                    "Director plan failed — see .quel/video/last_failed_director_plan.json: {first_err}"
+                ));
+            }
+        }
+    }
+
+    fn fail_active_studio_director_step(&mut self, reason: &str) {
+        if let Some(job) = &mut self.active_studio_job
+            && job.kind == super::StudioJobKind::Video
+        {
+            if let Some(step2) = job.steps.get_mut(1) {
+                step2.status = super::StudioStepStatus::Failed;
+                step2.detail = Some(reason.chars().take(80).collect());
+            }
+            job.finished = true;
+            job.ok = false;
+            job.tool_calls.push(quel_core::ToolCallRecord {
+                name: "director_plan".into(),
+                summary: ".quel/video/last_failed_director_plan.json".into(),
+                ok: Some(false),
+                duration_ms: None,
+            });
+        }
+        self.sync_studio_job_message();
+    }
+
+    fn set_last_assistant_message_body(&mut self, thread_id: &str, body: &str) {
+        let update = |msgs: &mut Vec<quel_core::ChatMessage>| {
+            if let Some(m) = msgs
+                .iter_mut()
+                .rev()
+                .find(|m| !m.is_user && m.handle != "@studio")
+            {
+                m.body = body.to_string();
+            }
+        };
+        if thread_id == "team" {
+            update(&mut self.state.team_messages);
+        } else {
+            if let Some(cached) = self.thread_messages_cache.get_mut(thread_id) {
+                update(cached);
+            }
+            if self.thread_matches_active_direct(thread_id) {
+                update(&mut self.state.direct_messages);
+            }
+        }
+    }
+
+    pub fn clear_pending_video_plan(&mut self, thread_id: &str) {
+        if self
+            .pending_video_plan
+            .as_ref()
+            .is_some_and(|p| p.thread_id == thread_id)
+        {
+            self.pending_video_plan = None;
+            self.fail_active_studio_director_step("cancelled or failed");
+        }
+    }
 }
 
 /// Truncate `line` right after its last Unicode whitespace character (safe for multibyte

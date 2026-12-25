@@ -53,8 +53,12 @@ pub use render::{
     render_storyboard_with_progress,
 };
 pub use planner::{
-    DirectorLlmConfig, VideoDirectorPlan, build_director_system_prompt, build_director_user_prompt,
-    execute_director_captures, parse_director_plan_json, plan_video_with_llm,
+    DirectorLlmConfig, VIDEO_PLANNER_UNAVAILABLE_MSG, VideoDirectorPlan, VideoPlannerRoute,
+    build_director_chat_prompt, build_director_retry_prompt, build_director_system_prompt,
+    build_director_system_prompt_for_blueprint, build_director_user_prompt,
+    check_showcase_capture_commands, choose_video_planner_route, detect_git_origin_url,
+    execute_director_captures, normalize_git_remote_url, parse_director_plan_json,
+    plan_video_with_llm, save_failed_director_plan, validate_director_reply,
 };
 pub use storyboard::{
     BANNED_META_PROMPT_PHRASES, BoundaryRow, CompareSide, MetricInput, Scene, SceneKind,
@@ -62,9 +66,10 @@ pub use storyboard::{
     check_meta_prompt_narration,
 };
 pub use modes::{
-    AudioPolicy, ModeBlueprint, SafeZones, all_builtin_blueprints, blueprint_id_for_mode,
-    load_blueprint, mode_skips_cli_capture, resolve_mode_alias,
-    validate_storyboard_against_blueprint,
+    AudioPolicy, ModeBlueprint, SafeZones, all_builtin_blueprints,
+    auto_repair_storyboard_for_blueprint, blueprint_id_for_mode, load_blueprint,
+    mode_skips_cli_capture, resolve_mode_alias, validate_storyboard_against_blueprint,
+    video_mode_for_blueprint,
 };
 pub use stock_media::{
     MIN_STOCK_WIDTH_PX, STOCK_CACHE_TTL, StockCredit, StockCreditsFile, WIKIMEDIA_USER_AGENT,

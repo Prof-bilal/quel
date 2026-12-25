@@ -543,7 +543,7 @@ async fn run_video_cli(args: &[String]) -> Result<()> {
             } else {
                 Some(
                     args.get(1)
-                        .context("usage: quel video render <storyboard.json> [--out <dir>] [--project <dir>] [--mode marketing|technical|presenter] [--shots <dir>] [--target-url <url>] [--capture-fps <n>] [--embed-subs] [--keep-frames]\n       quel video render --prompt <text> [--mode marketing|technical|presenter] [--out <dir>] [--project <dir>] [--embed-subs] [--keep-frames]")?
+                        .context("usage: quel video render <storyboard.json> [--out <dir>] [--project <dir>] [--mode x-launch|reels-short|landing-loop|technical|youtube-explainer|changelog|documentary|concept] [--shots <dir>] [--target-url <url>] [--capture-fps <n>] [--embed-subs] [--keep-frames] [--grain]\n       quel video render --prompt <text> [--mode x-launch|reels-short|landing-loop|technical|youtube-explainer|changelog|documentary|concept] [--out <dir>] [--project <dir>] [--embed-subs] [--keep-frames] [--grain]")?
                         .clone(),
                 )
             };
@@ -551,7 +551,9 @@ async fn run_video_cli(args: &[String]) -> Result<()> {
             let mut project_dir: std::path::PathBuf = std::env::current_dir()?;
             let mut embed_subs = false;
             let mut keep_frames = false;
+            let mut grain = false;
             let mut mode: Option<quel_core::VideoMode> = None;
+            let mut blueprint_id: Option<String> = None;
             let mut shots_dir: Option<std::path::PathBuf> = None;
             let mut target_url: Option<String> = None;
             let mut capture_fps: Option<u32> = None;
@@ -569,11 +571,11 @@ async fn run_video_cli(args: &[String]) -> Result<()> {
                         i += 2;
                     }
                     "--mode" => {
-                        let raw = args.get(i + 1).context("--mode needs marketing|technical|presenter")?;
-                        mode = Some(
-                            quel_core::VideoMode::from_str_loose(raw)
-                                .with_context(|| format!("unknown video mode `{raw}`; use marketing | technical | presenter"))?,
-                        );
+                        let raw = args.get(i + 1).context("--mode needs one of the 8 video modes (x-launch|reels-short|landing-loop|technical|youtube-explainer|changelog|documentary|concept)")?;
+                        let (canonical, _) = quel_core::video::resolve_mode_alias(raw);
+                        let bp = quel_core::video::load_blueprint(&canonical, None)?;
+                        mode = Some(quel_core::video::video_mode_for_blueprint(&bp.id));
+                        blueprint_id = Some(bp.id);
                         i += 2;
                     }
                     "--shots" => {
@@ -597,17 +599,103 @@ async fn run_video_cli(args: &[String]) -> Result<()> {
                         keep_frames = true;
                         i += 1;
                     }
+                    "--grain" => {
+                        grain = true;
+                        i += 1;
+                    }
                     other => anyhow::bail!("unknown video render option `{other}`"),
                 }
             }
             let storyboard_path = if let Some(prompt) = prompt_brief {
                 let board_mode = mode.unwrap_or(quel_core::VideoMode::Marketing);
-                let board = quel_core::Storyboard::from_prompt(&prompt, board_mode, &project_dir);
-                let path = project_dir.join(".quel/video/storyboard.json");
-                if let Some(parent) = path.parent() {
-                    std::fs::create_dir_all(parent)?;
+                let mut ctx = quel_core::build_product_context(&quel_core::ProductContextInput {
+                    project_dir: project_dir.clone(),
+                    shots_dir: shots_dir
+                        .clone()
+                        .unwrap_or_else(|| project_dir.join(".quel/video/shots")),
+                    brand_override: None,
+                    target_url: target_url.clone(),
+                    palette: None,
+                    extra_metrics: Vec::new(),
+                })?;
+                if let Some(git_url) = quel_core::video::detect_git_origin_url(&project_dir) {
+                    ctx.repo_url = Some(git_url);
                 }
-                std::fs::write(&path, serde_json::to_string_pretty(&board)?)?;
+                let llm_cfg = if let Ok(key) = std::env::var("OPENAI_API_KEY")
+                    && !key.trim().is_empty()
+                {
+                    Some(quel_core::DirectorLlmConfig {
+                        endpoint: "https://api.openai.com/v1/chat/completions".into(),
+                        api_key: Some(key),
+                        model: std::env::var("QUEL_VIDEO_MODEL")
+                            .unwrap_or_else(|_| "gpt-4o-mini".into()),
+                    })
+                } else if let Ok(key) = std::env::var("OPENROUTER_API_KEY")
+                    && !key.trim().is_empty()
+                {
+                    Some(quel_core::DirectorLlmConfig {
+                        endpoint: "https://openrouter.ai/api/v1/chat/completions".into(),
+                        api_key: Some(key),
+                        model: std::env::var("QUEL_VIDEO_MODEL")
+                            .unwrap_or_else(|_| "openai/gpt-4o-mini".into()),
+                    })
+                } else if let Ok(host) = std::env::var("OLLAMA_HOST")
+                    && !host.trim().is_empty()
+                {
+                    Some(quel_core::DirectorLlmConfig {
+                        endpoint: format!("{}/v1/chat/completions", host.trim_end_matches('/')),
+                        api_key: None,
+                        model: std::env::var("QUEL_VIDEO_MODEL")
+                            .unwrap_or_else(|_| "qwen2.5:7b".into()),
+                    })
+                } else {
+                    None
+                };
+                let plan = quel_core::plan_video_with_llm(
+                    &prompt,
+                    board_mode,
+                    &project_dir,
+                    &ctx,
+                    llm_cfg.as_ref(),
+                )
+                .await?;
+                let dir = project_dir.join(".quel/video");
+                std::fs::create_dir_all(&dir)?;
+                let path = dir.join("storyboard.json");
+                std::fs::write(&path, serde_json::to_string_pretty(&plan.storyboard)?)?;
+                std::fs::write(
+                    dir.join("capture_plan.json"),
+                    serde_json::to_string_pretty(&plan.capture_plan)?,
+                )?;
+                if !plan.capture_plan.is_empty() {
+                    let cap_dir = shots_dir
+                        .clone()
+                        .unwrap_or_else(|| project_dir.join(".quel/video/shots"));
+                    std::fs::create_dir_all(&cap_dir)?;
+                    let abort = quel_core::AbortFlag::new();
+                    let timeout = std::time::Duration::from_secs(
+                        quel_core::studio::capture::DEFAULT_SHOT_TIMEOUT_SECS,
+                    );
+                    for mut shot in plan.capture_plan {
+                        if shot.target_type == quel_core::CaptureTargetType::Desktop {
+                            continue;
+                        }
+                        shot.shots_dir = cap_dir.clone();
+                        let (entries, warn) =
+                            quel_core::studio::capture::capture_shot_with_timeout(
+                                &shot, &abort, timeout,
+                            )
+                            .await;
+                        if let Some(w) = warn {
+                            eprintln!("[quel-video] {w}");
+                        } else {
+                            for entry in entries {
+                                let _ = quel_core::ShotManifest::upsert(&cap_dir, entry);
+                            }
+                        }
+                    }
+                    shots_dir = Some(cap_dir);
+                }
                 path
             } else {
                 std::path::PathBuf::from(storyboard_arg.context("missing storyboard path")?)
@@ -625,7 +713,8 @@ async fn run_video_cli(args: &[String]) -> Result<()> {
                 target_url,
                 capture_fps,
                 on_progress: None,
-                grain: false,
+                grain,
+                blueprint_id,
             };
             let report = quel_core::render_storyboard(&storyboard_path, options).await?;
             println!("{}", serde_json::to_string_pretty(&report)?);
@@ -700,7 +789,7 @@ async fn run_video_cli(args: &[String]) -> Result<()> {
         }
         _ => {
             println!(
-                "Quel Studio Video & Capture Engine\n\nUsage: quel video <command>\n  archetypes                         List the 5 playbooks and specs\n  modes                              List marketing | technical | presenter defaults\n  render <storyboard.json> [--mode marketing|technical|presenter] [--out <dir>] [--project <dir>] [--shots <dir>] [--target-url <url>] [--capture-fps <n>] [--embed-subs] [--keep-frames]\n  render --prompt <text> [--mode marketing|technical|presenter] [--out <dir>] [--project <dir>] [--embed-subs] [--keep-frames]\n  capture <plan.json> [--approve] [--manual-guided] [--shots <dir>]"
+                "Quel Studio Video & Capture Engine\n\nUsage: quel video <command>\n  archetypes                         List the 5 playbooks and specs\n  modes                              List legacy marketing | technical | presenter pacing defaults\n  render <storyboard.json> [--mode x-launch|reels-short|landing-loop|technical|youtube-explainer|changelog|documentary|concept] [--out <dir>] [--project <dir>] [--shots <dir>] [--target-url <url>] [--capture-fps <n>] [--embed-subs] [--keep-frames]\n  render --prompt <text> [--mode x-launch|reels-short|landing-loop|technical|youtube-explainer|changelog|documentary|concept] [--out <dir>] [--project <dir>] [--embed-subs] [--keep-frames]\n  capture <plan.json> [--approve] [--manual-guided] [--shots <dir>]"
             );
             Ok(())
         }
@@ -720,12 +809,12 @@ Options:\n  \
   box cloud-init         Print Oracle Cloud init script\n  \
   -h, --help             Show this help\n  \
   -V, --version          Show version\n\n\
-Inside the TUI: /dev-studio changes the image model and browses media, /imggen <prompt> generates images, /videogen:<marketing|technical|presenter> <prompt|storyboard.json> renders a video.\n\n\
+Inside the TUI: /dev-studio changes the image model and browses media, /imggen <prompt> generates images, /videogen:<x-launch|reels-short|landing-loop|technical|youtube-explainer|changelog|documentary|concept> <prompt|storyboard.json> renders a video (aliases: marketing, presenter).\n\n\
 Video Direction Engine (headless):\n  \
   quel video archetypes\n  \
   quel video modes\n  \
-  quel video render <storyboard.json> [--mode marketing|technical|presenter] [--out <dir>] [--project <dir>]\n  \
-  quel video render --prompt <text> [--mode marketing|technical|presenter] [--out <dir>] [--project <dir>]\n  \
+  quel video render <storyboard.json> [--mode x-launch|reels-short|landing-loop|technical|youtube-explainer|changelog|documentary|concept] [--out <dir>] [--project <dir>]\n  \
+  quel video render --prompt <text> [--mode x-launch|reels-short|landing-loop|technical|youtube-explainer|changelog|documentary|concept] [--out <dir>] [--project <dir>]\n  \
   quel video capture <plan.json> [--approve] [--manual-guided]"
     );
 }
@@ -811,6 +900,20 @@ async fn main() -> Result<()> {
     // Core orchestration channels
     let (core_tx, mut core_rx) = mpsc::unbounded_channel::<CoreEvent>();
     let (dispatch_tx, mut dispatch_rx) = mpsc::unbounded_channel::<BackendDispatch>();
+
+    // Start shared Unix-socket MCP multiplexer with periodic idle-server reaping.
+    if !demo_mode {
+        let mux_sock = quel_core::QuelMcpMux::default_socket_path();
+        tokio::spawn(async move {
+            if let Ok(listener) = quel_core::QuelMcpMux::bind_listener(&mux_sock).await {
+                let mux = quel_core::QuelMcpMux::new();
+                let idle_ttl = std::time::Duration::from_secs(
+                    quel_core::mcp_mux::DEFAULT_MCP_IDLE_TTL_SECS,
+                );
+                let _ = mux.serve_listener(listener, idle_ttl).await;
+            }
+        });
+    }
 
     let mut app = if demo_mode {
         App::new_demo()
@@ -1117,13 +1220,114 @@ async fn main() -> Result<()> {
                 }
                 BackendDispatch::RenderVideo {
                     mode,
+                    blueprint_id,
                     storyboard,
                     project_dir,
                     out_dir,
+                    shots_dir,
+                    capture_plan,
+                    abort,
                 } => {
                     let tx_out = worker_core_tx.clone();
                     let ks = secret_store.clone();
                     tokio::spawn(async move {
+                        // Execute planned captures BEFORE rendering when capture_plan is non-empty.
+                        let supports_capture = matches!(
+                            blueprint_id.as_str(),
+                            "x-launch"
+                                | "reels-short"
+                                | "landing-loop"
+                                | "technical"
+                                | "youtube-explainer"
+                                | "changelog"
+                        );
+                        let effective_shots_dir = if !capture_plan.is_empty() && supports_capture {
+                            let dir = shots_dir
+                                .unwrap_or_else(|| project_dir.join(".quel/video/shots"));
+                            let _ = std::fs::create_dir_all(&dir);
+                            let total_shots = capture_plan.len();
+                            let timeout = std::time::Duration::from_secs(
+                                quel_core::studio::capture::DEFAULT_SHOT_TIMEOUT_SECS,
+                            );
+                            for (idx, mut shot) in capture_plan.into_iter().enumerate() {
+                                if abort.is_triggered() {
+                                    break;
+                                }
+                                if shot.target_type == quel_core::CaptureTargetType::Desktop {
+                                    continue;
+                                }
+                                shot.shots_dir = dir.clone();
+                                let cmd_preview = if !shot.app_command.is_empty() {
+                                    shot.app_command.join(" ")
+                                } else {
+                                    shot.url.clone().unwrap_or_else(|| shot.id.clone())
+                                };
+                                let safe_cmd = crate::app::sanitize_footer_paths(&cmd_preview);
+                                let start_msg = format!(
+                                    "Capturing shot {}/{}: {safe_cmd}",
+                                    idx + 1,
+                                    total_shots
+                                );
+                                let _ = tx_out.send(CoreEvent::VideoRenderProgress(start_msg.clone()));
+                                let _ = tx_out.send(CoreEvent::StudioEvent(
+                                    quel_core::RenderEvent::StageProgress {
+                                        stage: 3,
+                                        detail: start_msg.clone(),
+                                        done: idx + 1,
+                                        total: total_shots,
+                                    },
+                                ));
+                                let _ = tx_out.send(CoreEvent::StudioEvent(
+                                    quel_core::RenderEvent::ToolStarted {
+                                        name: format!("capture:{}", shot.id),
+                                        detail: start_msg,
+                                    },
+                                ));
+                                let shot_t0 = std::time::Instant::now();
+                                let (entries, warn) =
+                                    quel_core::studio::capture::capture_shot_with_timeout(
+                                        &shot, &abort, timeout,
+                                    )
+                                    .await;
+                                let elapsed_ms = shot_t0.elapsed().as_millis() as u64;
+                                if let Some(w) = warn {
+                                    let skip_msg =
+                                        format!("Shot {}/{} skipped: {w}", idx + 1, total_shots);
+                                    let _ = tx_out.send(CoreEvent::VideoRenderProgress(skip_msg.clone()));
+                                    let _ = tx_out.send(CoreEvent::StudioEvent(
+                                        quel_core::RenderEvent::ToolFinished {
+                                            name: format!("capture:{}", shot.id),
+                                            detail: skip_msg,
+                                            ok: false,
+                                            elapsed_ms,
+                                        },
+                                    ));
+                                } else {
+                                    for entry in entries {
+                                        let _ = quel_core::ShotManifest::upsert(&dir, entry);
+                                    }
+                                    let done_msg = format!(
+                                        "Shot {}/{} done ({:.1}s)",
+                                        idx + 1,
+                                        total_shots,
+                                        shot_t0.elapsed().as_secs_f32()
+                                    );
+                                    let _ = tx_out.send(CoreEvent::VideoRenderProgress(done_msg.clone()));
+                                    let _ = tx_out.send(CoreEvent::StudioEvent(
+                                        quel_core::RenderEvent::ToolFinished {
+                                            name: format!("capture:{}", shot.id),
+                                            detail: done_msg,
+                                            ok: true,
+                                            elapsed_ms,
+                                        },
+                                    ));
+                                }
+                            }
+                            Some(dir)
+                        } else {
+                            shots_dir
+                        };
+
                         let image_credentials = image_credentials_from_store(ks.as_ref()).await;
                         let tx_event = tx_out.clone();
                         let on_progress: quel_core::RenderEventCallback =
@@ -1137,11 +1341,12 @@ async fn main() -> Result<()> {
                             keep_frames: false,
                             image_credentials,
                             mode: Some(mode),
-                            shots_dir: None,
+                            shots_dir: effective_shots_dir,
                             target_url: None,
                             capture_fps: None,
                             on_progress: Some(on_progress),
-                            grain: false,
+                            grain: blueprint_id == "documentary",
+                            blueprint_id: Some(blueprint_id),
                         };
                         let tx_progress = tx_out.clone();
                         let progress: quel_core::RenderProgress = std::sync::Arc::new(
@@ -1756,7 +1961,14 @@ async fn main() -> Result<()> {
                     match core_ev {
                         CoreEvent::TurnDelta { turn_id, thread_id, delta } => {
                             if app.is_turn_active(turn_id) {
-                                app.append_stream_delta_for_turn(turn_id, &thread_id, &delta);
+                                // Hide raw Director JSON deltas from main chat during planning.
+                                let is_internal_plan = app
+                                    .pending_video_plan
+                                    .as_ref()
+                                    .is_some_and(|p| p.thread_id == thread_id);
+                                if !is_internal_plan {
+                                    app.append_stream_delta_for_turn(turn_id, &thread_id, &delta);
+                                }
                             }
                         }
                         CoreEvent::ThinkingDelta { turn_id, thread_id, text } => {
@@ -1862,14 +2074,30 @@ async fn main() -> Result<()> {
                                 continue;
                             }
                             app.complete_turn_id(turn_id);
-                            app.finish_stream_turn_for_turn(turn_id, &thread_id, full_text, &model);
+                            let is_plan_turn = app
+                                .pending_video_plan
+                                .as_ref()
+                                .is_some_and(|p| p.thread_id == thread_id);
+                            let plan_reply = is_plan_turn.then(|| full_text.clone());
+                            // Do NOT emit "Planning complete" until validation succeeds inside `on_video_plan_turn_finished`.
+                            let visible_text = if is_plan_turn {
+                                String::new()
+                            } else {
+                                full_text
+                            };
+                            app.finish_stream_turn_for_turn(turn_id, &thread_id, visible_text, &model);
+                            if let Some(reply) = plan_reply {
+                                app.on_video_plan_turn_finished(&thread_id, &reply);
+                            }
                         }
                         CoreEvent::TurnCancelled { thread_id } => {
+                            app.clear_pending_video_plan(&thread_id);
                             app.handle_turn_cancelled(&thread_id);
                         }
                         CoreEvent::TurnFailed { turn_id, thread_id, error } => {
                             if app.is_turn_active(turn_id) {
                                 app.complete_turn_id(turn_id);
+                                app.clear_pending_video_plan(&thread_id);
                                 app.fail_thread_turn_for_turn(turn_id, &thread_id, &error);
                             }
                         }

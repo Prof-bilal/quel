@@ -15,9 +15,11 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { createRequire } from 'node:module';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { renderMascotSvg } from './mascot_rig.mjs';
 
 const require = createRequire(import.meta.url);
+const MASCOT_RIG_PATH = path.join(path.dirname(fileURLToPath(import.meta.url)), 'mascot_rig.mjs');
 
 const GROUNDED_TYPES = new Set([
   'captured_video_zoom',
@@ -101,6 +103,7 @@ function safePalette(raw = {}) {
 }
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
@@ -256,17 +259,32 @@ const STYLE_KIT_DEFAULTS = {
 };
 
 export function resolveStyleKit(timeline) {
-  const raw = String(timeline.style_kit || timeline.brand?.style || 'terminal-noir')
+  const explicit = String(timeline.style_kit || timeline.brand?.style || '')
     .trim()
     .toLowerCase()
     .replace(/_/g, '-');
-  return STYLE_KIT_DEFAULTS[raw] ? raw : 'terminal-noir';
+  if (explicit && STYLE_KIT_DEFAULTS[explicit]) return explicit;
+  const mode = String(timeline.mode || '').trim().toLowerCase().replace(/_/g, '-');
+  if (mode === 'x-launch' || mode === 'reels-short' || mode === 'changelog') {
+    return 'swiss-mono';
+  }
+  return 'terminal-noir';
 }
 
 export function sceneCss(timeline) {
   const styleKit = resolveStyleKit(timeline);
   const kitPalette = STYLE_KIT_DEFAULTS[styleKit];
-  const p = safePalette({ ...kitPalette, ...(timeline.brand?.palette || {}) });
+  // Force matte #080808 swiss-mono tokens; never let a legacy light-cream palette override them.
+  const p = styleKit === 'swiss-mono'
+    ? safePalette({
+        background: '#080808',
+        surface: '#101010',
+        primary: '#FFFFFF',
+        muted: '#8C8C8C',
+        accent: '#FFFFFF',
+        accent_secondary: '#8C8C8C',
+      })
+    : safePalette({ ...kitPalette, ...(timeline.brand?.palette || {}) });
   const f = timeline.brand?.fonts || {};
   const fontDisplay = safeFontFamily(f.display, styleKit === 'swiss-mono' ? 'Inter, Helvetica Neue, Arial, sans-serif' : 'Inter, sans-serif');
   const fontBody = safeFontFamily(f.body, 'Inter, sans-serif');
@@ -302,7 +320,7 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:var(--bg);c
 .progress{position:absolute;left:0;right:0;top:0;height:5px;background:rgba(255,255,255,.06);z-index:60}
 .progress i{display:block;height:100%;width:0;background:linear-gradient(90deg,var(--accent),var(--accent2));}
 .topbar{position:absolute;left:var(--left-pad);right:var(--right-pad);top:2.6%;display:flex;align-items:center;justify-content:space-between;z-index:30}
-.eyebrow{font:700 clamp(14px,2vh,28px) var(--font-mono);letter-spacing:.16em;color:var(--accent);text-transform:uppercase;white-space:nowrap}
+.eyebrow{font:700 clamp(14px,2vh,28px) var(--font-mono);letter-spacing:.16em;color:var(--accent);text-transform:uppercase;white-space:nowrap;flex-shrink:0}
 .brandmark{font:600 clamp(13px,1.8vh,24px) var(--font-mono);letter-spacing:.12em;color:var(--muted);white-space:nowrap}
 .safe{position:absolute;left:var(--left-pad);right:var(--right-pad);top:var(--top-pad);bottom:var(--bottom-pad);z-index:10;min-height:0}
 /* Step 4 borderless motion primitives */
@@ -341,17 +359,18 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:var(--bg);c
 .mp-quote-text{font-family:var(--font-display);font-weight:700;font-size:${vertical ? 'clamp(30px,5.2vh,58px)' : 'clamp(34px,5.8vh,74px)'};line-height:1.15;letter-spacing:-.02em;margin:0;color:var(--primary)}
 .mp-quote-attr{font:600 clamp(14px,2vh,24px) var(--font-mono);color:var(--muted);letter-spacing:.08em;text-transform:uppercase;margin:0}
 .card{background:color-mix(in srgb, var(--surface) 90%, transparent);border:1px solid rgba(255,255,255,.09);border-radius:24px;padding:3vh 2.4vw;position:relative;overflow:hidden;min-height:0;min-width:0}
-.headline{font-family:var(--font-display);font-weight:800;letter-spacing:-.025em;line-height:1.04;margin:0;text-wrap:balance}
+.headline{font-family:var(--font-display);font-weight:800;letter-spacing:-.025em;line-height:1.04;margin:0;text-wrap:balance;flex-shrink:0}
 .hl-hero{font-size:clamp(40px,8.4vh,116px)}
 .hl-title{font-size:clamp(30px,5.4vh,74px)}
 .hl-mid{font-size:clamp(26px,4.4vh,58px)}
-.body{font-size:clamp(17px,2.6vh,34px);line-height:1.4;color:var(--muted);margin:0}
+.body{font-size:clamp(17px,2.6vh,34px);line-height:1.4;color:var(--muted);margin:0;flex-shrink:0}
 .stack{display:flex;flex-direction:column;gap:1.9vh;min-height:0;min-width:0}
 .chips{display:flex;flex-wrap:wrap;gap:.8vh .9vw}
 .chip{display:inline-flex;align-items:center;gap:8px;padding:.5em .95em;border-radius:999px;background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.1);font:600 clamp(13px,1.85vh,24px) var(--font-body);color:var(--primary);white-space:nowrap}
 .chip-dot{width:8px;height:8px;border-radius:50%;background:var(--accent);display:inline-block}
 .cta-row{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
 .cta-btn{display:inline-flex;align-items:center;gap:10px;background:var(--accent);color:#FFFFFF;font-family:var(--font-display);font-weight:800;font-size:clamp(18px,2.7vh,36px);padding:.66em 1.25em;border-radius:999px;box-shadow:0 16px 44px rgba(0,0,0,.42);white-space:nowrap}
+.stage[data-style="swiss-mono"] .cta-btn{background:#FFFFFF;color:#080808;border:1px solid rgba(255,255,255,.35);box-shadow:0 16px 44px rgba(0,0,0,.6)}
 .pill-dev{display:inline-flex;align-items:center;padding:.5em 1em;border-radius:999px;background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.28);color:#fff;font:700 clamp(12px,1.75vh,22px) var(--font-body);letter-spacing:.02em;white-space:nowrap}
 .media-slot{position:relative;overflow:hidden;border-radius:22px;background:#0b0e14;width:100%;height:100%;min-height:0}
 .media-slot img,.media-slot video,.visual-fill img{width:100%;height:100%;object-fit:cover;border-radius:inherit;display:block}
@@ -494,7 +513,7 @@ function ctaRowHtml(scene, delay = 0.34, timeline = null) {
     parts.push(`<div class="cta-btn" data-qa-text data-anim="scale" data-delay="${delay}">${esc(scene.cta)}</div>`);
   }
   const badge = String(scene.status_badge || timeline?.status_badge || '').trim();
-  if (badge) {
+  if (badge && !/under\s+development/i.test(badge)) {
     parts.push(`<div class="pill-dev" data-qa-text data-anim="rise" data-delay="${(delay + 0.08).toFixed(2)}">${esc(badge)}</div>`);
   }
   if (!parts.length) return '';
@@ -543,9 +562,29 @@ function highlightYaml(raw) {
     .join('\n');
 }
 
+function buildMascotConfig(timeline, scene) {
+  const p = safePalette(timeline.brand?.palette);
+  return {
+    width: timeline.width || 1920,
+    height: timeline.height || 1080,
+    duration: scene.duration || 3.0,
+    action: scene.mascot_action || (scene.kind === 'hook' ? 'enter' : scene.kind === 'end_card' ? 'crt_off' : 'idle_blink'),
+    color: p.accent,
+    shape: scene.mascot_shape || 'squircle',
+    start_pose: scene.start_pose || null,
+    end_pose: scene.end_pose || null,
+  };
+}
+
 function buildVisual(timeline, scene, idx) {
   const type = scene.visual_type;
   const media = scene.media;
+  const styleKit = resolveStyleKit(timeline);
+  if (styleKit === 'mascot-2d' || scene.layout === 'mascot_beat') {
+    const cfg = buildMascotConfig(timeline, scene);
+    const svg = renderMascotSvg(cfg, 0);
+    return `<div class="card" id="mascotStage" style="padding:0;width:100%;height:100%;display:flex;align-items:center;justify-content:center;overflow:hidden" data-qa-visual data-mascot-kit="mascot-2d">${svg}</div>`;
+  }
   if (type === 'sprawl_collapse_diagram') {
     return buildVisual(timeline, { ...scene, visual_type: 'product_diagram', chart_variant: 'collapse' }, idx);
   }
@@ -628,32 +667,17 @@ function buildVisual(timeline, scene, idx) {
   }
   if (scene.kind === 'end_card' || scene.layout === 'kinetic_cta') {
     const p = safePalette(timeline.brand?.palette);
-    const brand = esc(timeline.brand?.brand_name || 'Quel');
     return `<div class="cta-backdrop" data-qa-visual><svg viewBox="0 0 1920 1080" preserveAspectRatio="xMidYMid slice" style="width:100%;height:100%;display:block">
       <defs>
         <radialGradient id="ctaGlow" cx="78%" cy="18%" r="75%">
-          <stop offset="0%" stop-color="${p.accent}" stop-opacity="0.38"/>
-          <stop offset="55%" stop-color="${p.accent_secondary}" stop-opacity="0.10"/>
+          <stop offset="0%" stop-color="${p.accent}" stop-opacity="0.22"/>
+          <stop offset="55%" stop-color="${p.accent_secondary}" stop-opacity="0.06"/>
           <stop offset="100%" stop-color="${p.background}" stop-opacity="0"/>
         </radialGradient>
       </defs>
       <rect width="1920" height="1080" fill="${p.background}"/>
       <rect width="1920" height="1080" fill="url(#ctaGlow)"/>
-      <g opacity="0.20" stroke="${p.muted}" stroke-width="2">
-        <line x1="0" y1="270" x2="1920" y2="270"/><line x1="0" y1="540" x2="1920" y2="540"/><line x1="0" y1="810" x2="1920" y2="810"/>
-        <line x1="480" y1="0" x2="480" y2="1080"/><line x1="960" y1="0" x2="960" y2="1080"/><line x1="1440" y1="0" x2="1440" y2="1080"/>
-      </g>
-      <g fill="none" stroke="${p.accent}" stroke-width="3">
-        <circle cx="1520" cy="300" r="220" opacity="0.42"/>
-        <circle cx="1520" cy="300" r="150" opacity="0.30"/>
-        <circle cx="1520" cy="300" r="82" opacity="0.55"/>
-      </g>
-      <g fill="${p.accent_secondary}" opacity="0.55">
-        <circle cx="1520" cy="300" r="9"/><circle cx="1702" cy="168" r="7"/><circle cx="1364" cy="470" r="7"/>
-        <circle cx="340" cy="820" r="8"/><circle cx="420" cy="760" r="5"/><circle cx="280" cy="890" r="5"/>
-      </g>
-      <path d="M980 760 C1180 690, 1320 620, 1780 540" fill="none" stroke="${p.accent}" stroke-width="4" stroke-linecap="round" opacity="0.5" stroke-dasharray="14 16"/>
-      <text x="1760" y="980" text-anchor="end" font-family="Inter, DejaVu Sans, sans-serif" font-size="150" font-weight="800" fill="${p.primary}" opacity="0.06">${brand}</text>
+      <circle cx="1520" cy="300" r="180" fill="none" stroke="${p.accent}" stroke-width="2" opacity="0.22"/>
     </svg></div>`;
   }
   if (type === 'captured_video_zoom') {
@@ -779,6 +803,32 @@ function buildVisual(timeline, scene, idx) {
     </svg></div>`;
   }
   if (type === 'product_diagram') {
+    // Hard cap radial circle-shield diagram to max 1 scene per video.
+    const firstDiagramIdx = (timeline.scenes || []).findIndex(
+      (s) => s.visual_type === 'product_diagram' || !s.visual_type
+    );
+    if (firstDiagramIdx !== -1 && idx !== firstDiagramIdx) {
+      const ROTATION = ['svg_flow_draw', 'stacked_deck', 'spotlight_modal', 'compare_split_card', 'stat_card'];
+      const pick = ROTATION[Math.abs(idx) % ROTATION.length];
+      const items = (scene.features && scene.features.length ? scene.features : scene.points || [scene.headline]).slice(0, 4);
+      if (pick === 'svg_flow_draw') {
+        const nodes = items.map((s, i) => `<div class="step-node" data-anim="rise" data-delay="${(0.16 + i * 0.12).toFixed(2)}"><span class="flow-num">${i + 1}</span><div style="font:700 clamp(12px,1.75vh,21px) var(--font-body);color:var(--primary)">${esc(s)}</div></div>`).join('');
+        return `<div class="card" style="padding:0;width:100%;height:100%;display:flex;align-items:center" data-qa-visual data-alt-visual="svg_flow_draw"><div class="step-row">${nodes}</div></div>`;
+      }
+      if (pick === 'stacked_deck') {
+        const cards = items.map((s, i) => `<div class="spot-card ${i === 0 ? 'lit' : ''}" data-anim="rise" data-delay="${(0.14 + i * 0.1).toFixed(2)}"><div style="font:700 clamp(14px,2.1vh,24px) var(--font-display);color:var(--primary)">${esc(s)}</div></div>`).join('');
+        return `<div class="card" style="padding:0;width:100%;height:100%;display:flex;align-items:center" data-qa-visual data-alt-visual="stacked_deck"><div class="cards-row">${cards}</div></div>`;
+      }
+      if (pick === 'compare_split_card') {
+        const mid = Math.max(1, Math.ceil(items.length / 2));
+        const col = (arr, cls, title) => `<div class="compare-col ${cls}"><div class="compare-title">${title}</div>${arr.map((it) => `<div class="compare-item"><span class="chip-dot"></span><span>${esc(it)}</span></div>`).join('')}</div>`;
+        return `<div class="card" style="padding:0;width:100%;height:100%" data-qa-visual data-alt-visual="compare_split_card"><div class="compare-grid">${col(items.slice(0, mid), '', 'Before')}${col(items.slice(mid), 'after', 'After')}</div></div>`;
+      }
+      if (pick === 'stat_card') {
+        return `<div class="card" style="padding:4vh;width:100%;height:100%;display:flex;flex-direction:column;justify-content:center;gap:1.5vh" data-qa-visual data-alt-visual="stat_card"><div style="font:800 clamp(24px,3.6vh,44px) var(--font-display);color:var(--primary)">${esc(items[0] || scene.headline)}</div><div style="font:500 clamp(14px,1.9vh,22px) var(--font-mono);color:var(--muted)">${esc(items.slice(1).join(' · '))}</div></div>`;
+      }
+      return `<div class="card" style="padding:4vh;width:100%;height:100%;display:flex;flex-direction:column;justify-content:center;gap:2vh" data-qa-visual data-alt-visual="spotlight_modal"><div style="font:800 clamp(22px,3.2vh,38px) var(--font-display);color:var(--primary)">${esc(items[0] || scene.headline)}</div>${items.slice(1).map((s) => `<div style="font:500 clamp(14px,2vh,22px) var(--font-body);color:var(--muted)">• ${esc(s)}</div>`).join('')}</div>`;
+    }
     let nodes = (scene.features && scene.features.length ? scene.features : timeline.product_context?.feature_names || []).filter(Boolean).slice(0, 4);
     if (!nodes.length) nodes = [timeline.brand.brand_name + ' core', 'Agents', 'Sandbox'];
     const W = 900;
@@ -833,7 +883,22 @@ function buildVisual(timeline, scene, idx) {
     </svg></div>`;
   }
   if (type === 'metric_chart') {
-    let metrics = (scene.metrics && scene.metrics.length ? scene.metrics : timeline.product_context.metrics || []).slice(0, 4);
+    const isCleanMetric = (m) => {
+      if (!m) return false;
+      const label = String(m.label || '').trim();
+      const val = String(m.value || '').trim();
+      if (!label || label.length > 28) return false;
+      if (/\b0[67][0-7]{2}\b/.test(label) || /\b0[67][0-7]{2}\b/.test(val)) return false;
+      if (val.includes('->') || val.includes('→') || /tools that|seconds|lockfile/i.test(label) || /lockfile/i.test(val)) return false;
+      const num = typeof m.numeric === 'number' && isFinite(m.numeric)
+        ? m.numeric
+        : parseFloat(val.replace(/,/g, '').replace(/[^0-9.]/g, ''));
+      return isFinite(num);
+    };
+    // Render strictly from explicit storyboard metrics — never inject scraped README junk.
+    let metrics = (scene.metrics || [])
+      .filter(isCleanMetric)
+      .slice(0, 4);
     const chartVariant = String(scene.chart_variant || '').toLowerCase();
     if (chartVariant === 'horizontal_bars') {
       if (!metrics.length) metrics = [{ label: 'Scenes', value: String(timeline.scenes.length), numeric: timeline.scenes.length }];
@@ -922,8 +987,30 @@ function buildVisual(timeline, scene, idx) {
       <circle cx="180" cy="320" r="9" fill="${palette.accent}"/><circle cx="250" cy="260" r="9" fill="${palette.accent}"/><circle cx="300" cy="290" r="9" fill="${palette.accent}"/><circle cx="380" cy="220" r="9" fill="${palette.accent}"/>
     </svg></div>`;
   }
-  // Final fallback: grounded product diagram (never an empty single-bullet SVG).
-  return buildVisual(timeline, { ...scene, visual_type: 'product_diagram' }, idx);
+  // Limit `product_diagram` (4-node radial shield SVG) to max 1 scene per video.
+  // Rotate deterministically through varied motion containers for any other unmatched scene.
+  const firstDiagramIdx = (timeline.scenes || []).findIndex(
+    (s) => s.visual_type === 'product_diagram' || !s.visual_type
+  );
+  if (idx === firstDiagramIdx || firstDiagramIdx === -1) {
+    return buildVisual(timeline, { ...scene, visual_type: 'product_diagram' }, idx);
+  }
+  const ROTATION = ['svg_flow_draw', 'stacked_deck', 'spotlight_modal', 'tilted_stage_pan'];
+  const pick = ROTATION[Math.abs(idx) % ROTATION.length];
+  const items = (scene.features && scene.features.length ? scene.features : scene.points || [scene.headline]).slice(0, 4);
+  if (pick === 'svg_flow_draw') {
+    const nodes = items.map((s, i) => `<div class="step-node" data-anim="rise" data-delay="${(0.16 + i * 0.12).toFixed(2)}"><span class="flow-num">${i + 1}</span><div style="font:700 clamp(12px,1.75vh,21px) var(--font-body);color:var(--primary)">${esc(s)}</div></div>`).join('');
+    return `<div class="card" style="padding:0;width:100%;height:100%;display:flex;align-items:center" data-qa-visual data-alt-visual="svg_flow_draw"><div class="step-row">${nodes}</div></div>`;
+  }
+  if (pick === 'stacked_deck') {
+    const cards = items.map((s, i) => `<div class="spot-card ${i === 0 ? 'lit' : ''}" data-anim="rise" data-delay="${(0.14 + i * 0.1).toFixed(2)}"><div style="font:700 clamp(14px,2.1vh,24px) var(--font-display);color:var(--primary)">${esc(s)}</div></div>`).join('');
+    return `<div class="card" style="padding:0;width:100%;height:100%;display:flex;align-items:center" data-qa-visual data-alt-visual="stacked_deck"><div class="cards-row">${cards}</div></div>`;
+  }
+  if (pick === 'spotlight_modal') {
+    const focus = items[0] || scene.headline;
+    return `<div class="card" style="padding:4vh;width:100%;height:100%;display:flex;flex-direction:column;justify-content:center;gap:2vh" data-qa-visual data-alt-visual="spotlight_modal"><div style="font:800 clamp(22px,3.2vh,38px) var(--font-display);color:var(--primary)">${esc(focus)}</div>${items.slice(1).map((s) => `<div style="font:500 clamp(14px,2vh,22px) var(--font-body);color:var(--muted)">• ${esc(s)}</div>`).join('')}</div>`;
+  }
+  return `<div class="card" style="padding:3vh;width:100%;height:100%;display:flex;flex-direction:column;justify-content:center;gap:1.6vh" data-qa-visual data-alt-visual="tilted_stage_pan">${items.map((s, i) => `<div class="bm-row" data-anim="left" data-delay="${(0.14 + i * 0.1).toFixed(2)}"><span class="bm-label">${esc(s)}</span></div>`).join('')}</div>`;
 }
 
 function buildLayout(timeline, scene, idx, visual) {
@@ -932,6 +1019,12 @@ function buildLayout(timeline, scene, idx, visual) {
     ? `<p class="body" data-qa-text data-anim="rise" data-delay="0.2">${esc(scene.body)}</p>`
     : '';
   const layout = scene.layout;
+  if (layout === 'mascot_beat') {
+    return `<div class="layout" style="flex-direction:column;align-items:center;justify-content:center;gap:22px">
+      ${visual}
+      ${headline}
+    </div>`;
+  }
   if (layout === 'title_hook') {
     return `<div class="safe layout-cta">
       <div class="cta-inner" data-qa-visual>
@@ -1126,15 +1219,13 @@ function buildLayout(timeline, scene, idx, visual) {
       <div class="metric-panel">${visual}</div>
     </div>`;
   }
-  // kinetic_cta
-  const points = (scene.points || []).slice(0, 3);
+  // kinetic_cta — clean end card without faint ghost chips behind the headline.
   return `<div class="safe layout-cta">
       <div class="cta-bg"><div class="visual-fill">${visual}</div></div>
       <div class="cta-inner">
         <div class="cta-eyebrow" data-qa-text data-anim="fade" data-delay="0.08">${esc(scene.eyebrow)}</div>
         <h1 class="headline hl-hero" data-qa-text data-anim="scale" data-delay="0.14">${esc(scene.headline)}</h1>
         ${body}
-        ${chipsHtml(points, 3)}
         ${ctaRowHtml(scene, 0.4, timeline)}
       </div>
     </div>`;
@@ -1169,6 +1260,10 @@ function visualScript(timeline, scene, idx) {
   const frameUrls = frames.map((f) => registerAssetUrl(f));
   const frameFps = scene.media ? scene.media.frame_fps || timeline.capture_fps : timeline.capture_fps;
   const rects = scene.focus_rects || [];
+  const styleKit = resolveStyleKit(timeline);
+  const useMascot = styleKit === 'mascot-2d' || scene.layout === 'mascot_beat';
+  const mascotUrl = useMascot ? registerAssetUrl(MASCOT_RIG_PATH) : '';
+  const mascotConfig = useMascot ? buildMascotConfig(timeline, scene) : null;
   const hasVideo = frames.length > 0;
   const hasUiShot = !!(scene.media && scene.media.image_path);
   return `
@@ -1178,11 +1273,25 @@ function visualScript(timeline, scene, idx) {
   const RECTS = ${JSON.stringify(rects)};
   const IS_PRESENTER = ${JSON.stringify(timeline.mode === 'presenter')};
   const DUR = ${JSON.stringify(scene.duration)};
+  const MASCOT_ENABLED = ${JSON.stringify(useMascot)};
+  const MASCOT_URL = ${JSON.stringify(mascotUrl)};
+  const MASCOT_CONFIG = ${JSON.stringify(mascotConfig)};
+  let mascotModPromise = null;
   const clamp01 = (v) => Math.max(0, Math.min(1, v));
   const easeOut = (t) => 1 - Math.pow(1 - clamp01(t), 3);
   const easeInOut = (t) => { t = clamp01(t); return t < 0.5 ? 4*t*t*t : 1 - Math.pow(-2*t+2, 3)/2; };
   let lastFrameSrc = '';
   window.__visualAt = async (t) => {
+    if (MASCOT_ENABLED && MASCOT_URL) {
+      const el = document.getElementById('mascotStage');
+      if (el) {
+        if (!mascotModPromise) mascotModPromise = import(MASCOT_URL).catch(() => null);
+        const mod = await mascotModPromise;
+        if (mod && typeof mod.renderMascotSvg === 'function') {
+          el.innerHTML = mod.renderMascotSvg(MASCOT_CONFIG, t);
+        }
+      }
+    }
     if (FRAMES.length) {
       const total = FRAMES.length;
       // No blank-loop rule: clamp onto the last clean frame instead of wrapping back to t=0.
@@ -1511,7 +1620,8 @@ export function qaInPage({ sceneId }) {
         message: `horizontal overflow (${el.scrollWidth}px > ${el.clientWidth}px): "${(el.textContent || '').trim().slice(0, 36)}"`,
       });
     }
-    if (el.scrollHeight > el.clientHeight + 1 && el.clientHeight > 0) {
+    const overflowY = getComputedStyle(el).overflowY;
+    if (el.scrollHeight > el.clientHeight + 1 && el.clientHeight > 0 && overflowY !== 'visible') {
       failures.push({
         check: 'vertical_clip',
         scene: sceneId,

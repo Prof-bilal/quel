@@ -648,7 +648,11 @@ impl App {
             sender: "You".into(),
             handle: "@you".into(),
             timestamp: "now".into(),
-            body: text.clone(),
+            body: self
+                .pending_video_plan
+                .as_ref()
+                .map(|p| p.display_text.clone())
+                .unwrap_or_else(|| text.clone()),
             thinking: None,
             thinking_expanded: false,
             tool_calls: Vec::new(),
