@@ -1354,11 +1354,18 @@ fn render_help_modal(frame: &mut Frame, area: Rect) {
         )),
     ];
 
-    for cmd in quel_core::SLASH_COMMANDS {
-        lines.push(Line::from(vec![
-            Span::styled(format!("  {:<18}", cmd.name), theme::emerald_style()),
-            Span::styled(cmd.description, Style::default().fg(theme::PRIMARY)),
-        ]));
+    for (group, cmds) in quel_core::grouped_commands() {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            format!("  {}", group.label()),
+            theme::amber_bold(),
+        )));
+        for cmd in cmds {
+            lines.push(Line::from(vec![
+                Span::styled(format!("  {:<18}", cmd.name), theme::emerald_style()),
+                Span::styled(cmd.description, Style::default().fg(theme::PRIMARY)),
+            ]));
+        }
     }
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(

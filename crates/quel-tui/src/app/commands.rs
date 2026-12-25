@@ -1,32 +1,5 @@
 use super::*;
 
-/// Slash commands that open a utility screen as a modal over the chat canvas.
-const MODAL_SLASH_COMMANDS: &[&str] = &[
-    "/board",
-    "/kanban",
-    "/vault",
-    "/docs",
-    "/plugins",
-    "/mcp",
-    "/skills",
-    "/connect",
-    "/box",
-    "/remote",
-    "/lessons",
-    "/agent-tube",
-    "/capture",
-    "/capture-plan",
-    "/qlesson",
-    "/workflows",
-    "/loops",
-    "/dev-studio",
-    "/studio",
-    "/providers",
-    "/models",
-    "/settings",
-    "/config",
-];
-
 fn extract_aspect_ratio_token(prompt: &str) -> Option<String> {
     let low = prompt.to_ascii_lowercase();
     for token in ["16:9", "9:16", "4:5", "1:1", "2:1", "3:2", "3:1"] {
@@ -57,7 +30,12 @@ impl App {
                 .into_iter()
                 .map(|c| PopupOption {
                     value: c.name.to_string(),
-                    hint: format!("{} {}", c.args_hint, c.description),
+                    hint: format!(
+                        "[{}] {} {}",
+                        c.group.label(),
+                        c.args_hint,
+                        c.description
+                    ),
                 })
                 .collect(),
             ComposerPopupKind::AtTrigger => {
@@ -614,11 +592,21 @@ impl App {
     pub fn execute_confirmed_slash_command(&mut self, raw: &str) -> bool {
         let trimmed = raw.trim();
         let mut parts = trimmed.split_whitespace();
-        let cmd = parts.next().unwrap_or("").to_lowercase();
+        let original_cmd = parts.next().unwrap_or("").to_lowercase();
         let arg = parts.next();
 
+        if let Some(phase) = quel_core::command_stub_phase(&original_cmd) {
+            self.state.status_toast = Some(format!(
+                "`{original_cmd}` is a {phase} stub and is not implemented yet"
+            ));
+            return false;
+        }
+        let canonical = quel_core::resolve_command_alias(&original_cmd)
+            .map(str::to_string)
+            .unwrap_or_else(|| original_cmd.clone());
+
         // Utility screens open as modals over chat: keep the chat scroll position intact.
-        if !MODAL_SLASH_COMMANDS.contains(&cmd.as_str()) {
+        if !quel_core::command_opens_modal(&original_cmd) {
             self.main_scroll = 0;
             self.auto_follow = true;
         }
@@ -626,15 +614,15 @@ impl App {
         let mut keep_composer = false;
 
         // `/kiro login`, `/grok login`, ... or `/login <agent>`.
-        let login_candidate = if cmd == "/login" {
+        let login_candidate = if canonical == "/login" {
             Some(
                 arg.map(str::to_string)
                     .unwrap_or_else(|| self.active_provider.clone()),
             )
         } else if arg.is_some_and(|a| a.eq_ignore_ascii_case("login"))
-            && quel_core::find_command_exact(&cmd).is_none()
+            && quel_core::resolve_command_alias(&original_cmd).is_none()
         {
-            Some(cmd.trim_start_matches('/').to_string())
+            Some(original_cmd.trim_start_matches('/').to_string())
         } else {
             None
         };
@@ -643,8 +631,8 @@ impl App {
             return false;
         }
 
-        match cmd.as_str() {
-            "/create-bot" | "/new" | "/bot" => {
+        match canonical.as_str() {
+            "/create-bot" => {
                 self.open_wizard(arg);
                 self.state.status_toast = Some("Launched interactive /create-bot wizard".into());
             }
@@ -670,7 +658,7 @@ impl App {
                     }
                 }
             }
-            "/delete-bot" | "/delete" | "/rm" | "/remove-bot" => {
+            "/delete-bot" => {
                 let target = arg
                     .map(|s| s.to_string())
                     .or_else(|| match &self.state.screen {
@@ -685,19 +673,20 @@ impl App {
                 }
             }
             "/clear" => {
-                self.clear_active_chat_messages();
-                self.state.status_toast = Some("Cleared current chat messages".into());
-            }
-            "/reset" => {
-                if let Some(tid) = self.focused_thread_id()
-                    && self.has_running_turn_in_thread(&tid)
-                {
-                    self.cancel_thread_turn(&tid);
+                if original_cmd == "/reset" {
+                    if let Some(tid) = self.focused_thread_id()
+                        && self.has_running_turn_in_thread(&tid)
+                    {
+                        self.cancel_thread_turn(&tid);
+                    }
+                    self.clear_active_chat_messages();
+                    self.state.status_toast = Some("Reset current session".into());
+                } else {
+                    self.clear_active_chat_messages();
+                    self.state.status_toast = Some("Cleared current chat messages".into());
                 }
-                self.clear_active_chat_messages();
-                self.state.status_toast = Some("Reset current session".into());
             }
-            "/chat" | "/dm" => {
+            "/chat" => {
                 self.active_modal = None;
                 let handle = arg
                     .map(|a| {
@@ -715,7 +704,7 @@ impl App {
                     self.active_provider, self.active_model
                 ));
             }
-            "/thread" | "/threads" => {
+            "/thread" => {
                 let sub = arg.map(|s| s.to_lowercase());
                 let rest: Vec<&str> = parts.collect();
                 let tail = rest.join(" ");
@@ -752,19 +741,19 @@ impl App {
                     }
                 }
             }
-            "/team" | "/room" => {
+            "/team" => {
                 self.active_modal = None;
                 self.state.screen = Screen::TeamChat;
                 self.state.status_toast =
                     Some("Team Chat · Press y/n/d on Main pane to approve".into());
             }
-            "/approve" | "/diff" => {
+            "/approve" => {
                 self.state.screen = Screen::Approve;
                 self.focus = FocusPane::Main;
                 self.state.status_toast =
                     Some("Approval & Diff Inspector · y=Approve n=Reject".into());
             }
-            "/pty" | "/term" | "/playground" => {
+            "/pty" => {
                 if let Some(a) = arg {
                     if a.eq_ignore_ascii_case("freebuff") {
                         self.spawn_playground("freebuff", "freebuff", vec![]);
@@ -791,15 +780,15 @@ impl App {
                     self.spawn_playground("shell", &sh, vec![]);
                 }
             }
-            "/board" | "/kanban" => {
+            "/board" => {
                 self.open_modal(Screen::Board);
                 self.state.status_toast = Some("Kanban Org Board · WIP leases active".into());
             }
-            "/vault" | "/docs" => {
+            "/vault" => {
                 self.open_modal(Screen::Vault);
                 self.state.status_toast = Some("Docs Vault · RepoSpine semantic index".into());
             }
-            "/plugins" | "/mcp" => {
+            "/plugins" => {
                 self.open_modal(Screen::Plugins);
                 self.state.status_toast = Some("MCP Plugins · Space/Enter to toggle server".into());
             }
@@ -808,11 +797,11 @@ impl App {
                 self.state.status_toast =
                     Some("Multi-Select Skills · Space: check · a: all · n: /create-skill".into());
             }
-            "/create-skill" | "/new-skill" => {
+            "/create-skill" => {
                 self.skill_wizard = Some(CreateSkillWizard::new(arg));
                 self.state.status_toast = Some("Opened 4-step /create-skill wizard".into());
             }
-            "/schedule" | "/cron" | "/timer" => {
+            "/schedule" => {
                 let bot = arg;
                 let rest: Vec<&str> = parts.collect();
                 let when = if rest.is_empty() {
@@ -823,7 +812,7 @@ impl App {
                 self.schedule_wizard = Some(ScheduleWizard::new(bot, when.as_deref()));
                 self.state.status_toast = Some("Opened Zero-RAM /schedule wizard".into());
             }
-            "/connect" | "/box" | "/remote" => {
+            "/connect" => {
                 self.connect.mcp_search_active = false;
                 let mut studio_hint = None;
                 match arg.map(|s| s.to_lowercase()).as_deref() {
@@ -842,16 +831,16 @@ impl App {
                     "Unified /connect Wizard · [1] VPS · [2] MCP Marketplace (use `/connect mcp` for quel-studio hint)".into()
                 }));
             }
-            "/lessons" | "/agent-tube" | "/qlesson" => {
+            "/lessons" => {
                 self.open_modal(Screen::Lessons);
                 self.state.status_toast = Some("AgentTube .qlesson Library (Phase 7)".into());
             }
-            "/workflows" | "/loops" => {
+            "/workflows" => {
                 self.open_modal(Screen::Workflows);
                 self.state.status_toast =
                     Some("Autonomous Objective Loops · Space to pause/resume".into());
             }
-            "/capture" | "/capture-plan" => {
+            "/capture" => {
                 let rest: Vec<&str> = parts.collect();
                 let raw_path = arg
                     .map(|a| if rest.is_empty() { a.to_string() } else { format!("{a} {}", rest.join(" ")) })
@@ -883,7 +872,7 @@ impl App {
                     }
                 }
             }
-            "/dev-studio" | "/studio" => {
+            "/dev-studio" => {
                 self.refresh_studio_images();
                 self.open_modal(Screen::DevStudio);
                 self.state.status_toast = Some(format!(
@@ -947,9 +936,9 @@ impl App {
                     self.dispatch_local_or_http_image(&raw_args, "rawimage");
                 }
             }
-            cmd if cmd == "/videogen" || cmd.starts_with("/videogen:") => {
+            "/videogen" => {
                 let rest: Vec<&str> = parts.collect();
-                let (raw_mode, raw_path) = if let Some(suffix) = cmd.strip_prefix("/videogen:") {
+                let (raw_mode, raw_path) = if let Some(suffix) = original_cmd.strip_prefix("/videogen:") {
                     let path = arg
                         .map(|a| if rest.is_empty() { a.to_string() } else { format!("{a} {}", rest.join(" ")) })
                         .unwrap_or_default();
@@ -1014,18 +1003,18 @@ impl App {
                 }
             }
 
-            "/lab" | "/arena" => {
+            "/lab" => {
                 self.state.screen = Screen::Lab;
                 self.focus = FocusPane::Main;
                 self.state.status_toast = Some("ModelCheck A/B Arena & quel-rea Explorer".into());
             }
-            "/providers" | "/models" => {
+            "/providers" => {
                 self.open_modal(Screen::Providers);
                 self.sync_all_detected_providers();
                 self.state.status_toast =
                     Some("Providers · syncing live models (r: rescan · b: backend)".into());
             }
-            "/mode" | "/perm" | "/permissions" => {
+            "/mode" => {
                 let next = arg
                     .and_then(PermissionMode::from_str_loose)
                     .unwrap_or_else(|| self.permission_mode.next());
@@ -1035,12 +1024,12 @@ impl App {
                     self.permission_mode.label()
                 ));
             }
-            "/settings" | "/config" => {
+            "/settings" => {
                 self.open_modal(Screen::Settings);
                 self.state.status_toast =
                     Some("Settings · Press b to toggle ExecutionBackend".into());
             }
-            "/sandbox" | "/warden" => {
+            "/sandbox" => {
                 let sub = arg.map(|s| s.trim()).unwrap_or("");
                 let sub_lower = sub.to_ascii_lowercase();
                 if sub_lower == "hosts" {
@@ -1082,15 +1071,16 @@ impl App {
                     ));
                 }
             }
-            "/home" | "/entry" => {
+            "/home" => {
                 self.state.screen = Screen::Entry;
                 self.state.status_toast = Some("Entry Screen".into());
             }
-            "/help" | "?" => {
+            "/help" => {
                 self.help_open = true;
             }
             _ => {
-                self.state.status_toast = Some(format!("Unknown command: {cmd} (try /help)"));
+                self.state.status_toast =
+                    Some(format!("Unknown command: {original_cmd} (try /help)"));
             }
         }
         keep_composer

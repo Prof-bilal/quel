@@ -2226,7 +2226,15 @@ impl App {
                                     self.slash_popup_open = false;
                                     self.slash_explicitly_selected = false;
                                     let chosen = opt.value.clone();
-                                    if !self.execute_slash_command(&chosen) {
+                                    // `/videogen:mode` is one palette entry; keep the typed mode token.
+                                    let to_run = if query_tok.starts_with(&chosen)
+                                        && query_tok.len() > chosen.len()
+                                    {
+                                        raw
+                                    } else {
+                                        chosen
+                                    };
+                                    if !self.execute_slash_command(&to_run) {
                                         self.clear_composer();
                                     }
                                 }
