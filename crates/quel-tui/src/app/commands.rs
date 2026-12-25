@@ -579,7 +579,7 @@ impl App {
             .next()
             .unwrap_or("")
             .to_lowercase();
-        if quel_core::find_command_exact(&cmd).is_some_and(|c| c.destructive) {
+        if quel_core::command_is_destructive(trimmed) {
             self.pending_destructive_command = Some(trimmed.to_string());
             self.state.status_toast = Some(format!("Confirm destructive command `{cmd}`? [y/N]"));
             return false;
@@ -591,9 +591,11 @@ impl App {
     /// pre-filled with a command template and should not be cleared by the caller.
     pub fn execute_confirmed_slash_command(&mut self, raw: &str) -> bool {
         let trimmed = raw.trim();
-        let mut parts = trimmed.split_whitespace();
-        let original_cmd = parts.next().unwrap_or("").to_lowercase();
-        let arg = parts.next();
+        let original_cmd = trimmed
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_lowercase();
 
         if let Some(phase) = quel_core::command_stub_phase(&original_cmd) {
             self.state.status_toast = Some(format!(
@@ -601,9 +603,10 @@ impl App {
             ));
             return false;
         }
-        let canonical = quel_core::resolve_command_alias(&original_cmd)
-            .map(str::to_string)
-            .unwrap_or_else(|| original_cmd.clone());
+        let rewritten = quel_core::rewrite_slash_line(trimmed);
+        let mut parts = rewritten.split_whitespace();
+        let canonical = parts.next().unwrap_or("").to_lowercase();
+        let arg = parts.next();
 
         // Utility screens open as modals over chat: keep the chat scroll position intact.
         if !quel_core::command_opens_modal(&original_cmd) {
@@ -709,6 +712,19 @@ impl App {
                 let rest: Vec<&str> = parts.collect();
                 let tail = rest.join(" ");
                 match sub.as_deref() {
+                    Some("clear") => {
+                        self.clear_active_chat_messages();
+                        self.state.status_toast = Some("Cleared current chat messages".into());
+                    }
+                    Some("reset") => {
+                        if let Some(tid) = self.focused_thread_id()
+                            && self.has_running_turn_in_thread(&tid)
+                        {
+                            self.cancel_thread_turn(&tid);
+                        }
+                        self.clear_active_chat_messages();
+                        self.state.status_toast = Some("Reset current session".into());
+                    }
                     Some("new") | Some("create") | Some("branch") => {
                         let title = if tail.trim().is_empty() {
                             None
@@ -793,9 +809,18 @@ impl App {
                 self.state.status_toast = Some("MCP Plugins · Space/Enter to toggle server".into());
             }
             "/skills" => {
-                self.open_modal(Screen::Skills);
-                self.state.status_toast =
-                    Some("Multi-Select Skills · Space: check · a: all · n: /create-skill".into());
+                let rest: Vec<&str> = parts.collect();
+                let lessons = arg.is_some_and(|a| a.eq_ignore_ascii_case("list"))
+                    && rest.iter().any(|a| *a == "--lessons");
+                if lessons {
+                    self.open_modal(Screen::Lessons);
+                    self.state.status_toast = Some("AgentTube .qlesson Library (Phase 7)".into());
+                } else {
+                    self.open_modal(Screen::Skills);
+                    self.state.status_toast = Some(
+                        "Multi-Select Skills · Space: check · a: all · n: /create-skill".into(),
+                    );
+                }
             }
             "/create-skill" => {
                 self.skill_wizard = Some(CreateSkillWizard::new(arg));
@@ -938,12 +963,41 @@ impl App {
             }
             "/videogen" => {
                 let rest: Vec<&str> = parts.collect();
-                let (raw_mode, raw_path) = if let Some(suffix) = original_cmd.strip_prefix("/videogen:") {
-                    let path = arg
-                        .map(|a| if rest.is_empty() { a.to_string() } else { format!("{a} {}", rest.join(" ")) })
-                        .unwrap_or_default();
-                    (suffix.to_string(), path)
-                } else if let Some(first) = arg {
+                if arg.is_some_and(|a| a == "--studio") {
+                    self.refresh_studio_images();
+                    self.open_modal(Screen::DevStudio);
+                    self.state.status_toast = Some(format!(
+                        "Dev Studio · Image model: {} · [i] change model · [o] open media · [d] images folder",
+                        self.studio_image_provider.label()
+                    ));
+                } else if arg.is_some_and(|a| a.eq_ignore_ascii_case("capture")) {
+                    let raw_path = rest.join(" ").trim().to_string();
+                    if raw_path.is_empty() {
+                        self.state.status_toast =
+                            Some("Usage: /capture <plan.json> — loads the exact plan for approval in Dev Studio".into());
+                    } else {
+                        let mut path = std::path::PathBuf::from(&raw_path);
+                        if path.is_relative() && !path.exists() {
+                            let alt = self.active_project_dir().join(&path);
+                            if alt.exists() {
+                                path = alt;
+                            }
+                        }
+                        match quel_core::CapturePlan::load(&path) {
+                            Ok(plan) => {
+                                self.capture_plan = Some(plan);
+                                self.open_modal(Screen::DevStudio);
+                                self.state.status_toast = Some(
+                                    "Capture plan loaded — review exact plan, press [y] approve · [m] manual-guided · [n]/Esc cancel".into(),
+                                );
+                            }
+                            Err(e) => {
+                                self.state.status_toast = Some(format!("Capture plan failed to load: {e}"));
+                            }
+                        }
+                    }
+                } else {
+                let (raw_mode, raw_path) = if let Some(first) = arg {
                     (first.to_string(), rest.join(" "))
                 } else {
                     (String::new(), String::new())
@@ -1001,9 +1055,10 @@ impl App {
                         "Unknown video mode `{raw_mode}` · use /videogen:x-launch, reels-short, landing-loop, technical, youtube-explainer, changelog, documentary, or concept (aliases: marketing, presenter)"
                     ));
                 }
+                }
             }
 
-            "/lab" => {
+            "/lab" | "/bench" => {
                 self.state.screen = Screen::Lab;
                 self.focus = FocusPane::Main;
                 self.state.status_toast = Some("ModelCheck A/B Arena & quel-rea Explorer".into());

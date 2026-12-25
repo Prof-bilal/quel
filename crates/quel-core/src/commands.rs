@@ -1,32 +1,29 @@
 //! Single-source slash-command registry.
 //!
 //! `SLASH_COMMANDS` is the visible palette (16 core + unified `/videogen` = 17).
-//! Silent legacy aliases and Phase 2/3 stubs still resolve for dispatch.
+//! Silent legacy aliases rewrite through `resolve_command_alias` and stay out of the palette.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum CommandGroup {
-    Chat,
-    Bots,
-    Studio,
-    Tools,
+    Work,
+    Knowledge,
+    AgentsMedia,
     System,
 }
 
 impl CommandGroup {
-    pub const ALL: [CommandGroup; 5] = [
-        CommandGroup::Chat,
-        CommandGroup::Bots,
-        CommandGroup::Studio,
-        CommandGroup::Tools,
+    pub const ALL: [CommandGroup; 4] = [
+        CommandGroup::Work,
+        CommandGroup::Knowledge,
+        CommandGroup::AgentsMedia,
         CommandGroup::System,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
-            CommandGroup::Chat => "Chat",
-            CommandGroup::Bots => "Bots",
-            CommandGroup::Studio => "Studio",
-            CommandGroup::Tools => "Tools",
+            CommandGroup::Work => "Work",
+            CommandGroup::Knowledge => "Knowledge",
+            CommandGroup::AgentsMedia => "Agents & Media",
             CommandGroup::System => "System",
         }
     }
@@ -46,30 +43,12 @@ pub struct SlashCommand {
 /// Visible palette: 16 core commands plus unified `/videogen`.
 pub const SLASH_COMMANDS: &[SlashCommand] = &[
     SlashCommand {
-        name: "/chat",
-        aliases: &["/dm"],
-        args_hint: "[@handle]",
-        description: "Open direct 1-on-1 bot chat",
-        group: CommandGroup::Chat,
-        destructive: false,
-        opens_modal: false,
-    },
-    SlashCommand {
         name: "/thread",
         aliases: &["/threads"],
-        args_hint: "<new|list|switch|rename> [arg]",
-        description: "Branch, list, switch, or rename workspace threads",
-        group: CommandGroup::Chat,
+        args_hint: "<new|list|switch|rename|clear|reset> [arg]",
+        description: "Branch, list, switch, rename, clear, or reset workspace threads",
+        group: CommandGroup::Work,
         destructive: false,
-        opens_modal: false,
-    },
-    SlashCommand {
-        name: "/clear",
-        aliases: &[],
-        args_hint: "",
-        description: "Clear messages in the active chat thread",
-        group: CommandGroup::Chat,
-        destructive: true,
         opens_modal: false,
     },
     SlashCommand {
@@ -77,7 +56,70 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         aliases: &["/diff"],
         args_hint: "[id]",
         description: "Inspect diffs, shell commands & Warden policies",
-        group: CommandGroup::Chat,
+        group: CommandGroup::Work,
+        destructive: false,
+        opens_modal: false,
+    },
+    SlashCommand {
+        name: "/pty",
+        aliases: &["/term"],
+        args_hint: "[@handle|shell|freebuff]",
+        description: "Toggle the live embedded agent PTY pane",
+        group: CommandGroup::Work,
+        destructive: false,
+        opens_modal: false,
+    },
+    SlashCommand {
+        name: "/connect",
+        aliases: &["/box", "/remote"],
+        args_hint: "[vps|mcp]",
+        description: "Connect a VPS Quel Box or MCP server",
+        group: CommandGroup::Work,
+        destructive: false,
+        opens_modal: true,
+    },
+    SlashCommand {
+        name: "/team",
+        aliases: &["/room"],
+        args_hint: "",
+        description: "Open Team Chat with live diff preview",
+        group: CommandGroup::Work,
+        destructive: false,
+        opens_modal: false,
+    },
+    SlashCommand {
+        name: "/skills",
+        aliases: &[],
+        args_hint: "[list --lessons]",
+        description: "Browse aisskills packs or AgentTube lessons",
+        group: CommandGroup::Knowledge,
+        destructive: false,
+        opens_modal: true,
+    },
+    SlashCommand {
+        name: "/help",
+        aliases: &["?"],
+        args_hint: "",
+        description: "Show keyboard shortcuts & slash command reference",
+        group: CommandGroup::Knowledge,
+        destructive: false,
+        opens_modal: false,
+    },
+    SlashCommand {
+        name: "/bench",
+        aliases: &[],
+        args_hint: "[lab]",
+        description: "ModelCheck A/B arena and quel-rea explorer",
+        group: CommandGroup::Knowledge,
+        destructive: false,
+        opens_modal: false,
+    },
+    SlashCommand {
+        name: "/chat",
+        aliases: &["/dm"],
+        args_hint: "[@handle]",
+        description: "Open direct 1-on-1 bot chat",
+        group: CommandGroup::AgentsMedia,
         destructive: false,
         opens_modal: false,
     },
@@ -86,7 +128,7 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         aliases: &["/new", "/bot"],
         args_hint: "[@handle]",
         description: "Launch the 6-step bot creation wizard",
-        group: CommandGroup::Bots,
+        group: CommandGroup::AgentsMedia,
         destructive: false,
         opens_modal: false,
     },
@@ -95,7 +137,7 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         aliases: &[],
         args_hint: "<role> <task>",
         description: "Auto-create a specialist bot and run a task",
-        group: CommandGroup::Bots,
+        group: CommandGroup::AgentsMedia,
         destructive: false,
         opens_modal: false,
     },
@@ -104,7 +146,7 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         aliases: &["/delete", "/rm", "/remove-bot"],
         args_hint: "<@handle>",
         description: "Delete a bot and its direct chat history",
-        group: CommandGroup::Bots,
+        group: CommandGroup::AgentsMedia,
         destructive: true,
         opens_modal: false,
     },
@@ -113,52 +155,16 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         aliases: &["/img"],
         args_hint: "<prompt|launch_pack.json>",
         description: "Generate an image (local SVG or BYOK provider)",
-        group: CommandGroup::Studio,
+        group: CommandGroup::AgentsMedia,
         destructive: false,
         opens_modal: false,
     },
     SlashCommand {
         name: "/videogen",
         aliases: &[],
-        args_hint: "<mode> <prompt|storyboard.json>",
-        description: "Render a video; modes: x-launch, reels-short, landing-loop, technical, youtube-explainer, changelog, documentary, concept",
-        group: CommandGroup::Studio,
-        destructive: false,
-        opens_modal: false,
-    },
-    SlashCommand {
-        name: "/dev-studio",
-        aliases: &["/studio"],
-        args_hint: "",
-        description: "Browse media and change the image model",
-        group: CommandGroup::Studio,
-        destructive: false,
-        opens_modal: true,
-    },
-    SlashCommand {
-        name: "/skills",
-        aliases: &[],
-        args_hint: "",
-        description: "Browse aisskills progressive-disclosure packs",
-        group: CommandGroup::Tools,
-        destructive: false,
-        opens_modal: true,
-    },
-    SlashCommand {
-        name: "/connect",
-        aliases: &["/box", "/remote"],
-        args_hint: "[vps|mcp]",
-        description: "Connect a VPS Quel Box or MCP server",
-        group: CommandGroup::Tools,
-        destructive: false,
-        opens_modal: true,
-    },
-    SlashCommand {
-        name: "/pty",
-        aliases: &["/term"],
-        args_hint: "[@handle|shell|freebuff]",
-        description: "Toggle the live embedded agent PTY pane",
-        group: CommandGroup::System,
+        args_hint: "[--studio|capture|<mode>] [prompt|storyboard.json]",
+        description: "Render a video, open Dev Studio, or load a capture plan",
+        group: CommandGroup::AgentsMedia,
         destructive: false,
         opens_modal: false,
     },
@@ -189,35 +195,35 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         destructive: false,
         opens_modal: false,
     },
-    SlashCommand {
-        name: "/help",
-        aliases: &["?"],
-        args_hint: "",
-        description: "Show keyboard shortcuts & slash command reference",
-        group: CommandGroup::System,
-        destructive: false,
-        opens_modal: false,
-    },
 ];
 
-const VIDEOGEN_MODE_ALIASES: &[&str] = &[
-    "/videogen:marketing",
-    "/videogen:x-launch",
-    "/videogen:reels-short",
-    "/videogen:landing-loop",
-    "/videogen:technical",
-    "/videogen:youtube-explainer",
-    "/videogen:changelog",
-    "/videogen:documentary",
-    "/videogen:concept",
-    "/videogen:presenter",
+const VIDEOGEN_MODE_REWRITES: &[(&str, &str)] = &[
+    ("/videogen:marketing", "/videogen marketing"),
+    ("/videogen:x-launch", "/videogen x-launch"),
+    ("/videogen:reels-short", "/videogen reels-short"),
+    ("/videogen:landing-loop", "/videogen landing-loop"),
+    ("/videogen:technical", "/videogen technical"),
+    ("/videogen:youtube-explainer", "/videogen youtube-explainer"),
+    ("/videogen:changelog", "/videogen changelog"),
+    ("/videogen:documentary", "/videogen documentary"),
+    ("/videogen:concept", "/videogen concept"),
+    ("/videogen:presenter", "/videogen presenter"),
 ];
 
 /// Silent names that still dispatch. Hidden from the slash palette.
+/// Values are full rewrites (`/reset` -> `/thread reset`).
 const LEGACY_ALIASES: &[(&str, &str)] = &[
-    ("/reset", "/clear"),
-    ("/team", "/team"),
-    ("/room", "/team"),
+    ("/reset", "/thread reset"),
+    ("/clear", "/thread clear"),
+    ("/dev-studio", "/videogen --studio"),
+    ("/studio", "/videogen --studio"),
+    ("/capture", "/videogen capture"),
+    ("/capture-plan", "/videogen capture"),
+    ("/lab", "/bench lab"),
+    ("/arena", "/bench lab"),
+    ("/lessons", "/skills list --lessons"),
+    ("/agent-tube", "/skills list --lessons"),
+    ("/qlesson", "/skills list --lessons"),
     ("/playground", "/pty"),
     ("/board", "/board"),
     ("/kanban", "/board"),
@@ -232,17 +238,10 @@ const LEGACY_ALIASES: &[(&str, &str)] = &[
     ("/schedule", "/schedule"),
     ("/cron", "/schedule"),
     ("/timer", "/schedule"),
-    ("/lessons", "/lessons"),
-    ("/agent-tube", "/lessons"),
-    ("/qlesson", "/lessons"),
     ("/rawimage", "/rawimage"),
     ("/raw-img", "/rawimage"),
     ("/image", "/imggen"),
     ("/imagegen", "/imggen"),
-    ("/capture", "/capture"),
-    ("/capture-plan", "/capture"),
-    ("/lab", "/lab"),
-    ("/arena", "/lab"),
     ("/login", "/login"),
     ("/home", "/home"),
     ("/entry", "/home"),
@@ -261,16 +260,17 @@ const MODAL_CANONICALS: &[&str] = &[
     "/plugins",
     "/skills",
     "/connect",
-    "/lessons",
     "/workflows",
-    "/capture",
-    "/dev-studio",
     "/providers",
     "/settings",
 ];
 
+fn first_token(raw: &str) -> &str {
+    raw.trim().split_whitespace().next().unwrap_or("")
+}
+
 fn normalize_token(raw: &str) -> String {
-    let trimmed = raw.trim().to_lowercase();
+    let trimmed = first_token(raw).trim().to_lowercase();
     if trimmed == "?" {
         return "/help".into();
     }
@@ -289,40 +289,77 @@ fn names_match(name: &str, needle: &str) -> bool {
             .eq_ignore_ascii_case(needle.trim_start_matches('/'))
 }
 
-/// Map a typed token to a canonical command name (`/videogen`, `/create-bot`, …).
+fn canonical_name(rewrite: &str) -> &str {
+    rewrite.split_whitespace().next().unwrap_or(rewrite)
+}
+
+/// Map a typed token to a rewritten command line (`/reset` -> `/thread reset`).
 /// Silent legacy aliases and `/videogen:<mode>` resolve here. Stubs resolve too.
-pub fn resolve_command_alias(raw: &str) -> Option<&'static str> {
+pub fn resolve_command_alias(raw: &str) -> Option<String> {
     let token = normalize_token(raw);
     if token.is_empty() {
         return None;
     }
-    if token == "/videogen" || token.starts_with("/videogen:") {
-        return Some("/videogen");
+    if token == "/videogen" || token == "/videogen:" {
+        return Some("/videogen".into());
+    }
+    if let Some(mode) = token.strip_prefix("/videogen:") {
+        if mode.is_empty() {
+            return Some("/videogen".into());
+        }
+        for (alias, rewrite) in VIDEOGEN_MODE_REWRITES {
+            if names_match(alias, &token) {
+                return Some((*rewrite).into());
+            }
+        }
+        return Some(format!("/videogen {mode}"));
     }
     for cmd in SLASH_COMMANDS {
         if names_match(cmd.name, &token) {
-            return Some(cmd.name);
+            return Some(cmd.name.to_string());
         }
         if cmd.aliases.iter().any(|a| names_match(a, &token)) {
-            return Some(cmd.name);
+            return Some(cmd.name.to_string());
         }
     }
-    for mode in VIDEOGEN_MODE_ALIASES {
-        if names_match(mode, &token) {
-            return Some("/videogen");
-        }
-    }
-    for (alias, canonical) in LEGACY_ALIASES {
+    for (alias, rewrite) in LEGACY_ALIASES {
         if names_match(alias, &token) {
-            return Some(*canonical);
+            return Some((*rewrite).into());
         }
     }
     for (name, _) in STUB_COMMANDS {
         if names_match(name, &token) {
-            return Some(*name);
+            return Some((*name).into());
         }
     }
     None
+}
+
+/// Apply `resolve_command_alias` to the first token and keep the rest of the line.
+pub fn rewrite_slash_line(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let mut parts = trimmed.splitn(2, char::is_whitespace);
+    let token = parts.next().unwrap_or("");
+    let rest = parts.next().unwrap_or("").trim();
+    match resolve_command_alias(token) {
+        Some(alias) if rest.is_empty() => alias,
+        Some(alias) => format!("{alias} {rest}"),
+        None => trimmed.to_string(),
+    }
+}
+
+pub fn command_is_destructive(raw: &str) -> bool {
+    let rewritten = rewrite_slash_line(raw);
+    let mut parts = rewritten.split_whitespace();
+    let canon = parts.next().unwrap_or("");
+    let sub = parts.next();
+    if canon == "/thread" && matches!(sub, Some("clear") | Some("reset")) {
+        return true;
+    }
+    SLASH_COMMANDS
+        .iter()
+        .find(|c| c.name == canon)
+        .is_some_and(|c| c.destructive)
 }
 
 /// Phase label when `raw` is an unimplemented Phase 2/3 stub.
@@ -335,13 +372,21 @@ pub fn command_stub_phase(raw: &str) -> Option<&'static str> {
 }
 
 pub fn command_opens_modal(raw: &str) -> bool {
-    let Some(canonical) = resolve_command_alias(raw) else {
-        return false;
-    };
-    if let Some(cmd) = SLASH_COMMANDS.iter().find(|c| c.name == canonical) {
+    let rewritten = rewrite_slash_line(raw);
+    let mut parts = rewritten.split_whitespace();
+    let canon = parts.next().unwrap_or("");
+    let args: Vec<&str> = parts.collect();
+    if canon == "/videogen"
+        && args
+            .first()
+            .is_some_and(|a| *a == "--studio" || *a == "capture")
+    {
+        return true;
+    }
+    if let Some(cmd) = SLASH_COMMANDS.iter().find(|c| c.name == canon) {
         return cmd.opens_modal;
     }
-    MODAL_CANONICALS.contains(&canonical)
+    MODAL_CANONICALS.contains(&canon)
 }
 
 /// Visible commands grouped for the slash palette and help overlay.
@@ -413,7 +458,8 @@ pub fn command_match_rank(cmd: &SlashCommand, query: &str) -> Option<u8> {
 
 /// Find a visible command by exact name, visible alias, or silent legacy alias.
 pub fn find_command_exact(cmd: &str) -> Option<&'static SlashCommand> {
-    let canonical = resolve_command_alias(cmd)?;
+    let rewrite = resolve_command_alias(cmd)?;
+    let canonical = canonical_name(&rewrite);
     SLASH_COMMANDS.iter().find(|c| c.name == canonical)
 }
 
@@ -452,6 +498,23 @@ mod tests {
                 .count(),
             0
         );
+        for silent in [
+            "/reset",
+            "/clear",
+            "/dev-studio",
+            "/capture",
+            "/lab",
+            "/lessons",
+        ] {
+            assert!(
+                filter_commands("/").iter().all(|c| c.name != silent),
+                "{silent} must stay out of the palette"
+            );
+        }
+        assert_eq!(
+            CommandGroup::ALL.map(|g| g.label()),
+            ["Work", "Knowledge", "Agents & Media", "System"]
+        );
     }
 
     #[test]
@@ -462,8 +525,14 @@ mod tests {
 
         assert!(!filter_commands("/connect").is_empty());
         assert_eq!(find_command_exact("/schedule").map(|c| c.name), None);
-        assert_eq!(resolve_command_alias("/schedule"), Some("/schedule"));
-        assert_eq!(resolve_command_alias("/lessons"), Some("/lessons"));
+        assert_eq!(
+            resolve_command_alias("/schedule").as_deref(),
+            Some("/schedule")
+        );
+        assert_eq!(
+            resolve_command_alias("/lessons").as_deref(),
+            Some("/skills list --lessons")
+        );
 
         let all = filter_commands("/");
         assert_eq!(all.len(), SLASH_COMMANDS.len());
@@ -498,7 +567,12 @@ mod tests {
             "presenter",
         ] {
             let name = format!("/videogen:{mode}");
-            assert_eq!(resolve_command_alias(&name), Some("/videogen"), "{name}");
+            let expected = format!("/videogen {mode}");
+            assert_eq!(
+                resolve_command_alias(&name).as_deref(),
+                Some(expected.as_str()),
+                "{name}"
+            );
             let cmd = find_command_exact(&name).expect("videogen mode must resolve");
             assert_eq!(cmd.name, "/videogen");
         }
@@ -508,23 +582,57 @@ mod tests {
 
     #[test]
     fn aliases_resolve_silently() {
-        let cmd = find_command_exact("/dev-studio").expect("/dev-studio must exist");
-        assert_eq!(cmd.name, "/dev-studio");
-        assert_eq!(find_command_exact("/studio").unwrap().name, "/dev-studio");
-        assert_eq!(resolve_command_alias("/studio"), Some("/dev-studio"));
-        assert_eq!(resolve_command_alias("/kanban"), Some("/board"));
-        assert_eq!(resolve_command_alias("/rawimage"), Some("/rawimage"));
-        assert_eq!(resolve_command_alias("/imagegen"), Some("/imggen"));
-        assert_eq!(resolve_command_alias("/videocreator"), Some("/videogen"));
+        assert_eq!(
+            resolve_command_alias("/reset").as_deref(),
+            Some("/thread reset")
+        );
+        assert_eq!(
+            resolve_command_alias("/clear").as_deref(),
+            Some("/thread clear")
+        );
+        assert_eq!(
+            resolve_command_alias("/dev-studio").as_deref(),
+            Some("/videogen --studio")
+        );
+        assert_eq!(
+            resolve_command_alias("/studio").as_deref(),
+            Some("/videogen --studio")
+        );
+        assert_eq!(
+            resolve_command_alias("/capture").as_deref(),
+            Some("/videogen capture")
+        );
+        assert_eq!(resolve_command_alias("/lab").as_deref(), Some("/bench lab"));
+        assert_eq!(
+            resolve_command_alias("/lessons").as_deref(),
+            Some("/skills list --lessons")
+        );
+        assert_eq!(find_command_exact("/dev-studio").unwrap().name, "/videogen");
+        assert_eq!(find_command_exact("/clear").unwrap().name, "/thread");
+        assert_eq!(resolve_command_alias("/kanban").as_deref(), Some("/board"));
+        assert_eq!(
+            resolve_command_alias("/rawimage").as_deref(),
+            Some("/rawimage")
+        );
+        assert_eq!(
+            resolve_command_alias("/imagegen").as_deref(),
+            Some("/imggen")
+        );
+        assert_eq!(
+            resolve_command_alias("/videocreator").as_deref(),
+            Some("/videogen")
+        );
         assert!(filter_commands("/").iter().all(|c| c.name != "/studio"));
         assert!(filter_commands("/").iter().all(|c| c.name != "/kanban"));
+        assert!(filter_commands("/").iter().all(|c| c.name != "/dev-studio"));
+        assert!(filter_commands("/").iter().all(|c| c.name != "/clear"));
     }
 
     #[test]
     fn phase_stubs_resolve_without_entering_palette() {
         assert_eq!(command_stub_phase("/market-yourself"), Some("Phase 3"));
         assert_eq!(
-            resolve_command_alias("/market-yourself"),
+            resolve_command_alias("/market-yourself").as_deref(),
             Some("/market-yourself")
         );
         assert!(
@@ -539,9 +647,11 @@ mod tests {
     fn destructive_commands_are_marked() {
         assert!(find_command_exact("/delete-bot").unwrap().destructive);
         assert!(find_command_exact("/delete").unwrap().destructive);
-        assert!(find_command_exact("/clear").unwrap().destructive);
-        assert_eq!(resolve_command_alias("/reset"), Some("/clear"));
-        assert!(find_command_exact("/reset").unwrap().destructive);
+        assert!(command_is_destructive("/clear"));
+        assert!(command_is_destructive("/reset"));
+        assert!(command_is_destructive("/thread clear"));
+        assert!(command_is_destructive("/thread reset"));
+        assert!(!command_is_destructive("/thread list"));
         assert!(!find_command_exact("/chat").unwrap().destructive);
     }
 

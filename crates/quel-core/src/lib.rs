@@ -34,9 +34,9 @@ pub use auth::{
     run_openrouter_pkce_flow, validate_and_save_provider_key,
 };
 pub use commands::{
-    CommandGroup, SLASH_COMMANDS, SlashCommand, command_match_rank, command_opens_modal,
-    command_stub_phase, filter_commands, find_command_exact, grouped_commands,
-    resolve_command_alias,
+    CommandGroup, SLASH_COMMANDS, SlashCommand, command_is_destructive, command_match_rank,
+    command_opens_modal, command_stub_phase, filter_commands, find_command_exact,
+    grouped_commands, resolve_command_alias, rewrite_slash_line,
 };
 pub use context::{
     AisSkillsLoader, CacheProvider, CompiledPrompt, CreateBotActionSpec, CreateBotPowersSpec,
