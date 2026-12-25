@@ -12,6 +12,10 @@ pub const PRIMARY: Color = Color::Rgb(0xEC, 0xEE, 0xF2); // #ECEEF2 Crisp Off-Wh
 pub const MUTED: Color = Color::Rgb(0x82, 0x8A, 0x99); // #828A99 Quiet Metadata (WCAG AA on BG & SURFACE)
 pub const EMERALD: Color = Color::Rgb(0x4A, 0xDE, 0x80); // #4ADE80 Ready / Pass
 pub const CORAL: Color = Color::Rgb(0xF8, 0x71, 0x71); // #F87171 Error / Deny
+pub const BOT_ACTIVE_BG: Color = Color::Rgb(0x1E, 0x2F, 0x4A); // Active bot card fill
+pub const BOT_ACTIVE_BORDER: Color = Color::Rgb(0x60, 0xA5, 0xFA); // Active bot accent
+pub const BOT_HOVER_BG: Color = Color::Rgb(0x19, 0x21, 0x2E); // Selected / hover bot card
+pub const DANGER_SUBTLE: Color = Color::Rgb(0xF8, 0x71, 0x71); // Delete [x] accent
 
 pub fn base_style() -> Style {
     Style::default().fg(PRIMARY).bg(BG)

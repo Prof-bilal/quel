@@ -372,6 +372,113 @@ impl App {
             return true;
         }
 
+        // 3b. BOTS `[+]` opens the create-bot wizard
+        if self.sidebar_open && hit(self.btn_sidebar_add_bot.get()) {
+            self.open_wizard(None);
+            return true;
+        }
+
+        // 3c. Selected bot `[e]` edit / `[x]` delete
+        let card_handle_for = |target: Option<ratatui::layout::Rect>| -> Option<String> {
+            let t = target?;
+            self.bot_card_rects.borrow().iter().find_map(|(r, handle)| {
+                if t.y >= r.y
+                    && t.y < r.y.saturating_add(r.height)
+                    && t.x >= r.x
+                    && t.x < r.x.saturating_add(r.width)
+                {
+                    Some(handle.clone())
+                } else {
+                    None
+                }
+            })
+        };
+        if self.sidebar_open && hit(self.btn_bot_edit.get()) {
+            if let Some(handle) =
+                card_handle_for(self.btn_bot_edit.get()).or_else(|| self.resolved_active_bot())
+            {
+                self.open_edit_wizard(&handle);
+            }
+            return true;
+        }
+        if self.sidebar_open && hit(self.btn_bot_delete.get()) {
+            if let Some(handle) =
+                card_handle_for(self.btn_bot_delete.get()).or_else(|| self.resolved_active_bot())
+            {
+                self.prompt_delete_bot(&handle);
+            }
+            return true;
+        }
+
+        // 3d. Bot card click switches active_bot and the THREADS column
+        if self.sidebar_open {
+            let clicked_bot = self.bot_card_rects.borrow().iter().find_map(|(r, handle)| {
+                if col >= r.x
+                    && col < r.x.saturating_add(r.width)
+                    && row >= r.y
+                    && row < r.y.saturating_add(r.height)
+                {
+                    Some(handle.clone())
+                } else {
+                    None
+                }
+            });
+            if let Some(handle) = clicked_bot {
+                self.mouse_selection = None;
+                self.focus = FocusPane::Sidebar;
+                if let Some(idx) = self
+                    .sidebar_nodes()
+                    .iter()
+                    .position(|n| matches!(n, SidebarNode::Bot { handle: h, .. } if h == &handle))
+                {
+                    self.sidebar_cursor = idx;
+                }
+                self.select_bot_card(&handle);
+                return true;
+            }
+        }
+
+        // 3e. PTY panel row focuses that live session in the split pane
+        if self.sidebar_open {
+            let clicked_pty = self.pty_row_rects.borrow().iter().find_map(|(r, id)| {
+                if col >= r.x
+                    && col < r.x.saturating_add(r.width)
+                    && row >= r.y
+                    && row < r.y.saturating_add(r.height)
+                {
+                    Some(id.clone())
+                } else {
+                    None
+                }
+            });
+            if let Some(session_id) = clicked_pty {
+                self.mouse_selection = None;
+                self.focus_split_pty_session(&session_id);
+                return true;
+            }
+        }
+
+        // 3f. THREADS `[+]` and thread rows
+        if hit(self.btn_threads_add.get()) {
+            self.create_workspace_thread(None);
+            return true;
+        }
+        let clicked_thread = self.thread_row_rects.borrow().iter().find_map(|(r, idx)| {
+            if col >= r.x
+                && col < r.x.saturating_add(r.width)
+                && row >= r.y
+                && row < r.y.saturating_add(r.height)
+            {
+                Some(*idx)
+            } else {
+                None
+            }
+        });
+        if let Some(idx) = clicked_thread {
+            self.switch_workspace_thread_by_index(idx);
+            return true;
+        }
+
         // 4. Click-to-focus Composer, Sidebar, or Main stage (and removable attachment chips)
         if hit(self.composer_rect.get()) {
             self.mouse_selection = None;
@@ -1025,6 +1132,16 @@ impl App {
             }
             return;
         }
+        let ctrl_shift = key.modifiers.contains(KeyModifiers::CONTROL)
+            && key.modifiers.contains(KeyModifiers::SHIFT);
+        if (ctrl_shift && matches!(key.code, KeyCode::Char('t') | KeyCode::Char('T')))
+            || (key.modifiers.contains(KeyModifiers::CONTROL)
+                && !key.modifiers.contains(KeyModifiers::SHIFT)
+                && matches!(key.code, KeyCode::Char('r') | KeyCode::Char('R')))
+        {
+            self.toggle_threads_sidebar();
+            return;
+        }
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('p') {
             self.split_pty_open = !self.split_pty_open;
             self.state.status_toast = Some(if self.split_pty_open {
@@ -1320,21 +1437,33 @@ impl App {
                     self.sidebar_cursor += 1;
                 }
             }
-            KeyCode::Char('+') => {
-                let start = std::env::var_os("HOME")
-                    .map(std::path::PathBuf::from)
-                    .unwrap_or_else(|| std::path::PathBuf::from("."));
-                self.folder_picker = Some(FolderPickerState::open(
-                    FolderPickerTarget::AddProject,
-                    start,
-                ));
+            KeyCode::Char('+') => match nodes.get(self.sidebar_cursor) {
+                Some(SidebarNode::Section { id, .. }) if *id == "bots" => {
+                    self.open_wizard(None);
+                }
+                Some(SidebarNode::Bot { .. }) => {
+                    self.open_wizard(None);
+                }
+                _ => {
+                    let start = std::env::var_os("HOME")
+                        .map(std::path::PathBuf::from)
+                        .unwrap_or_else(|| std::path::PathBuf::from("."));
+                    self.folder_picker = Some(FolderPickerState::open(
+                        FolderPickerTarget::AddProject,
+                        start,
+                    ));
+                }
+            },
+            KeyCode::Char('e') => {
+                if let Some(SidebarNode::Bot { handle, .. }) =
+                    nodes.get(self.sidebar_cursor).cloned()
+                {
+                    self.open_edit_wizard(&handle);
+                }
             }
             KeyCode::Char('x') | KeyCode::Delete => match nodes.get(self.sidebar_cursor).cloned() {
                 Some(SidebarNode::Bot { handle, .. }) => {
-                    self.pending_destructive_command = Some(format!("/delete-bot {handle}"));
-                    self.state.status_toast = Some(format!(
-                        "Confirm destructive command `/delete-bot {handle}`? [y/N]"
-                    ));
+                    self.prompt_delete_bot(&handle);
                 }
                 Some(SidebarNode::Playground { session_id, .. }) => {
                     self.close_playground(&session_id);
@@ -1853,7 +1982,10 @@ impl App {
             },
             Screen::DevStudio => {
                 if self.capture_abort.is_some()
-                    && matches!(key.code, KeyCode::Esc | KeyCode::Char('x') | KeyCode::Char('X'))
+                    && matches!(
+                        key.code,
+                        KeyCode::Esc | KeyCode::Char('x') | KeyCode::Char('X')
+                    )
                 {
                     if let Some(abort) = &self.capture_abort {
                         abort.trigger();
@@ -1876,8 +2008,12 @@ impl App {
                 }
                 if let Some(plan) = self.capture_plan.clone() {
                     match key.code {
-                        KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Char('m') | KeyCode::Char('M') => {
-                            let manual = matches!(key.code, KeyCode::Char('m') | KeyCode::Char('M'));
+                        KeyCode::Char('y')
+                        | KeyCode::Char('Y')
+                        | KeyCode::Char('m')
+                        | KeyCode::Char('M') => {
+                            let manual =
+                                matches!(key.code, KeyCode::Char('m') | KeyCode::Char('M'));
                             let mut plan = plan;
                             if manual {
                                 plan.manual_guided = true;
@@ -1897,7 +2033,8 @@ impl App {
                                     if manual { " (manual-guided)" } else { "" }
                                 ));
                             } else {
-                                self.state.status_toast = Some("Capture needs live mode (not demo).".into());
+                                self.state.status_toast =
+                                    Some("Capture needs live mode (not demo).".into());
                             }
                             return;
                         }
@@ -1912,83 +2049,80 @@ impl App {
                     }
                 }
                 match key.code {
-                KeyCode::Char('i') | KeyCode::Char('I') => {
-                    let next = self.studio_image_provider.next();
-                    self.set_studio_image_provider(next);
-                    self.state.status_toast = Some(format!("Image model -> {}", next.label()));
-                }
-                KeyCode::Char('r') | KeyCode::Char('R') => {
-                    self.refresh_studio_images();
-                    self.state.status_toast = Some(format!(
-                        "Dev Studio refreshed · {} images in .quel/media/images",
-                        self.studio_images.len()
-                    ));
-                }
-                KeyCode::Char('d') | KeyCode::Char('D') => {
-                    let dir = self.active_project_dir().join(".quel/media/images");
-                    match std::fs::create_dir_all(&dir) {
-                        Ok(()) => match clipboard::open_path_detached(&dir.to_string_lossy()) {
-                            Ok(()) => {
-                                self.state.status_toast = Some(format!(
-                                    "Opened images folder `{}`",
-                                    dir.display()
-                                ));
-                            }
-                            Err(e) => {
-                                self.state.status_toast =
-                                    Some(format!("Could not open images folder: {e}"));
-                            }
-                        },
-                        Err(e) => {
-                            self.state.status_toast =
-                                Some(format!("Could not create images folder: {e}"));
-                        }
+                    KeyCode::Char('i') | KeyCode::Char('I') => {
+                        let next = self.studio_image_provider.next();
+                        self.set_studio_image_provider(next);
+                        self.state.status_toast = Some(format!("Image model -> {}", next.label()));
                     }
-                }
-                KeyCode::Char('o') | KeyCode::Enter => {
-                    if key.code == KeyCode::Char('o')
-                        && self.studio_images.is_empty()
-                        && self
-                            .active_studio_job
-                            .as_ref()
-                            .is_some_and(|j| j.output_path.is_some())
-                    {
-                        self.open_active_studio_output();
-                        return;
+                    KeyCode::Char('r') | KeyCode::Char('R') => {
+                        self.refresh_studio_images();
+                        self.state.status_toast = Some(format!(
+                            "Dev Studio refreshed · {} images in .quel/media/images",
+                            self.studio_images.len()
+                        ));
                     }
-                    let selected = self.studio_images.get(self.list_cursor).cloned();
-                    match selected {
-                        Some(img) => {
-                            let path = img.path.to_string_lossy().to_string();
-                            match clipboard::open_media_detached(&path) {
-                                Ok(opener) => {
-                                    self.state.status_toast = Some(format!(
-                                        "Opened `{}` with {opener}",
-                                        img.name
-                                    ));
+                    KeyCode::Char('d') | KeyCode::Char('D') => {
+                        let dir = self.active_project_dir().join(".quel/media/images");
+                        match std::fs::create_dir_all(&dir) {
+                            Ok(()) => match clipboard::open_path_detached(&dir.to_string_lossy()) {
+                                Ok(()) => {
+                                    self.state.status_toast =
+                                        Some(format!("Opened images folder `{}`", dir.display()));
                                 }
                                 Err(e) => {
                                     self.state.status_toast =
-                                        Some(format!("Could not open `{}`: {e}", img.name));
+                                        Some(format!("Could not open images folder: {e}"));
                                 }
-                            }
-                        }
-                        None => {
-                            if self
-                                .active_studio_job
-                                .as_ref()
-                                .is_some_and(|j| j.output_path.is_some())
-                            {
-                                self.open_active_studio_output();
-                            } else {
-                                self.state.status_toast = Some(
-                                    "No generated images yet. Run /imggen <prompt> first.".into(),
-                                );
+                            },
+                            Err(e) => {
+                                self.state.status_toast =
+                                    Some(format!("Could not create images folder: {e}"));
                             }
                         }
                     }
-                }
-                _ => {}
+                    KeyCode::Char('o') | KeyCode::Enter => {
+                        if key.code == KeyCode::Char('o')
+                            && self.studio_images.is_empty()
+                            && self
+                                .active_studio_job
+                                .as_ref()
+                                .is_some_and(|j| j.output_path.is_some())
+                        {
+                            self.open_active_studio_output();
+                            return;
+                        }
+                        let selected = self.studio_images.get(self.list_cursor).cloned();
+                        match selected {
+                            Some(img) => {
+                                let path = img.path.to_string_lossy().to_string();
+                                match clipboard::open_media_detached(&path) {
+                                    Ok(opener) => {
+                                        self.state.status_toast =
+                                            Some(format!("Opened `{}` with {opener}", img.name));
+                                    }
+                                    Err(e) => {
+                                        self.state.status_toast =
+                                            Some(format!("Could not open `{}`: {e}", img.name));
+                                    }
+                                }
+                            }
+                            None => {
+                                if self
+                                    .active_studio_job
+                                    .as_ref()
+                                    .is_some_and(|j| j.output_path.is_some())
+                                {
+                                    self.open_active_studio_output();
+                                } else {
+                                    self.state.status_toast = Some(
+                                        "No generated images yet. Run /imggen <prompt> first."
+                                            .into(),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
             Screen::Connect => self.handle_connect_key(key),
@@ -2044,19 +2178,13 @@ impl App {
                             }
                         } else if let Some(opt) = options.get(self.slash_selected) {
                             if key.code == KeyCode::Tab
-                                || matches!(
-                                    opt.value.as_str(),
-                                    "/imggen" | "/rawimage"
-                                )
+                                || matches!(opt.value.as_str(), "/imggen" | "/rawimage")
                             {
                                 self.slash_popup_open = false;
                                 self.slash_explicitly_selected = false;
                                 self.composer_lines = vec![format!("{} ", opt.value)];
                                 self.composer_row = 0;
-                                if matches!(
-                                    opt.value.as_str(),
-                                    "/imggen" | "/rawimage"
-                                ) {
+                                if matches!(opt.value.as_str(), "/imggen" | "/rawimage") {
                                     self.state.status_toast = Some(format!(
                                         "Type your idea after `{} ` and press Enter (Research -> Plan -> Generate)",
                                         opt.value

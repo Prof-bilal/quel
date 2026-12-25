@@ -283,7 +283,8 @@ impl ActiveStudioJob {
                 if *total > 0 && (*stage == 2 || *stage == 3) {
                     if self.scenes.len() < *total {
                         for i in self.scenes.len()..*total {
-                            self.scenes.push((format!("S{}", i + 1), StudioStepStatus::Pending));
+                            self.scenes
+                                .push((format!("S{}", i + 1), StudioStepStatus::Pending));
                         }
                     }
                     let idx = done.saturating_sub(1);
@@ -420,7 +421,11 @@ impl ActiveStudioJob {
                 .filter(|d| !d.trim().is_empty())
                 .map(|d| format!(" · {}", sanitize_footer_paths(d)))
                 .unwrap_or_default();
-            lines.push(format!("{glyph} {}. {}{timing}{detail}", idx + 1, step.label));
+            lines.push(format!(
+                "{glyph} {}. {}{timing}{detail}",
+                idx + 1,
+                step.label
+            ));
         }
         if let Some(out) = &self.output_path {
             let openable = format_openable_output_path(out, workspace_root);
@@ -432,10 +437,7 @@ impl ActiveStudioJob {
 
 /// Return a real openable path (workspace-relative when inside `workspace_root`,
 /// otherwise the exact full path). Never middle-truncates to `~/…/file`.
-pub fn format_openable_output_path(
-    path: &str,
-    workspace_root: Option<&std::path::Path>,
-) -> String {
+pub fn format_openable_output_path(path: &str, workspace_root: Option<&std::path::Path>) -> String {
     let trimmed = path.trim();
     if let Some(root) = workspace_root
         && let Ok(rel) = std::path::Path::new(trimmed).strip_prefix(root)
@@ -882,7 +884,6 @@ pub enum BackendDispatch {
     },
 }
 
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ComposerPopupKind {
     Slash,
@@ -996,9 +997,7 @@ fn collect_studio_images(
         let name = path
             .strip_prefix(root)
             .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_else(|_| {
-                entry.file_name().to_string_lossy().to_string()
-            });
+            .unwrap_or_else(|_| entry.file_name().to_string_lossy().to_string());
         let meta = entry.metadata().ok();
         let bytes = meta.as_ref().map(|m| m.len()).unwrap_or(0);
         let modified = meta
@@ -1074,6 +1073,8 @@ pub struct App {
     /// Guided `[a] Add Custom Provider / CLI` form state.
     pub custom_add_form: Option<CustomAddForm>,
     pub sidebar_open: bool,
+    /// Right THREADS column; shown when open and the terminal is at least 118 cols.
+    pub threads_sidebar_open: bool,
 
     // Multi-session concurrent background PTY playground manager (replaces blocking TTY handoff)
     pub pty_manager: crate::pty_manager::PtyManager,
@@ -1121,6 +1122,15 @@ pub struct App {
     // Clickable mouse hit-boxes (populated during ui::render)
     pub btn_wizard_browse: std::cell::Cell<Option<ratatui::layout::Rect>>,
     pub btn_sidebar_add_project: std::cell::Cell<Option<ratatui::layout::Rect>>,
+    pub btn_sidebar_add_bot: std::cell::Cell<Option<ratatui::layout::Rect>>,
+    pub btn_threads_add: std::cell::Cell<Option<ratatui::layout::Rect>>,
+    pub btn_bot_edit: std::cell::Cell<Option<ratatui::layout::Rect>>,
+    pub btn_bot_delete: std::cell::Cell<Option<ratatui::layout::Rect>>,
+    pub bot_card_rects: std::cell::RefCell<Vec<(ratatui::layout::Rect, String)>>,
+    pub pty_row_rects: std::cell::RefCell<Vec<(ratatui::layout::Rect, String)>>,
+    pub thread_row_rects: std::cell::RefCell<Vec<(ratatui::layout::Rect, usize)>>,
+    pub threads_sidebar_rect: std::cell::Cell<Option<ratatui::layout::Rect>>,
+    pub pty_panel_rect: std::cell::Cell<Option<ratatui::layout::Rect>>,
     pub btn_folder_choose: std::cell::Cell<Option<ratatui::layout::Rect>>,
     pub folder_list_rect: std::cell::Cell<Option<ratatui::layout::Rect>>,
     /// Clickable `▸ / ▾` tool-call header rows: `(rect, thread_id, msg_idx)`.
@@ -1219,6 +1229,7 @@ impl App {
             model_sync_last_applied: std::collections::HashMap::new(),
             custom_add_form: None,
             sidebar_open: true,
+            threads_sidebar_open: true,
             pty_manager: crate::pty_manager::PtyManager::default(),
             help_open: false,
             active_modal: None,
@@ -1252,6 +1263,15 @@ impl App {
             list_cursor: 0,
             btn_wizard_browse: std::cell::Cell::new(None),
             btn_sidebar_add_project: std::cell::Cell::new(None),
+            btn_sidebar_add_bot: std::cell::Cell::new(None),
+            btn_threads_add: std::cell::Cell::new(None),
+            btn_bot_edit: std::cell::Cell::new(None),
+            btn_bot_delete: std::cell::Cell::new(None),
+            bot_card_rects: std::cell::RefCell::new(Vec::new()),
+            pty_row_rects: std::cell::RefCell::new(Vec::new()),
+            thread_row_rects: std::cell::RefCell::new(Vec::new()),
+            threads_sidebar_rect: std::cell::Cell::new(None),
+            pty_panel_rect: std::cell::Cell::new(None),
             btn_folder_choose: std::cell::Cell::new(None),
             folder_list_rect: std::cell::Cell::new(None),
             tool_header_rects: std::cell::RefCell::new(Vec::new()),
@@ -1371,21 +1391,7 @@ impl App {
             .first()
             .map(|p| p.path.clone())
             .unwrap_or_else(|| ".".into());
-        let default_bot_for_thread = state
-            .bots
-            .first()
-            .map(|b| b.handle.clone())
-            .unwrap_or_else(|| "@builder".into());
         let cli_session_ids = store.list_cli_session_ids().unwrap_or_default();
-        let mut workspace_threads = store
-            .list_workspace_threads(&active_proj_path)
-            .unwrap_or_default();
-        if workspace_threads.is_empty()
-            && let Ok(t) =
-                store.ensure_default_workspace_thread(&active_proj_path, &default_bot_for_thread)
-        {
-            workspace_threads.push(t);
-        }
         let saved_permission_mode = store
             .get_setting("permission_mode")
             .ok()
@@ -1443,6 +1449,17 @@ impl App {
                 (None, prov, mdl, eff)
             };
 
+        let default_bot_for_thread = initial_bot.clone().unwrap_or_else(|| "@builder".into());
+        let mut workspace_threads = store
+            .list_workspace_threads_for_bot(&active_proj_path, &default_bot_for_thread)
+            .unwrap_or_default();
+        if workspace_threads.is_empty()
+            && let Ok(t) =
+                store.ensure_default_workspace_thread(&active_proj_path, &default_bot_for_thread)
+        {
+            workspace_threads.push(t);
+        }
+
         Self {
             state,
             focus: if first_run_setup {
@@ -1482,6 +1499,7 @@ impl App {
             model_sync_last_applied: std::collections::HashMap::new(),
             custom_add_form: None,
             sidebar_open: true,
+            threads_sidebar_open: true,
             pty_manager: crate::pty_manager::PtyManager::default(),
             help_open: false,
             active_modal: None,
@@ -1515,6 +1533,15 @@ impl App {
             list_cursor: 0,
             btn_wizard_browse: std::cell::Cell::new(None),
             btn_sidebar_add_project: std::cell::Cell::new(None),
+            btn_sidebar_add_bot: std::cell::Cell::new(None),
+            btn_threads_add: std::cell::Cell::new(None),
+            btn_bot_edit: std::cell::Cell::new(None),
+            btn_bot_delete: std::cell::Cell::new(None),
+            bot_card_rects: std::cell::RefCell::new(Vec::new()),
+            pty_row_rects: std::cell::RefCell::new(Vec::new()),
+            thread_row_rects: std::cell::RefCell::new(Vec::new()),
+            threads_sidebar_rect: std::cell::Cell::new(None),
+            pty_panel_rect: std::cell::Cell::new(None),
             btn_folder_choose: std::cell::Cell::new(None),
             folder_list_rect: std::cell::Cell::new(None),
             tool_header_rects: std::cell::RefCell::new(Vec::new()),
@@ -1629,30 +1656,103 @@ impl App {
     }
 
     pub fn reload_workspace_threads_for_active_project(&mut self) {
-        let proj_path = self.active_project_dir().to_string_lossy().into_owned();
         let default_bot = self
             .resolved_active_bot()
             .unwrap_or_else(|| "@builder".to_string());
+        self.reload_workspace_threads_for_bot(&default_bot);
+    }
+
+    pub fn reload_workspace_threads_for_bot(&mut self, bot_handle: &str) {
+        let handle = quel_core::store::normalize_bot_handle(bot_handle);
+        let proj_path = self.active_project_dir().to_string_lossy().into_owned();
         if let Some(store) = &self.store {
-            let mut threads = store.list_workspace_threads(&proj_path).unwrap_or_default();
+            let mut threads = store
+                .list_workspace_threads_for_bot(&proj_path, &handle)
+                .unwrap_or_default();
             if threads.is_empty()
-                && let Ok(t) = store.ensure_default_workspace_thread(&proj_path, &default_bot)
+                && let Ok(t) = store.ensure_default_workspace_thread(&proj_path, &handle)
             {
                 threads.push(t);
             }
             self.workspace_threads = threads;
         } else {
-            self.workspace_threads = vec![WorkspaceThread {
-                id: "default".into(),
-                project_path: proj_path,
-                default_bot_handle: default_bot,
-                title: "default".into(),
-                created_at: 0,
-                updated_at: 0,
-            }];
+            let owned: Vec<WorkspaceThread> = self
+                .workspace_threads
+                .iter()
+                .filter(|t| {
+                    quel_core::store::thread_belongs_to_bot(
+                        &t.id,
+                        &t.default_bot_handle,
+                        &t.default_bot_handle,
+                        &handle,
+                    )
+                })
+                .cloned()
+                .collect();
+            self.workspace_threads = if owned.is_empty() {
+                vec![WorkspaceThread {
+                    id: format!("direct:{handle}"),
+                    project_path: proj_path,
+                    default_bot_handle: handle,
+                    title: "default".into(),
+                    created_at: 0,
+                    updated_at: 0,
+                }]
+            } else {
+                owned
+            };
         }
-        self.active_thread_idx = 0;
-        self.thread_switcher_cursor = 0;
+        if self.active_thread_idx >= self.workspace_threads.len() {
+            self.active_thread_idx = 0;
+        }
+        self.thread_switcher_cursor = self.active_thread_idx;
+    }
+
+    pub fn left_sidebar_width(term_width: u16) -> u16 {
+        if term_width >= 130 { 30 } else { 28 }
+    }
+
+    pub fn threads_sidebar_visible(&self, term_width: u16) -> bool {
+        self.threads_sidebar_open && term_width >= 118
+    }
+
+    pub fn toggle_threads_sidebar(&mut self) {
+        self.threads_sidebar_open = !self.threads_sidebar_open;
+        self.state.status_toast = Some(if self.threads_sidebar_open {
+            "THREADS column shown (Ctrl+Shift+T or Ctrl+R to hide)".into()
+        } else {
+            "THREADS column hidden (Ctrl+Shift+T or Ctrl+R to show)".into()
+        });
+    }
+
+    pub fn prompt_delete_bot(&mut self, handle: &str) {
+        let handle = quel_core::store::normalize_bot_handle(handle);
+        self.pending_destructive_command = Some(format!("/delete-bot {handle}"));
+        self.state.status_toast = Some(format!("Delete {handle}? [y/N]"));
+    }
+
+    pub fn select_bot_card(&mut self, handle: &str) {
+        self.open_direct_chat(handle);
+        self.reload_workspace_threads_for_bot(handle);
+        self.state.status_toast = Some(format!(
+            "Chatting with {handle} ({}/{})",
+            self.active_provider, self.active_model
+        ));
+    }
+
+    pub fn focus_split_pty_session(&mut self, session_id: &str) {
+        if self.pty_manager.get(session_id).is_none() {
+            return;
+        }
+        self.split_pty_open = true;
+        self.pty_manager.set_focused(Some(session_id));
+        if matches!(
+            self.state.screen,
+            Screen::Playground { .. } | Screen::Pty { .. }
+        ) {
+            self.focus_playground(session_id);
+        }
+        self.state.status_toast = Some(format!("Focused PTY `{session_id}` in split pane"));
     }
 
     /// Bot handles currently running a turn (in either their `direct:<handle>` or a shared thread).
@@ -1986,10 +2086,11 @@ impl App {
     pub fn open_direct_chat(&mut self, handle: &str) {
         self.sync_active_brain_from_bot(handle);
         self.unread_threads.remove(&format!("direct:{handle}"));
-        self.load_direct_history(handle);
         self.state.screen = Screen::DirectChat {
             bot_handle: handle.to_string(),
         };
+        self.reload_workspace_threads_for_bot(handle);
+        self.load_direct_history(handle);
         self.active_modal = None;
         self.focus = FocusPane::Composer;
         self.auto_follow = true;
@@ -2409,21 +2510,11 @@ impl App {
         let mut entries = Vec::new();
         let media_root = project.join(".quel/media");
         for (sub, depth) in [("images", 4u8), ("videos", 2), ("clips", 2)] {
-            collect_studio_images(
-                &media_root.join(sub),
-                &media_root,
-                depth,
-                &mut entries,
-            );
+            collect_studio_images(&media_root.join(sub), &media_root, depth, &mut entries);
         }
         let bench_root = project.join("bench/dev_studio_results");
         for (sub, depth) in [("images", 2u8), ("videos", 4)] {
-            collect_studio_images(
-                &bench_root.join(sub),
-                &bench_root,
-                depth,
-                &mut entries,
-            );
+            collect_studio_images(&bench_root.join(sub), &bench_root, depth, &mut entries);
         }
         entries.sort_by(|a, b| {
             b.modified
@@ -2922,7 +3013,6 @@ impl App {
             self.pty_manager.set_focused(None);
         }
     }
-
 }
 
 fn extract_last_code_block(markdown: &str) -> Option<String> {
@@ -4485,7 +4575,9 @@ mod tests {
 
         app.execute_slash_command("/imggen --local dark product card");
         match rx.try_recv().expect("expected GenerateImage for /imggen") {
-            BackendDispatch::GenerateImage { provider, prompt, .. } => {
+            BackendDispatch::GenerateImage {
+                provider, prompt, ..
+            } => {
                 assert_eq!(provider, ImageGenProvider::LocalSvg);
                 assert_eq!(prompt, "dark product card");
             }
@@ -4494,7 +4586,9 @@ mod tests {
 
         app.execute_slash_command("/rawimage raw amber cube");
         match rx.try_recv().expect("expected GenerateImage for /rawimage") {
-            BackendDispatch::GenerateImage { prompt, provider, .. } => {
+            BackendDispatch::GenerateImage {
+                prompt, provider, ..
+            } => {
                 assert_eq!(prompt, "raw amber cube");
                 assert_eq!(provider, app.studio_image_provider);
             }
@@ -4529,7 +4623,10 @@ mod tests {
             "raw prompt must NOT bypass LLM planning to slice narration mechanically"
         );
         let toast = app.state.status_toast.unwrap_or_default();
-        assert!(toast.contains("/providers"), "expected /providers hint, got: {toast}");
+        assert!(
+            toast.contains("/providers"),
+            "expected /providers hint, got: {toast}"
+        );
         assert!(toast.contains("@bot"), "expected @bot hint, got: {toast}");
 
         // With no /providers key BUT an active CLI bot selected: routes Director planning through the agent.
@@ -4544,7 +4641,10 @@ mod tests {
             "demo app should have an active bot for fallback"
         );
         app_with_bot.execute_slash_command("/videogen:technical make a video about Warden");
-        match rx2.try_recv().expect("expected ChatTurn for active-agent Director planning") {
+        match rx2
+            .try_recv()
+            .expect("expected ChatTurn for active-agent Director planning")
+        {
             BackendDispatch::ChatTurn { user_prompt, .. } => {
                 assert!(
                     user_prompt.contains("ModeBlueprint"),
@@ -4566,7 +4666,10 @@ mod tests {
         app_launch.native_keychain_providers.clear();
         app_launch.connected_cloud_providers.clear();
         app_launch.execute_slash_command("/videogen:x-launch launch reel for quel");
-        assert!(matches!(rx3.try_recv(), Ok(BackendDispatch::ChatTurn { .. })));
+        assert!(matches!(
+            rx3.try_recv(),
+            Ok(BackendDispatch::ChatTurn { .. })
+        ));
         let job = app_launch
             .active_studio_job
             .as_ref()
@@ -4580,7 +4683,12 @@ mod tests {
         assert_eq!(job.steps[3].label, "Voiceover");
         assert_eq!(job.steps[4].label, "Render & QA");
         assert_eq!(job.steps[5].label, "Encode");
-        for m in app_launch.state.direct_messages.iter().chain(app_launch.state.team_messages.iter()) {
+        for m in app_launch
+            .state
+            .direct_messages
+            .iter()
+            .chain(app_launch.state.team_messages.iter())
+        {
             assert!(
                 !m.body.contains("\"capture_plan\""),
                 "raw Director JSON must never be dumped into chat messages"
@@ -4677,7 +4785,10 @@ mod tests {
         app_fail.pending_video_plan.as_mut().unwrap().attempt = 1;
         app_fail.on_video_plan_turn_finished(&tid, "not valid json at all{{{");
         let failed_job = app_fail.active_studio_job.as_ref().unwrap();
-        assert!(failed_job.finished, "failed Director plan must stop spinner");
+        assert!(
+            failed_job.finished,
+            "failed Director plan must stop spinner"
+        );
         assert!(!failed_job.ok);
         assert_eq!(failed_job.steps[1].status, StudioStepStatus::Failed);
         let toast = app_fail.state.status_toast.unwrap_or_default();
@@ -4685,13 +4796,19 @@ mod tests {
             toast.contains(".quel/video/last_failed_director_plan.json"),
             "toast must contain openable path, got: {toast}"
         );
-        assert!(!toast.contains("~/…/"), "toast must never use ~/…/ truncation");
+        assert!(
+            !toast.contains("~/…/"),
+            "toast must never use ~/…/ truncation"
+        );
         assert!(
             !toast.contains("Planning complete"),
             "failed turn must never emit Planning complete"
         );
         // Verify sanitize_footer_paths never emits `~/…/`.
-        assert!(!sanitize_footer_paths("/home/alice/proj/.quel/video/last_failed_director_plan.json").contains("~/…/"));
+        assert!(
+            !sanitize_footer_paths("/home/alice/proj/.quel/video/last_failed_director_plan.json")
+                .contains("~/…/")
+        );
 
         // Non-empty capture_plan passes shots_dir: Some(<project>/.quel/video/shots) into RenderVideo.
         let mut app_cap = App::new_demo();
@@ -4717,7 +4834,12 @@ mod tests {
         }"#;
         app_cap.execute_slash_command("/videogen:x-launch launch video");
         let _ = rx5.try_recv(); // consume ChatTurn
-        let cap_tid = app_cap.pending_video_plan.as_ref().unwrap().thread_id.clone();
+        let cap_tid = app_cap
+            .pending_video_plan
+            .as_ref()
+            .unwrap()
+            .thread_id
+            .clone();
         app_cap.on_video_plan_turn_finished(&cap_tid, plan_json);
         match rx5.try_recv().expect("expected RenderVideo with shots_dir") {
             BackendDispatch::RenderVideo {
@@ -4743,10 +4865,8 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!(
-            "quel-videogen-test-{}-{stamp}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("quel-videogen-test-{}-{stamp}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let storyboard = dir.join("storyboard.json");
         std::fs::write(&storyboard, "{}").unwrap();
@@ -4758,7 +4878,11 @@ mod tests {
             ("/videogen:reels-short", "reels-short", Marketing),
             ("/videogen:landing-loop", "landing-loop", Marketing),
             ("/videogen:technical", "technical", Technical),
-            ("/videogen:youtube-explainer", "youtube-explainer", Presenter),
+            (
+                "/videogen:youtube-explainer",
+                "youtube-explainer",
+                Presenter,
+            ),
             ("/videogen:changelog", "changelog", Marketing),
             ("/videogen:documentary", "documentary", Marketing),
             ("/videogen:concept", "concept", Marketing),
@@ -4791,16 +4915,28 @@ mod tests {
         let toast = app.state.status_toast.clone().unwrap_or_default();
         assert!(toast.contains("Unknown video mode"), "got: {toast}");
         for id in [
-            "x-launch", "reels-short", "landing-loop", "technical",
-            "youtube-explainer", "changelog", "documentary", "concept",
+            "x-launch",
+            "reels-short",
+            "landing-loop",
+            "technical",
+            "youtube-explainer",
+            "changelog",
+            "documentary",
+            "concept",
         ] {
-            assert!(toast.contains(id), "unknown-mode hint must list `{id}`: {toast}");
+            assert!(
+                toast.contains(id),
+                "unknown-mode hint must list `{id}`: {toast}"
+            );
         }
 
         // Raw free-form prompt without a /providers key AND without any @bot must fail cleanly (never slice prompt).
         let saved_bots = std::mem::take(&mut app.state.bots);
         let saved_active = app.active_bot.take();
-        let saved_prov = std::mem::replace(&mut app.active_provider, "unconfigured-test-provider".into());
+        let saved_prov = std::mem::replace(
+            &mut app.active_provider,
+            "unconfigured-test-provider".into(),
+        );
         app.state.screen = Screen::TeamChat;
         app.execute_slash_command(
             "/videogen:technical Render a 70-second, 1080p 30fps technical video about local agents",
@@ -4822,13 +4958,19 @@ mod tests {
 
         // Explicit storyboard.json dispatches and blocks a second concurrent render.
         app.execute_slash_command(&format!("/videogen:technical {}", storyboard.display()));
-        match rx.try_recv().expect("expected RenderVideo for storyboard.json") {
+        match rx
+            .try_recv()
+            .expect("expected RenderVideo for storyboard.json")
+        {
             BackendDispatch::RenderVideo { mode, .. } => {
                 assert_eq!(mode, quel_core::VideoMode::Technical);
             }
             other => panic!("expected RenderVideo, got {other:?}"),
         }
-        assert!(app.video_render_active, "storyboard render must mark itself active");
+        assert!(
+            app.video_render_active,
+            "storyboard render must mark itself active"
+        );
         app.execute_slash_command(&format!("/videogen:technical {}", storyboard.display()));
         assert!(
             rx.try_recv().is_err(),
@@ -5053,6 +5195,154 @@ mod tests {
     }
 
     #[test]
+    fn sidebar_hitboxes_threads_toggle_and_per_bot_thread_isolation() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        assert_eq!(crate::ui::ellipsize_chars("@short", 17), "@short");
+        assert_eq!(
+            crate::ui::ellipsize_chars("@verylongbotnamehere", 17),
+            "@verylongbotname…"
+        );
+        assert!(
+            !crate::ui::ellipsize_chars("@verylongbotnamehere", 17).contains('\u{2014}'),
+            "ellipsis must use … not an em-dash"
+        );
+
+        let mut app = App::new_demo();
+        app.sidebar_open = true;
+        app.threads_sidebar_open = true;
+        app.active_bot = Some("@builder".into());
+        let mut term = Terminal::new(TestBackend::new(130, 40)).unwrap();
+        term.draw(|f| crate::ui::render(f, &app)).unwrap();
+
+        let add_proj = app
+            .btn_sidebar_add_project
+            .get()
+            .expect("PROJECTS [+] hit-box");
+        assert!(add_proj.width >= 3 && add_proj.height == 1);
+        let add_bot = app.btn_sidebar_add_bot.get().expect("BOTS [+] hit-box");
+        assert!(add_bot.width >= 3 && add_bot.height == 1);
+        assert!(
+            !app.bot_card_rects.borrow().is_empty(),
+            "bot cards must record mouse hit-boxes"
+        );
+        assert!(
+            app.btn_bot_edit.get().is_some(),
+            "active bot card must expose [e]"
+        );
+        assert!(
+            app.btn_bot_delete.get().is_some(),
+            "active bot card must expose [x]"
+        );
+        assert!(app.btn_threads_add.get().is_some(), "THREADS [+] hit-box");
+        assert!(
+            app.threads_sidebar_rect.get().is_some(),
+            "THREADS column at width 130"
+        );
+        assert_eq!(App::left_sidebar_width(130), 30);
+        assert_eq!(App::left_sidebar_width(120), 28);
+
+        let add_bot = app.btn_sidebar_add_bot.get().unwrap();
+        assert!(app.handle_mouse_click(add_bot.x, add_bot.y));
+        assert!(app.wizard.is_some(), "BOTS [+] opens create modal");
+        app.wizard = None;
+
+        term.draw(|f| crate::ui::render(f, &app)).unwrap();
+        let del = app.btn_bot_delete.get().expect("[x] hit-box after redraw");
+        assert!(app.handle_mouse_click(del.x, del.y));
+        assert_eq!(
+            app.pending_destructive_command.as_deref(),
+            Some("/delete-bot @builder")
+        );
+        assert!(
+            app.state
+                .status_toast
+                .as_deref()
+                .is_some_and(|t| t.starts_with("Delete @builder?") && t.contains("[y/N]"))
+        );
+        app.pending_destructive_command = None;
+
+        term.draw(|f| crate::ui::render(f, &app)).unwrap();
+        let (card, handle) = app
+            .bot_card_rects
+            .borrow()
+            .iter()
+            .find(|(_, h)| h != "@builder")
+            .cloned()
+            .expect("another bot card");
+        assert!(app.handle_mouse_click(card.x, card.y));
+        assert_eq!(app.active_bot.as_deref(), Some(handle.as_str()));
+        assert!(
+            app.workspace_threads
+                .iter()
+                .all(|t| quel_core::store::thread_belongs_to_bot(
+                    &t.id,
+                    &t.default_bot_handle,
+                    &t.default_bot_handle,
+                    &handle
+                ))
+        );
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
+        assert!(!app.threads_sidebar_open);
+        term.draw(|f| crate::ui::render(f, &app)).unwrap();
+        assert!(app.threads_sidebar_rect.get().is_none());
+        app.handle_key(KeyEvent::new(
+            KeyCode::Char('t'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ));
+        assert!(app.threads_sidebar_open);
+
+        let mut narrow = App::new_demo();
+        narrow.threads_sidebar_open = true;
+        let mut term_n = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        term_n.draw(|f| crate::ui::render(f, &narrow)).unwrap();
+        assert!(
+            narrow.threads_sidebar_rect.get().is_none(),
+            "THREADS column hidden below 118 cols"
+        );
+
+        let (mut live, _rx) = live_app_two_bots();
+        live.open_direct_chat("@bot1");
+        live.create_workspace_thread(Some("Bot1 only"));
+        let bot1_ids: Vec<String> = live
+            .workspace_threads
+            .iter()
+            .map(|t| t.id.clone())
+            .collect();
+        assert!(
+            live.workspace_threads
+                .iter()
+                .any(|t| t.title == "Bot1 only")
+        );
+        live.open_direct_chat("@bot2");
+        assert!(
+            live.workspace_threads
+                .iter()
+                .all(|t| !bot1_ids.contains(&t.id) && t.title != "Bot1 only"),
+            "botA threads must never appear in botB's THREADS list"
+        );
+        live.create_workspace_thread(Some("Bot2 only"));
+        assert!(
+            live.workspace_threads
+                .iter()
+                .any(|t| t.title == "Bot2 only")
+        );
+        live.open_direct_chat("@bot1");
+        assert!(
+            live.workspace_threads
+                .iter()
+                .any(|t| t.title == "Bot1 only")
+        );
+        assert!(
+            live.workspace_threads
+                .iter()
+                .all(|t| t.title != "Bot2 only")
+        );
+    }
+
+    #[test]
     fn parallel_multi_bot_in_shared_thread_streams_independently_without_drift() {
         let (mut app, mut rx) = live_app_two_bots();
         app.state.screen = Screen::TeamChat;
@@ -5169,8 +5459,16 @@ mod tests {
         assert_eq!(app.studio_images.len(), 4);
         assert!(app.studio_images.iter().any(|i| i.name == "images/a.jpg"));
         assert!(app.studio_images.iter().any(|i| i.name == "images/b.png"));
-        assert!(app.studio_images.iter().any(|i| i.name == "images/bench.png"));
-        assert!(app.studio_images.iter().any(|i| i.name == "videos/tech/bench.mp4"));
+        assert!(
+            app.studio_images
+                .iter()
+                .any(|i| i.name == "images/bench.png")
+        );
+        assert!(
+            app.studio_images
+                .iter()
+                .any(|i| i.name == "videos/tech/bench.mp4")
+        );
 
         app.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
         assert_eq!(app.studio_image_provider, before.next());
@@ -5814,7 +6112,9 @@ mod tests {
         let narrow = format_studio_footer_ticker(&job, "⠹", 24);
         assert!(narrow.chars().count() <= 24);
         assert!(narrow.ends_with('…'));
-        assert!(!sanitize_footer_paths("Rendering /home/alice/work/storyboard.json").contains("/home/"));
+        assert!(
+            !sanitize_footer_paths("Rendering /home/alice/work/storyboard.json").contains("/home/")
+        );
     }
 
     #[test]
@@ -5822,7 +6122,10 @@ mod tests {
         let mut app = App::new_demo();
         assert!(!app.is_busy());
         app.active_studio_job = Some(ActiveStudioJob::new_video("team".into(), 0, "demo"));
-        assert!(app.is_busy(), "active studio job must mark app busy for animation ticks");
+        assert!(
+            app.is_busy(),
+            "active studio job must mark app busy for animation ticks"
+        );
         let before = app.spinner_tick;
         app.advance_spinner();
         assert_eq!(app.spinner_tick, before.wrapping_add(1));
@@ -5840,16 +6143,17 @@ mod tests {
             analysis.target_url.as_deref(),
             Some("https://github.com/acme/demo-app")
         );
-        assert!(analysis.summary().contains("github=https://github.com/acme/demo-app"));
+        assert!(
+            analysis
+                .summary()
+                .contains("github=https://github.com/acme/demo-app")
+        );
     }
 
     #[test]
     fn footer_ticker_respects_column_widths_and_output_path_stays_openable() {
-        let mut job = ActiveStudioJob::new_video(
-            "team".into(),
-            0,
-            "/home/alice/project/storyboard.json",
-        );
+        let mut job =
+            ActiveStudioJob::new_video("team".into(), 0, "/home/alice/project/storyboard.json");
         job.apply_event(&quel_core::RenderEvent::StageProgress {
             stage: 3,
             detail: "scene 4/6 · 2400 frames".into(),
@@ -5874,10 +6178,7 @@ mod tests {
             format_openable_output_path(inside, Some(ws)),
             "out/warden-technical.mp4"
         );
-        assert_eq!(
-            format_openable_output_path(outside, Some(ws)),
-            outside
-        );
+        assert_eq!(format_openable_output_path(outside, Some(ws)), outside);
         assert!(!format_openable_output_path(inside, None).contains("~/…/"));
 
         job.output_path = Some(inside.to_string());
