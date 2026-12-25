@@ -207,7 +207,12 @@ impl CapturePlan {
     }
 
     pub fn resolved_output_path(&self) -> PathBuf {
-        if let Some(p) = self.output_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(p) = self
+            .output_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             PathBuf::from(p)
         } else {
             self.shots_dir.join(format!("{}.mp4", self.id))
@@ -240,7 +245,10 @@ impl CapturePlan {
             lines.push(format!("Scripted steps: {}", steps.join(" -> ")));
         }
         if !self.input_actions.is_empty() {
-            lines.push(format!("Input actions: {}", self.input_actions.join(" -> ")));
+            lines.push(format!(
+                "Input actions: {}",
+                self.input_actions.join(" -> ")
+            ));
         }
         lines.push(format!("Shots dir: {}", self.shots_dir.display()));
         lines.push(format!(
@@ -317,26 +325,18 @@ pub async fn capture_shot_with_timeout(
     _timeout: Duration,
 ) -> (Vec<ShotEntry>, Option<String>) {
     if parent_abort.is_triggered() {
-        return (Vec::new(), Some(format!("{} cancelled before start", plan.id)));
+        return (
+            Vec::new(),
+            Some(format!("{} cancelled before start", plan.id)),
+        );
     }
-    match crate::companion::call_studio_tool_async(
-        "studio_capture_app",
-        serde_json::json!({ "capture_plan": plan }),
+    (
+        Vec::new(),
+        Some(format!(
+            "{} skipped: product capture now runs inside quel-studio generate_video",
+            plan.id
+        )),
     )
-    .await
-    {
-        Ok(value) => {
-            let shots = value
-                .get("shots")
-                .cloned()
-                .unwrap_or(serde_json::json!([]));
-            match serde_json::from_value::<Vec<ShotEntry>>(shots) {
-                Ok(entries) => (entries, None),
-                Err(err) => (Vec::new(), Some(format!("{} invalid shot payload ({err})", plan.id))),
-            }
-        }
-        Err(err) => (Vec::new(), Some(format!("{} failed ({err:#})", plan.id))),
-    }
 }
 
 /// Immediate abort kill-switch (`Ctrl+C` / `Esc`). Cloneable and shared by
@@ -374,7 +374,6 @@ pub fn install_ctrl_c_abort(flag: AbortFlag) -> tokio::task::JoinHandle<()> {
     })
 }
 
-
 pub trait CaptureDriver: Send + Sync {}
 
 struct NoopDriver;
@@ -393,12 +392,9 @@ pub async fn run_capture(
     if abort.is_triggered() {
         bail!("Capture aborted by kill switch before starting.");
     }
-    let (entries, warn) = capture_shot_with_timeout(
-        plan,
-        abort,
-        Duration::from_secs(DEFAULT_SHOT_TIMEOUT_SECS),
-    )
-    .await;
+    let (entries, warn) =
+        capture_shot_with_timeout(plan, abort, Duration::from_secs(DEFAULT_SHOT_TIMEOUT_SECS))
+            .await;
     if let Some(warn) = warn {
         bail!("{warn}");
     }

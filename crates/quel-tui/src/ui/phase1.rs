@@ -409,7 +409,7 @@ fn truncate_unicode_width(text: &str, max_w: usize) -> String {
 /// Event-driven Claude Code-style live activity label:
 /// 1. Warden approval
 /// 2. Active tool call (verb + target, e.g. `Reading README.md…`)
-/// 3. Active Director planning stage (e.g. `Drafting x-launch storyboard`)
+/// 3. Active `/videogen` job (e.g. `Generating x-launch video`)
 /// 4. Active Video Studio step + detail (e.g. `Voiceover · 3/8`)
 /// 5. Fallback to `live_phase_label` (`Writing…` / `Reasoning…` / `Starting…` / `Thinking…`).
 pub fn live_activity_label(
@@ -428,7 +428,7 @@ pub fn live_activity_label(
         return if plan.attempt > 0 {
             "Retrying plan schema (1/1)".to_string()
         } else {
-            format!("Drafting {} storyboard", plan.blueprint.id)
+            format!("Generating {} video", plan.mode_id)
         };
     }
     if let Some(job) = studio_job.filter(|j| !j.finished)

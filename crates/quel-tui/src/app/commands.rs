@@ -30,12 +30,7 @@ impl App {
                 .into_iter()
                 .map(|c| PopupOption {
                     value: c.name.to_string(),
-                    hint: format!(
-                        "[{}] {} {}",
-                        c.group.label(),
-                        c.args_hint,
-                        c.description
-                    ),
+                    hint: format!("[{}] {} {}", c.group.label(), c.args_hint, c.description),
                 })
                 .collect(),
             ComposerPopupKind::AtTrigger => {
@@ -475,7 +470,6 @@ impl App {
         }
     }
 
-
     fn dispatch_local_or_http_image(&mut self, raw_args: &str, label: &str) {
         let mut prompt = raw_args.trim();
         let mut provider = self.studio_image_provider;
@@ -487,7 +481,10 @@ impl App {
             self.state.status_toast = Some("Image prompt is empty".into());
             return;
         }
-        if !matches!(self.state.screen, Screen::DirectChat { .. } | Screen::TeamChat) {
+        if !matches!(
+            self.state.screen,
+            Screen::DirectChat { .. } | Screen::TeamChat
+        ) {
             if let Some(bh) = self.resolved_active_bot() {
                 self.load_direct_history(&bh);
                 self.state.screen = Screen::DirectChat { bot_handle: bh };
@@ -545,7 +542,11 @@ impl App {
             }
             self.last_dispatched_image_meta.insert(
                 tid.clone(),
-                (prompt.to_string(), label.to_string(), provider.label().to_string()),
+                (
+                    prompt.to_string(),
+                    label.to_string(),
+                    provider.label().to_string(),
+                ),
             );
             self.thread_runs.insert(
                 turn_id,
@@ -874,7 +875,13 @@ impl App {
             "/capture" => {
                 let rest: Vec<&str> = parts.collect();
                 let raw_path = arg
-                    .map(|a| if rest.is_empty() { a.to_string() } else { format!("{a} {}", rest.join(" ")) })
+                    .map(|a| {
+                        if rest.is_empty() {
+                            a.to_string()
+                        } else {
+                            format!("{a} {}", rest.join(" "))
+                        }
+                    })
                     .unwrap_or_default()
                     .trim()
                     .to_string();
@@ -898,7 +905,8 @@ impl App {
                             );
                         }
                         Err(e) => {
-                            self.state.status_toast = Some(format!("Capture plan failed to load: {e}"));
+                            self.state.status_toast =
+                                Some(format!("Capture plan failed to load: {e}"));
                         }
                     }
                 }
@@ -914,7 +922,13 @@ impl App {
             "/imggen" => {
                 let rest: Vec<&str> = parts.collect();
                 let raw_args = arg
-                    .map(|a| if rest.is_empty() { a.to_string() } else { format!("{a} {}", rest.join(" ")) })
+                    .map(|a| {
+                        if rest.is_empty() {
+                            a.to_string()
+                        } else {
+                            format!("{a} {}", rest.join(" "))
+                        }
+                    })
                     .unwrap_or_default()
                     .trim()
                     .to_string();
@@ -924,9 +938,8 @@ impl App {
                     self.composer_row = 0;
                     self.slash_popup_open = false;
                     keep_composer = true;
-                    self.state.status_toast = Some(
-                        "Usage: /imggen <prompt> or /imggen <launch_pack.json>".into(),
-                    );
+                    self.state.status_toast =
+                        Some("Usage: /imggen <prompt> or /imggen <launch_pack.json>".into());
                 } else if raw_args.ends_with(".json")
                     && let Some((_file, launch_path)) = raw_args
                         .split_whitespace()
@@ -934,15 +947,23 @@ impl App {
                         .map(|p| (p, std::path::PathBuf::from(p)))
                 {
                     let out = self.active_project_dir().join(".quel/media/studio");
-                    match quel_core::companion::run_launch_pack(&launch_path, &out) {
-                        Ok(stdout) => {
-                            self.state.status_toast = Some(format!(
-                                "quel-studio finished: {}",
-                                stdout.lines().last().unwrap_or("ok")
-                            ));
-                        }
-                        Err(err) => {
-                            self.state.status_toast = Some(format!("quel-studio: {err}"));
+                    if !launch_path.is_file() {
+                        self.state.status_toast = Some(format!(
+                            "quel-studio: launch pack not found ({})",
+                            launch_path.display()
+                        ));
+                    } else {
+                        match quel_core::companion::run_launch_pack(&launch_path, &out) {
+                            Ok(value) => {
+                                let summary =
+                                    value.get("output").and_then(|v| v.as_str()).unwrap_or("ok");
+                                self.refresh_studio_images();
+                                self.state.status_toast =
+                                    Some(format!("quel-studio finished: {summary}"));
+                            }
+                            Err(err) => {
+                                self.state.status_toast = Some(format!("quel-studio: {err}"));
+                            }
                         }
                     }
                 } else {
@@ -952,7 +973,13 @@ impl App {
             "/rawimage" => {
                 let rest: Vec<&str> = parts.collect();
                 let raw_args = arg
-                    .map(|a| if rest.is_empty() { a.to_string() } else { format!("{a} {}", rest.join(" ")) })
+                    .map(|a| {
+                        if rest.is_empty() {
+                            a.to_string()
+                        } else {
+                            format!("{a} {}", rest.join(" "))
+                        }
+                    })
                     .unwrap_or_default()
                     .trim()
                     .to_string();
@@ -976,6 +1003,12 @@ impl App {
                         "Dev Studio · Image model: {} · [i] change model · [o] open media · [d] images folder",
                         self.studio_image_provider.label()
                     ));
+                } else if arg.is_some_and(|a| {
+                    a.eq_ignore_ascii_case("--modes")
+                        || a.eq_ignore_ascii_case("help")
+                        || a.eq_ignore_ascii_case("--help")
+                }) {
+                    self.dispatch_list_video_modes();
                 } else if arg.is_some_and(|a| a.eq_ignore_ascii_case("capture")) {
                     let raw_path = rest.join(" ").trim().to_string();
                     if raw_path.is_empty() {
@@ -998,69 +1031,73 @@ impl App {
                                 );
                             }
                             Err(e) => {
-                                self.state.status_toast = Some(format!("Capture plan failed to load: {e}"));
+                                self.state.status_toast =
+                                    Some(format!("Capture plan failed to load: {e}"));
                             }
                         }
                     }
                 } else {
-                let (raw_mode, raw_path) = if let Some(first) = arg {
-                    (first.to_string(), rest.join(" "))
-                } else {
-                    (String::new(), String::new())
-                };
-                let raw_mode = raw_mode.trim();
-                if raw_mode.is_empty() {
-                    self.focus = FocusPane::Composer;
-                    self.composer_lines = vec!["/videogen:".into()];
-                    self.composer_row = 0;
-                    self.slash_popup_open = false;
-                    keep_composer = true;
-                    self.state.status_toast = Some(
-                        "Usage: /videogen:<x-launch|reels-short|landing-loop|technical|youtube-explainer|changelog|documentary|concept> [storyboard.json]".into(),
-                    );
-                } else if let Some(blueprint) = {
-                    // Canonicalize aliases first so load_blueprint never eprintln!s into the TUI.
-                    let (canonical, _) = quel_core::video::resolve_mode_alias(raw_mode);
-                    quel_core::video::load_blueprint(&canonical, Some(&self.active_project_dir())).ok()
-                } {
-                    let mode = quel_core::video::video_mode_for_blueprint(&blueprint.id);
-                    let blueprint_id = blueprint.id.clone();
-                    if self.video_render_active {
-                        self.state.status_toast = Some(
-                            "Video render already running · wait for it to finish".into(),
-                        );
+                    let (raw_mode, raw_path) = if let Some(first) = arg {
+                        (first.to_string(), rest.join(" "))
                     } else {
-                        let current_project = self.active_project_dir();
-                        let analysis = analyze_video_prompt(raw_path.trim(), &current_project, &self.state.projects);
-                        let project_dir = analysis.project_dir.clone();
-                        if video_arg_is_prompt(&project_dir, raw_path.trim()) {
-                            self.start_video_planning(
-                                mode,
-                                blueprint.clone(),
-                                raw_path.trim(),
-                                project_dir,
-                                analysis.target_url.clone(),
-                                analysis.summary(),
-                            );
+                        (String::new(), String::new())
+                    };
+                    let raw_mode = raw_mode.trim();
+                    if raw_mode.is_empty() {
+                        self.focus = FocusPane::Composer;
+                        self.composer_lines = vec!["/videogen:".into()];
+                        self.composer_row = 0;
+                        self.slash_popup_open = false;
+                        keep_composer = true;
+                        self.state.status_toast = Some(format!(
+                            "Usage: /videogen:<{}> [prompt|storyboard.json] · /videogen --modes · /videogen --studio",
+                            quel_core::VIDEO_MODE_IDS.join("|")
+                        ));
+                    } else {
+                        let (canonical, _) = quel_core::resolve_video_mode_alias(raw_mode);
+                        if !quel_core::is_known_video_mode(&canonical) {
+                            self.state.status_toast = Some(format!(
+                                "Unknown video mode `{raw_mode}` · use /videogen:{} (aliases: marketing, presenter)",
+                                quel_core::VIDEO_MODE_IDS.join(", ")
+                            ));
+                        } else if self.video_render_active {
+                            self.state.status_toast =
+                                Some("Video render already running · wait for it to finish".into());
                         } else {
-                            match resolve_video_storyboard(&project_dir, raw_path.trim(), mode, analysis.target_url.clone()) {
-                                Ok(storyboard) => self.dispatch_video_render(
-                                    mode,
-                                    &blueprint_id,
-                                    storyboard,
+                            let mode = if canonical == "auto" {
+                                "x-launch".to_string()
+                            } else {
+                                canonical
+                            };
+                            let current_project = self.active_project_dir();
+                            let analysis = analyze_video_prompt(
+                                raw_path.trim(),
+                                &current_project,
+                                &self.state.projects,
+                            );
+                            let project_dir = analysis.project_dir.clone();
+                            if video_arg_is_prompt(&project_dir, raw_path.trim()) {
+                                self.dispatch_generate_video(
+                                    &mode,
+                                    Some(raw_path.trim().to_string()),
+                                    None,
                                     project_dir,
-                                    Vec::new(),
                                     &analysis.summary(),
-                                ),
-                                Err(err) => self.state.status_toast = Some(err),
+                                );
+                            } else {
+                                match resolve_video_storyboard(&project_dir, raw_path.trim()) {
+                                    Ok(storyboard) => self.dispatch_generate_video(
+                                        &mode,
+                                        None,
+                                        Some(storyboard),
+                                        project_dir,
+                                        &analysis.summary(),
+                                    ),
+                                    Err(err) => self.state.status_toast = Some(err),
+                                }
                             }
                         }
                     }
-                } else {
-                    self.state.status_toast = Some(format!(
-                        "Unknown video mode `{raw_mode}` · use /videogen:x-launch, reels-short, landing-loop, technical, youtube-explainer, changelog, documentary, or concept (aliases: marketing, presenter)"
-                    ));
-                }
                 }
             }
 
@@ -1149,7 +1186,10 @@ impl App {
 
     /// Open the in-Quel browser/device login modal for an agent.
     pub fn start_agent_login(&mut self, raw_name: &str) {
-        let name = raw_name.trim().trim_start_matches('/').trim_start_matches('@');
+        let name = raw_name
+            .trim()
+            .trim_start_matches('/')
+            .trim_start_matches('@');
         let Some(spec) = quel_core::agent_login_spec(name) else {
             self.state.status_toast = Some(format!(
                 "In-app login is not available for `{name}`. Supported: {}",
@@ -1178,16 +1218,17 @@ impl App {
                 input: String::new(),
                 input_hint: spec.input_hint.to_string(),
                 paste_code: spec.paste_code,
-                status_line: format!("Starting {} login and waiting for the sign-in URL...", spec.label),
+                status_line: format!(
+                    "Starting {} login and waiting for the sign-in URL...",
+                    spec.label
+                ),
                 opened_browser: false,
                 done: false,
                 ok: false,
             });
         } else {
-            self.state.status_toast = Some(format!(
-                "{} login needs live mode (not demo).",
-                spec.label
-            ));
+            self.state.status_toast =
+                Some(format!("{} login needs live mode (not demo).", spec.label));
         }
     }
 
@@ -1221,9 +1262,8 @@ impl App {
             let action = if prompt.paste_code {
                 "Browser opened. Finish there, then paste the code below and press Enter."
             } else if let Some(code) = &prompt.user_code {
-                prompt.status_line = format!(
-                    "Browser opened. Enter code {code} in the browser to finish."
-                );
+                prompt.status_line =
+                    format!("Browser opened. Enter code {code} in the browser to finish.");
                 self.state.status_toast = Some(prompt.status_line.clone());
                 return;
             } else {
@@ -1326,7 +1366,9 @@ impl App {
 
     pub fn on_video_render_finished(&mut self, ok: bool, message: String) {
         self.video_render_active = false;
+        self.pending_video_plan = None;
         let clean_msg = super::sanitize_footer_paths(&message);
+        let mut artifact: Option<(String, String)> = None;
         if let Some(job) = &mut self.active_studio_job
             && job.kind == super::StudioJobKind::Video
         {
@@ -1334,7 +1376,9 @@ impl App {
             job.ok = ok;
             if ok {
                 if let Some(path) = message.split("saved to ").nth(1) {
-                    job.output_path = Some(path.trim().to_string());
+                    let path = path.trim().to_string();
+                    job.output_path = Some(path.clone());
+                    artifact = Some((job.thread_id.clone(), path));
                 }
             } else {
                 for step in &mut job.steps {
@@ -1350,6 +1394,9 @@ impl App {
                 }
             }
             self.sync_studio_job_message();
+        }
+        if let Some((thread_id, path)) = artifact {
+            self.record_generated_thread_artifact(&thread_id, &path, "quel-studio");
         }
         if ok {
             self.refresh_studio_images();
@@ -1405,7 +1452,11 @@ impl PromptAnalysis {
     pub fn summary(&self) -> String {
         let mut parts = Vec::new();
         if let Some(name) = self.project_dir.file_name().and_then(|n| n.to_str()) {
-            let tag = if self.matched_local_project { "local" } else { "active" };
+            let tag = if self.matched_local_project {
+                "local"
+            } else {
+                "active"
+            };
             parts.push(format!("project={name} ({tag})"));
         }
         if let Some(gh) = &self.github_url {
@@ -1431,7 +1482,8 @@ pub fn analyze_video_prompt(
     let mut target_url: Option<String> = None;
     let mut github_url: Option<String> = None;
     for raw_tok in prompt.split_whitespace() {
-        let tok = raw_tok.trim_matches(|c: char| matches!(c, ',' | ';' | ')' | '(' | '"' | '\'' | '<' | '>'));
+        let tok = raw_tok
+            .trim_matches(|c: char| matches!(c, ',' | ';' | ')' | '(' | '"' | '\'' | '<' | '>'));
         if tok.starts_with("http://") || tok.starts_with("https://") {
             let trimmed = tok.trim_end_matches('.');
             if trimmed.to_ascii_lowercase().contains("github.com/") && github_url.is_none() {
@@ -1485,7 +1537,12 @@ pub fn analyze_video_prompt(
             continue;
         };
         let low = name.to_ascii_lowercase();
-        if low.len() < 3 || matches!(low.as_str(), "src" | "app" | "out" | "tmp" | "docs" | "test" | "tests") {
+        if low.len() < 3
+            || matches!(
+                low.as_str(),
+                "src" | "app" | "out" | "tmp" | "docs" | "test" | "tests"
+            )
+        {
             continue;
         }
         if repo_hint.as_deref() == Some(low.as_str()) {
@@ -1513,8 +1570,6 @@ pub fn analyze_video_prompt(
 fn resolve_video_storyboard(
     project_dir: &std::path::Path,
     raw_path: &str,
-    _mode: quel_core::VideoMode,
-    _target_url: Option<String>,
 ) -> std::result::Result<std::path::PathBuf, String> {
     let raw_path = raw_path.trim();
     if !raw_path.is_empty() {
@@ -1530,7 +1585,7 @@ fn resolve_video_storyboard(
         if raw_path.ends_with(".json") {
             return Err(format!("Storyboard not found: {raw_path}"));
         }
-        return Err(quel_core::video::VIDEO_PLANNER_UNAVAILABLE_MSG.into());
+        return Err("Pass a prompt or a storyboard.json path.".into());
     }
     for rel in [".quel/video/storyboard.json", "storyboard.json"] {
         let candidate = project_dir.join(rel);
@@ -1548,10 +1603,7 @@ fn resolve_video_storyboard(
                     .metadata()
                     .and_then(|m| m.modified())
                     .unwrap_or(std::time::UNIX_EPOCH);
-                if newest
-                    .as_ref()
-                    .is_none_or(|(best, _)| modified > *best)
-                {
+                if newest.as_ref().is_none_or(|(best, _)| modified > *best) {
                     newest = Some((modified, candidate));
                 }
             }
@@ -1580,33 +1632,66 @@ fn video_arg_is_prompt(project_dir: &std::path::Path, raw: &str) -> bool {
 }
 
 impl App {
-    /// `/providers` API key / local model ready for the active provider?
-    fn active_provider_ready_for_planning(&self) -> bool {
-        let prov = self
-            .active_provider
-            .split('/')
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
-        self.native_provider_configured(&prov)
+    pub(super) fn dispatch_list_video_modes(&mut self) {
+        let tid = match &self.state.screen {
+            Screen::DirectChat { bot_handle } => self.active_thread_key_for_bot(bot_handle),
+            _ => "team".into(),
+        };
+        if let Some(tx) = self.dispatch_tx.clone() {
+            let sent = tx
+                .send(BackendDispatch::ListVideoModes {
+                    thread_id: tid.clone(),
+                })
+                .is_ok();
+            if sent {
+                self.state.status_toast = Some("Listing video modes via quel-studio…".into());
+                return;
+            }
+        }
+        self.push_video_modes_message(
+            &tid,
+            format!(
+                "Video modes (auto + 8 blueprints):\n{}",
+                quel_core::VIDEO_MODE_IDS
+                    .iter()
+                    .map(|id| format!("- {id}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            ),
+        );
     }
 
-    pub(super) fn video_planner_route(&self) -> quel_core::video::VideoPlannerRoute {
-        quel_core::video::choose_video_planner_route(
-            self.active_provider_ready_for_planning(),
-            self.resolved_active_bot(),
-        )
+    pub fn push_video_modes_message(&mut self, thread_id: &str, text: String) {
+        self.push_message_to_thread(
+            thread_id,
+            ChatMessage {
+                sender: "Video Studio".into(),
+                handle: "@studio".into(),
+                timestamp: "just now".into(),
+                body: text.clone(),
+                thinking: None,
+                thinking_expanded: false,
+                tool_calls: vec![quel_core::ToolCallRecord {
+                    name: "list_video_modes".into(),
+                    summary: "auto + 8 blueprints".into(),
+                    ok: Some(true),
+                    duration_ms: None,
+                }],
+                duration_ms: None,
+                ask_card: None,
+                is_user: false,
+            },
+        );
+        self.state.status_toast = Some("Video modes listed · auto + 8 blueprints".into());
     }
 
-    /// Dispatch the final render once a storyboard.json is ready.
-    pub(super) fn dispatch_video_render(
+    /// Dispatch `/videogen` through quel-studio `generate_video`.
+    pub(super) fn dispatch_generate_video(
         &mut self,
-        mode: quel_core::VideoMode,
-        blueprint_id: &str,
-        storyboard: std::path::PathBuf,
+        mode: &str,
+        prompt: Option<String>,
+        storyboard: Option<std::path::PathBuf>,
         project_dir: std::path::PathBuf,
-        mut capture_plan: Vec<quel_core::CapturePlan>,
         summary: &str,
     ) {
         let Some(tx) = self.dispatch_tx.clone() else {
@@ -1615,27 +1700,13 @@ impl App {
             return;
         };
         let out_dir = project_dir.join(".quel/media/videos");
-        let shots_dir = if capture_plan.is_empty() {
-            None
-        } else {
-            let dir = project_dir.join(".quel/video/shots");
-            for item in &mut capture_plan {
-                item.shots_dir = dir.clone();
-            }
-            Some(dir)
-        };
-        let abort = quel_core::AbortFlag::new();
-        self.capture_abort = Some(abort.clone());
         let sent = tx
-            .send(BackendDispatch::RenderVideo {
-                mode,
-                blueprint_id: blueprint_id.to_string(),
-                storyboard,
+            .send(BackendDispatch::GenerateVideo {
+                mode: mode.to_string(),
+                prompt: prompt.clone(),
+                storyboard: storyboard.clone(),
                 project_dir,
                 out_dir,
-                shots_dir,
-                capture_plan,
-                abort,
             })
             .is_ok();
         if !sent {
@@ -1647,9 +1718,34 @@ impl App {
             Screen::DirectChat { bot_handle } => self.active_thread_key_for_bot(bot_handle),
             _ => "team".into(),
         };
+        let display = match (&prompt, &storyboard) {
+            (Some(p), _) => format!("/videogen:{mode} {p}"),
+            (_, Some(path)) => format!("/videogen:{mode} {}", path.display()),
+            _ => format!("/videogen:{mode}"),
+        };
+        self.push_message_to_thread(
+            &tid,
+            ChatMessage {
+                sender: "You".into(),
+                handle: "@you".into(),
+                timestamp: "just now".into(),
+                body: display.clone(),
+                thinking: None,
+                thinking_expanded: false,
+                tool_calls: Vec::new(),
+                duration_ms: None,
+                ask_card: None,
+                is_user: true,
+            },
+        );
+        self.pending_video_plan = Some(super::PendingVideoPlan {
+            thread_id: tid.clone(),
+            mode_id: mode.to_string(),
+            attempt: 0,
+            display_text: display,
+        });
         let msg_idx = self.push_studio_job_placeholder(&tid, "Video Studio", "@studio");
-        let mut job =
-            super::ActiveStudioJob::new_video(tid, msg_idx, format!("{blueprint_id} video"));
+        let mut job = super::ActiveStudioJob::new_video(tid, msg_idx, format!("{mode} video"));
         if let Some(step1) = job.steps.first_mut() {
             step1.status = super::StudioStepStatus::Active;
             step1.detail = Some(summary.to_string());
@@ -1657,280 +1753,9 @@ impl App {
         self.active_studio_job = Some(job);
         self.sync_studio_job_message();
         self.state.status_toast = Some(format!(
-            "Video: {blueprint_id} · {}",
+            "Video: {mode} · {}",
             super::sanitize_footer_paths(summary)
         ));
-    }
-
-    /// Plan `/videogen:<mode> <prompt>` through the `/providers` model or, as a
-    /// fallback, the active CLI agent bot. Never slices raw prompt text.
-    pub(super) fn start_video_planning(
-        &mut self,
-        mode: quel_core::VideoMode,
-        blueprint: quel_core::video::ModeBlueprint,
-        prompt: &str,
-        project_dir: std::path::PathBuf,
-        target_url: Option<String>,
-        summary: String,
-    ) {
-        use quel_core::video::VideoPlannerRoute as Route;
-        let route = self.video_planner_route();
-        let route_label = match &route {
-            Route::DirectProvider => format!("provider {}", self.active_provider),
-            Route::ActiveAgent(bot) => format!("agent {bot}"),
-            Route::Unavailable => {
-                self.state.status_toast =
-                    Some(quel_core::video::VIDEO_PLANNER_UNAVAILABLE_MSG.into());
-                return;
-            }
-        };
-        if self.dispatch_tx.is_none() {
-            self.state.status_toast =
-                Some("Video planning is only available in the live TUI".into());
-            return;
-        }
-        let mut ctx = match quel_core::build_product_context(&quel_core::ProductContextInput {
-            project_dir: project_dir.clone(),
-            shots_dir: project_dir.join(".quel/media/shots"),
-            brand_override: None,
-            target_url,
-            palette: None,
-            extra_metrics: Vec::new(),
-        }) {
-            Ok(c) => c,
-            Err(err) => {
-                self.state.status_toast = Some(format!("Product grounding failed: {err:#}"));
-                return;
-            }
-        };
-        if let Some(git_url) = quel_core::video::detect_git_origin_url(&project_dir) {
-            ctx.repo_url = Some(git_url);
-        }
-        // Keep `@mentions` / `$skills` in the user's brief from hijacking routing.
-        let safe_prompt = prompt.replace('@', "(at)").replace('$', "(dollar)");
-        let director_prompt =
-            quel_core::video::build_director_chat_prompt(&blueprint, &safe_prompt, &ctx);
-
-        if let Route::ActiveAgent(bot) = &route
-            && !matches!(self.state.screen, Screen::DirectChat { .. } | Screen::TeamChat)
-        {
-            self.active_bot = Some(bot.clone());
-        }
-        let thread_id = match self.state.screen.clone() {
-            Screen::DirectChat { bot_handle } => self.active_thread_key_for_bot(&bot_handle),
-            Screen::Entry if self.active_bot.is_some() => {
-                let bh = self.active_bot.clone().unwrap_or_default();
-                self.active_thread_key_for_bot(&bh)
-            }
-            _ => "team".to_string(),
-        };
-        // Push user prompt FIRST so chronological order is always `user prompt -> @studio todo card`.
-        self.pending_video_plan = Some(super::PendingVideoPlan {
-            thread_id: thread_id.clone(),
-            mode,
-            blueprint: blueprint.clone(),
-            project_dir,
-            user_prompt: prompt.to_string(),
-            route_label: route_label.clone(),
-            attempt: 0,
-            display_text: format!("/videogen:{} {prompt}", blueprint.id),
-            summary,
-        });
-        self.send_chat_message(director_prompt);
-
-        // Immediately show the 6-step Live Todo Timeline Card BELOW the user's prompt.
-        let msg_idx = self.push_studio_job_placeholder(&thread_id, "Video Studio", "@studio");
-        let mut job = super::ActiveStudioJob::new_video(
-            thread_id,
-            msg_idx,
-            format!("{} video", blueprint.id),
-        );
-        if let Some(step1) = job.steps.first_mut() {
-            step1.status = super::StudioStepStatus::Done;
-            step1.detail = Some(format!(
-                "{}{}",
-                ctx.brand_name,
-                ctx.repo_url
-                    .as_deref()
-                    .map(|u| format!(" · {u}"))
-                    .unwrap_or_default()
-            ));
-        }
-        if let Some(step2) = job.steps.get_mut(1) {
-            step2.status = super::StudioStepStatus::Active;
-            step2.detail = Some(format!("Planning via {route_label}"));
-        }
-        self.active_studio_job = Some(job);
-        self.sync_studio_job_message();
-        self.state.status_toast = Some(format!(
-            "Planning {} video via {route_label}… (live 6-step card active)",
-            blueprint.id
-        ));
-    }
-
-    /// Called when a chat turn finishes: parses/validates a pending Director
-    /// reply (1 targeted retry) and dispatches the render.
-    pub fn on_video_plan_turn_finished(&mut self, thread_id: &str, full_text: &str) {
-        let Some(pending) = self.pending_video_plan.clone() else {
-            return;
-        };
-        if pending.thread_id != thread_id {
-            return;
-        }
-        // Quietly persist raw Director reply to `.quel/video/last_director_plan.json`
-        // so it never floods main chat; inspect via `[t]` tool dropdown summary.
-        let last_plan_dir = pending.project_dir.join(".quel/video");
-        let last_plan_path = last_plan_dir.join("last_director_plan.json");
-        let _ = std::fs::create_dir_all(&last_plan_dir)
-            .and_then(|_| std::fs::write(&last_plan_path, full_text));
-        match quel_core::video::validate_director_reply(
-            full_text,
-            pending.mode,
-            &pending.blueprint,
-            &pending.project_dir,
-        ) {
-            Ok(plan) => {
-                self.pending_video_plan = None;
-                let dir = pending.project_dir.join(".quel/video");
-                let board_path = dir.join("storyboard.json");
-                let capture_path = dir.join("capture_plan.json");
-                let written = std::fs::create_dir_all(&dir)
-                    .and_then(|_| {
-                        std::fs::write(
-                            &board_path,
-                            serde_json::to_string_pretty(&plan.storyboard).unwrap_or_default(),
-                        )
-                    })
-                    .and_then(|_| {
-                        std::fs::write(
-                            &capture_path,
-                            serde_json::to_string_pretty(&plan.capture_plan).unwrap_or_default(),
-                        )
-                    });
-                if let Err(err) = written {
-                    self.fail_active_studio_director_step(&format!("save error: {err}"));
-                    self.set_last_assistant_message_body(
-                        thread_id,
-                        &format!("Director plan failed — could not save storyboard: {err}"),
-                    );
-                    self.state.status_toast =
-                        Some(format!("Could not save planned storyboard: {err}"));
-                    return;
-                }
-                if let Some(job) = &mut self.active_studio_job {
-                    if let Some(step2) = job.steps.get_mut(1) {
-                        step2.status = super::StudioStepStatus::Done;
-                        step2.detail = Some(format!(
-                            "{} scenes · {} captures",
-                            plan.storyboard.scenes.len(),
-                            plan.capture_plan.len()
-                        ));
-                    }
-                    job.tool_calls.push(quel_core::ToolCallRecord {
-                        name: "director_plan".into(),
-                        summary: ".quel/video/last_director_plan.json".into(),
-                        ok: Some(true),
-                        duration_ms: None,
-                    });
-                }
-                self.sync_studio_job_message();
-                self.set_last_assistant_message_body(
-                    thread_id,
-                    "Planning complete — see the 6-step Video Studio card and `.quel/video/last_director_plan.json` (`[t]` tools).",
-                );
-                if self.video_render_active {
-                    self.state.status_toast = Some(
-                        "Plan saved to .quel/video/storyboard.json · a render is already running"
-                            .into(),
-                    );
-                    return;
-                }
-                let summary = format!("{} · planned via {}", pending.summary, pending.route_label);
-                self.dispatch_video_render(
-                    pending.mode,
-                    &pending.blueprint.id,
-                    board_path,
-                    pending.project_dir.clone(),
-                    plan.capture_plan,
-                    &summary,
-                );
-            }
-            Err(err) if pending.attempt == 0 => {
-                let mut retry = pending.clone();
-                retry.attempt = 1;
-                retry.display_text = "↻ Fixing Director plan (1 retry)…".into();
-                self.pending_video_plan = Some(retry);
-                if let Some(job) = &mut self.active_studio_job
-                    && let Some(step2) = job.steps.get_mut(1)
-                {
-                    step2.status = super::StudioStepStatus::Active;
-                    step2.detail = Some("Retrying plan schema (1/1)".into());
-                }
-                self.sync_studio_job_message();
-                self.set_last_assistant_message_body(
-                    thread_id,
-                    "Retrying Director plan (1/1)…",
-                );
-                self.state.status_toast =
-                    Some("Director plan failed validation · retrying once…".into());
-                self.send_chat_message(quel_core::video::build_director_retry_prompt(&err));
-            }
-            Err(err) => {
-                self.pending_video_plan = None;
-                let _saved = quel_core::video::save_failed_director_plan(&pending.project_dir, full_text);
-                let first_err = err.lines().next().unwrap_or(&err);
-                self.fail_active_studio_director_step(first_err);
-                self.set_last_assistant_message_body(
-                    thread_id,
-                    "Director plan failed — see `.quel/video/last_failed_director_plan.json`.",
-                );
-                self.state.status_toast = Some(format!(
-                    "Director plan failed — see .quel/video/last_failed_director_plan.json: {first_err}"
-                ));
-            }
-        }
-    }
-
-    fn fail_active_studio_director_step(&mut self, reason: &str) {
-        if let Some(job) = &mut self.active_studio_job
-            && job.kind == super::StudioJobKind::Video
-        {
-            if let Some(step2) = job.steps.get_mut(1) {
-                step2.status = super::StudioStepStatus::Failed;
-                step2.detail = Some(reason.chars().take(80).collect());
-            }
-            job.finished = true;
-            job.ok = false;
-            job.tool_calls.push(quel_core::ToolCallRecord {
-                name: "director_plan".into(),
-                summary: ".quel/video/last_failed_director_plan.json".into(),
-                ok: Some(false),
-                duration_ms: None,
-            });
-        }
-        self.sync_studio_job_message();
-    }
-
-    fn set_last_assistant_message_body(&mut self, thread_id: &str, body: &str) {
-        let update = |msgs: &mut Vec<quel_core::ChatMessage>| {
-            if let Some(m) = msgs
-                .iter_mut()
-                .rev()
-                .find(|m| !m.is_user && m.handle != "@studio")
-            {
-                m.body = body.to_string();
-            }
-        };
-        if thread_id == "team" {
-            update(&mut self.state.team_messages);
-        } else {
-            if let Some(cached) = self.thread_messages_cache.get_mut(thread_id) {
-                update(cached);
-            }
-            if self.thread_matches_active_direct(thread_id) {
-                update(&mut self.state.direct_messages);
-            }
-        }
     }
 
     pub fn clear_pending_video_plan(&mut self, thread_id: &str) {
@@ -1940,7 +1765,6 @@ impl App {
             .is_some_and(|p| p.thread_id == thread_id)
         {
             self.pending_video_plan = None;
-            self.fail_active_studio_director_step("cancelled or failed");
         }
     }
 }
