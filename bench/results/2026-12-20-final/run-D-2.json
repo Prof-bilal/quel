@@ -1,0 +1,105 @@
+{
+  "arm": "quel",
+  "condition": "D",
+  "run_id": "2",
+  "valid": true,
+  "retry_events": [],
+  "task_retry_count": 0,
+  "warden_audit_trace_env": null,
+  "failure_classes": [],
+  "attempt_used": 1,
+  "attempts": [
+    {
+      "attempt": 1,
+      "valid": true,
+      "retryable": false,
+      "failure_classes": [],
+      "tasks_ok": 1,
+      "tasks_total": 1,
+      "log_dir": "/home/abullah/Documents/agent-lean/quel/bench/results/2026-12-20-final/logs/quel-2/attempt-1"
+    }
+  ],
+  "opencode_version": "opencode v2.6.4",
+  "opencode_bin": "/home/abullah/.local/bin/opencode",
+  "started_at": "2026-12-20T08:14:23",
+  "model": "opencode/deepseek-v4.1-flash-free",
+  "prompt": "Inspect this project top-level files and README. Do not modify any files. Then reply with a 100-word summary of what the project does.",
+  "timeout_s": 120.0,
+  "interval_s": 1.0,
+  "launch_stagger_s": 0.1,
+  "projects": [
+    "/home/abullah/Projects/ModelChecker"
+  ],
+  "summary": {
+    "peak_process_count": 9,
+    "disk_write_mb": 17.61,
+    "swap_delta_mib": -2.2,
+    "first_answer_s": 10.808,
+    "samples": 12,
+    "peak_total_pss_mib": 529.5,
+    "peak_total_rss_mib": 609.83,
+    "min_mem_available_mib": 3168.6,
+    "min_mem_available_pct": 43.26,
+    "psi_memory_some_max_avg10": 0.21,
+    "psi_memory_full_max_avg10": 0.17,
+    "psi_memory_some_stall_ms": 5.8,
+    "psi_memory_full_stall_ms": 5.6,
+    "psi_io_some_stall_ms": 383.8,
+    "psi_cpu_some_stall_ms": 63.3,
+    "psi_io_some_max_avg10": 3.08,
+    "disk_sectors_read": 820752,
+    "disk_sectors_written": 36064,
+    "vmstat_delta": {
+      "pswpin": 0,
+      "pswpout": 0,
+      "pgscan_direct": 0,
+      "pgsteal_direct": 0,
+      "pgmajfault": 18629
+    },
+    "swap_used_start_mib": 1705.6,
+    "swap_used_end_mib": 1703.4,
+    "cgroup_memory_events_delta": {
+      "oom": 0,
+      "max": 0,
+      "oom_kill": 0,
+      "low": 0,
+      "high": 0,
+      "oom_group_kill": 0,
+      "sock_throttled": 0
+    },
+    "tasks_ok": 1,
+    "tasks_total": 1,
+    "time_to_first_output_s": [
+      10.808
+    ],
+    "time_to_complete_s": [
+      10.909
+    ],
+    "wall_time_s": 10.824,
+    "usability_max_lag_ms": 0.9,
+    "usability_p95_lag_ms": 0.1,
+    "usability_note": "smooth",
+    "task_retry_count": 0
+  },
+  "agent_results": [
+    {
+      "index": 1,
+      "project": "/home/abullah/Projects/ModelChecker",
+      "pid": 15962,
+      "exit_code": 0,
+      "timed_out": false,
+      "duration_s": 10.909,
+      "first_output_s": 10.808,
+      "stdout_bytes": 970,
+      "stderr_bytes": 18,
+      "stdout_tail": "I'll inspect the top-level files and README.\n\nModelCheck is a tool for measuring how an AI model change affects the capability an application ships. Instead of relying on leaderboards or vendor claims, it runs a small, versioned, deterministic evaluation against a chosen model, compares results with a pinned baseline, and produces a portable local report where each number links back to raw model output and the scoring rule.\n\nThe repository contains a Next.js landing page (`app/`, `components/`) and a published CLI (`cli/`, `modelcheck-cli@0.2.0`) supporting `init`, `baseline`, `verify`, target comparison, and capability suites. There is no hosted service, API route, database, or telemetry; runs stay local.\n\n**Skipped:** I did not read every spec document in depth, only README, package.json, PRD opening, and directory listings. No files were modified. **Risk:** README is the project's own description; I did not run the CLI or landing page to verify claims.\n",
+      "stderr_tail": "SPAWNED_PID=15984\n",
+      "ok": true,
+      "stdout_log": "/home/abullah/Documents/agent-lean/quel/bench/results/2026-12-20-final/logs/quel-2/attempt-1/quel-2-1.stdout.log",
+      "stderr_log": "/home/abullah/Documents/agent-lean/quel/bench/results/2026-12-20-final/logs/quel-2/attempt-1/quel-2-1.stderr.log",
+      "retries": 0,
+      "failure_class": null
+    }
+  ],
+  "agents": 1
+}

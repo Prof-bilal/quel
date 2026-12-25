@@ -88,6 +88,10 @@ impl PtyManager {
         self.redraw_tx = Some(tx);
     }
 
+    pub fn focused_session_id(&self) -> Option<String> {
+        self.focused_id.lock().ok().and_then(|g| g.clone())
+    }
+
     /// Tell reader tasks which PTY session is currently focused so redraw notifications
     /// fire ONLY when the active session updates (keeping background sessions at 0.0% UI CPU).
     pub fn set_focused(&self, session_id: Option<&str>) {

@@ -1,0 +1,3 @@
+file '/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/videos/marketer/clips/marketer-scene1-hook.mp4'
+file '/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/videos/marketer/clips/marketer-scene2-benefit.mp4'
+file '/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/videos/marketer/clips/marketer-scene3-cta.mp4'

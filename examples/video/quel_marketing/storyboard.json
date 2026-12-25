@@ -1,0 +1,153 @@
+{
+  "project": "quel",
+  "title": "Quel Studio \u2014 Capture. Ground. Render.",
+  "archetype": "product_launch",
+  "aspect_ratio": "16:9",
+  "fps": 30,
+  "mode": "marketing",
+  "brand": "Quel",
+  "shots_dir": "shots",
+  "tts": {
+    "provider": "local_wav"
+  },
+  "scenes": [
+    {
+      "id": "s01-hook",
+      "kind": "hook",
+      "eyebrow": "QUEL STUDIO",
+      "headline": "Capture your real product. Render it in minutes.",
+      "body": "One engine: approval-gated capture, product grounding, and studio-grade 1080p video.",
+      "points": [
+        "Captured app footage",
+        "Product-grounded scenes",
+        "1080p MP4"
+      ],
+      "caption": "Meet Quel Studio: capture your real app, ground every scene, and render in minutes.",
+      "visual_type": "captured_video_zoom",
+      "shot_id": "quel-cli-tour",
+      "media": {
+        "kind": "auto"
+      },
+      "voice_wav": "voice/s01.wav"
+    },
+    {
+      "id": "s02-terminal",
+      "kind": "beat",
+      "eyebrow": "01 \u00b7 CAPTURED TERMINAL",
+      "headline": "Real terminal footage, crisp at 1080p.",
+      "body": "TerminalDriver drives a real PTY with natural typing cadence and renders vector-sharp frames.",
+      "points": [
+        "Controlled PTY",
+        "Real keystrokes",
+        "Vector-sharp frames"
+      ],
+      "caption": "TerminalDriver records a real PTY with natural typing cadence, crisp at 1080p.",
+      "visual_type": "captured_ui_zoom",
+      "shot_id": "quel-cli-tour-key",
+      "media": {
+        "kind": "auto"
+      },
+      "voice_wav": "voice/s02.wav"
+    },
+    {
+      "id": "s03-approval",
+      "kind": "beat",
+      "eyebrow": "02 \u00b7 APPROVAL-GATED",
+      "headline": "Nothing clicks or records without your approval.",
+      "body": "Review the exact plan, then press y to approve, m for manual-guided, or n to reject.",
+      "caption": "Nothing launches, clicks, types, or records until you approve the exact capture plan.",
+      "points": [
+        "Exact plan preview",
+        "Ctrl+C or Esc kill switch",
+        "Window-scoped recording only"
+      ],
+      "visual_type": "live_tui_mockup",
+      "media": {
+        "kind": "auto"
+      },
+      "voice_wav": "voice/s03.wav"
+    },
+    {
+      "id": "s04-pipeline",
+      "kind": "beat",
+      "eyebrow": "03 \u00b7 GROUNDED PIPELINE",
+      "headline": "From raw capture to a grounded timeline.",
+      "body": "product_context.json routes every scene and blocks unrelated stock photos.",
+      "caption": "Product context routes every scene, and the relevance gate blocks unrelated stock photos.",
+      "points": [
+        "product_context.json",
+        "Visual routing",
+        "70 percent grounded gate",
+        "Playwright QA"
+      ],
+      "visual_type": "product_diagram",
+      "media": {
+        "kind": "auto"
+      },
+      "voice_wav": "voice/s04.wav"
+    },
+    {
+      "id": "s05-metrics",
+      "kind": "beat",
+      "eyebrow": "04 \u00b7 MEASURED",
+      "headline": "Small footprint. Real numbers.",
+      "body": "Measurements from the Quel repository README, not stock stats.",
+      "caption": "Quel ships as a 6.17 mebibyte binary and idles near 3.76 mebibytes of memory.",
+      "points": [
+        "6.17 MiB binary",
+        "3.76 MiB idle PSS",
+        "10+ agents on 8 GB"
+      ],
+      "visual_type": "metric_chart",
+      "metrics": [
+        {
+          "label": "Release binary (MiB)",
+          "value": "6.17 MiB",
+          "numeric": 6.17
+        },
+        {
+          "label": "Idle PSS (MiB)",
+          "value": "3.76 MiB",
+          "numeric": 3.76
+        },
+        {
+          "label": "Idle RSS (MiB)",
+          "value": "6.23 MiB",
+          "numeric": 6.23
+        },
+        {
+          "label": "Agents on 8 GB",
+          "value": "10+ agents",
+          "numeric": 10
+        }
+      ],
+      "voice_wav": "voice/s05.wav"
+    },
+    {
+      "id": "s06-modes",
+      "kind": "beat",
+      "eyebrow": "05 \u00b7 THREE MODES",
+      "headline": "Marketing, technical, or presenter.",
+      "body": "One storyboard schema, three delivery styles, layout rotation that never repeats twice in a row.",
+      "caption": "Pick marketing, technical, or presenter mode, with layout rotation across every scene.",
+      "points": [
+        "Marketing \u00b7 45 to 75 seconds",
+        "Technical \u00b7 architecture deep dive",
+        "Presenter \u00b7 A-roll or BYOK avatar"
+      ],
+      "visual_type": "live_tui_mockup",
+      "voice_wav": "voice/s06.wav"
+    },
+    {
+      "id": "s07-end",
+      "kind": "end_card",
+      "eyebrow": "QUEL",
+      "headline": "Capture. Ground. Render.",
+      "body": "Approval-gated capture \u00b7 Product-grounded video \u00b7 3 modes",
+      "cta": "Star Quel and render your product",
+      "under_development": true,
+      "caption": "Quel Studio. Capture your real product, then render a grounded launch video.",
+      "voice_wav": "voice/s07.wav"
+    }
+  ]
+}

@@ -1,0 +1,46 @@
+  quel  ·  ▪ work  ·  team                                                                                                       0● 0◐ 0○ · 0 MiB  ● 0.0% idle
+                       │
+  ▾ PROJECTS  [+]      │  > e.
+    ▸ work             │
+  ▾ BOTS               │  ● 🤖 @builder · now
+                       │    ⚠ Turn failed: [@builder] devin failed: devin exited with Some(1): Warning: could not open log
+                       │    file in
+                       │    /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/.audit-state/devin/cli/l
+                       │    ogs: failed to create initial log file: Read-only file system (os error 30). Running without a
+                       │    log file.
+                       │    Error: Internal error: "session initialization failed: Failed to lock session
+                       │    'charmed-october': Read-only file system (os error 30)"
+                       │
+                       │
+                       │
+                       │
+                       │
+                       │
+                       │
+                       │
+                       │
+                       │
+                       │
+                       │
+                       │
+                       │
+                       │
+                       │
+                       │
+                       │
+                       │
+                       │
+                       │
+                       │
+                       │
+                       │
+                       │
+                       │
+                       │
+                       │
+                       │  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+                       │  > █Type @ to pick a bot, / for commands, or ask anything...
+                       │  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+                       │  Turn failed: [@builder] `devin` failed: `devin` exited with Some(1):            devin · swe-2-flash-medium · high · [⚡ full access]
+                       │  Tip: Press t in chat to expand/collapse Thinking & tool pills · y copies · c copies code
+                       │

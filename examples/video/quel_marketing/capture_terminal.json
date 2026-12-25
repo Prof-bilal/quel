@@ -1,0 +1,38 @@
+{
+  "id": "quel-cli-tour",
+  "target_type": "terminal",
+  "shots_dir": "examples/video/quel_marketing/shots",
+  "app_command": [
+    "/bin/bash",
+    "-c",
+    "cd /home/abullah/Documents/agent-lean/quel && export PATH=\"$PWD/target/debug:$PATH\" && exec /bin/bash --noprofile --norc -i"
+  ],
+  "steps": [
+    {
+      "action": "type",
+      "value": "quel video modes",
+      "ms": 380,
+      "label": "Quel Studio \u2014 3 video modes"
+    },
+    {
+      "action": "enter"
+    },
+    {
+      "action": "wait",
+      "ms": 700
+    },
+    {
+      "action": "type",
+      "value": "quel video archetypes",
+      "ms": 320
+    },
+    {
+      "action": "enter"
+    },
+    {
+      "action": "wait",
+      "ms": 1400
+    }
+  ],
+  "min_duration_s": 6.0
+}

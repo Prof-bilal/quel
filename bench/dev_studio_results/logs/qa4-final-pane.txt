@@ -1,0 +1,46 @@
+  quel  ·  ▪ work  ·  @builder                                                                                                   0● 1◐ 0○ · 0 MiB  ● 0.0% idle
+                       │
+  ▾ PROJECTS  [+]      │    Generated via Legacy Free Image FLUX ($0, zero API key)
+    ▸ work             │
+  ▾ BOTS               │  ● 🤖 @studio · just now
+    ◐ ⚡ @builder      │    ▸ [✗ imagegen Legacy Free Image FLUX ($0 · No API… · 571ms] [t to expand]
+                       │    Image generation failed:
+                       │    • Legacy Free Image FLUX ($0 · No API Key!) error: Legacy Free Image FLUX error (402 Payment Required):
+                       │      {"status":402,"success":false,"error":{"code":"FREE_LIMIT","message":"Free limit reached: 1
+                       │      image every 45 seconds per network. Retry after 38s, or get unlimite
+                       │    • Tip: Open /dev-studio and press `i` to switch image models (or wait a few seconds if
+                       │      Legacy Free Image rate-limited you).
+                       │
+                       │  ● 🤖 @studio · just now
+                       │    ▸ [✗ imagegen Legacy Free Image FLUX ($0 · No API… · 374ms] [t to expand]
+                       │    Image generation failed:
+                       │    • Legacy Free Image FLUX ($0 · No API Key!) error: Legacy Free Image FLUX error (402 Payment Required):
+                       │      {"status":402,"success":false,"error":{"code":"FREE_LIMIT","message":"Free limit reached: 1
+                       │      image every 45 seconds per network. Retry after 38s, or get unlimite
+                       │    • Tip: Open /dev-studio and press `i` to switch image models (or wait a few seconds if
+                       │      Legacy Free Image rate-limited you).
+                       │
+                       │  ● 🤖 @studio · just now
+                       │    ▸ [✗ imagegen Legacy Free Image FLUX ($0 · No API… · 303ms] [t to expand]
+                       │    Image generation failed:
+                       │    • Legacy Free Image FLUX ($0 · No API Key!) error: Legacy Free Image FLUX error (402 Payment Required):
+                       │      {"status":402,"success":false,"error":{"code":"FREE_LIMIT","message":"Free limit reached: 1
+                       │      image every 45 seconds per network. Retry after 37s, or get unlimite
+                       │    • Tip: Open /dev-studio and press `i` to switch image models (or wait a few seconds if
+                       │      Legacy Free Image rate-limited you).
+                       │
+                       │  ● 🤖 @studio · just now
+                       │    ▸ [✗ imagegen Legacy Free Image FLUX ($0 · No API… · 277ms] [t to expand]
+                       │    Image generation failed:
+                       │    • Legacy Free Image FLUX ($0 · No API Key!) error: Legacy Free Image FLUX error (402 Payment Required):
+                       │      {"status":402,"success":false,"error":{"code":"FREE_LIMIT","message":"Free limit reached: 1
+                       │      image every 45 seconds per network. Retry after 37s, or get unlimite
+                       │    • Tip: Open /dev-studio and press `i` to switch image models (or wait a few seconds if
+                       │      Legacy Free Image rate-limited you).
+                       │
+                       │  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+                       │  > █Message @builder, type @ to switch bot, or / for commands...
+                       │  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+                       │  Legacy Free Image FLUX ($0 · No API Key!) error: Legacy Free Image FLUX error ([quel-pool] idle reclaim runtime=devin pid=53741 freed=63.95 MiB
+                       │  Tip: /connect for Colab GPU & VPS · /lab for ModelCheck A/B · /help for all shortcuts
+                       │

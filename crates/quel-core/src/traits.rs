@@ -57,6 +57,8 @@ pub enum TurnEvent {
     },
     /// Captured interactive question from a headless CLI `question` / `AskUserQuestion` tool call.
     AskQuestion(crate::models::AskQuestionCard),
+    /// Session ID emitted by a CLI runtime (`opencode` / `claude`). Empty clears a saved ID.
+    SessionId(String),
 }
 
 /// Scheduled background job persisted in SQLite and driven by `systemd --user` timers.

@@ -1,0 +1,777 @@
+{
+  "results_dir": "/home/abullah/Documents/agent-lean/quel/bench/results/2026-12-20-real-variance",
+  "meta": {
+    "date": "2026-12-20",
+    "timestamp": "2026-12-20T15:44:18+0500",
+    "host": {
+      "cpu_model": "AMD Ryzen 5 7430U with Radeon Graphics",
+      "cpus": 12,
+      "mem_total_kib": 7500372,
+      "mem_total_gib": 7.15,
+      "kernel": "7.2.15-4-omarchy",
+      "distro": "Omarchy",
+      "os_release": {
+        "NAME": "Omarchy",
+        "PRETTY_NAME": "Omarchy",
+        "ID": "omarchy",
+        "ID_LIKE": "arch",
+        "BUILD_ID": "4.5.0",
+        "VERSION_ID": "4.5.0",
+        "ANSI_COLOR": "38;2;158;206;106",
+        "HOME_URL": "https://omarchy.org/",
+        "DOCUMENTATION_URL": "https://learn.omacom.io/2/the-omarchy-manual",
+        "SUPPORT_URL": "https://discord.gg/tXFUdasqhY",
+        "BUG_REPORT_URL": "https://github.com/omacom/omarchy/issues",
+        "LOGO": "omarchy"
+      },
+      "hostname": "bilal"
+    },
+    "machine": "AMD Ryzen 5 7430U with Radeon Graphics / 12 vCPU / 7.2 GiB RAM / Linux 7.2.15-4-omarchy / Omarchy",
+    "commit": "f0c6b6f8bc24e33fba3bf436612f4a7b9e3211f6",
+    "commit_short": "f0c6b6f",
+    "tools": {
+      "opencode_path": "/home/abullah/.local/bin/opencode",
+      "opencode_version": "opencode v2.6.4",
+      "warden_path": "/home/abullah/.local/bin/warden",
+      "warden_version": "warden version v0.1.16",
+      "warden_mtime": "2026-12-19T09:53:42",
+      "warden_doctor_ready": true,
+      "WARDEN_AUDIT_TRACE": null
+    },
+    "run": {
+      "model": "opencode/deepseek-v4.1-flash-free",
+      "prompt": "Inspect this project top-level files and README. Do not modify any files. Then reply with a 100-word summary of what the project does.",
+      "timeout_s": 180,
+      "runs_per_condition": 3,
+      "cooldown_s": 10
+    }
+  },
+  "conditions": {
+    "A": {
+      "mode": "base",
+      "agents": 1,
+      "runs_total": 3,
+      "runs_valid": 3,
+      "metrics": {
+        "peak_total_pss_mib": {
+          "median": 488.53,
+          "min": 463.14,
+          "max": 501.86,
+          "mean": 484.51,
+          "stdev": 19.67,
+          "cv_pct": 4.1,
+          "n": 3
+        },
+        "peak_total_rss_mib": {
+          "median": 562.55,
+          "min": 560.03,
+          "max": 613.29,
+          "mean": 578.62,
+          "stdev": 30.05,
+          "cv_pct": 5.2,
+          "n": 3
+        },
+        "min_mem_available_mib": {
+          "median": 3592.7,
+          "min": 3491.8,
+          "max": 3646.0,
+          "mean": 3576.83,
+          "stdev": 78.31,
+          "cv_pct": 2.2,
+          "n": 3
+        },
+        "psi_memory_some_stall_ms": {
+          "median": 0.3,
+          "min": 0.3,
+          "max": 1.3,
+          "mean": 0.63,
+          "stdev": 0.58,
+          "cv_pct": 91.2,
+          "n": 3
+        },
+        "psi_memory_full_stall_ms": {
+          "median": 0.2,
+          "min": 0.2,
+          "max": 0.3,
+          "mean": 0.23,
+          "stdev": 0.06,
+          "cv_pct": 24.7,
+          "n": 3
+        },
+        "psi_io_some_stall_ms": {
+          "median": 8.7,
+          "min": 3.5,
+          "max": 56.6,
+          "mean": 22.93,
+          "stdev": 29.27,
+          "cv_pct": 127.6,
+          "n": 3
+        },
+        "disk_write_mb": {
+          "median": 56.52,
+          "min": 12.92,
+          "max": 59.11,
+          "mean": 42.85,
+          "stdev": 25.95,
+          "cv_pct": 60.6,
+          "n": 3
+        },
+        "peak_process_count": {
+          "median": 5.0,
+          "min": 5.0,
+          "max": 6.0,
+          "mean": 5.33,
+          "stdev": 0.58,
+          "cv_pct": 10.8,
+          "n": 3
+        },
+        "first_answer_s": {
+          "median": 5.46,
+          "min": 3.19,
+          "max": 5.83,
+          "mean": 4.83,
+          "stdev": 1.43,
+          "cv_pct": 29.6,
+          "n": 3
+        },
+        "wall_time_s": {
+          "median": 10.85,
+          "min": 7.45,
+          "max": 11.13,
+          "mean": 9.81,
+          "stdev": 2.05,
+          "cv_pct": 20.9,
+          "n": 3
+        },
+        "swap_delta_mib": {
+          "median": -0.2,
+          "min": -0.8,
+          "max": 0.0,
+          "mean": -0.33,
+          "stdev": 0.42,
+          "cv_pct": -124.9,
+          "n": 3
+        },
+        "usability_max_lag_ms": {
+          "median": 0.5,
+          "min": 0.2,
+          "max": 0.7,
+          "mean": 0.47,
+          "stdev": 0.25,
+          "cv_pct": 53.9,
+          "n": 3
+        }
+      },
+      "runs": [
+        {
+          "run_id": "1",
+          "valid": true,
+          "tasks_ok": 1,
+          "tasks_total": 1,
+          "peak_total_pss_mib": 463.14,
+          "min_mem_available_mib": 3646.0,
+          "psi_memory_some_stall_ms": 0.3,
+          "psi_io_some_stall_ms": 56.6,
+          "disk_write_mb": 59.11,
+          "wall_time_s": 10.848,
+          "usability_note": "smooth",
+          "task_retry_count": 0,
+          "pool_spawn_count": null,
+          "pool_daemons": null,
+          "pool_reclaim": null
+        },
+        {
+          "run_id": "2",
+          "valid": true,
+          "tasks_ok": 1,
+          "tasks_total": 1,
+          "peak_total_pss_mib": 501.86,
+          "min_mem_available_mib": 3491.8,
+          "psi_memory_some_stall_ms": 0.3,
+          "psi_io_some_stall_ms": 8.7,
+          "disk_write_mb": 56.52,
+          "wall_time_s": 11.135,
+          "usability_note": "smooth",
+          "task_retry_count": 0,
+          "pool_spawn_count": null,
+          "pool_daemons": null,
+          "pool_reclaim": null
+        },
+        {
+          "run_id": "3",
+          "valid": true,
+          "tasks_ok": 1,
+          "tasks_total": 1,
+          "peak_total_pss_mib": 488.53,
+          "min_mem_available_mib": 3592.7,
+          "psi_memory_some_stall_ms": 1.3,
+          "psi_io_some_stall_ms": 3.5,
+          "disk_write_mb": 12.92,
+          "wall_time_s": 7.447,
+          "usability_note": "smooth",
+          "task_retry_count": 0,
+          "pool_spawn_count": null,
+          "pool_daemons": null,
+          "pool_reclaim": null
+        }
+      ]
+    },
+    "B": {
+      "mode": "base",
+      "agents": 5,
+      "runs_total": 3,
+      "runs_valid": 3,
+      "metrics": {
+        "peak_total_pss_mib": {
+          "median": 1598.44,
+          "min": 1587.81,
+          "max": 1630.23,
+          "mean": 1605.49,
+          "stdev": 22.07,
+          "cv_pct": 1.4,
+          "n": 3
+        },
+        "peak_total_rss_mib": {
+          "median": 2614.77,
+          "min": 2611.7,
+          "max": 2616.72,
+          "mean": 2614.4,
+          "stdev": 2.53,
+          "cv_pct": 0.1,
+          "n": 3
+        },
+        "min_mem_available_mib": {
+          "median": 2412.0,
+          "min": 2346.9,
+          "max": 2602.8,
+          "mean": 2453.9,
+          "stdev": 133.0,
+          "cv_pct": 5.4,
+          "n": 3
+        },
+        "psi_memory_some_stall_ms": {
+          "median": 42.6,
+          "min": 6.8,
+          "max": 199.8,
+          "mean": 83.07,
+          "stdev": 102.67,
+          "cv_pct": 123.6,
+          "n": 3
+        },
+        "psi_memory_full_stall_ms": {
+          "median": 40.3,
+          "min": 6.1,
+          "max": 155.7,
+          "mean": 67.37,
+          "stdev": 78.39,
+          "cv_pct": 116.4,
+          "n": 3
+        },
+        "psi_io_some_stall_ms": {
+          "median": 206.2,
+          "min": 32.2,
+          "max": 684.5,
+          "mean": 307.63,
+          "stdev": 337.77,
+          "cv_pct": 109.8,
+          "n": 3
+        },
+        "disk_write_mb": {
+          "median": 192.67,
+          "min": 118.4,
+          "max": 482.27,
+          "mean": 264.45,
+          "stdev": 192.26,
+          "cv_pct": 72.7,
+          "n": 3
+        },
+        "peak_process_count": {
+          "median": 24.0,
+          "min": 23.0,
+          "max": 25.0,
+          "mean": 24.0,
+          "stdev": 1.0,
+          "cv_pct": 4.2,
+          "n": 3
+        },
+        "first_answer_s": {
+          "median": 6.51,
+          "min": 6.35,
+          "max": 7.82,
+          "mean": 6.89,
+          "stdev": 0.8,
+          "cv_pct": 11.7,
+          "n": 3
+        },
+        "wall_time_s": {
+          "median": 44.24,
+          "min": 18.0,
+          "max": 72.74,
+          "mean": 44.99,
+          "stdev": 27.37,
+          "cv_pct": 60.8,
+          "n": 3
+        },
+        "swap_delta_mib": {
+          "median": -1.0,
+          "min": -32.1,
+          "max": 0.7,
+          "mean": -10.8,
+          "stdev": 18.47,
+          "cv_pct": -171.0,
+          "n": 3
+        },
+        "usability_max_lag_ms": {
+          "median": 6.3,
+          "min": 1.3,
+          "max": 8.7,
+          "mean": 5.43,
+          "stdev": 3.78,
+          "cv_pct": 69.5,
+          "n": 3
+        }
+      },
+      "runs": [
+        {
+          "run_id": "1",
+          "valid": true,
+          "tasks_ok": 5,
+          "tasks_total": 5,
+          "peak_total_pss_mib": 1598.44,
+          "min_mem_available_mib": 2346.9,
+          "psi_memory_some_stall_ms": 199.8,
+          "psi_io_some_stall_ms": 684.5,
+          "disk_write_mb": 482.27,
+          "wall_time_s": 72.736,
+          "usability_note": "smooth",
+          "task_retry_count": 0,
+          "pool_spawn_count": null,
+          "pool_daemons": null,
+          "pool_reclaim": null
+        },
+        {
+          "run_id": "2",
+          "valid": true,
+          "tasks_ok": 5,
+          "tasks_total": 5,
+          "peak_total_pss_mib": 1630.23,
+          "min_mem_available_mib": 2412.0,
+          "psi_memory_some_stall_ms": 42.6,
+          "psi_io_some_stall_ms": 32.2,
+          "disk_write_mb": 118.4,
+          "wall_time_s": 18.002,
+          "usability_note": "smooth",
+          "task_retry_count": 0,
+          "pool_spawn_count": null,
+          "pool_daemons": null,
+          "pool_reclaim": null
+        },
+        {
+          "run_id": "3",
+          "valid": true,
+          "tasks_ok": 5,
+          "tasks_total": 5,
+          "peak_total_pss_mib": 1587.81,
+          "min_mem_available_mib": 2602.8,
+          "psi_memory_some_stall_ms": 6.8,
+          "psi_io_some_stall_ms": 206.2,
+          "disk_write_mb": 192.67,
+          "wall_time_s": 44.245,
+          "usability_note": "smooth",
+          "task_retry_count": 0,
+          "pool_spawn_count": null,
+          "pool_daemons": null,
+          "pool_reclaim": null
+        }
+      ]
+    },
+    "D": {
+      "mode": "quel+warden (pooled serve)",
+      "agents": 1,
+      "runs_total": 3,
+      "runs_valid": 3,
+      "metrics": {
+        "peak_total_pss_mib": {
+          "median": 344.61,
+          "min": 340.51,
+          "max": 345.35,
+          "mean": 343.49,
+          "stdev": 2.61,
+          "cv_pct": 0.8,
+          "n": 3
+        },
+        "peak_total_rss_mib": {
+          "median": 379.64,
+          "min": 376.34,
+          "max": 382.1,
+          "mean": 379.36,
+          "stdev": 2.89,
+          "cv_pct": 0.8,
+          "n": 3
+        },
+        "min_mem_available_mib": {
+          "median": 3443.1,
+          "min": 3213.8,
+          "max": 3621.4,
+          "mean": 3426.1,
+          "stdev": 204.33,
+          "cv_pct": 6.0,
+          "n": 3
+        },
+        "psi_memory_some_stall_ms": {
+          "median": 5.2,
+          "min": 1.2,
+          "max": 769.9,
+          "mean": 258.77,
+          "stdev": 442.66,
+          "cv_pct": 171.1,
+          "n": 3
+        },
+        "psi_memory_full_stall_ms": {
+          "median": 3.5,
+          "min": 1.0,
+          "max": 676.0,
+          "mean": 226.83,
+          "stdev": 388.99,
+          "cv_pct": 171.5,
+          "n": 3
+        },
+        "psi_io_some_stall_ms": {
+          "median": 81.3,
+          "min": 3.6,
+          "max": 9162.5,
+          "mean": 3082.47,
+          "stdev": 5265.61,
+          "cv_pct": 170.8,
+          "n": 3
+        },
+        "disk_write_mb": {
+          "median": 4.3,
+          "min": 1.41,
+          "max": 512.7,
+          "mean": 172.8,
+          "stdev": 294.36,
+          "cv_pct": 170.3,
+          "n": 3
+        },
+        "peak_process_count": {
+          "median": 7.0,
+          "min": 7.0,
+          "max": 8.0,
+          "mean": 7.33,
+          "stdev": 0.58,
+          "cv_pct": 7.9,
+          "n": 3
+        },
+        "first_answer_s": {
+          "median": 7.04,
+          "min": 4.15,
+          "max": 32.13,
+          "mean": 14.44,
+          "stdev": 15.39,
+          "cv_pct": 106.6,
+          "n": 3
+        },
+        "wall_time_s": {
+          "median": 8.18,
+          "min": 8.09,
+          "max": 33.16,
+          "mean": 16.47,
+          "stdev": 14.45,
+          "cv_pct": 87.7,
+          "n": 3
+        },
+        "swap_delta_mib": {
+          "median": -14.6,
+          "min": -184.6,
+          "max": -0.1,
+          "mean": -66.43,
+          "stdev": 102.59,
+          "cv_pct": -154.4,
+          "n": 3
+        },
+        "usability_max_lag_ms": {
+          "median": 0.6,
+          "min": 0.2,
+          "max": 0.6,
+          "mean": 0.47,
+          "stdev": 0.23,
+          "cv_pct": 49.5,
+          "n": 3
+        }
+      },
+      "runs": [
+        {
+          "run_id": "1",
+          "valid": true,
+          "tasks_ok": 1,
+          "tasks_total": 1,
+          "peak_total_pss_mib": 345.35,
+          "min_mem_available_mib": 3213.8,
+          "psi_memory_some_stall_ms": 769.9,
+          "psi_io_some_stall_ms": 9162.5,
+          "disk_write_mb": 512.7,
+          "wall_time_s": 33.161,
+          "usability_note": "smooth",
+          "task_retry_count": 0,
+          "pool_spawn_count": 1,
+          "pool_daemons": 1,
+          "pool_reclaim": [
+            {
+              "pid": 76842,
+              "freed_bytes": 0,
+              "freed_mib": 0.0,
+              "active_turns": 0
+            }
+          ]
+        },
+        {
+          "run_id": "2",
+          "valid": true,
+          "tasks_ok": 1,
+          "tasks_total": 1,
+          "peak_total_pss_mib": 344.61,
+          "min_mem_available_mib": 3443.1,
+          "psi_memory_some_stall_ms": 1.2,
+          "psi_io_some_stall_ms": 3.6,
+          "disk_write_mb": 4.3,
+          "wall_time_s": 8.085,
+          "usability_note": "smooth",
+          "task_retry_count": 0,
+          "pool_spawn_count": 1,
+          "pool_daemons": 1,
+          "pool_reclaim": [
+            {
+              "pid": 83902,
+              "freed_bytes": 0,
+              "freed_mib": 0.0,
+              "active_turns": 0
+            }
+          ]
+        },
+        {
+          "run_id": "3",
+          "valid": true,
+          "tasks_ok": 1,
+          "tasks_total": 1,
+          "peak_total_pss_mib": 340.51,
+          "min_mem_available_mib": 3621.4,
+          "psi_memory_some_stall_ms": 5.2,
+          "psi_io_some_stall_ms": 81.3,
+          "disk_write_mb": 1.41,
+          "wall_time_s": 8.178,
+          "usability_note": "smooth",
+          "task_retry_count": 0,
+          "pool_spawn_count": 1,
+          "pool_daemons": 1,
+          "pool_reclaim": [
+            {
+              "pid": 87521,
+              "freed_bytes": 0,
+              "freed_mib": 0.0,
+              "active_turns": 0
+            }
+          ]
+        }
+      ]
+    },
+    "E": {
+      "mode": "quel+warden (pooled serve)",
+      "agents": 5,
+      "runs_total": 3,
+      "runs_valid": 2,
+      "metrics": {
+        "peak_total_pss_mib": {
+          "median": 383.3,
+          "min": 379.47,
+          "max": 387.12,
+          "mean": 383.3,
+          "stdev": 5.41,
+          "cv_pct": 1.4,
+          "n": 2
+        },
+        "peak_total_rss_mib": {
+          "median": 420.94,
+          "min": 417.22,
+          "max": 424.66,
+          "mean": 420.94,
+          "stdev": 5.26,
+          "cv_pct": 1.2,
+          "n": 2
+        },
+        "min_mem_available_mib": {
+          "median": 3443.95,
+          "min": 3392.7,
+          "max": 3495.2,
+          "mean": 3443.95,
+          "stdev": 72.48,
+          "cv_pct": 2.1,
+          "n": 2
+        },
+        "psi_memory_some_stall_ms": {
+          "median": 2.35,
+          "min": 1.3,
+          "max": 3.4,
+          "mean": 2.35,
+          "stdev": 1.48,
+          "cv_pct": 63.2,
+          "n": 2
+        },
+        "psi_memory_full_stall_ms": {
+          "median": 1.9,
+          "min": 1.1,
+          "max": 2.7,
+          "mean": 1.9,
+          "stdev": 1.13,
+          "cv_pct": 59.5,
+          "n": 2
+        },
+        "psi_io_some_stall_ms": {
+          "median": 29.1,
+          "min": 25.5,
+          "max": 32.7,
+          "mean": 29.1,
+          "stdev": 5.09,
+          "cv_pct": 17.5,
+          "n": 2
+        },
+        "disk_write_mb": {
+          "median": 14.02,
+          "min": 11.48,
+          "max": 16.56,
+          "mean": 14.02,
+          "stdev": 3.59,
+          "cv_pct": 25.6,
+          "n": 2
+        },
+        "peak_process_count": {
+          "median": 8.0,
+          "min": 8.0,
+          "max": 8.0,
+          "mean": 8.0,
+          "stdev": 0.0,
+          "cv_pct": 0.0,
+          "n": 2
+        },
+        "first_answer_s": {
+          "median": 4.86,
+          "min": 4.62,
+          "max": 5.1,
+          "mean": 4.86,
+          "stdev": 0.34,
+          "cv_pct": 7.1,
+          "n": 2
+        },
+        "wall_time_s": {
+          "median": 8.37,
+          "min": 7.26,
+          "max": 9.47,
+          "mean": 8.37,
+          "stdev": 1.56,
+          "cv_pct": 18.7,
+          "n": 2
+        },
+        "swap_delta_mib": {
+          "median": -0.6,
+          "min": -0.6,
+          "max": -0.6,
+          "mean": -0.6,
+          "stdev": 0.0,
+          "cv_pct": -0.0,
+          "n": 2
+        },
+        "usability_max_lag_ms": {
+          "median": 0.7,
+          "min": 0.3,
+          "max": 1.1,
+          "mean": 0.7,
+          "stdev": 0.57,
+          "cv_pct": 80.8,
+          "n": 2
+        }
+      },
+      "runs": [
+        {
+          "run_id": "1",
+          "valid": true,
+          "tasks_ok": 5,
+          "tasks_total": 5,
+          "peak_total_pss_mib": 387.12,
+          "min_mem_available_mib": 3392.7,
+          "psi_memory_some_stall_ms": 3.4,
+          "psi_io_some_stall_ms": 32.7,
+          "disk_write_mb": 11.48,
+          "wall_time_s": 7.263,
+          "usability_note": "smooth",
+          "task_retry_count": 0,
+          "pool_spawn_count": 1,
+          "pool_daemons": 1,
+          "pool_reclaim": [
+            {
+              "pid": 83462,
+              "freed_bytes": 0,
+              "freed_mib": 0.0,
+              "active_turns": 0
+            }
+          ]
+        },
+        {
+          "run_id": "2",
+          "valid": true,
+          "tasks_ok": 5,
+          "tasks_total": 5,
+          "peak_total_pss_mib": 379.47,
+          "min_mem_available_mib": 3495.2,
+          "psi_memory_some_stall_ms": 1.3,
+          "psi_io_some_stall_ms": 25.5,
+          "disk_write_mb": 16.56,
+          "wall_time_s": 9.473,
+          "usability_note": "smooth",
+          "task_retry_count": 0,
+          "pool_spawn_count": 1,
+          "pool_daemons": 1,
+          "pool_reclaim": [
+            {
+              "pid": 84856,
+              "freed_bytes": 0,
+              "freed_mib": 0.0,
+              "active_turns": 0
+            }
+          ]
+        },
+        {
+          "run_id": "3",
+          "valid": false,
+          "tasks_ok": 0,
+          "tasks_total": 5,
+          "peak_total_pss_mib": 374.37,
+          "min_mem_available_mib": 3626.5,
+          "psi_memory_some_stall_ms": 0.1,
+          "psi_io_some_stall_ms": 6.2,
+          "disk_write_mb": 0.15,
+          "wall_time_s": 4.988,
+          "usability_note": "smooth",
+          "task_retry_count": 0,
+          "pool_spawn_count": 1,
+          "pool_daemons": 1,
+          "pool_reclaim": [
+            {
+              "pid": 89905,
+              "freed_bytes": 0,
+              "freed_mib": 0.0,
+              "active_turns": 0
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "not_run": [
+    {
+      "condition": "H",
+      "agents": 5,
+      "mode": "quel (sandbox off)",
+      "notes": "not run: current headless Quel launch path always enforces Warden (fail-closed); no supported sandbox-off control arm without changing runtime behavior"
+    }
+  ]
+}

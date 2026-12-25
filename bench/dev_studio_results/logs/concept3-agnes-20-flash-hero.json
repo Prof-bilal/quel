@@ -1,0 +1,50 @@
+{
+  "label": "concept3-agnes-20-flash-hero",
+  "command": "/raw-img Isometric studio visual of a tiny brass-and-slate autonomous bot sitting calmly inside a translucent glass shield cube on a matte dark desk, soft warm rim light, minimalist premium editorial product photo, visually communicating lightweight, safe and always under control, no code, no text, no jargon.",
+  "status": "done",
+  "elapsed_s": 10.566,
+  "baseline_pss_mib": 311.65,
+  "peak_pss_mib": 13.89,
+  "post_settle_pss_mib": 13.89,
+  "pss_samples": 140,
+  "new_messages": [
+    {
+      "id": "01a29c1d-4ce8-7778-a04c-d66954a79431",
+      "thread": "direct:@builder",
+      "handle": "@you",
+      "is_user": true,
+      "body": "/raw-img Isometric studio visual of a tiny brass-and-slate autonomous bot sitting calmly inside a translucent glass shield cube on a matte dark desk, soft warm rim light, minimalist premium editorial product photo, visually communicating lightweight, safe and always under control, no code, no text, no jargon.",
+      "created_at": 1797915495
+    },
+    {
+      "id": "01a29c1d-754f-7188-a27d-101944d332d2",
+      "thread": "direct:@builder",
+      "handle": "@studio",
+      "is_user": false,
+      "body": "Generated real raster image via **`agnes-ai/agnes-image-2.0-flash`** (0.0 KiB):\n- Saved to `/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/.quel/media/images/isometric-studio-visual-of-a-tiny-br-19bccc.png`\n- Open `/dev-studio` and press **`o`** to view it!\n\nGenerated via Agnes AI (agnes-image-2.0-flash)",
+      "created_at": 1797915505
+    }
+  ],
+  "new_artifacts": [
+    {
+      "id": "art-1797915505-2",
+      "thread": "direct:@builder",
+      "path": "/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/.quel/media/images/isometric-studio-visual-of-a-tiny-br-19bccc.png",
+      "kind": "generated_image",
+      "prompt": "",
+      "style_type": "generated",
+      "provider": "agnes-ai/agnes-image-2.0-flash",
+      "created_at": 1797915505
+    }
+  ],
+  "new_files": [
+    {
+      "path": "/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/.quel/media/images/isometric-studio-visual-of-a-tiny-br-19bccc.png",
+      "mtime_ns": 1797915505997984134,
+      "size": 0
+    }
+  ],
+  "pane_tail": "  quel  \u00b7  \u25aa work  \u00b7  @builder                                                                                                   0\u25cf 1\u25d0 0\u25cb \u00b7 0 MiB  \u25cf 0.0% idle\n                       \u2502\n  \u25be PROJECTS  [+]      \u2502    #1 default \u00b7 default \u26a1 @builder  (/thread new | /thread list)\n    \u25b8 work             \u2502    \u256d\u2500\u2500\u2500\u2500\u2500\u256e  @builder \u00b7 Coding Builder\n  \u25be BOTS               \u2502    \u2502 \u26a1   \u2502  devin / swe-2-flash-medium \u00b7 high\n    \u25d0 \u26a1 @builder      \u2502    \u2570\u2500\u2500\u2500\u2500\u2500\u256f  Worktree: /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work \u00b7 Loaded from quel.db\n                       \u2502\n                       \u2502  > /raw-img Isometric studio visual of a tiny brass-and-slate autonomous bot sitting calmly inside a translucent glass shield cube on\n                       \u2502  a matte dark desk, soft warm rim light, minimalist premium editorial product photo, visually communicating lightweight, safe and\n                       \u2502  always under control, no code, no text, no jargon.\n                       \u2502\n                       \u2502  \u25cf \ud83e\udd16 @studio \u00b7 just now\n                       \u2502    \u25b8 [\u2713 imagegen /home/abullah/Documents/agent-l\u2026 \u00b7 10.3s] [t to expand]\n                       \u2502    Generated real raster image via `agnes-ai/agnes-image-2.0-flash` (0.0 KiB):\n                       \u2502    \u2022 Saved to\n                       \u2502      /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/.quel/media/images/iso\n                       \u2502      metric-studio-visual-of-a-tiny-br-19bccc.png\n                       \u2502    \u2022 Open /dev-studio and press `o` to view it!\n                       \u2502\n                       \u2502    Generated via Agnes AI (agnes-image-2.0-flash)\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502  \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n                       \u2502  > \u2588Message @builder, type @ to switch bot, or / for commands...\n                       \u2502  \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n                       \u2502  \u2713 agnes-ai/agnes-image-2.0-flash saved /home/abullah/Documents/agent-        @builder \u00b7 swe-2-flash-medium \u00b7 high \u00b7 [\u26a1 full access]\n                       \u2502  Tip: Shift+Tab switches permission mode \u00b7 Ctrl+V pastes screenshots \u00b7 @bot joins mid-chat \u00b7 /thread new to branch\n                       \u2502\n",
+  "baseline_detail": "319130 74063:quel:13697,74081:agy:305433",
+  "post_detail": "14219 74063:quel:14219"
+}

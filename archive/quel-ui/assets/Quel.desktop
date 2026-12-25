@@ -1,9 +1,0 @@
-[Desktop Entry]
-Name=Quel
-Comment=Your desktop AI team
-Type=Application
-Terminal=false
-Exec=quel-ui
-Icon=quel
-Categories=Utility;
-StartupNotify=false

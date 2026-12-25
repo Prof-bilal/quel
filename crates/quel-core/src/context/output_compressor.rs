@@ -75,19 +75,144 @@ pub fn strip_ansi(input: &str) -> String {
 /// Redact common API token patterns before output enters LLM context or logs.
 pub fn redact_secrets(input: &str) -> String {
     let mut out = input.to_string();
-    for prefix in ["sk-ant-", "sk-", "ghp_", "AIza", "xoxb-", "Bearer "] {
-        while let Some(idx) = out.find(prefix) {
+    for prefix in [
+        "sk-ant-", "sk-", "ghp_", "AIza", "xoxb-", "Bearer ", "hf_", "cf_", "cfut_", "cfat_",
+    ] {
+        let mut search_start = 0;
+        while let Some(rel) = out[search_start..].find(prefix) {
+            let idx = search_start + rel;
             let start = idx + prefix.len();
+            if out[start..].starts_with("[REDACTED]") {
+                search_start = start + "[REDACTED]".len();
+                continue;
+            }
             let end = out[start..]
-                .find(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == ',')
+                .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ')'))
                 .map(|o| start + o)
                 .unwrap_or(out.len());
-            if end > start && &out[start..end] != "[REDACTED]" {
+            let token = &out[start..end];
+            if end > start && token != "[REDACTED]" && !token.ends_with("[REDACTED]") {
                 out.replace_range(start..end, "[REDACTED]");
+                search_start = start + "[REDACTED]".len();
             } else {
-                break;
+                search_start = start.max(idx + 1);
             }
         }
+    }
+    let out = redact_aws_access_keys(&out);
+    redact_kv_secrets(&out)
+}
+
+/// Redact standalone AWS access key IDs (`AKIA` followed by 16 uppercase ASCII
+/// letters/digits) even when they are not in a recognized key-value pair.
+fn redact_aws_access_keys(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let boundary = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        let has_key = i + 20 <= bytes.len()
+            && &bytes[i..i + 4] == b"AKIA"
+            && bytes[i + 4..i + 20]
+                .iter()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            && (i + 20 == bytes.len() || !bytes[i + 20].is_ascii_alphanumeric());
+        if boundary && has_key {
+            out.push_str("[REDACTED]");
+            i += 20;
+            continue;
+        }
+        let ch = input[i..].chars().next().unwrap_or('\u{FFFD}');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn is_sensitive_kv_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    lower == "token"
+        || lower == "password"
+        || lower == "api_key"
+        || lower == "api-key"
+        || lower == "apikey"
+        || lower.ends_with("_token")
+        || lower.ends_with("-token")
+        || lower.ends_with("_password")
+        || lower.ends_with("-password")
+        || lower.ends_with("_api_key")
+        || lower.ends_with("-api-key")
+        || lower.ends_with("_apikey")
+}
+
+/// Redact `token=`, `password=`, and `api_key=` style key-value pairs while
+/// preserving the key name and surrounding quotes.
+fn redact_kv_secrets(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'=' {
+            let mut key_end = i;
+            while key_end > 0 && bytes[key_end - 1].is_ascii_whitespace() {
+                key_end -= 1;
+            }
+            let mut key_start = key_end;
+            while key_start > 0
+                && (bytes[key_start - 1].is_ascii_alphanumeric()
+                    || matches!(bytes[key_start - 1], b'_' | b'-'))
+            {
+                key_start -= 1;
+            }
+            if key_start < key_end && is_sensitive_kv_key(&input[key_start..key_end]) {
+                out.push('=');
+                let mut j = i + 1;
+                while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                    out.push(bytes[j] as char);
+                    j += 1;
+                }
+                let already_redacted = input[j..].starts_with("[REDACTED]");
+                if j < bytes.len() && matches!(bytes[j], b'"' | b'\'') {
+                    let quote = bytes[j];
+                    out.push(quote as char);
+                    j += 1;
+                    let value_start = j;
+                    while j < bytes.len() && bytes[j] != quote && !matches!(bytes[j], b'\n' | b'\r')
+                    {
+                        j += 1;
+                    }
+                    if j > value_start {
+                        if &input[value_start..j] == "[REDACTED]" {
+                            out.push_str(&input[value_start..j]);
+                        } else {
+                            out.push_str("[REDACTED]");
+                        }
+                    }
+                    i = j;
+                    continue;
+                }
+                if already_redacted {
+                    out.push_str("[REDACTED]");
+                    i = j + "[REDACTED]".len();
+                    continue;
+                }
+                let value_start = j;
+                while j < bytes.len()
+                    && !bytes[j].is_ascii_whitespace()
+                    && !matches!(bytes[j], b',' | b'&' | b';' | b'"' | b'\'' | b'}' | b']')
+                {
+                    j += 1;
+                }
+                if j > value_start {
+                    out.push_str("[REDACTED]");
+                }
+                i = j;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap_or('\u{FFFD}');
+        out.push(ch);
+        i += ch.len_utf8();
     }
     out
 }
@@ -111,6 +236,42 @@ fn ceil_char_boundary(s: &str, mut idx: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redacts_common_provider_tokens_and_key_value_secrets() {
+        let input = "sk-secret123 ghp_secret456 AKIAABCDEFGHIJKLMNOP hf_secret789 cf_secretabc Bearer tok_secretxyz token=abc123 password=hunter2 api_key=key456";
+        let out = redact_secrets(input);
+        for secret in [
+            "sk-secret123",
+            "ghp_secret456",
+            "AKIAABCDEFGHIJKLMNOP",
+            "hf_secret789",
+            "cf_secretabc",
+            "tok_secretxyz",
+            "abc123",
+            "hunter2",
+            "key456",
+        ] {
+            assert!(!out.contains(secret), "secret `{secret}` survived: {out}");
+        }
+        assert!(out.contains("[REDACTED]"));
+        assert!(out.contains("token=[REDACTED]"));
+        assert!(out.contains("password=[REDACTED]"));
+        assert!(out.contains("api_key=[REDACTED]"));
+
+        let multiple = redact_secrets("sk-one sk-two ghp_three ghp_four");
+        for secret in ["sk-one", "sk-two", "ghp_three", "ghp_four"] {
+            assert!(
+                !multiple.contains(secret),
+                "multiple secret `{secret}` survived: {multiple}"
+            );
+        }
+        assert_eq!(
+            multiple,
+            redact_secrets(&multiple),
+            "redaction must be idempotent"
+        );
+    }
 
     #[test]
     fn compresses_noisy_cargo_output_and_redacts_secrets() {

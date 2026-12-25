@@ -9,7 +9,9 @@
 //! visited, so a secret added in a nested directory invalidates the cache (a root-only mtime check
 //! would never notice it).
 
-use super::warden::{contains_forbidden_mount_component, is_sensitive_filename, is_sensitive_symlink_target};
+use super::warden::{
+    contains_forbidden_mount_component, is_sensitive_filename, is_sensitive_symlink_target,
+};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, RwLock};
@@ -46,6 +48,8 @@ pub struct SecretScan {
     pub extra_masks: Vec<PathBuf>,
     /// Count of files Warden masks natively (informational).
     pub native_masked: usize,
+    /// Native-blind directories (`node_modules`, `target`, `.venv`, `vendor`) skipped without walking.
+    pub blind_dirs_skipped: Vec<PathBuf>,
     /// `true` when the walk hit the entry budget (results are a lower bound).
     pub truncated: bool,
 }
@@ -53,6 +57,7 @@ pub struct SecretScan {
 struct CachedScan {
     dirs: Vec<(PathBuf, SystemTime)>,
     scan: SecretScan,
+    deny_masks: Vec<PathBuf>,
 }
 
 static SCAN_CACHE: LazyLock<RwLock<HashMap<PathBuf, CachedScan>>> =
@@ -68,22 +73,45 @@ fn cache_is_fresh(cached: &CachedScan) -> bool {
 
 /// Scan `worktree` (canonicalized) for secret files Warden does not mask natively.
 pub fn scan_worktree_secrets(worktree: &Path) -> SecretScan {
+    scan_worktree_secrets_bundle(worktree).0
+}
+
+/// Return every sensitive path inside `worktree` that should be explicitly denied in the Warden
+/// policy. This includes `.env*`, `*.pem`/`*.key` private keys, and `id_rsa*`/`id_ed25519*` even
+/// though Warden's "native" masking is not reliable on every binary version; harmless public
+/// certificates are excluded. Uses the same cached directory walk as `scan_worktree_secrets`.
+pub fn collect_worktree_secret_masks(worktree: &Path) -> Vec<PathBuf> {
+    scan_worktree_secrets_bundle(worktree).1
+}
+
+fn scan_worktree_secrets_bundle(worktree: &Path) -> (SecretScan, Vec<PathBuf>) {
     if !worktree.exists() {
-        return SecretScan::default();
+        return (SecretScan::default(), Vec::new());
     }
     let root = std::fs::canonicalize(worktree).unwrap_or_else(|_| worktree.to_path_buf());
     if let Ok(cache) = SCAN_CACHE.read()
         && let Some(hit) = cache.get(&root)
         && cache_is_fresh(hit)
     {
-        return hit.scan.clone();
+        return (hit.scan.clone(), hit.deny_masks.clone());
     }
     let mut scan = SecretScan::default();
     let mut dirs = Vec::new();
+    let mut deny_masks = Vec::new();
     let mut budget = MAX_ENTRIES;
-    walk(&root, 0, false, &mut scan, &mut dirs, &mut budget);
+    walk(
+        &root,
+        0,
+        false,
+        &mut scan,
+        &mut dirs,
+        &mut deny_masks,
+        &mut budget,
+    );
     scan.extra_masks.sort();
     scan.extra_masks.dedup();
+    deny_masks.sort();
+    deny_masks.dedup();
     if let Ok(mut cache) = SCAN_CACHE.write() {
         if cache.len() >= MAX_CACHE_ENTRIES {
             cache.clear();
@@ -93,10 +121,11 @@ pub fn scan_worktree_secrets(worktree: &Path) -> SecretScan {
             CachedScan {
                 dirs,
                 scan: scan.clone(),
+                deny_masks: deny_masks.clone(),
             },
         );
     }
-    scan
+    (scan, deny_masks)
 }
 
 /// Drop every cached scan (used by tests and after a guard restore).
@@ -112,6 +141,7 @@ fn walk(
     native_blind: bool,
     scan: &mut SecretScan,
     dirs: &mut Vec<(PathBuf, SystemTime)>,
+    deny_masks: &mut Vec<PathBuf>,
     budget: &mut usize,
 ) {
     if depth > MAX_DEPTH {
@@ -144,22 +174,39 @@ fn walk(
                     .ok()
                     .is_some_and(|res| is_sensitive_symlink_target(&res));
             if sensitive {
-                scan.extra_masks.push(path);
+                scan.extra_masks.push(path.clone());
+                deny_masks.push(path);
             }
             // Never recurse into symlinked directories.
             continue;
         }
         if ft.is_dir() {
+            // Check NATIVE_BLIND_DIRS before WALK_SKIP so blind-spot reporting stays
+            // accurate without walking huge dependency/build trees unnecessarily.
+            let is_blind_dir = NATIVE_BLIND_DIRS.contains(&name.as_str());
             if WALK_SKIP.contains(&name.as_str()) {
+                if is_blind_dir {
+                    scan.blind_dirs_skipped.push(path);
+                }
                 continue;
             }
-            let blind = native_blind || NATIVE_BLIND_DIRS.contains(&name.as_str());
-            walk(&path, depth + 1, blind, scan, dirs, budget);
+            let blind = native_blind || is_blind_dir;
+            walk(&path, depth + 1, blind, scan, dirs, deny_masks, budget);
         } else {
             match classify_file(&path, &name, native_blind) {
                 SecretClass::None => {}
-                SecretClass::Native => scan.native_masked += 1,
-                SecretClass::Extra => scan.extra_masks.push(path),
+                SecretClass::Native => {
+                    scan.native_masked += 1;
+                    let lower = name.to_ascii_lowercase();
+                    let key_blob = lower.ends_with(".pem") || lower.ends_with(".key");
+                    if !key_blob || sniff(&path).contains("PRIVATE KEY") {
+                        deny_masks.push(path);
+                    }
+                }
+                SecretClass::Extra => {
+                    scan.extra_masks.push(path.clone());
+                    deny_masks.push(path);
+                }
             }
         }
     }
@@ -253,7 +300,8 @@ pub fn classify_file(path: &Path, name: &str, native_blind: bool) -> SecretClass
     {
         return SecretClass::Extra;
     }
-    if lower == "config.json" && parent_name(path) == ".docker" && sniff(path).contains("\"auth\"") {
+    if lower == "config.json" && parent_name(path) == ".docker" && sniff(path).contains("\"auth\"")
+    {
         return SecretClass::Extra;
     }
     if lower == "config" && parent_name(path) == ".kube" {
@@ -295,14 +343,25 @@ mod tests {
         let names: Vec<String> = scan
             .extra_masks
             .iter()
-            .map(|p| p.strip_prefix(std::fs::canonicalize(&wt).unwrap()).unwrap().to_string_lossy().into_owned())
+            .map(|p| {
+                p.strip_prefix(std::fs::canonicalize(&wt).unwrap())
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
             .collect();
-        assert!(names.contains(&"deploy/nested/.envrc".to_string()), "{names:?}");
+        assert!(
+            names.contains(&"deploy/nested/.envrc".to_string()),
+            "{names:?}"
+        );
         assert!(names.contains(&"credentials.json".to_string()));
         assert!(names.contains(&"infra.p12".to_string()));
         assert!(names.contains(&"terraform.tfstate".to_string()));
         assert!(names.contains(&".npmrc".to_string()));
-        assert!(!names.contains(&".env".to_string()), "native-masked .env must not be denied");
+        assert!(
+            !names.contains(&".env".to_string()),
+            "native-masked .env must not be denied"
+        );
         assert!(!names.contains(&"pub.pem".to_string()));
         assert!(scan.native_masked >= 2);
         let _ = std::fs::remove_dir_all(&wt);
@@ -312,9 +371,17 @@ mod tests {
     fn harmless_npmrc_is_not_masked_but_token_npmrc_is() {
         clear_secret_scan_cache();
         let wt = tmp();
-        std::fs::write(wt.join(".npmrc"), "registry=https://registry.npmjs.org/\nsave-exact=true\n").unwrap();
+        std::fs::write(
+            wt.join(".npmrc"),
+            "registry=https://registry.npmjs.org/\nsave-exact=true\n",
+        )
+        .unwrap();
         assert!(scan_worktree_secrets(&wt).extra_masks.is_empty());
-        std::fs::write(wt.join(".npmrc"), "//registry.npmjs.org/:_authToken=npm_xxx\n").unwrap();
+        std::fs::write(
+            wt.join(".npmrc"),
+            "//registry.npmjs.org/:_authToken=npm_xxx\n",
+        )
+        .unwrap();
         // Rewrite does not change the dir mtime on all filesystems: force a fresh scan.
         clear_secret_scan_cache();
         assert_eq!(scan_worktree_secrets(&wt).extra_masks.len(), 1);
@@ -328,7 +395,11 @@ mod tests {
         std::fs::create_dir_all(wt.join("vendor/pkg")).unwrap();
         std::fs::write(wt.join("vendor/pkg/.env"), "K=1").unwrap();
         std::fs::write(wt.join("vendor/pkg/ca.pem"), "-----BEGIN CERTIFICATE-----").unwrap();
-        std::fs::write(wt.join("vendor/pkg/id.key"), "-----BEGIN PRIVATE KEY-----\nabc").unwrap();
+        std::fs::write(
+            wt.join("vendor/pkg/id.key"),
+            "-----BEGIN PRIVATE KEY-----\nabc",
+        )
+        .unwrap();
         let scan = scan_worktree_secrets(&wt);
         let root = std::fs::canonicalize(&wt).unwrap();
         assert!(scan.extra_masks.contains(&root.join("vendor/pkg/.env")));
@@ -338,14 +409,36 @@ mod tests {
     }
 
     #[test]
+    fn deny_masks_cover_native_env_and_private_keys_but_not_public_certs() {
+        clear_secret_scan_cache();
+        let wt = tmp();
+        std::fs::write(wt.join(".env"), "S=1").unwrap();
+        std::fs::write(wt.join("pub.pem"), "-----BEGIN CERTIFICATE-----").unwrap();
+        std::fs::write(wt.join("priv.key"), "-----BEGIN PRIVATE KEY-----\nabc").unwrap();
+        let masks = collect_worktree_secret_masks(&wt);
+        let root = std::fs::canonicalize(&wt).unwrap();
+        assert!(masks.contains(&root.join(".env")), "{masks:?}");
+        assert!(masks.contains(&root.join("priv.key")), "{masks:?}");
+        assert!(!masks.contains(&root.join("pub.pem")), "{masks:?}");
+        let _ = std::fs::remove_dir_all(&wt);
+    }
+
+    #[test]
     fn nested_secret_added_after_first_scan_invalidates_cache() {
         clear_secret_scan_cache();
         let wt = tmp();
         std::fs::create_dir_all(wt.join("a/b/c")).unwrap();
         assert!(scan_worktree_secrets(&wt).extra_masks.is_empty());
-        // Root mtime does NOT change when a deeply nested file is created.
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        std::fs::write(wt.join("a/b/c/credentials.json"), "{}").unwrap();
+        // Root mtime does NOT change when a deeply nested file is created. Force a distinct mtime
+        // on the nested directory instead of sleeping, so the cache invalidation is deterministic
+        // even on filesystems with coarse timestamp granularity.
+        let nested = wt.join("a/b/c");
+        std::fs::write(nested.join("credentials.json"), "{}").unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(30);
+        std::fs::File::open(&nested)
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
         let scan = scan_worktree_secrets(&wt);
         assert_eq!(scan.extra_masks.len(), 1, "stale cache hid a nested secret");
         let _ = std::fs::remove_dir_all(&wt);
@@ -366,6 +459,43 @@ mod tests {
         let _ = std::fs::remove_dir_all(&wt);
     }
 
+    #[test]
+    fn scan_cache_limit_is_bounded_and_clear_invalidates_all_entries() {
+        clear_secret_scan_cache();
+        {
+            let mut cache = SCAN_CACHE.write().unwrap();
+            for i in 0..MAX_CACHE_ENTRIES {
+                cache.insert(
+                    PathBuf::from(format!("/tmp/quel-scan-cache-fill-{i}")),
+                    CachedScan {
+                        dirs: Vec::new(),
+                        scan: SecretScan::default(),
+                        deny_masks: Vec::new(),
+                    },
+                );
+            }
+            assert_eq!(cache.len(), MAX_CACHE_ENTRIES);
+        }
+        let wt = tmp();
+        let scan = scan_worktree_secrets(&wt);
+        assert!(scan.extra_masks.is_empty());
+        {
+            let cache = SCAN_CACHE.read().unwrap();
+            assert!(
+                cache.len() <= MAX_CACHE_ENTRIES,
+                "cache grew past limit: {}",
+                cache.len()
+            );
+            assert!(
+                cache.contains_key(&std::fs::canonicalize(&wt).unwrap()),
+                "new scan entry missing after limit eviction"
+            );
+        }
+        clear_secret_scan_cache();
+        assert!(SCAN_CACHE.read().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&wt);
+    }
+
     #[cfg(unix)]
     #[test]
     fn symlinks_to_sensitive_targets_are_denied_and_harmless_ones_ignored() {
@@ -375,12 +505,168 @@ mod tests {
         std::fs::create_dir_all(&wt).unwrap();
         std::fs::write(base.join(".env"), "S=1").unwrap();
         std::fs::write(base.join("doc.txt"), "x").unwrap();
-        std::os::unix::fs::symlink("/run/systemd/resolve/stub-resolv.conf", wt.join("resolv.conf")).unwrap();
+        std::os::unix::fs::symlink(
+            "/run/systemd/resolve/stub-resolv.conf",
+            wt.join("resolv.conf"),
+        )
+        .unwrap();
         std::os::unix::fs::symlink(base.join("doc.txt"), wt.join("doc")).unwrap();
         std::os::unix::fs::symlink(base.join(".env"), wt.join("cfg")).unwrap();
         let scan = scan_worktree_secrets(&wt);
         let root = std::fs::canonicalize(&wt).unwrap();
         assert_eq!(scan.extra_masks, vec![root.join("cfg")]);
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+
+// ---- Consolidated OS keychain secret store (moved from crate::secrets) ----
+use crate::traits::{SecretBackendKind, SecretError, SecretStore};
+use async_trait::async_trait;
+use std::sync::Arc;
+use zeroize::Zeroizing;
+
+const SERVICE_NAME: &str = "dev.quel.secrets";
+
+/// OS Keychain secret store backed by `keyring` + `zeroize::Zeroizing<String>`,
+/// with deterministic fallback to session-only RAM storage when headless / D-Bus locked.
+pub struct KeychainSecretStore {
+    backend: SecretBackendKind,
+    ram_fallback: Arc<RwLock<HashMap<String, Zeroizing<String>>>>,
+}
+
+impl KeychainSecretStore {
+    pub fn new() -> Self {
+        let probe_ok = keyring::Entry::new(SERVICE_NAME, "__quel_probe__").is_ok();
+        Self {
+            backend: if probe_ok {
+                SecretBackendKind::OsKeychain
+            } else {
+                SecretBackendKind::SessionRamOnly
+            },
+            ram_fallback: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+
+    pub fn session_ram_only() -> Self {
+        Self {
+            backend: SecretBackendKind::SessionRamOnly,
+            ram_fallback: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+}
+
+impl Default for KeychainSecretStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[async_trait]
+impl SecretStore for KeychainSecretStore {
+    async fn get(&self, alias: &str) -> Result<Option<Zeroizing<String>>, SecretError> {
+        {
+            let guard = self.ram_fallback.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(cached) = guard.get(alias) {
+                return Ok(Some(cached.clone()));
+            }
+        }
+        if self.backend == SecretBackendKind::OsKeychain {
+            let alias_owned = alias.to_string();
+            let res = tokio::task::spawn_blocking(move || {
+                let entry = keyring::Entry::new(SERVICE_NAME, &alias_owned)
+                    .map_err(|e| SecretError::Unavailable(e.to_string()))?;
+                match entry.get_password() {
+                    Ok(pw) => Ok(Some(Zeroizing::new(pw))),
+                    Err(keyring::Error::NoEntry) => Ok(None),
+                    Err(e) => Err(SecretError::Unavailable(e.to_string())),
+                }
+            })
+            .await
+            .map_err(|e| SecretError::Storage(e.to_string()))?;
+
+            if let Ok(Some(found)) = res {
+                let mut guard = self.ram_fallback.write().unwrap_or_else(|e| e.into_inner());
+                guard.insert(alias.to_string(), found.clone());
+                return Ok(Some(found));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn set(&self, alias: &str, secret: Zeroizing<String>) -> Result<(), SecretError> {
+        // Always update in-memory zeroizing cache so immediate reads & UI status reflect it cleanly
+        {
+            let mut guard = self.ram_fallback.write().unwrap_or_else(|e| e.into_inner());
+            guard.insert(alias.to_string(), secret.clone());
+        }
+        if self.backend == SecretBackendKind::OsKeychain {
+            let alias_owned = alias.to_string();
+            let sec_clone = secret.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Ok(entry) = keyring::Entry::new(SERVICE_NAME, &alias_owned) {
+                    let _ = entry.set_password(&sec_clone);
+                }
+            })
+            .await;
+        }
+        Ok(())
+    }
+
+    async fn delete(&self, alias: &str) -> Result<(), SecretError> {
+        if self.backend == SecretBackendKind::OsKeychain {
+            let alias_owned = alias.to_string();
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Ok(entry) = keyring::Entry::new(SERVICE_NAME, &alias_owned) {
+                    let _ = entry.delete_credential();
+                }
+            })
+            .await;
+        }
+        let mut guard = self.ram_fallback.write().unwrap_or_else(|e| e.into_inner());
+        guard.remove(alias);
+        Ok(())
+    }
+
+    fn backend_kind(&self) -> SecretBackendKind {
+        self.backend
+    }
+}
+
+#[cfg(test)]
+mod keychain_secret_store_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn zeroizing_ram_fallback_roundtrip() {
+        let store = KeychainSecretStore::session_ram_only();
+        store
+            .set("anthropic_api_key", Zeroizing::new("sk-test-123".into()))
+            .await
+            .unwrap();
+        let val = store.get("anthropic_api_key").await.unwrap().unwrap();
+        assert_eq!(val.as_str(), "sk-test-123");
+        store.delete("anthropic_api_key").await.unwrap();
+        assert!(store.get("anthropic_api_key").await.unwrap().is_none());
+    }
+
+    #[test]
+    fn blind_dirs_are_recorded_before_walk_skip() {
+        let root = std::env::temp_dir().join(format!("quel-blind-dirs-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("node_modules")).unwrap();
+        std::fs::create_dir_all(root.join("target")).unwrap();
+        std::fs::create_dir_all(root.join(".venv")).unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        let scan = scan_worktree_secrets(&root);
+        let names: Vec<String> = scan
+            .blind_dirs_skipped
+            .iter()
+            .filter_map(|p| p.file_name()?.to_str().map(str::to_string))
+            .collect();
+        assert!(names.contains(&"node_modules".to_string()));
+        assert!(names.contains(&"target".to_string()));
+        assert!(names.contains(&".venv".to_string()));
+        assert!(!names.contains(&".git".to_string()));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

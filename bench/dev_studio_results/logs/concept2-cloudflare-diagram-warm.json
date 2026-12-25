@@ -1,0 +1,50 @@
+{
+  "label": "concept2-cloudflare-diagram-warm",
+  "command": "/image --type diagram Cutaway dark-mode technical illustration of ten small glowing bot actors multiplexed inside a single pooled process chamber, wrapped by a thick translucent Warden bwrap sandbox wall that blocks a key icon and outbound network arrows. Clean visual hierarchy, minimal labels, sharp isometric cutaway, dark UI palette.",
+  "status": "done",
+  "elapsed_s": 2.119,
+  "baseline_pss_mib": 14.0,
+  "peak_pss_mib": 14.11,
+  "post_settle_pss_mib": 14.11,
+  "pss_samples": 48,
+  "new_messages": [
+    {
+      "id": "01a29c03-d2cc-752d-b9d7-84d168a73b28",
+      "thread": "direct:@builder",
+      "handle": "@you",
+      "is_user": true,
+      "body": "/image --type diagram Cutaway dark-mode technical illustration of ten small glowing bot actors multiplexed inside a single pooled process chamber, wrapped by a thick translucent Warden bwrap sandbox wall that blocks a key icon and outbound network arrows. Clean visual hierarchy, minimal labels, sharp isometric cutaway, dark UI palette.",
+      "created_at": 1797913825
+    },
+    {
+      "id": "01a29c03-d9fc-73e8-add2-23f2b38455de",
+      "thread": "direct:@builder",
+      "handle": "@studio",
+      "is_user": false,
+      "body": "Generated real raster image via **`cloudflare/flux-1-schnell ($0 free)`** (225.0 KiB):\n- Saved to `/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/.quel/media/images/cutaway-dark-mode-technical-illustra-84a9b1.png`\n- Open `/dev-studio` and press **`o`** to view it!\n\nGenerated via Cloudflare Workers AI FLUX.1-schnell",
+      "created_at": 1797913827
+    }
+  ],
+  "new_artifacts": [
+    {
+      "id": "art-1797913827-4",
+      "thread": "direct:@builder",
+      "path": "/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/.quel/media/images/cutaway-dark-mode-technical-illustra-84a9b1.png",
+      "kind": "generated_image",
+      "prompt": "Cutaway dark-mode technical illustration of ten small glowing bot actors multiplexed inside a single pooled process chamber, wrapped by a thick translucent Warden bwrap sandbox wall that blocks a key icon and outbound network arrows. Clean visual hierarchy, minimal labels, sharp isometric cutaway, dark UI palette.. Style archetype: diagram. Composition: Clean left-to-right vector architecture diagram with rounded nodes and orthogonal directional arrows. Color palette: Off-white #F8FAFC or deep charcoal #121316 canvas, cobalt #3B82F6, emerald #10B981, subtle #262932 strokes. Typography rules: Crisp node titles (1-3 words max), clear directional flow labels, zero clutter. Negative constraints: no generic glowing purple/cyan AI brain clich\u00e9s, no garbled watermark text, no cluttered busy background, no plastic 3D stock look.",
+      "style_type": "diagram",
+      "provider": "Cloudflare Workers AI FLUX ($0 Free)",
+      "created_at": 1797913827
+    }
+  ],
+  "new_files": [
+    {
+      "path": "/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/.quel/media/images/cutaway-dark-mode-technical-illustra-84a9b1.png",
+      "mtime_ns": 1797913827834640452,
+      "size": 230366
+    }
+  ],
+  "pane_tail": "  quel  \u00b7  \u25aa work  \u00b7  @builder                                                                                                   0\u25cf 1\u25d0 0\u25cb \u00b7 0 MiB  \u25cf 0.0% idle\n                       \u2502\n  \u25be PROJECTS  [+]      \u2502    #1 default \u00b7 default \u26a1 @builder  (/thread new | /thread list)\n    \u25b8 work             \u2502    \u256d\u2500\u2500\u2500\u2500\u2500\u256e  @builder \u00b7 Coding Builder\n  \u25be BOTS               \u2502    \u2502 \u26a1   \u2502  devin / swe-2-flash-medium \u00b7 high\n    \u25d0 \u26a1 @builder      \u2502    \u2570\u2500\u2500\u2500\u2500\u2500\u256f  Worktree: /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work \u00b7 Loaded from quel.db\n                       \u2502\n                       \u2502  > /image --type diagram Cutaway dark-mode technical illustration of ten small glowing bot actors multiplexed inside a single pooled\n                       \u2502  process chamber, wrapped by a thick translucent Warden bwrap sandbox wall that blocks a key icon and outbound network arrows. Clean\n                       \u2502  visual hierarchy, minimal labels, sharp isometric cutaway, dark UI palette.\n                       \u2502\n                       \u2502  \u25cf \ud83e\udd16 @studio \u00b7 just now\n                       \u2502    \u25b8 [\u2713 imagegen /home/abullah/Documents/agent-l\u2026 \u00b7 1.4s] [t to expand]\n                       \u2502    Generated real raster image via `cloudflare/flux-1-schnell ($0 free)` (233.3 KiB):\n                       \u2502    \u2022 Saved to\n                       \u2502      /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/.quel/media/images/cut\n                       \u2502      away-dark-mode-technical-illustra-aa545d.png\n                       \u2502    \u2022 Open /dev-studio and press `o` to view it!\n                       \u2502\n                       \u2502    Generated via Cloudflare Workers AI FLUX.1-schnell\n                       \u2502\n                       \u2502  > /image --type diagram Cutaway dark-mode technical illustration of ten small glowing bot actors multiplexed inside a single pooled\n                       \u2502  process chamber, wrapped by a thick translucent Warden bwrap sandbox wall that blocks a key icon and outbound network arrows. Clean\n                       \u2502  visual hierarchy, minimal labels, sharp isometric cutaway, dark UI palette.\n                       \u2502\n                       \u2502  \u25cf \ud83e\udd16 @studio \u00b7 just now\n                       \u2502    \u25b8 [\u2713 imagegen /home/abullah/Documents/agent-l\u2026 \u00b7 1.8s] [t to expand]\n                       \u2502    Generated real raster image via `cloudflare/flux-1-schnell ($0 free)` (225.0 KiB):\n                       \u2502    \u2022 Saved to\n                       \u2502      /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/.quel/media/images/cut\n                       \u2502      away-dark-mode-technical-illustra-84a9b1.png\n                       \u2502    \u2022 Open /dev-studio and press `o` to view it!\n                       \u2502\n                       \u2502    Generated via Cloudflare Workers AI FLUX.1-schnell\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502  \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n                       \u2502  > \u2588Message @builder, type @ to switch bot, or / for commands...\n                       \u2502  \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n                       \u2502  \u2713 cloudflare/flux-1-schnell ($0 free) saved /home/abullah/Documents/a        @builder \u00b7 swe-2-flash-medium \u00b7 high \u00b7 [\u26a1 full access]\n                       \u2502  Tip: Shift+Tab switches permission mode \u00b7 Ctrl+V pastes screenshots \u00b7 @bot joins mid-chat \u00b7 /thread new to branch\n                       \u2502\n",
+  "baseline_detail": "14332 50628:quel:14332",
+  "post_detail": "14448 50628:quel:14448"
+}

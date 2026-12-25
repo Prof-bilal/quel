@@ -1,0 +1,22 @@
+{
+  "shots": [
+    {
+      "id": "quel-cli-tour",
+      "target_type": "terminal",
+      "path": "quel-cli-tour.mp4",
+      "media_kind": "video",
+      "duration_s": 7.133333,
+      "focus_rects": [],
+      "summary": "Controlled PTY capture of `/bin/bash -c cd /home/abullah/Documents/agent-lean/quel && export PATH=\"$PWD/target/debug:$PATH\" && exec /bin/bash --noprofile --norc -i` (214 frame(s) at 30fps, exit 0)"
+    },
+    {
+      "id": "quel-cli-tour-key",
+      "target_type": "terminal",
+      "path": "quel-cli-tour-key.png",
+      "media_kind": "image",
+      "duration_s": 0.0,
+      "focus_rects": [],
+      "summary": "Keyframe screenshot from `/bin/bash -c cd /home/abullah/Documents/agent-lean/quel && export PATH=\"$PWD/target/debug:$PATH\" && exec /bin/bash --noprofile --norc -i`"
+    }
+  ]
+}

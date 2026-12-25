@@ -1,0 +1,49 @@
+{
+  "label": "marketer-final",
+  "mode": "marketer",
+  "exit_code": 0,
+  "wall_s": 16.474,
+  "peak_pss_mib": 1009.58,
+  "stdout": "STILL_1=/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/videos/marketer/stills/marketer-scene1-0a793372.png\nSTILL_2=/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/videos/marketer/stills/marketer-scene2-4e5b5512.png\nSTILL_3=/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/videos/marketer/stills/marketer-scene3-377392c8.png\nSTILL_RENDER_MS=609\nCLIP_1_MS=1979\nCLIP_2_MS=3570\nCLIP_3_MS=2880\nCLIPS_TOTAL_MS=8430\nFINAL_ASSEMBLY_MS=7375\nTTS_ENGINE=HyperFrames TTS (`npx hyperframes tts` + `transcribe`)\nASS_PATH=/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/videos/marketer/captions.ass\nFINAL_MP4=/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/videos/marketer/marketer-launch.mp4\nWIDTH=1080\nHEIGHT=1920\nTARGET_DURATION_S=15\nAUDIO_TRACK=none\nSTILL_COUNT=3\nCLIP_COUNT=3\n",
+  "stderr": "",
+  "parsed": {
+    "STILL_1": "/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/videos/marketer/stills/marketer-scene1-0a793372.png",
+    "STILL_2": "/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/videos/marketer/stills/marketer-scene2-4e5b5512.png",
+    "STILL_3": "/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/videos/marketer/stills/marketer-scene3-377392c8.png",
+    "STILL_RENDER_MS": "609",
+    "CLIP_1_MS": "1979",
+    "CLIP_2_MS": "3570",
+    "CLIP_3_MS": "2880",
+    "CLIPS_TOTAL_MS": "8430",
+    "FINAL_ASSEMBLY_MS": "7375",
+    "TTS_ENGINE": "HyperFrames TTS (`npx hyperframes tts` + `transcribe`)",
+    "ASS_PATH": "/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/videos/marketer/captions.ass",
+    "FINAL_MP4": "/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/videos/marketer/marketer-launch.mp4",
+    "WIDTH": "1080",
+    "HEIGHT": "1920",
+    "TARGET_DURATION_S": "15",
+    "AUDIO_TRACK": "none",
+    "STILL_COUNT": "3",
+    "CLIP_COUNT": "3"
+  },
+  "ffprobe": {
+    "streams": [
+      {
+        "index": 0,
+        "codec_name": "h264",
+        "codec_type": "video",
+        "width": 1080,
+        "height": 1920,
+        "pix_fmt": "yuv420p",
+        "r_frame_rate": "30/1"
+      }
+    ],
+    "format": {
+      "format_name": "mov,mp4,m4a,3gp,3g2,mj2",
+      "duration": "15.000000",
+      "size": "1728969",
+      "bit_rate": "922116"
+    }
+  },
+  "mp4_size": 1728969
+}

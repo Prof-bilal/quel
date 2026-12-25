@@ -1,0 +1,113 @@
+{
+  "arm": "base",
+  "condition": "OC-A",
+  "agents": 1,
+  "pool_enabled": false,
+  "run_id": "4",
+  "valid": true,
+  "retry_events": [],
+  "task_retry_count": 0,
+  "warden_audit_trace_env": null,
+  "failure_classes": [],
+  "attempt_used": 1,
+  "attempts": [
+    {
+      "attempt": 1,
+      "valid": true,
+      "retryable": false,
+      "failure_classes": [],
+      "tasks_ok": 1,
+      "tasks_total": 1,
+      "log_dir": "/home/abullah/Documents/agent-lean/quel/bench/results/2026-12-21-multi-runtime/logs/opencode-base-4/attempt-1"
+    }
+  ],
+  "runtime": "opencode",
+  "cli_version": "opencode v2.6.4",
+  "cli_bin": "/home/abullah/.local/bin/opencode",
+  "opencode_version": "opencode v2.6.4",
+  "devin_version": null,
+  "opencode_bin": "/home/abullah/.local/bin/opencode",
+  "devin_bin": null,
+  "started_at": "2026-12-22T08:43:24",
+  "model": "opencode/deepseek-v4.1-flash-free",
+  "prompt": "Inspect this project top-level files and README. Do not modify any files. Then reply with a 100-word summary of what the project does.",
+  "timeout_s": 120.0,
+  "interval_s": 1.0,
+  "launch_stagger_s": 0.1,
+  "projects": [
+    "/home/abullah/Projects/ModelChecker"
+  ],
+  "summary": {
+    "peak_process_count": 5,
+    "disk_write_mb": 8.8,
+    "swap_delta_mib": 0.1,
+    "zram_delta_mib": 0.0,
+    "total_mem_mb": 578.43,
+    "first_answer_s": 3.898,
+    "samples": 16,
+    "peak_total_pss_mib": 578.33,
+    "peak_total_rss_mib": 687.88,
+    "min_mem_available_mib": 2937.1,
+    "min_mem_available_pct": 40.1,
+    "psi_memory_some_max_avg10": 0.0,
+    "psi_memory_full_max_avg10": 0.0,
+    "psi_memory_some_stall_ms": 12.1,
+    "psi_memory_full_stall_ms": 12.1,
+    "psi_io_some_stall_ms": 10.2,
+    "psi_cpu_some_stall_ms": 50.0,
+    "psi_io_some_max_avg10": 0.0,
+    "disk_sectors_read": 23872,
+    "disk_sectors_written": 18016,
+    "vmstat_delta": {
+      "pswpin": 0,
+      "pswpout": 0,
+      "pgscan_direct": 0,
+      "pgsteal_direct": 0,
+      "pgmajfault": 23
+    },
+    "swap_used_start_mib": 520.8,
+    "swap_used_end_mib": 520.9,
+    "cgroup_memory_events_delta": {
+      "high": 0,
+      "sock_throttled": 0,
+      "oom": 0,
+      "oom_kill": 0,
+      "low": 0,
+      "oom_group_kill": 0,
+      "max": 0
+    },
+    "tasks_ok": 1,
+    "tasks_total": 1,
+    "time_to_first_output_s": [
+      3.898
+    ],
+    "time_to_complete_s": [
+      15.013
+    ],
+    "wall_time_s": 15.001,
+    "usability_max_lag_ms": 0.1,
+    "usability_p95_lag_ms": 0.1,
+    "usability_note": "smooth",
+    "task_retry_count": 0
+  },
+  "agent_results": [
+    {
+      "index": 1,
+      "project": "/home/abullah/Projects/ModelChecker",
+      "pid": 14929,
+      "exit_code": 0,
+      "timed_out": false,
+      "duration_s": 15.013,
+      "first_output_s": 3.898,
+      "stdout_bytes": 18531,
+      "stderr_bytes": 0,
+      "stdout_tail": "eterministic evaluation against a chosen model, compares results with a pinned baseline, and produces a portable report where every number traces back to raw model output and its scoring rule. The repository contains a working CLI published on npm supporting init, baseline, verify, compare, local JSONL evidence, and CI verdicts, plus a Next.js landing page and detailed product and engineering specifications. There is no hosted service, database, API, or telemetry; runs and reports stay local. Its automated test suite runs without network access.\",\"time\":{\"start\":1797911004263,\"end\":1797911004789}}}\n{\"type\":\"step_finish\",\"timestamp\":1797911004802,\"sessionID\":\"ses_d6427718bffenhh5Px7JbTVO37\",\"part\":{\"id\":\"prt_29bd8c682001DFJiM68M2Y6QqD\",\"sessionID\":\"ses_d6427718bffenhh5Px7JbTVO37\",\"messageID\":\"msg_29bd89c36001AasLgxwJn4z43a\",\"type\":\"step-finish\",\"reason\":\"stop\",\"snapshot\":\"0dacc54145956d78b24bc9e6b337c3bfd714d8fb\",\"cost\":0,\"tokens\":{\"input\":15158,\"output\":126,\"reasoning\":1480,\"cache\":{\"read\":1792,\"write\":0}}}}\n",
+      "stderr_tail": "",
+      "ok": true,
+      "stdout_log": "/home/abullah/Documents/agent-lean/quel/bench/results/2026-12-21-multi-runtime/logs/opencode-base-4/attempt-1/base-4-1.stdout.log",
+      "stderr_log": "/home/abullah/Documents/agent-lean/quel/bench/results/2026-12-21-multi-runtime/logs/opencode-base-4/attempt-1/base-4-1.stderr.log",
+      "retries": 0,
+      "failure_class": null
+    }
+  ]
+}

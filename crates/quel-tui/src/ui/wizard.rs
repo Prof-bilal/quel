@@ -126,7 +126,9 @@ pub fn render_create_bot_modal(
             " ↑↓ Move · Space Toggle Skill ($skill) · Enter/Tab Next · Shift+Tab Back · Esc Cancel"
         }
         5 => " ↑↓ Move · Space Toggle Permission · Enter/Tab Next · Shift+Tab Back · Esc Cancel",
-        6 => " ↑↓/←→ Pick Avatar · Type Custom Glyph · Enter/Tab Next · Shift+Tab Back · Esc Cancel",
+        6 => {
+            " ↑↓/←→ Pick Avatar · Type Custom Glyph · Enter/Tab Next · Shift+Tab Back · Esc Cancel"
+        }
         7 => " Enter / y: Confirm & Spawn Bot · Shift+Tab Back · Esc Cancel",
         _ => " ↑↓ / Type to edit · Enter / Tab Next · Shift+Tab Back · Esc Cancel",
     };
@@ -376,7 +378,7 @@ fn render_step_warden(frame: &mut Frame, w: &CreateBotWizard, area: Rect) {
             None,
         ),
         (
-            "Creative Power: videogen (Veo/Kling/Wan)",
+            "Creative Power: videogen (local Kokoro + Chromium + FFmpeg)",
             w.powers.videogen,
             None,
         ),
@@ -499,10 +501,7 @@ fn render_step_avatar(frame: &mut Frame, w: &CreateBotWizard, area: Rect) {
         ]));
     }
 
-    frame.render_widget(
-        Paragraph::new(lines).wrap(Wrap { trim: false }),
-        area,
-    );
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
 }
 
 fn render_step_confirm(frame: &mut Frame, w: &CreateBotWizard, area: Rect) {

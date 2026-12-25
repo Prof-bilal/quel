@@ -1,0 +1,114 @@
+WEBVTT
+
+1
+00:00:00.000 --> 00:00:01.286
+This is Quel:
+
+2
+00:00:01.286 --> 00:00:03.429
+ten agents, one terminal, eight
+
+3
+00:00:03.429 --> 00:00:04.714
+gigs of RAM.
+
+4
+00:00:04.714 --> 00:00:06.000
+No cloud required.
+
+5
+00:00:06.000 --> 00:00:08.647
+Stop juggling five browser tabs
+
+6
+00:00:08.647 --> 00:00:10.765
+and heavy Electron apps.
+
+7
+00:00:10.765 --> 00:00:13.412
+One native Rust binary replaces
+
+8
+00:00:13.412 --> 00:00:15.000
+the whole sprawl.
+
+9
+00:00:15.000 --> 00:00:17.708
+Inside, every bot shares one
+
+10
+00:00:17.708 --> 00:00:20.417
+workspace and one SQLite memory.
+
+11
+00:00:20.417 --> 00:00:23.125
+Team chat streams parallel turns
+
+12
+00:00:23.125 --> 00:00:25.833
+while Warden keeps each action
+
+13
+00:00:25.833 --> 00:00:28.000
+inside a fail-closed sandbox.
+
+14
+00:00:28.000 --> 00:00:29.630
+Nothing ships without sign-off.
+
+15
+00:00:29.630 --> 00:00:30.852
+Every diff lands
+
+16
+00:00:30.852 --> 00:00:33.704
+on an approval card, secrets stay locked
+
+17
+00:00:33.704 --> 00:00:36.556
+out, and one click applies the patch.
+
+18
+00:00:36.556 --> 00:00:39.000
+Your keys never leave the box.
+
+19
+00:00:39.000 --> 00:00:40.500
+Early preview results
+
+20
+00:00:40.500 --> 00:00:43.000
+on a 7.2 gig laptop:
+
+21
+00:00:43.000 --> 00:00:45.500
+five agents drop from 1,953
+
+22
+00:00:45.500 --> 00:00:47.000
+to 503 megabytes;
+
+23
+00:00:47.000 --> 00:00:49.500
+ten agents fall to 609
+
+24
+00:00:49.500 --> 00:00:51.000
+with zero swap.
+
+25
+00:00:51.000 --> 00:00:53.500
+Quel is local-first, open source,
+
+26
+00:00:53.500 --> 00:00:55.500
+and still under development.
+
+27
+00:00:55.500 --> 00:00:58.000
+Explore the repo and run
+
+28
+00:00:58.000 --> 00:01:00.000
+your own agents tonight.
+

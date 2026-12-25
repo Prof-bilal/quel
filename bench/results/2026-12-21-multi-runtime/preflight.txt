@@ -1,0 +1,70 @@
+date=2026-12-21T15:19:18+0500
+machine=AMD Ryzen 5 7430U with Radeon Graphics / 12 vCPU / 7.2 GiB RAM / Linux 7.2.15-4-omarchy / Omarchy
+commit=f0c6b6f8bc24e33fba3bf436612f4a7b9e3211f6 dirty=True
+opencode=/home/abullah/.local/bin/opencode version=opencode v2.6.4
+devin=/home/abullah/.local/bin/devin version=devin 3000.17.27 (42de450d5a72) auth_ok=True doctor_ok=True
+warden=/home/abullah/.local/bin/warden version=warden version v0.2.0-beta.12-25-g651257d mtime=2026-12-20T17:48:53
+WARDEN_AUDIT_TRACE=None
+WARDEN_TRACE=None
+cgroup={"v2": true, "fs_type": "cgroup2fs", "controllers": ["cpuset", "cpu", "io", "memory", "hugetlb", "pids", "rdma", "misc", "dmem"], "memory_controller": true, "pids_controller": true, "proc_self_cgroup": "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-freebuff-5679.scope", "leaf_cgroup": "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/app-freebuff-5679.scope", "memory_max_supported": true, "pids_max_supported": true, "memory_reclaim_present": true, "memory_reclaim_writable": true}
+
+--- ls -la warden ---
+-rwxr-xr-x 1 abullah abullah 10514592 Dec 20 17:48 /home/abullah/.local/bin/warden
+
+--- warden doctor ---
+WARDEN DOCTOR
+
+Environment
+────────────────────────────────
+• Operating system        linux/amd64
+• Warden version          v0.2.0-beta.12-25-g651257d
+✓ Sandbox backend         linux
+✓ Namespace support       available (bwrap)
+✓ Network proxy           available (egress allowlist)
+✓ Policy engine           ready (YAML + validation)
+✓ Audit (strace)          available
+✓ Fail-closed             enabled (never runs unsandboxed)
+
+Security posture
+────────────────────────────────
+✓ Filesystem isolation    explicit paths only
+✓ Environment filtering   explicit vars only
+✓ Network policy          explicit hosts only
+✓ Fail-closed behavior    enforced
+
+Status: READY
+Sandbox enforcement is available. Warden will refuse to run without it.
+
+--- devin auth status ---
+Logged in (via Devin).
+
+Credentials:
+  File:              /home/abullah/.local/share/devin/credentials.toml
+  API server:        https://server.codeium.com
+  Devin webapp:      https://app.devin.ai
+  Devin API:         https://api.devin.ai
+
+User:
+  Name:              hamza bilal
+  Email:             hb048231@gmail.com
+  User ID:           user-3892cbad73014b21aa79f4ea93345fee
+
+Account:
+  Tier:              Devin Free
+  Plan:              Free
+  Team ID:           devin-team$account-bd80125ca5f94b6bb22ab2e64e721d8b
+  Team membership:   Approved
+  Enterprise:        no
+  Telemetry:         enabled
+
+Team settings:
+  Allowed models:    1507 explicitly allowed
+  MCP servers:       allowed (no restrictions)
+  Sandbox:           optional
+  Fetched at:        2026-12-21 05:27:06 UTC
+
+--- opencode --version ---
+opencode v2.6.4
+
+--- devin --version ---
+devin 3000.17.27 (42de450d5a72)

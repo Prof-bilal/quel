@@ -1,0 +1,46 @@
+  quel  ·  ▪ retest-images-2026-12-22  ·  @builder                                                                               0● 1◐ 0○ · 0 MiB  ● 0.0% idle
+                       │
+  ▾ PROJECTS  [+]      │      /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-
+    ▸ retest-images-20 │      22/.quel/media/images/minimalist-mascot-and-brand-mark-for-quel-a-clea-a8ae64cd.png
+  ▾ BOTS   ╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────Dev Studio [Esc to close] ╮
+    ◐ ⚡ @b│ Dev Studio (/dev-studio) ─────────────────────────────────────────────────────────────────────────────────────────────────────────────│
+           │                                                                                                                                       │
+           │   Image model [i]: Local Brand SVG ($0 Offline · Pure Rust)   [i] next: Legacy Free Image FLUX ($0 · No API Key!)                          │
+           │   Images folder [d]:                                                                                                                  │
+           │ /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22/.quel/media/images                     │
+           │   [Up/Down: select · o/Enter: open media · d: open images folder · i: change image model · r: refresh · Esc: close]                   │
+           │                                                                                                                                       │
+           │   Media files (15)                                                                                                                    │
+           │   ▸ images/local-svg-f8d07e04.png                     59.5 KiB                                                                        │
+           │     images/local-svg-f8d07e04.svg                      1.3 KiB                                                                        │shield
+           │     images/minimalist-mascot-and-brand-mark-for-quel-a-clea-a8ae64cd.png 103.4 KiB                                                    │5
+           │     images/minimalist-mascot-and-brand-mark-for-quel-a-clea-a8ae64cd.svg   2.3 KiB                                                    │2
+           │     images/isometric-studio-visual-of-a-tiny-brass-and-slat-38c3f21b.png  88.2 KiB                                                    │agonal
+           │     images/isometric-studio-visual-of-a-tiny-brass-and-slat-38c3f21b.svg   1.8 KiB                                                    │L12,84
+           │     images/isometric-studio-visual-of-a-tiny-brass-and-slat-5aeb8c7b.png  88.2 KiB                                                    │6,-116
+           │     images/isometric-studio-visual-of-a-tiny-brass-and-slat-5aeb8c7b.svg   1.8 KiB                                                    │
+           │     images/isometric-studio-visual-of-a-tiny-br-137815.jpg  38.8 KiB                                                                  │width="32"
+           │     images/benchmark-comparison-card-5a3c8fe6.png     59.3 KiB                                                                        │"/> <rect
+           │     images/benchmark-comparison-card-5a3c8fe6.svg      1.2 KiB                                                                        │
+           │     images/clean-terminal-dashboard-interface-m-215d09.jpg 420.5 KiB                                                                  │
+           │     images/system-architecture-diagram-of-ten-b-19c09d.jpg 240.1 KiB                                                                  │
+           │     images/clean-terminal-dashboard-interface-m-72570b.jpg 255.8 KiB                                                                  │
+           │     images/cutaway-dark-mode-technical-illustra-a14cb7.jpg 372.0 KiB                                                                  │
+           │                                                                                                                                       │
+           │                                                                                                                                       │
+           │                                                                                                                                       │
+           │                                                                                                                                       │
+           │                                                                                                                                       │
+           │                                                                                                                                       │
+           │                                                                                                                                       │
+           │                                                                                                                                       │
+           │                                                                                                                                       │
+           │                                                                                                                                       │
+           │                                                                                                                                       │
+           │                                                                                                                                       │
+           │                                                                                                                                       │──────────
+           ╰───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+                       │  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+                       │  Dev Studio · Image model: Local Brand SVG ($0 Offline · Pure Rust) ·         @builder · swe-2-flash-medium · high · [⚡ full access]
+                       │  Tip: Shift+Tab switches permission mode · Ctrl+V pastes screenshots · @bot joins mid-chat · /thread new to branch
+                       │

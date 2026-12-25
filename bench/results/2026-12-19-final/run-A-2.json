@@ -1,0 +1,108 @@
+{
+  "arm": "base",
+  "condition": "A",
+  "agents": [
+    {
+      "index": 1,
+      "project": "/home/abullah/Projects/ModelChecker",
+      "pid": 82263,
+      "exit_code": 1,
+      "timed_out": false,
+      "duration_s": 1.701,
+      "first_output_s": 1.556,
+      "stdout_bytes": 892,
+      "stderr_bytes": 0,
+      "stdout_tail": "{\"type\":\"step_start\",\"timestamp\":1797658014015,\"sessionID\":\"ses_d733b92e5ffeO5lk4PfEwRVaVt\",\"part\":{\"id\":\"prt_28cc4713f001T7OCJUeH71dttY\",\"sessionID\":\"ses_d733b92e5ffeO5lk4PfEwRVaVt\",\"messageID\":\"msg_28cc46ffa0016xf23tjxwgOwq9\",\"type\":\"step-start\",\"snapshot\":\"0dacc54145956d78b24bc9e6b337c3bfd714d8fb\"}}\n{\"type\":\"error\",\"timestamp\":1797658014038,\"sessionID\":\"ses_d733b92e5ffeO5lk4PfEwRVaVt\",\"error\":{\"type\":\"provider.free-limit\",\"message\":\"Free usage limit reached. Connect a provider or subscribe to OpenCode Go to keep going, or switch models.\",\"status\":429,\"response\":{\"body\":\"{\\\"type\\\":\\\"error\\\",\\\"error\\\":{\\\"type\\\":\\\"FreeUsageLimitError\\\",\\\"message\\\":\\\"Free usage limit reached. Free models work in OpenCode (https://opencode.ai); subscribe to OpenCode Go to keep going: https://opencode.ai/go?utm_source=gateway&utm_medium=refusal&utm_campaign=free-limit\\\"}}\"},\"retryAfterMs\":3664000}}\n",
+      "stderr_tail": "",
+      "ok": false,
+      "stdout_log": "/home/abullah/Documents/agent-lean/quel/bench/results/2026-12-19-final/logs/base-2/attempt-1/base-2-1.stdout.log",
+      "stderr_log": "/home/abullah/Documents/agent-lean/quel/bench/results/2026-12-19-final/logs/base-2/attempt-1/base-2-1.stderr.log",
+      "retries": 0,
+      "failure_class": null
+    }
+  ],
+  "run_id": "2",
+  "valid": false,
+  "retry_events": [],
+  "task_retry_count": 0,
+  "warden_audit_trace_env": null,
+  "failure_classes": [
+    "other"
+  ],
+  "attempt_used": 1,
+  "attempts": [
+    {
+      "attempt": 1,
+      "valid": false,
+      "retryable": false,
+      "failure_classes": [
+        "other"
+      ],
+      "tasks_ok": 0,
+      "tasks_total": 1,
+      "log_dir": "/home/abullah/Documents/agent-lean/quel/bench/results/2026-12-19-final/logs/base-2/attempt-1"
+    }
+  ],
+  "opencode_version": "opencode v2.6.4",
+  "opencode_bin": "/home/abullah/.local/bin/opencode",
+  "started_at": "2026-12-19T10:26:54",
+  "model": "opencode/deepseek-v4.1-flash-free",
+  "prompt": "Inspect this project top-level files and README. Do not modify any files. Then reply with a 100-word summary of what the project does.",
+  "timeout_s": 120.0,
+  "interval_s": 1.0,
+  "launch_stagger_s": 0.1,
+  "projects": [
+    "/home/abullah/Projects/ModelChecker"
+  ],
+  "summary": {
+    "peak_process_count": 6,
+    "disk_write_mb": 2.21,
+    "swap_delta_mib": -0.2,
+    "first_answer_s": 1.556,
+    "samples": 3,
+    "peak_total_pss_mib": 463.8,
+    "peak_total_rss_mib": 540.54,
+    "min_mem_available_mib": 4403.0,
+    "min_mem_available_pct": 60.11,
+    "psi_memory_some_max_avg10": 0.0,
+    "psi_memory_full_max_avg10": 0.0,
+    "psi_memory_some_stall_ms": 0.5,
+    "psi_memory_full_stall_ms": 0.5,
+    "psi_io_some_stall_ms": 2.1,
+    "psi_cpu_some_stall_ms": 5.1,
+    "psi_io_some_max_avg10": 0.0,
+    "disk_sectors_read": 608,
+    "disk_sectors_written": 4528,
+    "vmstat_delta": {
+      "pswpin": 0,
+      "pswpout": 0,
+      "pgscan_direct": 0,
+      "pgsteal_direct": 0,
+      "pgmajfault": 64
+    },
+    "swap_used_start_mib": 811.8,
+    "swap_used_end_mib": 811.6,
+    "cgroup_memory_events_delta": {
+      "oom_group_kill": 0,
+      "oom": 0,
+      "high": 0,
+      "oom_kill": 0,
+      "low": 0,
+      "sock_throttled": 0,
+      "max": 0
+    },
+    "tasks_ok": 0,
+    "tasks_total": 1,
+    "time_to_first_output_s": [
+      1.556
+    ],
+    "time_to_complete_s": [
+      1.701
+    ],
+    "wall_time_s": 1.635,
+    "usability_max_lag_ms": 0.1,
+    "usability_p95_lag_ms": 0.1,
+    "usability_note": "smooth",
+    "task_retry_count": 0
+  }
+}

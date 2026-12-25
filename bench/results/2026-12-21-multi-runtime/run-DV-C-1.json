@@ -1,0 +1,124 @@
+{
+  "arm": "quel",
+  "condition": "DV-C",
+  "agents": 1,
+  "pool_enabled": true,
+  "run_id": "1",
+  "valid": true,
+  "retry_events": [],
+  "task_retry_count": 0,
+  "warden_audit_trace_env": null,
+  "failure_classes": [],
+  "attempt_used": 1,
+  "attempts": [
+    {
+      "attempt": 1,
+      "valid": true,
+      "retryable": false,
+      "failure_classes": [],
+      "tasks_ok": 1,
+      "tasks_total": 1,
+      "log_dir": "/home/abullah/Documents/agent-lean/quel/bench/results/2026-12-21-multi-runtime/logs/devin-quel-1/attempt-1"
+    }
+  ],
+  "runtime": "devin",
+  "cli_version": "devin 3000.17.27 (42de450d5a72)",
+  "cli_bin": "/home/abullah/.local/bin/devin",
+  "opencode_version": null,
+  "devin_version": "devin 3000.17.27 (42de450d5a72)",
+  "opencode_bin": null,
+  "devin_bin": "/home/abullah/.local/bin/devin",
+  "started_at": "2026-12-21T10:20:37",
+  "model": "swe-2-flash-medium",
+  "prompt": "Inspect this project top-level files and README. Do not modify any files. Then reply with a 100-word summary of what the project does.",
+  "timeout_s": 120.0,
+  "interval_s": 1.0,
+  "launch_stagger_s": 0.1,
+  "projects": [
+    "/home/abullah/Projects/ModelChecker"
+  ],
+  "summary": {
+    "peak_process_count": 7,
+    "disk_write_mb": 8.62,
+    "swap_delta_mib": 0.0,
+    "zram_delta_mib": 0.0,
+    "total_mem_mb": 275.53,
+    "first_answer_s": 3.354,
+    "samples": 17,
+    "peak_total_pss_mib": 275.53,
+    "peak_total_rss_mib": 291.16,
+    "min_mem_available_mib": 3911.3,
+    "min_mem_available_pct": 53.4,
+    "psi_memory_some_max_avg10": 0.0,
+    "psi_memory_full_max_avg10": 0.0,
+    "psi_memory_some_stall_ms": 2.5,
+    "psi_memory_full_stall_ms": 2.5,
+    "psi_io_some_stall_ms": 6.9,
+    "psi_cpu_some_stall_ms": 64.2,
+    "psi_io_some_max_avg10": 0.14,
+    "disk_sectors_read": 8880,
+    "disk_sectors_written": 17648,
+    "vmstat_delta": {
+      "pswpin": 1,
+      "pswpout": 0,
+      "pgscan_direct": 0,
+      "pgsteal_direct": 0,
+      "pgmajfault": 8
+    },
+    "swap_used_start_mib": 1561.8,
+    "swap_used_end_mib": 1561.8,
+    "cgroup_memory_events_delta": {
+      "low": 0,
+      "oom_group_kill": 0,
+      "oom": 0,
+      "oom_kill": 0,
+      "high": 0,
+      "max": 0,
+      "sock_throttled": 0
+    },
+    "tasks_ok": 1,
+    "tasks_total": 1,
+    "time_to_first_output_s": [
+      3.354
+    ],
+    "time_to_complete_s": [
+      15.137
+    ],
+    "wall_time_s": 15.137,
+    "process_wall_time_s": 15.223,
+    "pool_daemons": 1,
+    "pool_spawn_count": 1,
+    "pool_reclaim": [
+      {
+        "pid": 126312,
+        "freed_bytes": 0,
+        "freed_mib": 0.0,
+        "active_turns": 0
+      }
+    ],
+    "usability_max_lag_ms": 0.5,
+    "usability_p95_lag_ms": 0.1,
+    "usability_note": "smooth",
+    "task_retry_count": 0
+  },
+  "agent_results": [
+    {
+      "index": 1,
+      "project": "/home/abullah/Projects/ModelChecker",
+      "pid": 126292,
+      "exit_code": 0,
+      "ok": true,
+      "timed_out": false,
+      "duration_s": 15.137,
+      "first_output_s": 3.354,
+      "stdout_bytes": 840,
+      "stderr_bytes": 248,
+      "stdout_tail": "I\u2019ll inspect the top-level files and README only, then summarize in about 100 words.ModelCheck is a product/spec repository centered on measuring how model changes affect shipped capabilities. It combines a Next.js landing page and docs with a published TypeScript CLI (`modelcheck-cli`) that runs versioned, deterministic capability suites, compares model runs against baselines, supports local project regression workflows, and generates evidence-backed reports. The README stresses that only the CLI and static site exist\u2014there is no hosted API, database, telemetry, or dashboard. The product positions itself as a decision artefact for choosing models, not a leaderboard, benchmark platform, router, observability tool, or evaluation SDK. Its governance docs define scope, scoring, security, testing, and unresolved contradictions.\n",
+      "stderr_tail": "SPAWNED_PID[1]=126312\nQUEL_AGENT_RESULT index=1 ok=1 first_output_ms=3354 duration_ms=15137\nPOOL_RECLAIM pid=126312 freed_bytes=0 freed_mib=0.00 active_turns=0\nPOOL_STATS daemons=1 spawn_count=1\n[quel-pool] shutdown runtime=devin daemon pid=126312\n",
+      "stdout_log": "/home/abullah/Documents/agent-lean/quel/bench/results/2026-12-21-multi-runtime/logs/devin-quel-1/attempt-1/quel-1-1.stdout.log",
+      "stderr_log": "/home/abullah/Documents/agent-lean/quel/bench/results/2026-12-21-multi-runtime/logs/devin-quel-1/attempt-1/quel-1-1.stderr.log",
+      "retries": 0,
+      "failure_class": null
+    }
+  ]
+}

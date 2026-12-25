@@ -1,0 +1,47 @@
+{
+  "timestamp": "2026-12-19T08:50:01",
+  "host": {
+    "kernel": "7.2.15-4-omarchy",
+    "machine": "x86_64",
+    "cpu_model": "AMD Ryzen 5 7430U with Radeon Graphics",
+    "cpus": 12,
+    "governor": "performance",
+    "mem_total_kib": 7500384,
+    "mem_available_kib": 4186944,
+    "swap_total_kib": 20971516,
+    "swap_free_kib": 20019016,
+    "swap_devices": [
+      "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority",
+      "/swap/swapfile                          file\t\t20971516\t954452\t\t0"
+    ],
+    "zram_present": false,
+    "zram_mm_stat": null,
+    "cgroup_controllers": "cpuset cpu io memory hugetlb pids rdma misc dmem",
+    "cgroup_subtree_control": "cpu memory pids",
+    "own_cgroup": "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/app-freebuff-4030.scope",
+    "memory_reclaim_writable": true,
+    "sensors": "amdgpu-pci-0300\nAdapter: PCI adapter\nvddgfx:        1.38 V  \nvddnb:       862.00 mV \nedge:         +61.0\u00b0C  \nPPT:           4.00 W  \nsclk:         400 MHz \n\nk10temp-pci-00c3\nAdapter: PCI adapter\nTctl:         +74.4\u00b0C  \n\nBAT0-acpi-0\nAdapter: ACPI interface\nin0:          12.79 V  \npower1:        0.00 W  \n\n"
+  },
+  "tools": {
+    "opencode_path": "/home/abullah/.local/share/mise/installs/opencode/latest/node_modules/.bin/opencode",
+    "opencode_version": "opencode v2.6.3",
+    "node_version": "v26.12.0",
+    "bwrap_version": "bubblewrap 0.13.1",
+    "warden_path": "/home/abullah/.local/share/mise/installs/go/1.27.3/bin/warden",
+    "warden_doctor_ready": true,
+    "warden_doctor": "WARDEN DOCTOR\n\nEnvironment\n\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n\u2022 Operating system        linux/amd64\n\u2022 Warden version          dev\n\u2713 Sandbox backend         linux\n\u2713 Namespace support       available (bwrap)\n\u2713 Network proxy           available (egress allowlist)\n\u2713 Policy engine           ready (YAML + validation)\n\u2713 Audit (strace)          available\n\u2713 Fail-closed             enabled (never runs unsandboxed)\n\nSecurity posture\n\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n\u2713 Filesystem isolation    explicit paths only\n\u2713 Environment filtering   explicit vars only\n\u2713 Network policy          explicit hosts only\n\u2713 Fail-closed behavior    enforced\n\nStatus: READY\nSandbox enforcement is available. Warden will refuse to run without it.\n",
+    "nice": "/usr/bin/nice",
+    "ionice": "/usr/bin/ionice",
+    "python3": "/home/abullah/.local/share/mise/installs/python/3.15.1/bin/python3"
+  },
+  "quel": {
+    "git_commit": "70a73af feat(core,tui): native routing, session reuse, modal overlays, and command palette",
+    "example_bin": "/home/abullah/Documents/agent-lean/quel/target/release/examples/quel_bench_agent",
+    "example_bin_exists": true,
+    "example_bin_sha256": "75568ecbe4f3109293f1c6b784a50c185ff123bb166bcae7c3dce991eb2e733c",
+    "release_quel_bin": "/home/abullah/Documents/agent-lean/quel/target/release/quel",
+    "release_quel_sha256": "e1ca20e4d1e5d011e33342e5490a90c74921f51d8a179ee84f88ac4b404efeba"
+  },
+  "disk_free": "Filesystem        Size  Used Avail Use% Mounted on\ntmpfs             3.6G   44M  3.6G   2% /tmp\n/dev/mapper/root  237G  235G  171M 100% /home\n",
+  "work_root_note": "/tmp is tmpfs; worktrees live under /tmp and are removed after each run"
+}

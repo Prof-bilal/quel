@@ -66,9 +66,8 @@ mod tests {
                 let mut buf = [0u8; 1024];
                 let _ = sock.read(&mut buf).await;
                 hits_srv.fetch_add(1, Ordering::SeqCst);
-                let resp = format!(
-                    "{status_line}\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
-                );
+                let resp =
+                    format!("{status_line}\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
                 sock.write_all(resp.as_bytes()).await.unwrap();
             }
         });

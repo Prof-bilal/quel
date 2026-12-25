@@ -60,39 +60,50 @@ pub fn copy_to_clipboard(text: &str) {
     let seq = format_osc52(&clean);
     let _ = io::stdout().write_all(seq.as_bytes());
     let _ = io::stdout().flush();
+    spawn_blocking_detached(move || write_os_clipboard(clean));
+}
 
-    let owned = clean;
-    std::thread::spawn(move || {
-        let arboard_ok = arboard::Clipboard::new()
-            .and_then(|mut cb| cb.set_text(owned.clone()))
-            .is_ok();
+fn spawn_blocking_detached<F>(f: F)
+where
+    F: FnOnce() + Send + 'static,
+{
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn_blocking(f);
+    } else {
+        std::thread::spawn(f);
+    }
+}
 
-        // On Wayland/Hyprland, arboard's clipboard selection vanishes when the Clipboard handle drops,
-        // so also invoke `wl-copy` (which forks a background selection owner) when WAYLAND_DISPLAY is set
-        // or when arboard could not open a display.
-        let need_helper = !arboard_ok || std::env::var_os("WAYLAND_DISPLAY").is_some();
-        if need_helper {
-            for (bin, args) in [
-                ("wl-copy", &[][..]),
-                ("xclip", &["-selection", "clipboard"][..]),
-                ("xsel", &["--clipboard", "--input"][..]),
-            ] {
-                if let Ok(mut child) = std::process::Command::new(bin)
-                    .args(args)
-                    .stdin(std::process::Stdio::piped())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .spawn()
-                {
-                    if let Some(mut stdin) = child.stdin.take() {
-                        let _ = stdin.write_all(owned.as_bytes());
-                    }
-                    wait_with_timeout(&mut child, HELPER_TIMEOUT);
-                    break;
+fn write_os_clipboard(owned: String) {
+    let arboard_ok = arboard::Clipboard::new()
+        .and_then(|mut cb| cb.set_text(owned.clone()))
+        .is_ok();
+
+    // On Wayland/Hyprland, arboard's clipboard selection vanishes when the Clipboard handle drops,
+    // so also invoke `wl-copy` (which forks a background selection owner) when WAYLAND_DISPLAY is set
+    // or when arboard could not open a display.
+    let need_helper = !arboard_ok || std::env::var_os("WAYLAND_DISPLAY").is_some();
+    if need_helper {
+        for (bin, args) in [
+            ("wl-copy", &[][..]),
+            ("xclip", &["-selection", "clipboard"][..]),
+            ("xsel", &["--clipboard", "--input"][..]),
+        ] {
+            if let Ok(mut child) = std::process::Command::new(bin)
+                .args(args)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+            {
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(owned.as_bytes());
                 }
+                wait_with_timeout(&mut child, HELPER_TIMEOUT);
+                break;
             }
         }
-    });
+    }
 }
 
 const HELPER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
@@ -114,7 +125,11 @@ fn wait_with_timeout(child: &mut std::process::Child, timeout: std::time::Durati
 }
 
 /// Run a short-lived helper command to completion on a blocking thread with a hard timeout.
-fn run_with_timeout_ms(bin: &str, args: &[&str], timeout: std::time::Duration) -> Option<std::process::Output> {
+fn run_with_timeout_ms(
+    bin: &str,
+    args: &[&str],
+    timeout: std::time::Duration,
+) -> Option<std::process::Output> {
     use std::io::Read;
     let mut child = std::process::Command::new(bin)
         .args(args)
@@ -266,7 +281,7 @@ pub fn open_media_detached(path: &str) -> std::io::Result<&'static str> {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()?;
-        std::thread::spawn(move || {
+        spawn_blocking_detached(move || {
             let _ = child.wait();
         });
         return Ok("mpv");
@@ -284,7 +299,9 @@ pub fn open_path_detached(path: &str) -> std::io::Result<()> {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()?;
-    std::thread::spawn(move || wait_with_timeout(&mut child, std::time::Duration::from_secs(10)));
+    spawn_blocking_detached(move || {
+        wait_with_timeout(&mut child, std::time::Duration::from_secs(10))
+    });
     Ok(())
 }
 

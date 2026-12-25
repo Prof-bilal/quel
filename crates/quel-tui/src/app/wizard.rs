@@ -62,6 +62,49 @@ impl App {
         self.wizard = Some(w);
     }
 
+    pub fn open_edit_wizard(&mut self, handle: &str) {
+        let Some(bot) = self.state.bots.iter().find(|b| b.handle == handle).cloned() else {
+            self.state.status_toast = Some(format!("Bot {handle} not found"));
+            return;
+        };
+        self.open_wizard(Some(&bot.handle));
+        let Some(w) = self.wizard.as_mut() else {
+            return;
+        };
+        w.editing_handle = Some(bot.handle.clone());
+        w.name = bot.name.clone();
+        w.handle = bot.handle.clone();
+        w.worktree = bot.worktree.clone();
+        w.instructions = bot.instructions.clone();
+        w.powers = bot.powers.clone();
+        w.avatar = bot.resolved_avatar().to_string();
+        w.role_idx = BotRole::ALL
+            .iter()
+            .position(|r| *r == bot.role)
+            .unwrap_or(0);
+        let brain_key = if !bot.provider.trim().is_empty() {
+            bot.provider.clone()
+        } else {
+            bot.runtime.clone()
+        };
+        w.brain_idx = w
+            .available_runtimes
+            .iter()
+            .position(|r| r == &brain_key || r == &bot.runtime)
+            .unwrap_or(0);
+        let models = w.models_for_selected_runtime();
+        w.model_idx = models.iter().position(|m| m == &bot.model).unwrap_or(0);
+        w.effort_idx = quel_core::EFFORT_LEVELS
+            .iter()
+            .position(|e| *e == bot.effort.as_str())
+            .unwrap_or(2);
+        w.avatar_cursor = quel_core::AVATAR_PRESETS
+            .iter()
+            .position(|(glyph, _)| *glyph == w.avatar)
+            .unwrap_or(0);
+        self.state.status_toast = Some(format!("Editing {handle}"));
+    }
+
     pub(super) fn handle_wizard_key(&mut self, key: KeyEvent) {
         let Some(mut w) = self.wizard.take() else {
             return;
@@ -79,8 +122,7 @@ impl App {
                     return;
                 }
                 KeyCode::Char('2') => {
-                    self.state.screen = Screen::Board;
-                    self.focus = FocusPane::Main;
+                    self.open_modal(Screen::Board);
                     self.state.status_toast =
                         Some(format!("Assign a task to {handle} on Org Board"));
                     return;
@@ -277,17 +319,14 @@ impl App {
                 6 => match key.code {
                     KeyCode::Up | KeyCode::Left => {
                         w.avatar_cursor = w.avatar_cursor.saturating_sub(1);
-                        if let Some((glyph, _)) =
-                            quel_core::AVATAR_PRESETS.get(w.avatar_cursor)
-                        {
+                        if let Some((glyph, _)) = quel_core::AVATAR_PRESETS.get(w.avatar_cursor) {
                             w.avatar = (*glyph).to_string();
                         }
                     }
                     KeyCode::Down | KeyCode::Right => {
                         if w.avatar_cursor + 1 < quel_core::AVATAR_PRESETS.len() {
                             w.avatar_cursor += 1;
-                            if let Some((glyph, _)) =
-                                quel_core::AVATAR_PRESETS.get(w.avatar_cursor)
+                            if let Some((glyph, _)) = quel_core::AVATAR_PRESETS.get(w.avatar_cursor)
                             {
                                 w.avatar = (*glyph).to_string();
                             }
@@ -318,21 +357,47 @@ impl App {
                         let bot = w.to_bot();
                         let warden_yaml = WardenPolicySpec::for_bot(Vec::new(), &bot).to_yaml();
                         let handle = bot.handle.clone();
+                        let editing = w.editing_handle.clone();
                         if let Some(store) = &self.store {
                             let _ = store.save_bot(&bot, &warden_yaml);
                         }
                         self.first_run_setup = false;
-                        self.state.bots.push(bot.clone());
-                        self.sync_active_brain_from_bot(&handle);
-                        // Auto-kickoff onboarding turn in read-only / draft-only mode
-                        self.dispatch_kickoff_turn(&bot);
-                        self.emit_osc(Osc7501State::Done {
-                            summary: format!("Spawned {handle} ({}/{})", bot.provider, bot.model),
-                        });
-                        self.state.status_toast = Some(format!(
-                            "Spawned {handle} ({}/{}) — auto-kickoff started!",
-                            bot.provider, bot.model
-                        ));
+                        if let Some(orig) = editing {
+                            if let Some(existing) = self
+                                .state
+                                .bots
+                                .iter_mut()
+                                .find(|b| b.handle == orig || b.handle == handle)
+                            {
+                                *existing = bot.clone();
+                            } else {
+                                self.state.bots.push(bot.clone());
+                            }
+                            self.sync_active_brain_from_bot(&handle);
+                            self.emit_osc(Osc7501State::Done {
+                                summary: format!(
+                                    "Updated {handle} ({}/{})",
+                                    bot.provider, bot.model
+                                ),
+                            });
+                            self.state.status_toast =
+                                Some(format!("Updated {handle} ({}/{})", bot.provider, bot.model));
+                        } else {
+                            self.state.bots.push(bot.clone());
+                            self.sync_active_brain_from_bot(&handle);
+                            // Auto-kickoff onboarding turn in read-only / draft-only mode
+                            self.dispatch_kickoff_turn(&bot);
+                            self.emit_osc(Osc7501State::Done {
+                                summary: format!(
+                                    "Spawned {handle} ({}/{})",
+                                    bot.provider, bot.model
+                                ),
+                            });
+                            self.state.status_toast = Some(format!(
+                                "Spawned {handle} ({}/{}) . auto-kickoff started!",
+                                bot.provider, bot.model
+                            ));
+                        }
                         w.spawned_handle = Some(handle);
                     }
                     _ => {}

@@ -209,19 +209,77 @@ impl HeavyCmdSemaphore {
 }
 
 /// Immediately `SIGKILL` the process group led by `pid` (children spawned with `process_group(0)`).
-/// Used when a turn task is aborted so grandchildren (e.g. `warden` -> `bwrap` -> CLI) never linger.
+/// Used when a turn task is aborted or a pooled daemon shuts down so grandchildren
+/// (e.g. `warden` -> `strace` -> `bwrap` -> CLI) never linger.
+///
+/// Warden launches its sandbox under strace in a separate process group, so killing only
+/// `-pid` can leave the traced sandbox reparented and alive. Snapshot and kill all descendants too.
 pub fn kill_process_group(pid: u32) {
     #[cfg(unix)]
     {
+        let descendants = descendant_pids(pid);
         // SAFETY: signalling a process group we created via `process_group(0)`; ESRCH is harmless.
         unsafe {
             libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+            for child in descendants {
+                if child != pid {
+                    libc::kill(child as libc::pid_t, libc::SIGKILL);
+                }
+            }
         }
     }
     #[cfg(not(unix))]
     {
         let _ = pid;
     }
+}
+
+#[cfg(target_os = "linux")]
+fn descendant_pids(root_pid: u32) -> Vec<u32> {
+    use std::collections::HashMap;
+    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+    if let Ok(entries) = std::fs::read_dir("/proc") {
+        for entry in entries.flatten() {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|n| n.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+                continue;
+            };
+            let Some(rest) = stat.rsplit_once(')').map(|(_, r)| r) else {
+                continue;
+            };
+            if let Some(ppid) = rest
+                .split_whitespace()
+                .nth(1)
+                .and_then(|v| v.parse::<u32>().ok())
+            {
+                children.entry(ppid).or_default().push(pid);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let mut stack = vec![root_pid];
+    while let Some(pid) = stack.pop() {
+        if let Some(kids) = children.get(&pid) {
+            for kid in kids {
+                if *kid != root_pid && !out.contains(kid) {
+                    out.push(*kid);
+                    stack.push(*kid);
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn descendant_pids(_root_pid: u32) -> Vec<u32> {
+    Vec::new()
 }
 
 /// Real memory (MiB) of `root_pid` plus all of its descendants, summing `Pss` from

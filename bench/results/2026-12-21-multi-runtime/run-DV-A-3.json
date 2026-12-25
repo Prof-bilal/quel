@@ -1,0 +1,113 @@
+{
+  "arm": "base",
+  "condition": "DV-A",
+  "agents": 1,
+  "pool_enabled": false,
+  "run_id": "3",
+  "valid": true,
+  "retry_events": [],
+  "task_retry_count": 0,
+  "warden_audit_trace_env": null,
+  "failure_classes": [],
+  "attempt_used": 1,
+  "attempts": [
+    {
+      "attempt": 1,
+      "valid": true,
+      "retryable": false,
+      "failure_classes": [],
+      "tasks_ok": 1,
+      "tasks_total": 1,
+      "log_dir": "/home/abullah/Documents/agent-lean/quel/bench/results/2026-12-21-multi-runtime/logs/devin-base-3/attempt-1"
+    }
+  ],
+  "runtime": "devin",
+  "cli_version": "devin 3000.17.27 (42de450d5a72)",
+  "cli_bin": "/home/abullah/.local/bin/devin",
+  "opencode_version": null,
+  "devin_version": "devin 3000.17.27 (42de450d5a72)",
+  "opencode_bin": null,
+  "devin_bin": "/home/abullah/.local/bin/devin",
+  "started_at": "2026-12-21T10:27:12",
+  "model": "swe-2-flash-medium",
+  "prompt": "Inspect this project top-level files and README. Do not modify any files. Then reply with a 100-word summary of what the project does.",
+  "timeout_s": 120.0,
+  "interval_s": 1.0,
+  "launch_stagger_s": 0.1,
+  "projects": [
+    "/home/abullah/Projects/ModelChecker"
+  ],
+  "summary": {
+    "peak_process_count": 6,
+    "disk_write_mb": 2.92,
+    "swap_delta_mib": -0.1,
+    "zram_delta_mib": 0.0,
+    "total_mem_mb": 667.46,
+    "first_answer_s": 5.737,
+    "samples": 7,
+    "peak_total_pss_mib": 667.46,
+    "peak_total_rss_mib": 775.11,
+    "min_mem_available_mib": 4199.0,
+    "min_mem_available_pct": 57.33,
+    "psi_memory_some_max_avg10": 0.0,
+    "psi_memory_full_max_avg10": 0.0,
+    "psi_memory_some_stall_ms": 1.5,
+    "psi_memory_full_stall_ms": 1.3,
+    "psi_io_some_stall_ms": 21.9,
+    "psi_cpu_some_stall_ms": 20.7,
+    "psi_io_some_max_avg10": 0.0,
+    "disk_sectors_read": 223072,
+    "disk_sectors_written": 5984,
+    "vmstat_delta": {
+      "pswpin": 3,
+      "pswpout": 0,
+      "pgscan_direct": 0,
+      "pgsteal_direct": 0,
+      "pgmajfault": 33
+    },
+    "swap_used_start_mib": 1570.3,
+    "swap_used_end_mib": 1570.2,
+    "cgroup_memory_events_delta": {
+      "sock_throttled": 0,
+      "high": 0,
+      "max": 0,
+      "low": 0,
+      "oom_group_kill": 0,
+      "oom_kill": 0,
+      "oom": 0
+    },
+    "tasks_ok": 1,
+    "tasks_total": 1,
+    "time_to_first_output_s": [
+      5.737
+    ],
+    "time_to_complete_s": [
+      5.905
+    ],
+    "wall_time_s": 5.823,
+    "usability_max_lag_ms": 0.1,
+    "usability_p95_lag_ms": 0.1,
+    "usability_note": "smooth",
+    "task_retry_count": 0
+  },
+  "agent_results": [
+    {
+      "index": 1,
+      "project": "/home/abullah/Projects/ModelChecker",
+      "pid": 141504,
+      "exit_code": 0,
+      "timed_out": false,
+      "duration_s": 5.905,
+      "first_output_s": 5.737,
+      "stdout_bytes": 653,
+      "stderr_bytes": 0,
+      "stdout_tail": "ModelCheck measures what a model change does to the capability you ship, and shows evidence. It runs a small, versioned, deterministic evaluation against a model you choose, compares it with your current baseline, and produces a portable report where every number traces back to raw model output and the scoring rule. The repository contains a Next.js landing page plus the published CLI (`modelcheck-cli@0.2.0`), which supports a local project regression workflow (`init`, `baseline`, `verify`, `compare`) with CI verdicts and JSONL evidence. There is no hosted service, database, or telemetry \u2014 just a CLI, local run artefacts, and a thorough spec.\n",
+      "stderr_tail": "",
+      "ok": true,
+      "stdout_log": "/home/abullah/Documents/agent-lean/quel/bench/results/2026-12-21-multi-runtime/logs/devin-base-3/attempt-1/base-3-1.stdout.log",
+      "stderr_log": "/home/abullah/Documents/agent-lean/quel/bench/results/2026-12-21-multi-runtime/logs/devin-base-3/attempt-1/base-3-1.stderr.log",
+      "retries": 0,
+      "failure_class": null
+    }
+  ]
+}

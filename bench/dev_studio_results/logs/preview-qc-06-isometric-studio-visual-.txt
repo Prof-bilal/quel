@@ -1,0 +1,46 @@
+  quel  ·  ▪ work                                                                                                                0● 0◐ 1○ · 0 MiB  ● 0.0% idle
+                       │
+  ▾ PROJECTS  [+]      │
+    ▸ work             │
+  ▾ BOTS   ╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────Dev Studio [Esc to close] ╮
+    ○ ⚡ @b│  [1]Brief   [2]Bible   [3]Storyboard   [4]Render (18)   [5]Publish                                                [16:9]  ● Key Ready │
+           │───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────│
+           │                                                  │                                                                                    │
+           │  ASSETS  [a: All]                                │   PREVIEW  isometric-studio-visual-of-a-tiny-br-4d8da7.jpg                         │
+           │                                                  │                                                                                    │
+           │   ▪ isometric-studio-visual-of-a Image           │   Type:  JPG (38.5 KiB) · Image                                                    │
+           │   ▪ isometric-studio-visual-of-a Image           │   Path:                                                                            │
+           │   ▪ isometric-studio-product-pho Image           │ /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/.quel/media  │
+           │   ▪ watch-test-mascot.png        Image           │ /i▀   ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▄▀▀▀▀▀▀▀▀-of-a-tiny-br-4d8da7.jpg                            │
+           │   ▪ isometric-studio-product-pho Image           │    ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀                                                    │
+           │   ▪ isometric-studio-visual-of-a Image           │    ▀▀▀▀▀▄▄▄▄▄▄▄▄▄▄▄▀▄▀▄▀▀▀▀▀▀▀▀                                                    │
+           │ ▸ ▪ isometric-studio-visual-of-a Image           │   ▀▀▀▀▀▄▄▄▄▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀                                                    │
+           │   ▪ clean-terminal-dashboard-int Image           │   ▄▄▄▄▄▄▄▄▄▀▀▀▀▀▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄                                                    │
+           │   ◆ system-architecture-diagram- Image           │   ▄▄▄▄▀▀▀▀▀▄▄▄▄▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀                                                    │
+           │   ▪ system-architecture-diagram- Image           │   ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀                                                    │
+           │   ◆ clean-terminal-dashboard-int Image           │   ▀▀▀▀▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▀▀▀▀▀▀▀▀▀▀                                                    │
+           │   ▪ clean-terminal-dashboard-int Image           │                                                                                    │
+           │   ▪ cutaway-dark-mode-technical- Image           │                                                                                    │
+           │   ▪ cutaway-dark-mode-technical- Image           │                                                                                    │
+           │   ◆ local-svg-6238ee96.svg       Image           │   ENGINE                                                                           │
+           │   ▪ local-svg-6238ee96.png       Image           │     Image [i]: Agnes AI 2.0 Flash (agnes-image-2.0-flash) (~$0.020)  ● Key Ready   │
+           │   ◆ local-svg-40d3a45c.svg       Image           │     Video [v]: HyperFrames ($0 · Apache-2.0 HTML/CSS/GSAP · npx hyperframes)       │
+           │   ▪ local-svg-40d3a45c.png       Image           │ (~$0.00/5s)                                                                        │
+           │                                                  │                                                                                    │
+           │                                                  │   ACTIONS  [g] Gen  [r] Shot  [R] Build  [a] 16:9/9:16  [d] Drip  [o] Open         │
+           │                                                  │                                                                                    │
+           │                                                  │                                                                                    │
+           │                                                  │                                                                                    │
+           │                                                  │                                                                                    │
+           │                                                  │                                                                                    │
+           │                                                  │                                                                                    │
+           │                                                  │                                                                                    │
+           │                                                  │                                                                                    │
+           │                                                  │                                                                                    │
+           │                                                  │                                                                                    │
+           │                                                  │                                                                                    │──────────
+           ╰───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+                       │  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+                       │  Dev Studio (18 assets) · [1]Brief [2]Bible [3]Storyboard [4]Render [5        @builder · swe-2-flash-medium · high · [⚡ full access]
+                       │  Tip: Shift+Tab switches permission mode · Ctrl+V pastes screenshots · @bot joins mid-chat · /thread new to branch
+                       │

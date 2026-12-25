@@ -1,0 +1,160 @@
+{
+  "project": "quel",
+  "title": "Quel \u2014 Local-first multi-agent studio",
+  "archetype": "product_launch",
+  "aspect_ratio": "16:9",
+  "fps": 30,
+  "mode": "marketing",
+  "brand": "Quel",
+  "shots_dir": "shots",
+  "palette": {
+    "background": "#0A0B0E",
+    "surface": "#12141B",
+    "primary": "#F2F4F8",
+    "muted": "#8B93A7",
+    "accent": "#E14B5A",
+    "accent_secondary": "#FF7A87"
+  },
+  "tts": {
+    "provider": "local",
+    "voice": "af_heart"
+  },
+  "scenes": [
+    {
+      "id": "s01-hook",
+      "kind": "hook",
+      "eyebrow": "QUEL \u00b7 EARLY PREVIEW",
+      "headline": "Ten agents. One terminal. Eight gigs of RAM.",
+      "body": "A local-first multi-agent studio that runs your whole crew on a laptop.",
+      "points": [
+        "10+ agents",
+        "8 GB laptop",
+        "0% idle CPU"
+      ],
+      "voiceover": "This is Quel: ten agents, one terminal, eight gigs of RAM. No cloud required.",
+      "visual_type": "captured_video_zoom",
+      "shot_id": "quel-team-chat",
+      "media": {
+        "kind": "auto"
+      },
+      "layout": "full_bleed_hero",
+      "duration_sec": 6.0
+    },
+    {
+      "id": "s02-sprawl",
+      "kind": "beat",
+      "eyebrow": "THE SPRAWL",
+      "headline": "Stop juggling five browser tabs and Electron apps.",
+      "body": "Five disconnected SaaS surfaces plus a two-gig Electron runtime collapse into a single native Rust binary.",
+      "points": [
+        "5 SaaS tabs",
+        "2 GB Electron",
+        "1 Rust binary"
+      ],
+      "voiceover": "Stop juggling five browser tabs and heavy Electron apps. One native Rust binary replaces the whole sprawl.",
+      "visual_type": "product_diagram",
+      "features": [
+        "Tab \u00b7 Team Chat",
+        "Tab \u00b7 Mail",
+        "Tab \u00b7 Docs",
+        "Tab \u00b7 CI",
+        "Tab \u00b7 Metrics",
+        "Electron runtime \u00b7 ~2 GB"
+      ],
+      "layout": "split_diagram",
+      "duration_sec": 9.0,
+      "chart_variant": "collapse"
+    },
+    {
+      "id": "s03-team-chat",
+      "kind": "beat",
+      "eyebrow": "TEAM CHAT",
+      "headline": "Every bot, one shared thread.",
+      "body": "Parallel turns stream side by side while shared SQLite memory keeps the whole crew in sync.",
+      "points": [
+        "Parallel turns",
+        "Shared SQLite memory",
+        "Warden sandbox"
+      ],
+      "voiceover": "Inside, every bot shares one workspace and one SQLite memory. Team chat streams parallel turns while Warden keeps each action inside a fail-closed sandbox.",
+      "visual_type": "captured_video_zoom",
+      "shot_id": "quel-team-chat",
+      "media": {
+        "kind": "auto"
+      },
+      "layout": "centered_ui_showcase",
+      "duration_sec": 13.0
+    },
+    {
+      "id": "s04-approval",
+      "kind": "beat",
+      "eyebrow": "FAIL-CLOSED APPROVALS",
+      "headline": "Nothing ships without sign-off.",
+      "body": "Diffs land on an approval card. Secrets stay locked. One click applies the patch.",
+      "points": [
+        "Diff preview",
+        "Warden fail-closed",
+        ".env \u00b7 ~/.ssh \u00b7 ~/.aws denied"
+      ],
+      "voiceover": "Nothing ships without sign-off. Every diff lands on an approval card, secrets stay locked out, and one click applies the patch. Your keys never leave the box.",
+      "visual_type": "live_tui_mockup",
+      "shot_id": "quel-approval",
+      "media": {
+        "kind": "auto"
+      },
+      "layout": "live_tui_mockup",
+      "duration_sec": 11.0,
+      "features": [
+        "APR-104 \u00b7 approval card",
+        "diff preview",
+        "Warden fail-closed"
+      ]
+    },
+    {
+      "id": "s05-metrics",
+      "kind": "beat",
+      "eyebrow": "EARLY PREVIEW RESULTS",
+      "headline": "A fraction of the memory.",
+      "body": "Measured on a 7.2 GiB Linux laptop with OpenCode running 5 and 10 agents.",
+      "voiceover": "Early preview results on a 7.2 gig laptop: five agents drop from 1,953 to 503 megabytes; ten agents fall to 609 with zero swap.",
+      "visual_type": "metric_chart",
+      "chart_variant": "horizontal_bars",
+      "metrics": [
+        {
+          "label": "5 agents \u00b7 before",
+          "value": "1,953 MiB",
+          "numeric": 1953
+        },
+        {
+          "label": "5 agents \u00b7 after",
+          "value": "503 MiB \u221274%",
+          "numeric": 503
+        },
+        {
+          "label": "10 agents \u00b7 before",
+          "value": "3,300 MiB",
+          "numeric": 3300
+        },
+        {
+          "label": "10 agents \u00b7 after",
+          "value": "609 MiB \u221282%",
+          "numeric": 609
+        }
+      ],
+      "layout": "metric_spotlight",
+      "duration_sec": 12.0
+    },
+    {
+      "id": "s06-end",
+      "kind": "end_card",
+      "eyebrow": "QUEL",
+      "headline": "Quel. Local-first multi-agent studio.",
+      "body": "Currently under development \u00b7 Early preview 0.1.0 \u00b7 AGPL-3.0",
+      "cta": "Explore Quel",
+      "under_development": true,
+      "voiceover": "Quel is local-first, open source, and still under development. Explore the repo and run your own agents tonight.",
+      "layout": "kinetic_cta",
+      "duration_sec": 9.0
+    }
+  ]
+}

@@ -1,0 +1,9 @@
+{
+  "term": "xterm-kitty",
+  "term_program": "kitty",
+  "bytes": 60835,
+  "kitty_apc": 0,
+  "half_upper": 297,
+  "half_lower": 234,
+  "truecolor_sgr": 1096
+}

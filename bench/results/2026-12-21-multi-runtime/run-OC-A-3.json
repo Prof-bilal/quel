@@ -1,0 +1,117 @@
+{
+  "arm": "base",
+  "condition": "OC-A",
+  "agents": 1,
+  "pool_enabled": false,
+  "run_id": "3",
+  "valid": false,
+  "retry_events": [],
+  "task_retry_count": 0,
+  "warden_audit_trace_env": null,
+  "failure_classes": [
+    "provider_quota"
+  ],
+  "attempt_used": 1,
+  "attempts": [
+    {
+      "attempt": 1,
+      "valid": false,
+      "retryable": false,
+      "failure_classes": [
+        "provider_quota"
+      ],
+      "tasks_ok": 0,
+      "tasks_total": 1,
+      "log_dir": "/home/abullah/Documents/agent-lean/quel/bench/results/2026-12-21-multi-runtime/logs/opencode-base-3/attempt-1"
+    }
+  ],
+  "runtime": "opencode",
+  "cli_version": "opencode v2.6.4",
+  "cli_bin": "/home/abullah/.local/bin/opencode",
+  "opencode_version": "opencode v2.6.4",
+  "devin_version": null,
+  "opencode_bin": "/home/abullah/.local/bin/opencode",
+  "devin_bin": null,
+  "started_at": "2026-12-21T15:28:00",
+  "model": "opencode/deepseek-v4.1-flash-free",
+  "prompt": "Inspect this project top-level files and README. Do not modify any files. Then reply with a 100-word summary of what the project does.",
+  "timeout_s": 120.0,
+  "interval_s": 1.0,
+  "launch_stagger_s": 0.1,
+  "projects": [
+    "/home/abullah/Projects/ModelChecker"
+  ],
+  "summary": {
+    "peak_process_count": 4,
+    "disk_write_mb": 35.95,
+    "swap_delta_mib": -0.2,
+    "zram_delta_mib": 0.0,
+    "total_mem_mb": 535.32,
+    "first_answer_s": 2.958,
+    "samples": 4,
+    "peak_total_pss_mib": 535.32,
+    "peak_total_rss_mib": 668.05,
+    "min_mem_available_mib": 2893.0,
+    "min_mem_available_pct": 39.5,
+    "psi_memory_some_max_avg10": 0.0,
+    "psi_memory_full_max_avg10": 0.0,
+    "psi_memory_some_stall_ms": 1.5,
+    "psi_memory_full_stall_ms": 1.2,
+    "psi_io_some_stall_ms": 20.1,
+    "psi_cpu_some_stall_ms": 19.0,
+    "psi_io_some_max_avg10": 0.02,
+    "disk_sectors_read": 38224,
+    "disk_sectors_written": 73616,
+    "vmstat_delta": {
+      "pswpin": 0,
+      "pswpout": 0,
+      "pgscan_direct": 0,
+      "pgsteal_direct": 0,
+      "pgmajfault": 122
+    },
+    "swap_used_start_mib": 2169.3,
+    "swap_used_end_mib": 2169.1,
+    "cgroup_memory_events_delta": {
+      "oom_group_kill": 0,
+      "sock_throttled": 0,
+      "oom_kill": 0,
+      "high": 0,
+      "low": 0,
+      "max": 0,
+      "oom": 0
+    },
+    "tasks_ok": 0,
+    "tasks_total": 1,
+    "time_to_first_output_s": [
+      2.958
+    ],
+    "time_to_complete_s": [
+      3.003
+    ],
+    "wall_time_s": 3.002,
+    "usability_max_lag_ms": 0.8,
+    "usability_p95_lag_ms": 0.1,
+    "usability_note": "smooth",
+    "task_retry_count": 0
+  },
+  "agent_results": [
+    {
+      "index": 1,
+      "project": "/home/abullah/Projects/ModelChecker",
+      "pid": 56819,
+      "exit_code": 1,
+      "timed_out": false,
+      "duration_s": 3.003,
+      "first_output_s": 2.958,
+      "stdout_bytes": 892,
+      "stderr_bytes": 0,
+      "stdout_tail": "{\"type\":\"step_start\",\"timestamp\":1797848880598,\"sessionID\":\"ses_d67db3361ffetGMYZ6Iw3O6LW9\",\"part\":{\"id\":\"prt_29824d5d6001UOoWmuKprUxWA2\",\"sessionID\":\"ses_d67db3361ffetGMYZ6Iw3O6LW9\",\"messageID\":\"msg_29824d2ac001Bt52pceG9taOtw\",\"type\":\"step-start\",\"snapshot\":\"0dacc54145956d78b24bc9e6b337c3bfd714d8fb\"}}\n{\"type\":\"error\",\"timestamp\":1797848880624,\"sessionID\":\"ses_d67db3361ffetGMYZ6Iw3O6LW9\",\"error\":{\"type\":\"provider.free-limit\",\"message\":\"Free usage limit reached. Connect a provider or subscribe to OpenCode Go to keep going, or switch models.\",\"status\":429,\"response\":{\"body\":\"{\\\"type\\\":\\\"error\\\",\\\"error\\\":{\\\"type\\\":\\\"FreeUsageLimitError\\\",\\\"message\\\":\\\"Free usage limit reached. Free models work in OpenCode (https://opencode.ai); subscribe to OpenCode Go to keep going: https://opencode.ai/go?utm_source=gateway&utm_medium=refusal&utm_campaign=free-limit\\\"}}\"},\"retryAfterMs\":3692000}}\n",
+      "stderr_tail": "",
+      "ok": false,
+      "stdout_log": "/home/abullah/Documents/agent-lean/quel/bench/results/2026-12-21-multi-runtime/logs/opencode-base-3/attempt-1/base-3-1.stdout.log",
+      "stderr_log": "/home/abullah/Documents/agent-lean/quel/bench/results/2026-12-21-multi-runtime/logs/opencode-base-3/attempt-1/base-3-1.stderr.log",
+      "retries": 0,
+      "failure_class": "provider_quota"
+    }
+  ]
+}

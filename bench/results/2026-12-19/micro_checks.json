@@ -1,0 +1,166 @@
+[
+  {
+    "id": "M1",
+    "ok": true,
+    "note": "rig ready; zram absent (swapfile-only) => reclaim uses swappiness=0 path",
+    "checks": {
+      "warden_ready": true,
+      "bwrap": true,
+      "opencode": true,
+      "opencode_version": "opencode v2.6.3",
+      "cgroup_memory_delegated": true,
+      "memory_reclaim_writable": true,
+      "zram_present": false,
+      "swap_is_file_only": true,
+      "nice_ionice": true,
+      "example_bin_exists": true
+    },
+    "warden_doctor": "WARDEN DOCTOR\n\nEnvironment\n\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n\u2022 Operating system        linux/amd64\n\u2022 Warden version          dev\n\u2713 Sandbox backend         linux\n\u2713 Namespace support       available (bwrap)\n\u2713 Network proxy           available (egress allowlist)\n\u2713 Policy engine           ready (YAML + validation)\n\u2713 Audit (strace)          available\n\u2713 Fail-closed             enabled (never runs unsandboxed)\n\nSecurity posture\n\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n\u2713 Filesystem isolation    explicit paths only\n\u2713 Environment filtering   explicit vars only\n\u2713 Network policy          explicit hosts only\n\u2713 Fail-closed behavior    enforced\n\nStatus: READY\nSandbox enforcement is available. Warden will refuse to run without it.\n"
+  },
+  {
+    "id": "M2",
+    "ok": true,
+    "repo": "/home/abullah/Projects/portfolio",
+    "rc": 0,
+    "duration_s": 37.1,
+    "env_found": {
+      "CARGO_BUILD_JOBS": "6",
+      "NODE_OPTIONS": "--max-old-space-size=1536",
+      "OPENCODE_DISABLE_LSP": "true",
+      "OPENCODE_DISABLE_LSP_DOWNLOAD": "true"
+    },
+    "env_ok": true,
+    "nice_values_for_opencode": {
+      "14657": 0,
+      "14677": 10,
+      "14774": 10,
+      "14781": 10,
+      "14798": 10
+    },
+    "nice_applied": true,
+    "stdout_tail": "OK\n",
+    "stderr_tail": "SPAWNED_PID=14677\n",
+    "procs_seen": [
+      {
+        "pid": 14657,
+        "cmdline": "/home/abullah/Documents/agent-lean/quel/target/release/examples/quel_bench_agent --worktree /tmp/quel-bench-worktrees/quel-m2-2tbg8_om/a1 --model opencode/deepseek-v4.1-flash-free --prompt Reply with the single word OK and do not use any tools. --timeout 120",
+        "nice": 0
+      },
+      {
+        "pid": 14677,
+        "cmdline": "/home/abullah/.local/share/mise/installs/go/1.27.3/bin/warden run --policy /run/user/1000/quel/policies/turn-920f6494-4e35-41d2-99a9-4aff94dd10f3.yaml --policy-sha256 ed7c9578a13e939c103bccd6459417e4d65f4dd47eba3f8cf07a1b9c3b995a2c -- /home/abullah/.local/share/mise/installs/opencode/2.6.3/node_modu",
+        "nice": 10
+      },
+      {
+        "pid": 14769,
+        "cmdline": "/usr/bin/strace -f -qq -s 4096 -e trace=%file,%network -o /home/abullah/.local/state/warden/traces/20261219T034855.672563911Z.strace /usr/bin/setpriv --nnp /usr/bin/bwrap --unshare-user --unshare-ipc --unshare-pid --unshare-net --disable-userns --die-with-parent --uid 0 --gid 0 --dev /dev --proc /pr",
+        "nice": 10
+      },
+      {
+        "pid": 14771,
+        "cmdline": "/usr/bin/bwrap --unshare-user --unshare-ipc --unshare-pid --unshare-net --disable-userns --die-with-parent --uid 0 --gid 0 --dev /dev --proc /proc --size 67108864 --tmpfs /tmp --ro-bind /usr /usr --ro-bind /lib /lib --ro-bind /lib64 /lib64 --ro-bind /bin /bin --ro-bind /sbin /sbin --dir /etc --dir /",
+        "nice": 10
+      },
+      {
+        "pid": 14772,
+        "cmdline": "/usr/bin/bwrap --unshare-user --unshare-ipc --unshare-pid --unshare-net --disable-userns --die-with-parent --uid 0 --gid 0 --dev /dev --proc /proc --size 67108864 --tmpfs /tmp --ro-bind /usr /usr --ro-bind /lib /lib --ro-bind /lib64 /lib64 --ro-bind /bin /bin --ro-bind /sbin /sbin --dir /etc --dir /",
+        "nice": 10
+      },
+      {
+        "pid": 14774,
+        "cmdline": "/.warden/proxy-bridge __proxy-bridge --socket /.warden/host-proxy/egress.sock --listen 127.0.0.1:18080 -- /home/abullah/.local/share/mise/installs/opencode/2.6.3/node_modules/.bin/opencode run --standalone --format json -m opencode/deepseek-v4.1-flash-free -- Reply with the single word OK and do not",
+        "nice": 10
+      },
+      {
+        "pid": 14781,
+        "cmdline": "/home/abullah/.local/share/mise/installs/opencode/2.6.3/node_modules/.bin/../.mise/@opencode+cli@2.6.3/node_modules/@opencode/cli/bin/opencode.exe run --standalone --format json -m opencode/deepseek-v4.1-flash-free -- Reply with the single word OK and do not use any tools.",
+        "nice": 10
+      },
+      {
+        "pid": 14798,
+        "cmdline": "/home/abullah/.local/share/mise/installs/opencode/2.6.3/node_modules/.mise/@opencode+cli@2.6.3/node_modules/@opencode/cli/bin/opencode.exe serve --stdio --port 0",
+        "nice": 10
+      },
+      {
+        "pid": 14933,
+        "cmdline": "/home/abullah/.config/nvm/versions/node/v24.22.1/bin/node /home/abullah/.claude/plugins/marketplaces/thedotmack/plugin/scripts/mcp-server.cjs",
+        "nice": 10
+      },
+      {
+        "pid": 14955,
+        "cmdline": "/home/abullah/.config/nvm/versions/node/v24.22.1/bin/node /home/abullah/.claude/plugins/marketplaces/thedotmack/plugin/scripts/mcp-server.cjs",
+        "nice": 10
+      },
+      {
+        "pid": 14954,
+        "cmdline": "/home/abullah/.config/nvm/versions/node/v24.22.1/bin/node /home/abullah/Projects/rea/scripts/rea.mjs mcp",
+        "nice": 10
+      },
+      {
+        "pid": 14934,
+        "cmdline": "node /home/abullah/.config/nvm/versions/node/v24.22.1/bin/atlas mcp",
+        "nice": 10
+      }
+    ],
+    "note": "started one agent through Quel's real dispatch path and read descendant /proc/<pid>/environ"
+  },
+  {
+    "id": "M3",
+    "ok": true,
+    "rc": 1,
+    "stdout": "",
+    "stderr": "warden run: resource limit exceeded: memory (256MB)\n",
+    "allocated_400_mib": false,
+    "killed": true,
+    "verdict": "ENFORCED: Warden stopped the 400 MiB allocation under limits.memory_mb=256",
+    "note": "probe uses warden run with a Quel-format policy (limits.memory_mb=256)"
+  },
+  {
+    "id": "M4",
+    "ok": true,
+    "cgroup": "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/app-freebuff-4030.scope",
+    "before_mib": 1486.44,
+    "after_mib": 1451.2,
+    "freed_mib": 35.25,
+    "payload": "16777216 swappiness=0",
+    "error": "",
+    "note": "kernel >= 6.8 + swapfile-only => CgroupCaps.reclaim_payload selects swappiness=0 (page cache only); max 64 MiB per call in code"
+  },
+  {
+    "id": "M5",
+    "ok": true,
+    "priority_wrapper_ok": true,
+    "priority_probe": "nice 10\n30",
+    "semaphore_test": {
+      "ran": true,
+      "binary": "/home/abullah/Documents/agent-lean/quel/target/debug/deps/quel_mux-08a1407749c7b05d",
+      "rc": 0,
+      "output": "\nrunning 1 test\ntest governor::tests::heavy_semaphore_acquire_cancellable_aborts_cleanly ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 0.02s\n\n"
+    },
+    "note": "verified nice/ionice wrapper and HeavyCmdSemaphore unit test; full 5-heavy-command run via TUI was not driven headlessly"
+  },
+  {
+    "id": "M6",
+    "ok": true,
+    "repo": "/home/abullah/Projects/portfolio",
+    "cmd": [
+      "/home/abullah/.local/share/mise/installs/opencode/latest/node_modules/.bin/opencode",
+      "run",
+      "--standalone",
+      "--format",
+      "json",
+      "-m",
+      "opencode/deepseek-v4.1-flash-free",
+      "--",
+      "<prompt>"
+    ],
+    "model": "opencode/deepseek-v4.1-flash-free",
+    "rc": 0,
+    "duration_s": 15.52,
+    "first_output_s": 6.008,
+    "stdout_bytes": 23711,
+    "stdout_tail": "fec5PgL2nvd0h9TS\",\"messageID\":\"msg_28c6b0866001qdl6gWbP3SmaB9\",\"type\":\"text\",\"text\":\"**Summary**\\n\\nThis is a Next.js 16 (App Router) portfolio site for Abdullah Bilal, a founder and open-source developer in agent security, model evaluation, code intelligence, context systems, and developer tooling. It's a single-page editorial landing site \u2014 portrait hero, alternating project rows, About section, toolkit panels, build notes, and contact \u2014 plus `/about`, `/writing`, and four project case studies (`warden`, `modelcheck`, `repospine`, `contextgit`). Content lives in typed data modules (`lib/positioning.ts`, `projects.ts`, `toolGroups.ts`), and the site generates SEO metadata, Person/SoftwareSourceCode JSON-LD, an OG image, and a sitemap. Indexing stays disabled until `NEXT_PUBLIC_SITE_URL` is set, and unconfigured social/email links are explicit demo actions rather than invented details.\\n\\nSkipped: did not open `app/`, `components/`, or `docs/` internals, so rendering details are unverified. No files were modified.\",\"time\":{\"start\":1797652155238,\"end\":1797652156375}}}\n{\"type\":\"step_finish\",\"timestamp\":1797652156439,\"sessionID\":\"ses_d73952497ffec5PgL2nvd0h9TS\",\"part\":{\"id\":\"prt_28c6b1017001GikAus5xG8iavG\",\"sessionID\":\"ses_d73952497ffec5PgL2nvd0h9TS\",\"messageID\":\"msg_28c6b0866001qdl6gWbP3SmaB9\",\"type\":\"step-finish\",\"reason\":\"stop\",\"snapshot\":\"0c4318e73c4a689d54d03c20fd4e91498b426c9b\",\"cost\":0,\"tokens\":{\"input\":1898,\"output\":224,\"reasoning\":43,\"cache\":{\"read\":13184,\"write\":0}}}}\n",
+    "stderr_tail": "",
+    "note": "plain terminal baseline opencode on the benchmark prompt in a fresh worktree"
+  }
+]

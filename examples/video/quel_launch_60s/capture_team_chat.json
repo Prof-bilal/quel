@@ -1,0 +1,24 @@
+{
+  "id": "quel-team-chat",
+  "target_type": "terminal",
+  "shots_dir": "examples/video/quel_launch_60s/shots",
+  "terminal_cols": 104,
+  "terminal_rows": 26,
+  "app_command": [
+    "target/debug/quel",
+    "--demo"
+  ],
+  "steps": [
+    { "action": "wait", "ms": 2600 },
+    { "action": "type", "value": "/team", "ms": 260 },
+    { "action": "enter" },
+    { "action": "wait", "ms": 1600 },
+    { "action": "type", "value": "ship the launch cut", "ms": 700 },
+    { "action": "enter" },
+    { "action": "wait", "ms": 2600 },
+    { "action": "key", "value": "t" },
+    { "action": "wait", "ms": 1400 },
+    { "action": "wait", "ms": 5200 }
+  ],
+  "min_duration_s": 15.0
+}

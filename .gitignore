@@ -6,7 +6,13 @@ node_modules/
 *.db
 *.db-wal
 *.db-shm
-web/.next/
 .ai/
 .hyperframes/
 YC_STARTUP_BLUEPRINT.md
+
+# Local task toolchains and temporary capture/work output
+examples/video/*/tools/
+examples/video/*/shots/.capture-work/
+bench/dev_studio_results/work/
+__pycache__/
+*.pyc

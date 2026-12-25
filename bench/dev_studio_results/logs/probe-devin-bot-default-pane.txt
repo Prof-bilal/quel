@@ -1,0 +1,46 @@
+  quel  ·  ▪ work  ·  @builder                                                                                                   0● 0◐ 1○ · 0 MiB  ● 0.0% idle
+                       │
+  ▾ PROJECTS  [+]      │    #1 default · default ⚡ @builder  (/thread new | /thread list)
+    ▸ work             │    ╭─────╮  @builder · Coding Builder
+  ▾ BOTS               │    │ ⚡   │  devin / swe-2-flash-medium · high
+    ○ ⚡ @builder      │    ╰─────╯  Worktree: /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work · Loaded from quel.db
+                       │
+                       │  > Reply with exactly DEVIN_TUI_BOT_OK and nothing else.
+                       │
+                       │  ● ⚡ @builder · now
+                       │    ▸ Thought (3.9s) · [✓ devin-pool Finished `devin` (swe-2-flash-m… · 2.4s] [t to expand]
+                       │    DEVIN_TUI_BOT_OK
+                       │
+                       │
+                       │
+                       │
+                       │
+                       │
+                       │
+                       │
+                       │
+                       │
+                       │
+                       │
+                       │
+                       │
+                       │
+                       │
+                       │
+                       │
+                       │
+                       │
+                       │
+                       │
+                       │
+                       │
+                       │
+                       │
+                       │
+                       │
+                       │  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+                       │  > █Message @builder, type @ to switch bot, or / for commands...
+                       │  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+                       │  @builder → cold · page-cache reclaim freed 64.0 MiB                          @builder · swe-2-flash-medium · high · [⚡ full access]
+                       │  Tip: Press t in chat to expand/collapse Thinking & tool pills · y copies · c copies code
+                       │

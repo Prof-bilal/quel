@@ -72,10 +72,69 @@ Quel refuses to launch CLI agent turns without Warden unless the user explicitly
 - **CLI agents:** local CLI tools through their own authentication, scoped by Warden.
 - **Local models:** Ollama and other local endpoints, including Tier-1 HTTP support.
 - **Cloud LLM keys:** stored in the OS keychain through `KeychainSecretStore`, with a RAM-only fallback session store when keychain access is unavailable. Keys are entered through masked prompts and never written to logs.
-- **Image generation providers:** Pollinations FLUX, Gemini Nano Banana Flash/Lite/Pro, Agnes AI 2.1/2.0 Flash, Hugging Face FLUX, Cloudflare Workers AI FLUX, FLUX.2/Kontext, and local SVG.
+- **Image generation providers (pluggable BYOK adapters, no silent fallbacks):** keys are read from the environment or the OS keychain (aliases below). A missing key fails with the exact variable name and keychain alias. `.env.example` at the repo root lists every variable.
+  - **Local SVG** (`local_svg`): offline `resvg` raster, `$0`, no key. Also renders raw SVG prompts and exact vector templates.
+  - **Cloudflare Workers AI** (`cloudflare_workers_ai`, alias `cloudflare_flux`): `CLOUDFLARE_ACCOUNT_ID` + `CLOUDFLARE_API_TOKEN` (keychain `cloudflare_account_id`, `cloudflare_api_token`).
+  - **Hugging Face Inference** (`huggingface_inference`, alias `huggingface_flux`): `HUGGINGFACE_API_TOKEN` or `HF_TOKEN` (keychain `hf_token`); model override `QUEL_HF_IMAGE_MODEL`.
+  - **Gemini Nano Banana 3** (`gemini_nano_banana_3`, model `gemini-nano-banana-3`): `GEMINI_API_KEY` or `GOOGLE_API_KEY` (keychain `gemini_api_key`).
+  - **OpenAI GPT Image** (`openai_gpt_image`, model `gpt-image-2.6`): `OPENAI_API_KEY` (keychain `openai_api_key`).
+  - **Optional BYOK slots:** fal.ai (`fal_ai`: `FAL_API_KEY`, `QUEL_FAL_IMAGE_MODEL`), OpenRouter (`openrouter_image`: `OPENROUTER_API_KEY`, `QUEL_OPENROUTER_IMAGE_MODEL`).
+  - **Manual Shots** (`manual_shots`, `$0`): copies the directed prompt to the clipboard, writes a pack note, and auto-imports images dropped into `.quel/media_inbox/` or clips dropped into `shots/`. Optional `QUEL_WEB_PACK_URL` opens a web tool after the copy (no browser auto-paste, no scraping).
+  - **Video narration TTS (BYOK, optional):** `OPENAI_API_KEY` or `ELEVENLABS_API_KEY`; `tts.provider=local_wav` needs no key.
+  - **Video engine:** `quel video render <storyboard.json> --mode marketing|technical|presenter` builds `product_context.json`, routes each scene to a product-grounded `visual_type` (`captured_video_zoom`, `captured_ui_zoom`, `live_tui_mockup`, `product_diagram`, `metric_chart`, max 1–2 style-locked `editorial_art`), runs a Playwright pre-encode QA linter (zero text overlap, zero contain gaps/pillarboxing, >=70% grounded scenes), and encodes 1080p MP4 with phrase-aware word-synced captions. `quel video capture <plan.json> [--approve] [--manual-guided]` records real app footage through approval-gated Web (Playwright), Terminal (controlled PTY), or Desktop (window-scoped Hyprland/Wayland first) drivers with a Ctrl+C/Esc kill switch. In the TUI, `/videogen:<marketing|technical|presenter> <prompt|storyboard.json>` builds a grounded storyboard from a prompt (or uses your storyboard file) and renders into `.quel/media/videos`; `/capture <plan.json>` opens the exact plan in Dev Studio for `y`/`m`/`n` approval.
 - **Reference-image editing:** composer image attachments are forwarded as reference images when the provider supports multimodal input. Prompts can reuse recent thread image artifacts. Gemini Nano Banana receives `inlineData` reference parts, and Cloudflare FLUX.2 sends multipart reference images.
 - **Aspect ratios:** `16:9`, `9:16`, and `1:1` are resolved from prompt intent. Thumbnail prompts default to `16:9`; vertical and square prompts override it.
 - **Prompt director:** `/image` writes directed prompts with style archetypes (`auto`, `technical`, `informative`, `diagram`, `editorial`, `ui-mockup`, `photo`, and thumbnail detection). `/raw-img` bypasses the director.
+
+### Custom providers and agents
+
+Define extra API providers in `~/.config/quel/providers.toml` (override the path with `QUEL_PROVIDERS_TOML`) and custom agent CLIs in `~/.config/quel/agents.toml` (override with `QUEL_AGENTS_TOML`). Both files accept repeated TOML tables; invalid entries are skipped with a warning instead of crashing Quel. API key values are never stored in these files: providers read the key from `api_key_env`, or from the OS keychain alias `custom_provider:<id>`.
+
+`providers.toml` schema: `id` (required, letters/digits/`.`/`_`/`-`), `name` (optional), `api_format` (required: `openai_compat`, `anthropic`, or `gemini`), `base_url` (required `http://` or `https://`), `api_key_env` (optional env var name), `default_model` (optional), `models` (optional static model list), and `models_endpoint` (optional URL, defaults to `{base_url}/models`).
+
+<!-- docs:providers.toml -->
+```toml
+[[provider]]
+id = "groq"
+name = "Groq"
+api_format = "openai_compat"
+base_url = "https://api.groq.com/openai/v1"
+api_key_env = "GROQ_API_KEY"
+default_model = "llama-3.3-70b-versatile"
+models = ["llama-3.3-70b-versatile", "qwen-qwq-32b"]
+
+[[provider]]
+id = "lmstudio"
+name = "LM Studio"
+api_format = "openai_compat"
+base_url = "http://127.0.0.1:1234/v1"
+models = ["local-model-1", "local-model-2"]
+
+[[provider]]
+id = "anthropic-direct"
+name = "Anthropic direct"
+api_format = "anthropic"
+base_url = "https://api.anthropic.com/v1"
+api_key_env = "ANTHROPIC_API_KEY"
+default_model = "claude-sonnet-4-6"
+models = ["claude-sonnet-4-6"]
+```
+
+`agents.toml` schema: `id` (required), `name` (optional), `binary` (required path or name on `PATH`), `args` (optional; defaults to `["{{prompt}}"]`), `resume_args` (optional; used when resuming a session), `models_cmd` (optional argv for live model sync), `output_mode` (optional: `text`, `ndjson`, or `acp`; defaults to `text`), `allow_hosts` (optional host/wildcard list added to the Warden allowlist), and `config_dirs` (optional list of paths such as `~/.aider`, mounted read/write inside Warden). Placeholders `{{prompt}}`, `{{model}}`, `{{cwd}}`, and `{{session_id}}` are replaced literally inside each argv element; no shell is used. Custom agents receive no extra environment variables, and Warden still blocks `~/.ssh`, `~/.gnupg`, `~/.aws`, and `.env` files.
+
+<!-- docs:agents.toml -->
+```toml
+[[agent]]
+id = "aider"
+name = "Aider"
+binary = "aider"
+args = ["--message", "{{prompt}}", "--model", "{{model}}", "--cwd", "{{cwd}}"]
+resume_args = ["--resume", "{{session_id}}", "--message", "{{prompt}}"]
+models_cmd = ["aider", "--list-models"]
+output_mode = "ndjson"
+allow_hosts = ["api.openai.com", "*.openrouter.ai"]
+config_dirs = ["~/.aider", "~/.config/aider"]
+```
 
 ### Benchmarks
 
@@ -119,6 +178,11 @@ Quel is a working early implementation, not a finished product. The following ar
 | `quel-core` | Bots, orchestrator, runtimes, Warden policy, SQLite store, auth, Studio, skills, scheduling |
 | `quel-mux` | PTY/process multiplexing, ring buffers, ACP support, worker pool and memory governor |
 | `quel-rea` | Reverse-engineering and analysis tooling |
+
+Related repositories:
+
+- [quel-web](https://github.com/Prof-bilal/quel-web): Next.js landing site for Quel.
+- [quel-studio](https://github.com/Prof-bilal/quel-studio): on-demand media, video, and marketing studio companion.
 
 ## Requirements
 

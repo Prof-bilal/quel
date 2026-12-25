@@ -1,0 +1,527 @@
+{
+  "cf-diagram-cold": {
+    "label": "cf-diagram-cold",
+    "command": "/imggen Cutaway dark-mode technical illustration of ten small glowing bot actors multiplexed inside a single pooled process chamber, wrapped by a thick translucent Warden bwrap sandbox wall that blocks a key icon and outbound network arrows. Clean visual hierarchy, minimal labels, sharp isometric cutaway, dark UI palette.",
+    "status": "done",
+    "elapsed_s": 7.775,
+    "baseline_pss_mib": 268.55,
+    "peak_pss_mib": 335.94,
+    "post_settle_pss_mib": 9.47,
+    "pss_samples": 98,
+    "new_messages": [
+      {
+        "id": "01a29e8f-c229-7070-9c96-b5d420e410ed",
+        "thread": "direct:@builder",
+        "handle": "@you",
+        "is_user": true,
+        "body": "/imggen Cutaway dark-mode technical illustration of ten small glowing bot actors multiplexed inside a single pooled process chamber, wrapped by a thick translucent Warden bwrap sandbox wall that blocks a key icon and outbound network arrows. Clean visual hierarchy, minimal labels, sharp isometric cutaway, dark UI palette.",
+        "created_at": 1797956551
+      },
+      {
+        "id": "01a29e8f-df57-7032-9cc3-f9f39bddd981",
+        "thread": "direct:@builder",
+        "handle": "@studio",
+        "is_user": false,
+        "body": "Generated real raster image via **`cloudflare/flux-1-schnell`** (372.0 KiB):\n- Saved to `/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22/.quel/media/images/cutaway-dark-mode-technical-illustra-a14cb7.jpg`\n- File: `/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22/.quel/media/images/cutaway-dark-mode-technical-illustra-a14cb7.jpg`\n\nGenerated 1024\u00d71024 JPG via cloudflare/flux-1-schnell. File name and extension match the real image bytes.",
+        "created_at": 1797956558
+      }
+    ],
+    "new_artifacts": [
+      {
+        "id": "art-1797956558-2",
+        "thread": "direct:@builder",
+        "path": "/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22/.quel/media/images/cutaway-dark-mode-technical-illustra-a14cb7.jpg",
+        "kind": "generated_image",
+        "prompt": "Cutaway dark-mode technical illustration of ten small glowing bot actors multiplexed inside a single pooled process chamber, wrapped by a thick translucent Warden bwrap sandbox wall that blocks a key icon and outbound network arrows. Clean visual hierarchy, minimal labels, sharp isometric cutaway, dark UI palette.",
+        "style_type": "imggen",
+        "provider": "Cloudflare Workers AI FLUX ($0 Free)",
+        "created_at": 1797956558
+      }
+    ],
+    "new_files": [
+      {
+        "path": "/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22/.quel/media/images/cutaway-dark-mode-technical-illustra-a14cb7.jpg",
+        "mtime_ns": 1797956558677494156,
+        "size": 380920
+      }
+    ],
+    "pane_tail": "  quel  \u00b7  \u25aa retest-images-2026-12-22  \u00b7  @builder                                                                               0\u25cf 1\u25d0 0\u25cb \u00b7 0 MiB  \u25cf 0.0% idle\n                       \u2502\n  \u25be PROJECTS  [+]      \u2502    #1 default \u00b7 default \u26a1 @builder  (/thread new | /thread list)\n    \u25b8 retest-images-20 \u2502    \u256d\u2500\u2500\u2500\u2500\u2500\u256e  @builder \u00b7 Coding Builder\n  \u25be BOTS               \u2502    \u2502 \u26a1   \u2502  devin / swe-2-flash-medium \u00b7 high\n    \u25d0 \u26a1 @builder      \u2502    \u2570\u2500\u2500\u2500\u2500\u2500\u256f  Worktree: /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22 \u00b7 Loaded from\n                       \u2502  quel.db\n                       \u2502\n                       \u2502  > /imggen Cutaway dark-mode technical illustration of ten small glowing bot actors multiplexed inside a single pooled process\n                       \u2502  chamber, wrapped by a thick translucent Warden bwrap sandbox wall that blocks a key icon and outbound network arrows. Clean visual\n                       \u2502  hierarchy, minimal labels, sharp isometric cutaway, dark UI palette.\n                       \u2502\n                       \u2502  \u25cf \ud83e\udd16 @studio \u00b7 just now\n                       \u2502    \u25b8 [\u2713 imagegen /home/abullah/Documents/agent-l\u2026 \u00b7 7.5s] [t to expand]\n                       \u2502    Generated real raster image via `cloudflare/flux-1-schnell` (372.0 KiB):\n                       \u2502    \u2022 Saved to\n                       \u2502      /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-\n                       \u2502      22/.quel/media/images/cutaway-dark-mode-technical-illustra-a14cb7.jpg\n                       \u2502    \u2022 File:\n                       \u2502      /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-\n                       \u2502      22/.quel/media/images/cutaway-dark-mode-technical-illustra-a14cb7.jpg\n                       \u2502\n                       \u2502    Generated 1024\u00d71024 JPG via cloudflare/flux-1-schnell. File name and extension match the real\n                       \u2502    image bytes.\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502  \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n                       \u2502  > \u2588Message @builder, type @ to switch bot, or / for commands...\n                       \u2502  \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n                       \u2502  \u2713 cloudflare/flux-1-schnell saved /home/abullah/Documents/agent-lean/        @builder \u00b7 swe-2-flash-medium \u00b7 high \u00b7 [\u26a1 full access]\n                       \u2502  Tip: Shift+Tab switches permission mode \u00b7 Ctrl+V pastes screenshots \u00b7 @bot joins mid-chat \u00b7 /thread new to branch\n                       \u2502\n",
+    "baseline_detail": "274996 215809:quel:8539,215840:agy:266457",
+    "post_detail": "9701 215809:quel:9701"
+  },
+  "cf-uimockup-warm": {
+    "label": "cf-uimockup-warm",
+    "command": "/imggen Clean terminal dashboard interface mockup for a local AI coding studio: dark charcoal UI with a left sidebar of ten compact bot indicators, a central terminal log panel, green status pills and a security shield badge in the header. Crisp legible lettering, minimal labels, no code clutter.",
+    "status": "done",
+    "elapsed_s": 8.18,
+    "baseline_pss_mib": 9.47,
+    "peak_pss_mib": 9.65,
+    "post_settle_pss_mib": 9.65,
+    "pss_samples": 103,
+    "new_messages": [
+      {
+        "id": "01a29e8f-ea2a-75a3-85fc-5de964a3d1e5",
+        "thread": "direct:@builder",
+        "handle": "@you",
+        "is_user": true,
+        "body": "/imggen Clean terminal dashboard interface mockup for a local AI coding studio: dark charcoal UI with a left sidebar of ten compact bot indicators, a central terminal log panel, green status pills and a security shield badge in the header. Crisp legible lettering, minimal labels, no code clutter.",
+        "created_at": 1797956561
+      },
+      {
+        "id": "01a29e90-08bb-7538-b00c-9abd945b3f9e",
+        "thread": "direct:@builder",
+        "handle": "@studio",
+        "is_user": false,
+        "body": "Generated real raster image via **`cloudflare/flux-1-schnell`** (255.8 KiB):\n- Saved to `/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22/.quel/media/images/clean-terminal-dashboard-interface-m-72570b.jpg`\n- File: `/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22/.quel/media/images/clean-terminal-dashboard-interface-m-72570b.jpg`\n\nGenerated 1024\u00d71024 JPG via cloudflare/flux-1-schnell. File name and extension match the real image bytes.",
+        "created_at": 1797956569
+      }
+    ],
+    "new_artifacts": [
+      {
+        "id": "art-1797956569-4",
+        "thread": "direct:@builder",
+        "path": "/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22/.quel/media/images/clean-terminal-dashboard-interface-m-72570b.jpg",
+        "kind": "generated_image",
+        "prompt": "Clean terminal dashboard interface mockup for a local AI coding studio: dark charcoal UI with a left sidebar of ten compact bot indicators, a central terminal log panel, green status pills and a security shield badge in the header. Crisp legible lettering, minimal labels, no code clutter.",
+        "style_type": "imggen",
+        "provider": "Cloudflare Workers AI FLUX ($0 Free)",
+        "created_at": 1797956569
+      }
+    ],
+    "new_files": [
+      {
+        "path": "/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22/.quel/media/images/clean-terminal-dashboard-interface-m-72570b.jpg",
+        "mtime_ns": 1797956569274407471,
+        "size": 261898
+      }
+    ],
+    "pane_tail": "  quel  \u00b7  \u25aa retest-images-2026-12-22  \u00b7  @builder                                                                               0\u25cf 1\u25d0 0\u25cb \u00b7 0 MiB  \u25cf 0.0% idle\n                       \u2502\n  \u25be PROJECTS  [+]      \u2502    \u2502 \u26a1   \u2502  devin / swe-2-flash-medium \u00b7 high\n    \u25b8 retest-images-20 \u2502    \u2570\u2500\u2500\u2500\u2500\u2500\u256f  Worktree: /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22 \u00b7 Loaded from\n  \u25be BOTS               \u2502  quel.db\n    \u25d0 \u26a1 @builder      \u2502\n                       \u2502  > /imggen Cutaway dark-mode technical illustration of ten small glowing bot actors multiplexed inside a single pooled process\n                       \u2502  chamber, wrapped by a thick translucent Warden bwrap sandbox wall that blocks a key icon and outbound network arrows. Clean visual\n                       \u2502  hierarchy, minimal labels, sharp isometric cutaway, dark UI palette.\n                       \u2502\n                       \u2502  \u25cf \ud83e\udd16 @studio \u00b7 just now\n                       \u2502    \u25b8 [\u2713 imagegen /home/abullah/Documents/agent-l\u2026 \u00b7 7.5s] [t to expand]\n                       \u2502    Generated real raster image via `cloudflare/flux-1-schnell` (372.0 KiB):\n                       \u2502    \u2022 Saved to\n                       \u2502      /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-\n                       \u2502      22/.quel/media/images/cutaway-dark-mode-technical-illustra-a14cb7.jpg\n                       \u2502    \u2022 File:\n                       \u2502      /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-\n                       \u2502      22/.quel/media/images/cutaway-dark-mode-technical-illustra-a14cb7.jpg\n                       \u2502\n                       \u2502    Generated 1024\u00d71024 JPG via cloudflare/flux-1-schnell. File name and extension match the real\n                       \u2502    image bytes.\n                       \u2502\n                       \u2502  > /imggen Clean terminal dashboard interface mockup for a local AI coding studio: dark charcoal UI with a left sidebar of ten\n                       \u2502  compact bot indicators, a central terminal log panel, green status pills and a security shield badge in the header. Crisp legible\n                       \u2502  lettering, minimal labels, no code clutter.\n                       \u2502\n                       \u2502  \u25cf \ud83e\udd16 @studio \u00b7 just now\n                       \u2502    \u25b8 [\u2713 imagegen /home/abullah/Documents/agent-l\u2026 \u00b7 7.8s] [t to expand]\n                       \u2502    Generated real raster image via `cloudflare/flux-1-schnell` (255.8 KiB):\n                       \u2502    \u2022 Saved to\n                       \u2502      /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-\n                       \u2502      22/.quel/media/images/clean-terminal-dashboard-interface-m-72570b.jpg\n                       \u2502    \u2022 File:\n                       \u2502      /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-\n                       \u2502      22/.quel/media/images/clean-terminal-dashboard-interface-m-72570b.jpg\n                       \u2502\n                       \u2502    Generated 1024\u00d71024 JPG via cloudflare/flux-1-schnell. File name and extension match the real\n                       \u2502    image bytes.\n                       \u2502\n                       \u2502  \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n                       \u2502  > \u2588Message @builder, type @ to switch bot, or / for commands...\n                       \u2502  \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n                       \u2502  \u2713 cloudflare/flux-1-schnell saved /home/abullah/Documents/agent-lean/        @builder \u00b7 swe-2-flash-medium \u00b7 high \u00b7 [\u26a1 full access]\n                       \u2502  Tip: Shift+Tab switches permission mode \u00b7 Ctrl+V pastes screenshots \u00b7 @bot joins mid-chat \u00b7 /thread new to branch\n                       \u2502\n",
+    "baseline_detail": "9701 215809:quel:9701",
+    "post_detail": "9885 215809:quel:9885"
+  },
+  "cf-arch-probe": {
+    "label": "cf-arch-probe",
+    "command": "/imggen System architecture diagram of ten bot actors multiplexed inside one pooled process chamber with a translucent Warden sandbox wall, dark UI palette, minimal labels.",
+    "status": "done",
+    "elapsed_s": 9.389,
+    "baseline_pss_mib": 9.65,
+    "peak_pss_mib": 9.71,
+    "post_settle_pss_mib": 9.39,
+    "pss_samples": 115,
+    "new_messages": [
+      {
+        "id": "01a29e90-135a-74ba-aa59-3f61687f304d",
+        "thread": "direct:@builder",
+        "handle": "@you",
+        "is_user": true,
+        "body": "/imggen System architecture diagram of ten bot actors multiplexed inside one pooled process chamber with a translucent Warden sandbox wall, dark UI palette, minimal labels.",
+        "created_at": 1797956571
+      },
+      {
+        "id": "01a29e90-36fe-7215-8129-5c14496774dd",
+        "thread": "direct:@builder",
+        "handle": "@studio",
+        "is_user": false,
+        "body": "Generated real raster image via **`cloudflare/flux-1-schnell`** (240.1 KiB):\n- Saved to `/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22/.quel/media/images/system-architecture-diagram-of-ten-b-19c09d.jpg`\n- File: `/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22/.quel/media/images/system-architecture-diagram-of-ten-b-19c09d.jpg`\n\nGenerated 1024\u00d71024 JPG via cloudflare/flux-1-schnell. File name and extension match the real image bytes.",
+        "created_at": 1797956581
+      }
+    ],
+    "new_artifacts": [
+      {
+        "id": "art-1797956581-6",
+        "thread": "direct:@builder",
+        "path": "/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22/.quel/media/images/system-architecture-diagram-of-ten-b-19c09d.jpg",
+        "kind": "generated_image",
+        "prompt": "System architecture diagram of ten bot actors multiplexed inside one pooled process chamber with a translucent Warden sandbox wall, dark UI palette, minimal labels.",
+        "style_type": "imggen",
+        "provider": "Cloudflare Workers AI FLUX ($0 Free)",
+        "created_at": 1797956581
+      }
+    ],
+    "new_files": [
+      {
+        "path": "/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22/.quel/media/images/system-architecture-diagram-of-ten-b-19c09d.jpg",
+        "mtime_ns": 1797956581116308815,
+        "size": 245817
+      }
+    ],
+    "pane_tail": "  quel  \u00b7  \u25aa retest-images-2026-12-22  \u00b7  @builder                                                                               0\u25cf 1\u25d0 0\u25cb \u00b7 0 MiB  \u25cf 0.0% idle\n                       \u2502\n  \u25be PROJECTS  [+]      \u2502      22/.quel/media/images/cutaway-dark-mode-technical-illustra-a14cb7.jpg\n    \u25b8 retest-images-20 \u2502\n  \u25be BOTS               \u2502    Generated 1024\u00d71024 JPG via cloudflare/flux-1-schnell. File name and extension match the real\n    \u25d0 \u26a1 @builder      \u2502    image bytes.\n                       \u2502\n                       \u2502  > /imggen Clean terminal dashboard interface mockup for a local AI coding studio: dark charcoal UI with a left sidebar of ten\n                       \u2502  compact bot indicators, a central terminal log panel, green status pills and a security shield badge in the header. Crisp legible\n                       \u2502  lettering, minimal labels, no code clutter.\n                       \u2502\n                       \u2502  \u25cf \ud83e\udd16 @studio \u00b7 just now\n                       \u2502    \u25b8 [\u2713 imagegen /home/abullah/Documents/agent-l\u2026 \u00b7 7.8s] [t to expand]\n                       \u2502    Generated real raster image via `cloudflare/flux-1-schnell` (255.8 KiB):\n                       \u2502    \u2022 Saved to\n                       \u2502      /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-\n                       \u2502      22/.quel/media/images/clean-terminal-dashboard-interface-m-72570b.jpg\n                       \u2502    \u2022 File:\n                       \u2502      /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-\n                       \u2502      22/.quel/media/images/clean-terminal-dashboard-interface-m-72570b.jpg\n                       \u2502\n                       \u2502    Generated 1024\u00d71024 JPG via cloudflare/flux-1-schnell. File name and extension match the real\n                       \u2502    image bytes.\n                       \u2502\n                       \u2502  > /imggen System architecture diagram of ten bot actors multiplexed inside one pooled process chamber with a translucent Warden\n                       \u2502  sandbox wall, dark UI palette, minimal labels.\n                       \u2502\n                       \u2502  \u25cf \ud83e\udd16 @studio \u00b7 just now\n                       \u2502    \u25b8 [\u2713 imagegen /home/abullah/Documents/agent-l\u2026 \u00b7 9.1s] [t to expand]\n                       \u2502    Generated real raster image via `cloudflare/flux-1-schnell` (240.1 KiB):\n                       \u2502    \u2022 Saved to\n                       \u2502      /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-\n                       \u2502      22/.quel/media/images/system-architecture-diagram-of-ten-b-19c09d.jpg\n                       \u2502    \u2022 File:\n                       \u2502      /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-\n                       \u2502      22/.quel/media/images/system-architecture-diagram-of-ten-b-19c09d.jpg\n                       \u2502\n                       \u2502    Generated 1024\u00d71024 JPG via cloudflare/flux-1-schnell. File name and extension match the real\n                       \u2502    image bytes.\n                       \u2502\n                       \u2502  \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n                       \u2502  > \u2588Message @builder, type @ to switch bot, or / for commands...\n                       \u2502  \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n                       \u2502  \u2713 cloudflare/flux-1-schnell saved /home/abullah/Documents/agent-lean/        @builder \u00b7 swe-2-flash-medium \u00b7 high \u00b7 [\u26a1 full access]\n                       \u2502  Tip: Shift+Tab switches permission mode \u00b7 Ctrl+V pastes screenshots \u00b7 @bot joins mid-chat \u00b7 /thread new to branch\n                       \u2502\n",
+    "baseline_detail": "9885 215809:quel:9885",
+    "post_detail": "9613 215809:quel:9613"
+  },
+  "cf-typography-probe": {
+    "label": "cf-typography-probe",
+    "command": "/imggen Clean terminal dashboard interface mockup for a local AI coding studio: dark charcoal UI with a left sidebar of ten compact bot indicators, central terminal log panel, green status pills and a security shield badge in the header. Crisp typography, minimal labels.",
+    "status": "done",
+    "elapsed_s": 5.564,
+    "baseline_pss_mib": 9.39,
+    "peak_pss_mib": 10.09,
+    "post_settle_pss_mib": 10.09,
+    "pss_samples": 77,
+    "new_messages": [
+      {
+        "id": "01a29e90-4201-739b-8e21-4ebf6082d7cf",
+        "thread": "direct:@builder",
+        "handle": "@you",
+        "is_user": true,
+        "body": "/imggen Clean terminal dashboard interface mockup for a local AI coding studio: dark charcoal UI with a left sidebar of ten compact bot indicators, central terminal log panel, green status pills and a security shield badge in the header. Crisp typography, minimal labels.",
+        "created_at": 1797956583
+      },
+      {
+        "id": "01a29e90-5681-700d-88dd-0b7614cd58aa",
+        "thread": "direct:@builder",
+        "handle": "@studio",
+        "is_user": false,
+        "body": "Generated real raster image via **`cloudflare/flux-1-schnell`** (420.5 KiB):\n- Saved to `/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22/.quel/media/images/clean-terminal-dashboard-interface-m-215d09.jpg`\n- File: `/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22/.quel/media/images/clean-terminal-dashboard-interface-m-215d09.jpg`\n\nGenerated 1024\u00d71024 JPG via cloudflare/flux-1-schnell. File name and extension match the real image bytes.",
+        "created_at": 1797956589
+      }
+    ],
+    "new_artifacts": [
+      {
+        "id": "art-1797956589-8",
+        "thread": "direct:@builder",
+        "path": "/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22/.quel/media/images/clean-terminal-dashboard-interface-m-215d09.jpg",
+        "kind": "generated_image",
+        "prompt": "Clean terminal dashboard interface mockup for a local AI coding studio: dark charcoal UI with a left sidebar of ten compact bot indicators, central terminal log panel, green status pills and a security shield badge in the header. Crisp typography, minimal labels.",
+        "style_type": "imggen",
+        "provider": "Cloudflare Workers AI FLUX ($0 Free)",
+        "created_at": 1797956589
+      }
+    ],
+    "new_files": [
+      {
+        "path": "/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22/.quel/media/images/clean-terminal-dashboard-interface-m-215d09.jpg",
+        "mtime_ns": 1797956589184240540,
+        "size": 430614
+      }
+    ],
+    "pane_tail": "  quel  \u00b7  \u25aa retest-images-2026-12-22  \u00b7  @builder                                                                               0\u25cf 1\u25d0 0\u25cb \u00b7 0 MiB  \u25cf 0.0% idle\n                       \u2502\n  \u25be PROJECTS  [+]      \u2502      22/.quel/media/images/clean-terminal-dashboard-interface-m-72570b.jpg\n    \u25b8 retest-images-20 \u2502\n  \u25be BOTS               \u2502    Generated 1024\u00d71024 JPG via cloudflare/flux-1-schnell. File name and extension match the real\n    \u25d0 \u26a1 @builder      \u2502    image bytes.\n                       \u2502\n                       \u2502  > /imggen System architecture diagram of ten bot actors multiplexed inside one pooled process chamber with a translucent Warden\n                       \u2502  sandbox wall, dark UI palette, minimal labels.\n                       \u2502\n                       \u2502  \u25cf \ud83e\udd16 @studio \u00b7 just now\n                       \u2502    \u25b8 [\u2713 imagegen /home/abullah/Documents/agent-l\u2026 \u00b7 9.1s] [t to expand]\n                       \u2502    Generated real raster image via `cloudflare/flux-1-schnell` (240.1 KiB):\n                       \u2502    \u2022 Saved to\n                       \u2502      /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-\n                       \u2502      22/.quel/media/images/system-architecture-diagram-of-ten-b-19c09d.jpg\n                       \u2502    \u2022 File:\n                       \u2502      /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-\n                       \u2502      22/.quel/media/images/system-architecture-diagram-of-ten-b-19c09d.jpg\n                       \u2502\n                       \u2502    Generated 1024\u00d71024 JPG via cloudflare/flux-1-schnell. File name and extension match the real\n                       \u2502    image bytes.\n                       \u2502\n                       \u2502  > /imggen Clean terminal dashboard interface mockup for a local AI coding studio: dark charcoal UI with a left sidebar of ten\n                       \u2502  compact bot indicators, central terminal log panel, green status pills and a security shield badge in the header. Crisp typography,\n                       \u2502  minimal labels.\n                       \u2502\n                       \u2502  \u25cf \ud83e\udd16 @studio \u00b7 just now\n                       \u2502    \u25b8 [\u2713 imagegen /home/abullah/Documents/agent-l\u2026 \u00b7 5.2s] [t to expand]\n                       \u2502    Generated real raster image via `cloudflare/flux-1-schnell` (420.5 KiB):\n                       \u2502    \u2022 Saved to\n                       \u2502      /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-\n                       \u2502      22/.quel/media/images/clean-terminal-dashboard-interface-m-215d09.jpg\n                       \u2502    \u2022 File:\n                       \u2502      /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-\n                       \u2502      22/.quel/media/images/clean-terminal-dashboard-interface-m-215d09.jpg\n                       \u2502\n                       \u2502    Generated 1024\u00d71024 JPG via cloudflare/flux-1-schnell. File name and extension match the real\n                       \u2502    image bytes.\n                       \u2502\n                       \u2502  \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n                       \u2502  > \u2588Message @builder, type @ to switch bot, or / for commands...\n                       \u2502  \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n                       \u2502  \u2713 cloudflare/flux-1-schnell saved /home/abullah/Documents/agent-lean/        @builder \u00b7 swe-2-flash-medium \u00b7 high \u00b7 [\u26a1 full access]\n                       \u2502  Tip: Shift+Tab switches permission mode \u00b7 Ctrl+V pastes screenshots \u00b7 @bot joins mid-chat \u00b7 /thread new to branch\n                       \u2502\n",
+    "baseline_detail": "9613 215809:quel:9613",
+    "post_detail": "10329 215809:quel:10329"
+  },
+  "cf-vector-route-note": {
+    "label": "cf-vector-route-note",
+    "command": "/imggen Benchmark comparison card: 3,300 MiB and 48 processes vs 609 MiB and 10 processes. Dark mode, crisp text.",
+    "status": "done",
+    "elapsed_s": 2.335,
+    "baseline_pss_mib": 10.09,
+    "peak_pss_mib": 40.07,
+    "post_settle_pss_mib": 11.96,
+    "pss_samples": 45,
+    "new_messages": [
+      {
+        "id": "01a29e90-60c8-7701-9109-418d9ab287d3",
+        "thread": "direct:@builder",
+        "handle": "@you",
+        "is_user": true,
+        "body": "/imggen Benchmark comparison card: 3,300 MiB and 48 processes vs 609 MiB and 10 processes. Dark mode, crisp text.",
+        "created_at": 1797956591
+      },
+      {
+        "id": "01a29e90-68c6-76a4-8194-0d1ed674f706",
+        "thread": "direct:@builder",
+        "handle": "@studio",
+        "is_user": false,
+        "body": "Generated real raster image via **`local/resvg-svg ($0 offline)`** (59.3 KiB):\n- Saved to `/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22/.quel/media/images/benchmark-comparison-card-5a3c8fe6.png`\n- File: `/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22/.quel/media/images/benchmark-comparison-card-5a3c8fe6.png`\n\nTemplate: `benchmark_chart` \u00b7 1600\u00d7900 px \u00b7 Review: passed \u00b7 template `benchmark_chart` \u00b7 1600\u00d7900 px \u00b7 prompt coverage 100% \u00b7 attempts 1\nRendered locally with resvg ($0 offline). SVG source: `/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22/.quel/media/images/benchmark-comparison-card-5a3c8fe6.svg`\nPrompt requests a text/data/social template, so Quel routed it to the local vector engine instead of `Cloudflare Workers AI FLUX ($0 Free)` (exact text, deterministic layout, $0).\nHTTP provider `Cloudflare Workers AI FLUX ($0 Free)` failed; rendered local SVG fallback.",
+        "created_at": 1797956593
+      }
+    ],
+    "new_artifacts": [
+      {
+        "id": "art-1797956593-10",
+        "thread": "direct:@builder",
+        "path": "/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22/.quel/media/images/benchmark-comparison-card-5a3c8fe6.png",
+        "kind": "generated_image",
+        "prompt": "Benchmark comparison card: 3,300 MiB and 48 processes vs 609 MiB and 10 processes. Dark mode, crisp text.",
+        "style_type": "imggen",
+        "provider": "Cloudflare Workers AI FLUX ($0 Free)",
+        "created_at": 1797956593
+      }
+    ],
+    "new_files": [
+      {
+        "path": "/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22/.quel/media/images/benchmark-comparison-card-5a3c8fe6.svg",
+        "mtime_ns": 1797956593861200576,
+        "size": 1250
+      },
+      {
+        "path": "/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22/.quel/media/images/benchmark-comparison-card-5a3c8fe6.png",
+        "mtime_ns": 1797956593861200576,
+        "size": 60694
+      }
+    ],
+    "pane_tail": "                                                        0\u25cf 1\u25d0 0\u25cb \u00b7 0 MiB  \u25cf 0.0% idle\n                       \u2502\n  \u25be PROJECTS  [+]      \u2502  > /imggen Clean terminal dashboard interface mockup for a local AI coding studio: dark charcoal UI with a left sidebar of ten\n    \u25b8 retest-images-20 \u2502  compact bot indicators, central terminal log panel, green status pills and a security shield badge in the header. Crisp typography,\n  \u25be BOTS               \u2502  minimal labels.\n    \u25d0 \u26a1 @builder      \u2502\n                       \u2502  \u25cf \ud83e\udd16 @studio \u00b7 just now\n                       \u2502    \u25b8 [\u2713 imagegen /home/abullah/Documents/agent-l\u2026 \u00b7 5.2s] [t to expand]\n                       \u2502    Generated real raster image via `cloudflare/flux-1-schnell` (420.5 KiB):\n                       \u2502    \u2022 Saved to\n                       \u2502      /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-\n                       \u2502      22/.quel/media/images/clean-terminal-dashboard-interface-m-215d09.jpg\n                       \u2502    \u2022 File:\n                       \u2502      /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-\n                       \u2502      22/.quel/media/images/clean-terminal-dashboard-interface-m-215d09.jpg\n                       \u2502\n                       \u2502    Generated 1024\u00d71024 JPG via cloudflare/flux-1-schnell. File name and extension match the real\n                       \u2502    image bytes.\n                       \u2502\n                       \u2502  > /imggen Benchmark comparison card: 3,300 MiB and 48 processes vs 609 MiB and 10 processes. Dark mode, crisp text.\n                       \u2502\n                       \u2502  \u25cf \ud83e\udd16 @studio \u00b7 just now\n                       \u2502    \u25b8 [\u2713 imagegen /home/abullah/Documents/agent-l\u2026 \u00b7 2.0s] [t to expand]\n                       \u2502    Generated real raster image via `local/resvg-svg ($0 offline)` (59.3 KiB):\n                       \u2502    \u2022 Saved to\n                       \u2502      /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-\n                       \u2502      22/.quel/media/images/benchmark-comparison-card-5a3c8fe6.png\n                       \u2502    \u2022 File:\n                       \u2502      /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-\n                       \u2502      22/.quel/media/images/benchmark-comparison-card-5a3c8fe6.png\n                       \u2502\n                       \u2502    Template: benchmark_chart \u00b7 1600\u00d7900 px \u00b7 Review: passed \u00b7 template benchmark_chart \u00b7 1600\u00d7900\n                       \u2502    px \u00b7 prompt coverage 100% \u00b7 attempts 1\n                       \u2502    Rendered locally with resvg ($0 offline). SVG source:\n                       \u2502    /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22\n                       \u2502    /.quel/media/images/benchmark-comparison-card-5a3c8fe6.svg\n                       \u2502    Prompt requests a text/data/social template, so Quel routed it to the local vector engine\n                       \u2502    instead of Cloudflare Workers AI FLUX ($0 Free) (exact text, deterministic layout, $0).\n                       \u2502    HTTP provider Cloudflare Workers AI FLUX ($0 Free) failed; rendered local SVG fallback.\n                       \u2502\n                       \u2502  \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n                       \u2502  > \u2588Message @builder, type @ to switch bot, or / for commands...\n                       \u2502  \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n                       \u2502  \u2713 local/resvg-svg ($0 offline) saved /home/abullah/Documents/agent-le        @builder \u00b7 swe-2-flash-medium \u00b7 high \u00b7 [\u26a1 full access]\n                       \u2502  Tip: Shift+Tab switches permission mode \u00b7 Ctrl+V pastes screenshots \u00b7 @bot joins mid-chat \u00b7 /thread new to branch\n                       \u2502\n",
+    "baseline_detail": "10329 215809:quel:10329",
+    "post_detail": "12247 215809:quel:12247"
+  },
+  "legacy-free-image-raw-cold": {
+    "label": "legacy-free-image-raw-cold",
+    "command": "/rawimage Isometric studio visual of a tiny brass-and-slate autonomous bot sitting calmly inside a translucent glass shield cube on a matte dark desk, soft warm rim light, minimalist premium editorial product photo, visually communicating lightweight, safe and always under control, no code, no text, no jargon.",
+    "status": "done",
+    "elapsed_s": 7.787,
+    "baseline_pss_mib": 298.71,
+    "peak_pss_mib": 298.75,
+    "post_settle_pss_mib": 9.43,
+    "pss_samples": 98,
+    "new_messages": [
+      {
+        "id": "01a29e90-906a-7205-8f78-8a61d0e0e1a9",
+        "thread": "direct:@builder",
+        "handle": "@you",
+        "is_user": true,
+        "body": "/rawimage Isometric studio visual of a tiny brass-and-slate autonomous bot sitting calmly inside a translucent glass shield cube on a matte dark desk, soft warm rim light, minimalist premium editorial product photo, visually communicating lightweight, safe and always under control, no code, no text, no jargon.",
+        "created_at": 1797956604
+      },
+      {
+        "id": "01a29e90-ad91-7237-8c33-278986e62983",
+        "thread": "direct:@builder",
+        "handle": "@studio",
+        "is_user": false,
+        "body": "Generated real raster image via **`legacy-free-image/flux`** (38.8 KiB):\n- Saved to `/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22/.quel/media/images/isometric-studio-visual-of-a-tiny-br-137815.jpg`\n- File: `/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22/.quel/media/images/isometric-studio-visual-of-a-tiny-br-137815.jpg`\n\nGenerated 1024\u00d7576 JPG via legacy-free-image/flux. File name and extension match the real image bytes.",
+        "created_at": 1797956611
+      }
+    ],
+    "new_artifacts": [
+      {
+        "id": "art-1797956611-2",
+        "thread": "direct:@builder",
+        "path": "/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22/.quel/media/images/isometric-studio-visual-of-a-tiny-br-137815.jpg",
+        "kind": "generated_image",
+        "prompt": "Isometric studio visual of a tiny brass-and-slate autonomous bot sitting calmly inside a translucent glass shield cube on a matte dark desk, soft warm rim light, minimalist premium editorial product photo, visually communicating lightweight, safe and always under control, no code, no text, no jargon.",
+        "style_type": "rawimage",
+        "provider": "Legacy Free Image FLUX ($0 \u00b7 No API Key!)",
+        "created_at": 1797956611
+      }
+    ],
+    "new_files": [
+      {
+        "path": "/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22/.quel/media/images/isometric-studio-visual-of-a-tiny-br-137815.jpg",
+        "mtime_ns": 1797956611472047592,
+        "size": 39682
+      }
+    ],
+    "pane_tail": "  quel  \u00b7  \u25aa retest-images-2026-12-22  \u00b7  @builder                                                                               0\u25cf 1\u25d0 0\u25cb \u00b7 0 MiB  \u25cf 0.0% idle\n                       \u2502\n  \u25be PROJECTS  [+]      \u2502    #1 default \u00b7 default \u26a1 @builder  (/thread new | /thread list)\n    \u25b8 retest-images-20 \u2502    \u256d\u2500\u2500\u2500\u2500\u2500\u256e  @builder \u00b7 Coding Builder\n  \u25be BOTS               \u2502    \u2502 \u26a1   \u2502  devin / swe-2-flash-medium \u00b7 high\n    \u25d0 \u26a1 @builder      \u2502    \u2570\u2500\u2500\u2500\u2500\u2500\u256f  Worktree: /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22 \u00b7 Loaded from\n                       \u2502  quel.db\n                       \u2502\n                       \u2502  > /rawimage Isometric studio visual of a tiny brass-and-slate autonomous bot sitting calmly inside a translucent glass shield cube\n                       \u2502  on a matte dark desk, soft warm rim light, minimalist premium editorial product photo, visually communicating lightweight, safe and\n                       \u2502  always under control, no code, no text, no jargon.\n                       \u2502\n                       \u2502  \u25cf \ud83e\udd16 @studio \u00b7 just now\n                       \u2502    \u25b8 [\u2713 imagegen /home/abullah/Documents/agent-l\u2026 \u00b7 7.5s] [t to expand]\n                       \u2502    Generated real raster image via `legacy-free-image/flux` (38.8 KiB):\n                       \u2502    \u2022 Saved to\n                       \u2502      /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-\n                       \u2502      22/.quel/media/images/isometric-studio-visual-of-a-tiny-br-137815.jpg\n                       \u2502    \u2022 File:\n                       \u2502      /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-\n                       \u2502      22/.quel/media/images/isometric-studio-visual-of-a-tiny-br-137815.jpg\n                       \u2502\n                       \u2502    Generated 1024\u00d7576 JPG via legacy-free-image/flux. File name and extension match the real image\n                       \u2502    bytes.\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502  \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n                       \u2502  > \u2588Message @builder, type @ to switch bot, or / for commands...\n                       \u2502  \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n                       \u2502  \u2713 legacy-free-image/flux saved /home/abullah/Documents/agent-lean/quel/ben        @builder \u00b7 swe-2-flash-medium \u00b7 high \u00b7 [\u26a1 full access]\n                       \u2502  Tip: Shift+Tab switches permission mode \u00b7 Ctrl+V pastes screenshots \u00b7 @bot joins mid-chat \u00b7 /thread new to branch\n                       \u2502\n",
+    "baseline_detail": "305880 217397:quel:9028,217416:agy:296852",
+    "post_detail": "9652 217397:quel:9652"
+  },
+  "legacy-free-image-raw-immediate-warm": {
+    "label": "legacy-free-image-raw-immediate-warm",
+    "command": "/rawimage Isometric studio visual of a tiny brass-and-slate autonomous bot sitting calmly inside a translucent glass shield cube on a matte dark desk, soft warm rim light, minimalist premium editorial product photo, visually communicating lightweight, safe and always under control, no code, no text, no jargon.",
+    "status": "done",
+    "elapsed_s": 0.924,
+    "baseline_pss_mib": 9.43,
+    "peak_pss_mib": 40.08,
+    "post_settle_pss_mib": 11.67,
+    "pss_samples": 31,
+    "new_messages": [
+      {
+        "id": "01a29e90-b869-7273-adc8-030df11570fb",
+        "thread": "direct:@builder",
+        "handle": "@you",
+        "is_user": true,
+        "body": "/rawimage Isometric studio visual of a tiny brass-and-slate autonomous bot sitting calmly inside a translucent glass shield cube on a matte dark desk, soft warm rim light, minimalist premium editorial product photo, visually communicating lightweight, safe and always under control, no code, no text, no jargon.",
+        "created_at": 1797956614
+      },
+      {
+        "id": "01a29e90-bad0-7791-8b0b-14bab0af489e",
+        "thread": "direct:@builder",
+        "handle": "@studio",
+        "is_user": false,
+        "body": "Generated real raster image via **`local/resvg-svg ($0 offline)`** (88.2 KiB):\n- Saved to `/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22/.quel/media/images/isometric-studio-visual-of-a-tiny-brass-and-slat-5aeb8c7b.png`\n- File: `/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22/.quel/media/images/isometric-studio-visual-of-a-tiny-brass-and-slat-5aeb8c7b.png`\n\nTemplate: `editorial_card` \u00b7 1600\u00d7900 px \u00b7 Review: needs attention \u00b7 template `editorial_card` \u00b7 1600\u00d7900 px \u00b7 prompt coverage 100% \u00b7 attempts 2 \u00b7 notes: out of safe bounds: Isometric studio visual of a tiny b\u2026\nRendered locally with resvg ($0 offline). SVG source: `/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22/.quel/media/images/isometric-studio-visual-of-a-tiny-brass-and-slat-5aeb8c7b.svg`\nHTTP provider `Legacy Free Image FLUX ($0 \u00b7 No API Key!)` failed: Legacy Free Image FLUX error (402 Payment Required): {\"status\":402,\"success\":false,\"error\":{\"code\":\"FREE_LIMIT\",\"message\":\"Free limit reached: 1 image every 45 seconds per network. Retry after 37s, or get unlimite; rendered local SVG fallback.",
+        "created_at": 1797956614
+      }
+    ],
+    "new_artifacts": [
+      {
+        "id": "art-1797956614-4",
+        "thread": "direct:@builder",
+        "path": "/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22/.quel/media/images/isometric-studio-visual-of-a-tiny-brass-and-slat-5aeb8c7b.png",
+        "kind": "generated_image",
+        "prompt": "Isometric studio visual of a tiny brass-and-slate autonomous bot sitting calmly inside a translucent glass shield cube on a matte dark desk, soft warm rim light, minimalist premium editorial product photo, visually communicating lightweight, safe and always under control, no code, no text, no jargon.",
+        "style_type": "rawimage",
+        "provider": "Legacy Free Image FLUX ($0 \u00b7 No API Key!)",
+        "created_at": 1797956614
+      }
+    ],
+    "new_files": [
+      {
+        "path": "/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22/.quel/media/images/isometric-studio-visual-of-a-tiny-brass-and-slat-5aeb8c7b.svg",
+        "mtime_ns": 1797956614861017709,
+        "size": 1890
+      },
+      {
+        "path": "/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22/.quel/media/images/isometric-studio-visual-of-a-tiny-brass-and-slat-5aeb8c7b.png",
+        "mtime_ns": 1797956614861017709,
+        "size": 90277
+      }
+    ],
+    "pane_tail": "                       \u2502\n  \u25be PROJECTS  [+]      \u2502  \u25cf \ud83e\udd16 @studio \u00b7 just now\n    \u25b8 retest-images-20 \u2502    \u25b8 [\u2713 imagegen /home/abullah/Documents/agent-l\u2026 \u00b7 7.5s] [t to expand]\n  \u25be BOTS               \u2502    Generated real raster image via `legacy-free-image/flux` (38.8 KiB):\n    \u25d0 \u26a1 @builder      \u2502    \u2022 Saved to\n                       \u2502      /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-\n                       \u2502      22/.quel/media/images/isometric-studio-visual-of-a-tiny-br-137815.jpg\n                       \u2502    \u2022 File:\n                       \u2502      /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-\n                       \u2502      22/.quel/media/images/isometric-studio-visual-of-a-tiny-br-137815.jpg\n                       \u2502\n                       \u2502    Generated 1024\u00d7576 JPG via legacy-free-image/flux. File name and extension match the real image\n                       \u2502    bytes.\n                       \u2502\n                       \u2502  > /rawimage Isometric studio visual of a tiny brass-and-slate autonomous bot sitting calmly inside a translucent glass shield cube\n                       \u2502  on a matte dark desk, soft warm rim light, minimalist premium editorial product photo, visually communicating lightweight, safe and\n                       \u2502  always under control, no code, no text, no jargon.\n                       \u2502\n                       \u2502  \u25cf \ud83e\udd16 @studio \u00b7 just now\n                       \u2502    \u25b8 [\u2713 imagegen /home/abullah/Documents/agent-l\u2026 \u00b7 613ms] [t to expand]\n                       \u2502    Generated real raster image via `local/resvg-svg ($0 offline)` (88.2 KiB):\n                       \u2502    \u2022 Saved to\n                       \u2502      /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-\n                       \u2502      22/.quel/media/images/isometric-studio-visual-of-a-tiny-brass-and-slat-5aeb8c7b.png\n                       \u2502    \u2022 File:\n                       \u2502      /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-\n                       \u2502      22/.quel/media/images/isometric-studio-visual-of-a-tiny-brass-and-slat-5aeb8c7b.png\n                       \u2502\n                       \u2502    Template: editorial_card \u00b7 1600\u00d7900 px \u00b7 Review: needs attention \u00b7 template editorial_card \u00b7\n                       \u2502    1600\u00d7900 px \u00b7 prompt coverage 100% \u00b7 attempts 2 \u00b7 notes: out of safe bounds: Isometric studio\n                       \u2502    visual of a tiny b\u2026\n                       \u2502    Rendered locally with resvg ($0 offline). SVG source:\n                       \u2502    /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22\n                       \u2502    /.quel/media/images/isometric-studio-visual-of-a-tiny-brass-and-slat-5aeb8c7b.svg\n                       \u2502    HTTP provider Legacy Free Image FLUX ($0 \u00b7 No API Key!) failed: Legacy Free Image FLUX error (402\n                       \u2502    Payment Required): {\"status\":402,\"success\":false,\"error\":{\"code\":\"FREE_LIMIT\",\"message\":\"Free\n                       \u2502    limit reached: 1 image every 45 seconds per network. Retry after 37s, or get unlimite;\n                       \u2502    rendered local SVG fallback.\n                       \u2502\n                       \u2502  \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n                       \u2502  > \u2588Message @builder, type @ to switch bot, or / for commands...\n                       \u2502  \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n                       \u2502  \u2713 local/resvg-svg ($0 offline) saved /home/abullah/Documents/agent-le        @builder \u00b7 swe-2-flash-medium \u00b7 high \u00b7 [\u26a1 full access]\n                       \u2502  Tip: Shift+Tab switches permission mode \u00b7 Ctrl+V pastes screenshots \u00b7 @bot joins mid-chat \u00b7 /thread new to branch\n                       \u2502\n",
+    "baseline_detail": "9652 217397:quel:9652",
+    "post_detail": "11946 217397:quel:11946"
+  },
+  "legacy-free-image-raw-after-47s": {
+    "label": "legacy-free-image-raw-after-47s",
+    "command": "/rawimage Isometric studio visual of a tiny brass-and-slate autonomous bot sitting calmly inside a translucent glass shield cube on a matte dark desk, soft warm rim light, minimalist premium editorial product photo, visually communicating lightweight, safe and always under control, no code, no text, no jargon.",
+    "status": "done",
+    "elapsed_s": 3.55,
+    "baseline_pss_mib": 11.67,
+    "peak_pss_mib": 40.17,
+    "post_settle_pss_mib": 11.75,
+    "pss_samples": 56,
+    "new_messages": [
+      {
+        "id": "01a29e91-7d50-74c3-ac40-e3c9173a4b33",
+        "thread": "direct:@builder",
+        "handle": "@you",
+        "is_user": true,
+        "body": "/rawimage Isometric studio visual of a tiny brass-and-slate autonomous bot sitting calmly inside a translucent glass shield cube on a matte dark desk, soft warm rim light, minimalist premium editorial product photo, visually communicating lightweight, safe and always under control, no code, no text, no jargon.",
+        "created_at": 1797956664
+      },
+      {
+        "id": "01a29e91-89b3-7009-9362-518a542ca81e",
+        "thread": "direct:@builder",
+        "handle": "@studio",
+        "is_user": false,
+        "body": "Generated real raster image via **`local/resvg-svg ($0 offline)`** (88.2 KiB):\n- Saved to `/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22/.quel/media/images/isometric-studio-visual-of-a-tiny-brass-and-slat-38c3f21b.png`\n- File: `/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22/.quel/media/images/isometric-studio-visual-of-a-tiny-brass-and-slat-38c3f21b.png`\n\nTemplate: `editorial_card` \u00b7 1600\u00d7900 px \u00b7 Review: needs attention \u00b7 template `editorial_card` \u00b7 1600\u00d7900 px \u00b7 prompt coverage 100% \u00b7 attempts 2 \u00b7 notes: out of safe bounds: Isometric studio visual of a tiny b\u2026\nRendered locally with resvg ($0 offline). SVG source: `/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22/.quel/media/images/isometric-studio-visual-of-a-tiny-brass-and-slat-38c3f21b.svg`\nHTTP provider `Legacy Free Image FLUX ($0 \u00b7 No API Key!)` failed: Legacy Free Image FLUX error (402 Payment Required): {\"status\":402,\"success\":false,\"error\":{\"code\":\"FREE_LIMIT\",\"message\":\"Free limit reached: 1 image every 45 seconds per network. Retry after 43s, or get unlimite; rendered local SVG fallback.",
+        "created_at": 1797956667
+      }
+    ],
+    "new_artifacts": [
+      {
+        "id": "art-1797956667-6",
+        "thread": "direct:@builder",
+        "path": "/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22/.quel/media/images/isometric-studio-visual-of-a-tiny-brass-and-slat-38c3f21b.png",
+        "kind": "generated_image",
+        "prompt": "Isometric studio visual of a tiny brass-and-slate autonomous bot sitting calmly inside a translucent glass shield cube on a matte dark desk, soft warm rim light, minimalist premium editorial product photo, visually communicating lightweight, safe and always under control, no code, no text, no jargon.",
+        "style_type": "rawimage",
+        "provider": "Legacy Free Image FLUX ($0 \u00b7 No API Key!)",
+        "created_at": 1797956667
+      }
+    ],
+    "new_files": [
+      {
+        "path": "/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22/.quel/media/images/isometric-studio-visual-of-a-tiny-brass-and-slat-38c3f21b.svg",
+        "mtime_ns": 1797956667825532865,
+        "size": 1890
+      },
+      {
+        "path": "/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22/.quel/media/images/isometric-studio-visual-of-a-tiny-brass-and-slat-38c3f21b.png",
+        "mtime_ns": 1797956667825532865,
+        "size": 90277
+      }
+    ],
+    "pane_tail": " \u00b7 1600\u00d7900 px \u00b7 Review: needs attention \u00b7 template editorial_card \u00b7\n    \u25d0 \u26a1 @builder      \u2502    1600\u00d7900 px \u00b7 prompt coverage 100% \u00b7 attempts 2 \u00b7 notes: out of safe bounds: Isometric studio\n                       \u2502    visual of a tiny b\u2026\n                       \u2502    Rendered locally with resvg ($0 offline). SVG source:\n                       \u2502    /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22\n                       \u2502    /.quel/media/images/isometric-studio-visual-of-a-tiny-brass-and-slat-5aeb8c7b.svg\n                       \u2502    HTTP provider Legacy Free Image FLUX ($0 \u00b7 No API Key!) failed: Legacy Free Image FLUX error (402\n                       \u2502    Payment Required): {\"status\":402,\"success\":false,\"error\":{\"code\":\"FREE_LIMIT\",\"message\":\"Free\n                       \u2502    limit reached: 1 image every 45 seconds per network. Retry after 37s, or get unlimite;\n                       \u2502    rendered local SVG fallback.\n                       \u2502\n                       \u2502  > /rawimage Isometric studio visual of a tiny brass-and-slate autonomous bot sitting calmly inside a translucent glass shield cube\n                       \u2502  on a matte dark desk, soft warm rim light, minimalist premium editorial product photo, visually communicating lightweight, safe and\n                       \u2502  always under control, no code, no text, no jargon.\n                       \u2502\n                       \u2502  \u25cf \ud83e\udd16 @studio \u00b7 just now\n                       \u2502    \u25b8 [\u2713 imagegen /home/abullah/Documents/agent-l\u2026 \u00b7 3.2s] [t to expand]\n                       \u2502    Generated real raster image via `local/resvg-svg ($0 offline)` (88.2 KiB):\n                       \u2502    \u2022 Saved to\n                       \u2502      /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-\n                       \u2502      22/.quel/media/images/isometric-studio-visual-of-a-tiny-brass-and-slat-38c3f21b.png\n                       \u2502    \u2022 File:\n                       \u2502      /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-\n                       \u2502      22/.quel/media/images/isometric-studio-visual-of-a-tiny-brass-and-slat-38c3f21b.png\n                       \u2502\n                       \u2502    Template: editorial_card \u00b7 1600\u00d7900 px \u00b7 Review: needs attention \u00b7 template editorial_card \u00b7\n                       \u2502    1600\u00d7900 px \u00b7 prompt coverage 100% \u00b7 attempts 2 \u00b7 notes: out of safe bounds: Isometric studio\n                       \u2502    visual of a tiny b\u2026\n                       \u2502    Rendered locally with resvg ($0 offline). SVG source:\n                       \u2502    /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22\n                       \u2502    /.quel/media/images/isometric-studio-visual-of-a-tiny-brass-and-slat-38c3f21b.svg\n                       \u2502    HTTP provider Legacy Free Image FLUX ($0 \u00b7 No API Key!) failed: Legacy Free Image FLUX error (402\n                       \u2502    Payment Required): {\"status\":402,\"success\":false,\"error\":{\"code\":\"FREE_LIMIT\",\"message\":\"Free\n                       \u2502    limit reached: 1 image every 45 seconds per network. Retry after 43s, or get unlimite;\n                       \u2502    rendered local SVG fallback.\n                       \u2502\n                       \u2502  \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n                       \u2502  > \u2588Message @builder, type @ to switch bot, or / for commands...\n                       \u2502  \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n                       \u2502  \u2713 local/resvg-svg ($0 offline) saved /home/abullah/Documents/agent-le        @builder \u00b7 swe-2-flash-medium \u00b7 high \u00b7 [\u26a1 full access]\n                       \u2502  Tip: Shift+Tab switches permission mode \u00b7 Ctrl+V pastes screenshots \u00b7 @bot joins mid-chat \u00b7 /thread new to branch\n                       \u2502\n",
+    "baseline_detail": "11946 217397:quel:11946",
+    "post_detail": "12030 217397:quel:12030"
+  },
+  "local-svg-imggen": {
+    "label": "local-svg-imggen",
+    "command": "/imggen --local Minimalist mascot and brand mark for Quel: a clean geometric bot emblem paired with a compact shield badge representing Warden containment. Vector SVG only, crisp at 64x64 and 1024x1024, legible on dark and light backgrounds, flat vector, zero raster artifacts, no gradients, no text.",
+    "status": "done",
+    "elapsed_s": 0.313,
+    "baseline_pss_mib": 8.84,
+    "peak_pss_mib": 38.59,
+    "post_settle_pss_mib": 11.12,
+    "pss_samples": 26,
+    "new_messages": [
+      {
+        "id": "01a29e91-b0ac-71ba-819c-bf8e168e33a1",
+        "thread": "direct:@builder",
+        "handle": "@you",
+        "is_user": true,
+        "body": "/imggen --local Minimalist mascot and brand mark for Quel: a clean geometric bot emblem paired with a compact shield badge representing Warden containment. Vector SVG only, crisp at 64x64 and 1024x1024, legible on dark and light backgrounds, flat vector, zero raster artifacts, no gradients, no text.",
+        "created_at": 1797956677
+      },
+      {
+        "id": "01a29e91-b148-7199-ac5c-6ea7a76f0d98",
+        "thread": "direct:@builder",
+        "handle": "@studio",
+        "is_user": false,
+        "body": "Generated real raster image via **`local/resvg-svg ($0 offline)`** (103.4 KiB):\n- Saved to `/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22/.quel/media/images/minimalist-mascot-and-brand-mark-for-quel-a-clea-a8ae64cd.png`\n- File: `/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22/.quel/media/images/minimalist-mascot-and-brand-mark-for-quel-a-clea-a8ae64cd.png`\n\nTemplate: `editorial_card` \u00b7 1600\u00d7900 px \u00b7 Review: passed \u00b7 template `editorial_card` \u00b7 1600\u00d7900 px \u00b7 prompt coverage 100% \u00b7 attempts 1\nRendered locally with resvg ($0 offline). SVG source: `/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22/.quel/media/images/minimalist-mascot-and-brand-mark-for-quel-a-clea-a8ae64cd.svg`",
+        "created_at": 1797956677
+      }
+    ],
+    "new_artifacts": [
+      {
+        "id": "art-1797956677-2",
+        "thread": "direct:@builder",
+        "path": "/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22/.quel/media/images/minimalist-mascot-and-brand-mark-for-quel-a-clea-a8ae64cd.png",
+        "kind": "generated_image",
+        "prompt": "Minimalist mascot and brand mark for Quel: a clean geometric bot emblem paired with a compact shield badge representing Warden containment. Vector SVG only, crisp at 64x64 and 1024x1024, legible on dark and light backgrounds, flat vector, zero raster artifacts, no gradients, no text.",
+        "style_type": "imggen",
+        "provider": "Local Brand SVG ($0 Offline \u00b7 Pure Rust)",
+        "created_at": 1797956677
+      }
+    ],
+    "new_files": [
+      {
+        "path": "/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22/.quel/media/images/minimalist-mascot-and-brand-mark-for-quel-a-clea-a8ae64cd.svg",
+        "mtime_ns": 1797956677958436457,
+        "size": 2380
+      },
+      {
+        "path": "/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22/.quel/media/images/minimalist-mascot-and-brand-mark-for-quel-a-clea-a8ae64cd.png",
+        "mtime_ns": 1797956677958436457,
+        "size": 105851
+      }
+    ],
+    "pane_tail": "  quel  \u00b7  \u25aa retest-images-2026-12-22  \u00b7  @builder                                                                               0\u25cf 1\u25d0 0\u25cb \u00b7 0 MiB  \u25cf 0.0% idle\n                       \u2502\n  \u25be PROJECTS  [+]      \u2502    #1 default \u00b7 default \u26a1 @builder  (/thread new | /thread list)\n    \u25b8 retest-images-20 \u2502    \u256d\u2500\u2500\u2500\u2500\u2500\u256e  @builder \u00b7 Coding Builder\n  \u25be BOTS               \u2502    \u2502 \u26a1   \u2502  devin / swe-2-flash-medium \u00b7 high\n    \u25d0 \u26a1 @builder      \u2502    \u2570\u2500\u2500\u2500\u2500\u2500\u256f  Worktree: /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22 \u00b7 Loaded from\n                       \u2502  quel.db\n                       \u2502\n                       \u2502  > /imggen --local Minimalist mascot and brand mark for Quel: a clean geometric bot emblem paired with a compact shield badge\n                       \u2502  representing Warden containment. Vector SVG only, crisp at 64x64 and 1024x1024, legible on dark and light backgrounds, flat vector,\n                       \u2502  zero raster artifacts, no gradients, no text.\n                       \u2502\n                       \u2502  \u25cf \ud83e\udd16 @studio \u00b7 just now\n                       \u2502    \u25b8 [\u2713 imagegen /home/abullah/Documents/agent-l\u2026 \u00b7 149ms] [t to expand]\n                       \u2502    Generated real raster image via `local/resvg-svg ($0 offline)` (103.4 KiB):\n                       \u2502    \u2022 Saved to\n                       \u2502      /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-\n                       \u2502      22/.quel/media/images/minimalist-mascot-and-brand-mark-for-quel-a-clea-a8ae64cd.png\n                       \u2502    \u2022 File:\n                       \u2502      /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-\n                       \u2502      22/.quel/media/images/minimalist-mascot-and-brand-mark-for-quel-a-clea-a8ae64cd.png\n                       \u2502\n                       \u2502    Template: editorial_card \u00b7 1600\u00d7900 px \u00b7 Review: passed \u00b7 template editorial_card \u00b7 1600\u00d7900\n                       \u2502    px \u00b7 prompt coverage 100% \u00b7 attempts 1\n                       \u2502    Rendered locally with resvg ($0 offline). SVG source:\n                       \u2502    /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22\n                       \u2502    /.quel/media/images/minimalist-mascot-and-brand-mark-for-quel-a-clea-a8ae64cd.svg\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502\n                       \u2502  \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n                       \u2502  > \u2588Message @builder, type @ to switch bot, or / for commands...\n                       \u2502  \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n                       \u2502  \u2713 local/resvg-svg ($0 offline) saved /home/abullah/Documents/agent-le        @builder \u00b7 swe-2-flash-medium \u00b7 high \u00b7 [\u26a1 full access]\n                       \u2502  Tip: Shift+Tab switches permission mode \u00b7 Ctrl+V pastes screenshots \u00b7 @bot joins mid-chat \u00b7 /thread new to branch\n                       \u2502\n",
+    "baseline_detail": "9049 219143:quel:9049",
+    "post_detail": "11392 219143:quel:11392"
+  },
+  "local-svg-raw-export": {
+    "label": "local-svg-raw-export",
+    "command": "/rawimage <svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1024\" height=\"1024\" viewBox=\"-336 -246 672 672\"><g> <!-- Outer shield badge --> <path d=\"M0,-330 C120,-290 210,-260 268,-235 L268,60 C268,190 170,290 0,360 C-170,290 -268,190 -268,60 L-268,-235 C-210,-260 -120,-290 0,-330 Z\" fill=\"#312E81\"/> <path d=\"M0,-300 C104,-264 182,-236 230,-214 L230,52 C230,170 146,258 0,322 C-146,258 -230,170 -230,52 L-230,-214 C-182,-236 -104,-264 0,-300 Z\" fill=\"#4F46E5\"/> <!-- Geometric bot head: rounded hexagonal chassis --> <path d=\"M-118,-88 L-118,-30 C-118,-10 -102,2 -84,2 L-52,2 C-40,2 -32,10 -32,22 L-32,64 C-32,76 -24,84 -12,84 L12,84 C24,84 32,76 32,64 L32,22 C32,10 40,2 52,2 L84,2 C102,2 118,-10 118,-30 L118,-88 C118,-104 106,-116 90,-116 L-90,-116 C-106,-116 -118,-104 -118,-88 Z\" fill=\"#F8FAFC\"/> <!-- Visor: angular eye slit --> <path d=\"M-64,-58 L-18,-44 L-18,-24 L-64,-38 Z\" fill=\"#4F46E5\"/> <path d=\"M18,-58 L64,-44 L64,-24 L18,-38 Z\" fill=\"#4F46E5\"/> <!-- Visor bridge --> <rect x=\"-16\" y=\"-50\" width=\"32\" height=\"22\" rx=\"6\" fill=\"#4F46E5\"/> <!-- Mouth grille --> <rect x=\"-34\" y=\"20\" width=\"68\" height=\"10\" rx=\"5\" fill=\"#94A3B8\"/> <rect x=\"-22\" y=\"38\" width=\"44\" height=\"10\" rx=\"5\" fill=\"#94A3B8\"/> <!-- Antenna --> <line x1=\"0\" y1=\"-116\" x2=\"0\" y2=\"-146\" stroke=\"#F8FAFC\" stroke-width=\"10\" stroke-linecap=\"round\"/> <circle cx=\"0\" cy=\"-158\" r=\"14\" fill=\"#22D3EE\"/> </g></svg>",
+    "status": "done",
+    "elapsed_s": 1.528,
+    "baseline_pss_mib": 11.12,
+    "peak_pss_mib": 41.59,
+    "post_settle_pss_mib": 11.13,
+    "pss_samples": 37,
+    "new_messages": [
+      {
+        "id": "01a29e91-bf38-72d3-a83f-23e830ec853e",
+        "thread": "direct:@builder",
+        "handle": "@you",
+        "is_user": true,
+        "body": "/rawimage <svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1024\" height=\"1024\" viewBox=\"-336 -246 672 672\"><g> <!-- Outer shield badge --> <path d=\"M0,-330 C120,-290 210,-260 268,-235 L268,60 C268,190 170,290 0,360 C-170,290 -268,190 -268,60 L-268,-235 C-210,-260 -120,-290 0,-330 Z\" fill=\"#312E81\"/> <path d=\"M0,-300 C104,-264 182,-236 230,-214 L230,52 C230,170 146,258 0,322 C-146,258 -230,170 -230,52 L-230,-214 C-182,-236 -104,-264 0,-300 Z\" fill=\"#4F46E5\"/> <!-- Geometric bot head: rounded hexagonal chassis --> <path d=\"M-118,-88 L-118,-30 C-118,-10 -102,2 -84,2 L-52,2 C-40,2 -32,10 -32,22 L-32,64 C-32,76 -24,84 -12,84 L12,84 C24,84 32,76 32,64 L32,22 C32,10 40,2 52,2 L84,2 C102,2 118,-10 118,-30 L118,-88 C118,-104 106,-116 90,-116 L-90,-116 C-106,-116 -118,-104 -118,-88 Z\" fill=\"#F8FAFC\"/> <!-- Visor: angular eye slit --> <path d=\"M-64,-58 L-18,-44 L-18,-24 L-64,-38 Z\" fill=\"#4F46E5\"/> <path d=\"M18,-58 L64,-44 L64,-24 L18,-38 Z\" fill=\"#4F46E5\"/> <!-- Visor bridge --> <rect x=\"-16\" y=\"-50\" width=\"32\" height=\"22\" rx=\"6\" fill=\"#4F46E5\"/> <!-- Mouth grille --> <rect x=\"-34\" y=\"20\" width=\"68\" height=\"10\" rx=\"5\" fill=\"#94A3B8\"/> <rect x=\"-22\" y=\"38\" width=\"44\" height=\"10\" rx=\"5\" fill=\"#94A3B8\"/> <!-- Antenna --> <line x1=\"0\" y1=\"-116\" x2=\"0\" y2=\"-146\" stroke=\"#F8FAFC\" stroke-width=\"10\" stroke-linecap=\"round\"/> <circle cx=\"0\" cy=\"-158\" r=\"14\" fill=\"#22D3EE\"/> </g></svg>",
+        "created_at": 1797956681
+      },
+      {
+        "id": "01a29e91-bfec-7435-b947-890c93ce8e93",
+        "thread": "direct:@builder",
+        "handle": "@studio",
+        "is_user": false,
+        "body": "Generated real raster image via **`local/resvg-svg ($0 offline)`** (59.5 KiB):\n- Saved to `/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22/.quel/media/images/local-svg-f8d07e04.png`\n- File: `/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22/.quel/media/images/local-svg-f8d07e04.png`\n\nRendered locally with resvg at 2048\u00d72048 px (2\u00d7 crisp vector raster, $0 offline). SVG source: `/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22/.quel/media/images/local-svg-f8d07e04.svg`",
+        "created_at": 1797956681
+      }
+    ],
+    "new_artifacts": [
+      {
+        "id": "art-1797956681-4",
+        "thread": "direct:@builder",
+        "path": "/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22/.quel/media/images/local-svg-f8d07e04.png",
+        "kind": "generated_image",
+        "prompt": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1024\" height=\"1024\" viewBox=\"-336 -246 672 672\"><g> <!-- Outer shield badge --> <path d=\"M0,-330 C120,-290 210,-260 268,-235 L268,60 C268,190 170,290 0,360 C-170,290 -268,190 -268,60 L-268,-235 C-210,-260 -120,-290 0,-330 Z\" fill=\"#312E81\"/> <path d=\"M0,-300 C104,-264 182,-236 230,-214 L230,52 C230,170 146,258 0,322 C-146,258 -230,170 -230,52 L-230,-214 C-182,-236 -104,-264 0,-300 Z\" fill=\"#4F46E5\"/> <!-- Geometric bot head: rounded hexagonal chassis --> <path d=\"M-118,-88 L-118,-30 C-118,-10 -102,2 -84,2 L-52,2 C-40,2 -32,10 -32,22 L-32,64 C-32,76 -24,84 -12,84 L12,84 C24,84 32,76 32,64 L32,22 C32,10 40,2 52,2 L84,2 C102,2 118,-10 118,-30 L118,-88 C118,-104 106,-116 90,-116 L-90,-116 C-106,-116 -118,-104 -118,-88 Z\" fill=\"#F8FAFC\"/> <!-- Visor: angular eye slit --> <path d=\"M-64,-58 L-18,-44 L-18,-24 L-64,-38 Z\" fill=\"#4F46E5\"/> <path d=\"M18,-58 L64,-44 L64,-24 L18,-38 Z\" fill=\"#4F46E5\"/> <!-- Visor bridge --> <rect x=\"-16\" y=\"-50\" width=\"32\" height=\"22\" rx=\"6\" fill=\"#4F46E5\"/> <!-- Mouth grille --> <rect x=\"-34\" y=\"20\" width=\"68\" height=\"10\" rx=\"5\" fill=\"#94A3B8\"/> <rect x=\"-22\" y=\"38\" width=\"44\" height=\"10\" rx=\"5\" fill=\"#94A3B8\"/> <!-- Antenna --> <line x1=\"0\" y1=\"-116\" x2=\"0\" y2=\"-146\" stroke=\"#F8FAFC\" stroke-width=\"10\" stroke-linecap=\"round\"/> <circle cx=\"0\" cy=\"-158\" r=\"14\" fill=\"#22D3EE\"/> </g></svg>",
+        "style_type": "rawimage",
+        "provider": "Local Brand SVG ($0 Offline \u00b7 Pure Rust)",
+        "created_at": 1797956681
+      }
+    ],
+    "new_files": [
+      {
+        "path": "/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22/.quel/media/images/local-svg-f8d07e04.svg",
+        "mtime_ns": 1797956681706400512,
+        "size": 1375
+      },
+      {
+        "path": "/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22/.quel/media/images/local-svg-f8d07e04.png",
+        "mtime_ns": 1797956681706400512,
+        "size": 60900
+      }
+    ],
+    "pane_tail": "al_card \u00b7 1600\u00d7900 px \u00b7 Review: passed \u00b7 template editorial_card \u00b7 1600\u00d7900\n                       \u2502    px \u00b7 prompt coverage 100% \u00b7 attempts 1\n                       \u2502    Rendered locally with resvg ($0 offline). SVG source:\n                       \u2502    /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22\n                       \u2502    /.quel/media/images/minimalist-mascot-and-brand-mark-for-quel-a-clea-a8ae64cd.svg\n                       \u2502\n                       \u2502  > /rawimage <svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1024\" height=\"1024\" viewBox=\"-336 -246 672 672\"><g> <!-- Outer shield\n                       \u2502  badge --> <path d=\"M0,-330 C120,-290 210,-260 268,-235 L268,60 C268,190 170,290 0,360 C-170,290 -268,190 -268,60 L-268,-235\n                       \u2502  C-210,-260 -120,-290 0,-330 Z\" fill=\"#312E81\"/> <path d=\"M0,-300 C104,-264 182,-236 230,-214 L230,52 C230,170 146,258 0,322\n                       \u2502  C-146,258 -230,170 -230,52 L-230,-214 C-182,-236 -104,-264 0,-300 Z\" fill=\"#4F46E5\"/> <!-- Geometric bot head: rounded hexagonal\n                       \u2502  chassis --> <path d=\"M-118,-88 L-118,-30 C-118,-10 -102,2 -84,2 L-52,2 C-40,2 -32,10 -32,22 L-32,64 C-32,76 -24,84 -12,84 L12,84\n                       \u2502  C24,84 32,76 32,64 L32,22 C32,10 40,2 52,2 L84,2 C102,2 118,-10 118,-30 L118,-88 C118,-104 106,-116 90,-116 L-90,-116 C-106,-116\n                       \u2502  -118,-104 -118,-88 Z\" fill=\"#F8FAFC\"/> <!-- Visor: angular eye slit --> <path d=\"M-64,-58 L-18,-44 L-18,-24 L-64,-38 Z\"\n                       \u2502  fill=\"#4F46E5\"/> <path d=\"M18,-58 L64,-44 L64,-24 L18,-38 Z\" fill=\"#4F46E5\"/> <!-- Visor bridge --> <rect x=\"-16\" y=\"-50\" width=\"32\"\n                       \u2502  height=\"22\" rx=\"6\" fill=\"#4F46E5\"/> <!-- Mouth grille --> <rect x=\"-34\" y=\"20\" width=\"68\" height=\"10\" rx=\"5\" fill=\"#94A3B8\"/> <rect\n                       \u2502  x=\"-22\" y=\"38\" width=\"44\" height=\"10\" rx=\"5\" fill=\"#94A3B8\"/> <!-- Antenna --> <line x1=\"0\" y1=\"-116\" x2=\"0\" y2=\"-146\"\n                       \u2502  stroke=\"#F8FAFC\" stroke-width=\"10\" stroke-linecap=\"round\"/> <circle cx=\"0\" cy=\"-158\" r=\"14\" fill=\"#22D3EE\"/> </g></svg>\n                       \u2502\n                       \u2502  \u25cf \ud83e\udd16 @studio \u00b7 just now\n                       \u2502    \u25b8 [\u2713 imagegen /home/abullah/Documents/agent-l\u2026 \u00b7 178ms] [t to expand]\n                       \u2502    Generated real raster image via `local/resvg-svg ($0 offline)` (59.5 KiB):\n                       \u2502    \u2022 Saved to\n                       \u2502      /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-\n                       \u2502      22/.quel/media/images/local-svg-f8d07e04.png\n                       \u2502    \u2022 File:\n                       \u2502      /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-\n                       \u2502      22/.quel/media/images/local-svg-f8d07e04.png\n                       \u2502\n                       \u2502    Rendered locally with resvg at 2048\u00d72048 px (2\u00d7 crisp vector raster, $0 offline). SVG source:\n                       \u2502    /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22\n                       \u2502    /.quel/media/images/local-svg-f8d07e04.svg\n                       \u2502\n                       \u2502  \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n                       \u2502  > \u2588Message @builder, type @ to switch bot, or / for commands...\n                       \u2502  \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n                       \u2502  \u2713 local/resvg-svg ($0 offline) saved /home/abullah/Documents/agent-le        @builder \u00b7 swe-2-flash-medium \u00b7 high \u00b7 [\u26a1 full access]\n                       \u2502  Tip: Shift+Tab switches permission mode \u00b7 Ctrl+V pastes screenshots \u00b7 @bot joins mid-chat \u00b7 /thread new to branch\n                       \u2502\n",
+    "baseline_detail": "11392 219143:quel:11392",
+    "post_detail": "11401 219143:quel:11401"
+  }
+}

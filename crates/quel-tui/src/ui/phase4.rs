@@ -1,11 +1,12 @@
-use crate::app::{App, DevStudioTab};
+use crate::app::{App, StudioMediaFilter};
 use crate::theme;
 use quel_core::ReaCertainty;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Padding, Paragraph, Wrap};
+use ratatui::widgets::{Paragraph, Wrap};
+use unicode_width::UnicodeWidthStr;
 
 /// Phase 4.1a: /workflows Autonomous Objective Loops
 pub fn render_workflows(frame: &mut Frame, app: &App, area: Rect, focused: bool) {
@@ -68,746 +69,343 @@ pub fn render_workflows(frame: &mut Frame, app: &App, area: Rect, focused: bool)
     );
 }
 
-/// Phase 4.1b: /market-yourself Screen (Trend Radar + taste.rs + $0 Buffer/IG/YT Queue)
-pub fn render_market_yourself(frame: &mut Frame, app: &App, area: Rect, focused: bool) {
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Percentage(52), Constraint::Percentage(48)])
-        .split(area);
-
-    let top = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(54), Constraint::Percentage(46)])
-        .split(rows[0]);
-
-    // Trend Radar
-    let mut trend_lines = Vec::new();
-    for hit in &app.state.trend_hits {
-        trend_lines.push(Line::from(vec![
-            Span::styled(format!(" [{:>2}] ", hit.score), theme::amber_bold()),
-            Span::styled(format!("{:<9} ", hit.source), theme::emerald_style()),
-            Span::styled(
-                &hit.topic,
-                Style::default()
-                    .fg(theme::PRIMARY)
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ]));
-        trend_lines.push(Line::from(Span::styled(
-            format!("      Angle: {}", hit.angle),
-            theme::muted_style(),
-        )));
+fn format_image_size(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KiB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
     }
-    frame.render_widget(
-        Paragraph::new(trend_lines)
-            .block(theme::panel_block("Trend Radar Hits", focused))
-            .wrap(Wrap { trim: false }),
-        top[0],
-    );
-
-    // taste.rs Confidence Rules
-    let mut taste_lines = Vec::new();
-    for rule in &app.state.taste_rules {
-        taste_lines.push(Line::from(vec![
-            Span::styled(
-                format!(" {}% ", rule.confidence),
-                theme::emerald_style().add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(&rule.rule, Style::default().fg(theme::PRIMARY)),
-        ]));
-        taste_lines.push(Line::from(Span::styled(
-            format!("      {}", rule.source),
-            theme::muted_style(),
-        )));
-    }
-    frame.render_widget(
-        Paragraph::new(taste_lines)
-            .block(theme::panel_block("taste.rs Confidence Rules", false))
-            .wrap(Wrap { trim: false }),
-        top[1],
-    );
-
-    // $0 Buffer Queue-Drip / IG / YT Schedule
-    let mut pub_lines = vec![
-        Line::from(Span::styled(
-            "  $0 Buffer Queue-Drip · Daily Cap: 1 / 3 · Approval-gated via /approve",
-            theme::muted_style(),
-        )),
-        Line::from(""),
-    ];
-    for slot in &app.state.publish_slots {
-        pub_lines.push(Line::from(vec![
-            Span::styled(format!("  {:<20} ", slot.channel), theme::amber_bold()),
-            Span::styled(format!("{:<15} ", slot.time), theme::emerald_style()),
-            Span::styled(
-                format!("{:<44} ", slot.title),
-                Style::default().fg(theme::PRIMARY),
-            ),
-            Span::styled(&slot.status, theme::muted_style()),
-        ]));
-    }
-    frame.render_widget(
-        Paragraph::new(pub_lines)
-            .block(theme::panel_block(
-                "Publishing Schedule ($0 Buffer / IG / YT)",
-                false,
-            ))
-            .wrap(Wrap { trim: false }),
-        rows[1],
-    );
 }
 
-/// 5-Stage Marketing Studio `/dev-studio` UI:
-/// `[1]Brief [2]Bible [3]Storyboard [4]Render [5]Publish`
+fn studio_line_width(line: &Line<'_>) -> usize {
+    line.spans
+        .iter()
+        .map(|s| UnicodeWidthStr::width(s.content.as_ref()))
+        .sum()
+}
+
+fn studio_fit_line<'a>(mut line: Line<'a>, max_w: usize) -> Line<'a> {
+    if max_w == 0 || studio_line_width(&line) <= max_w {
+        return line;
+    }
+    let mut kept = Vec::new();
+    let mut used = 0usize;
+    for span in line.spans.drain(..) {
+        let w = UnicodeWidthStr::width(span.content.as_ref());
+        if used + w <= max_w {
+            used += w;
+            kept.push(span);
+            continue;
+        }
+        let remain = max_w.saturating_sub(used);
+        if remain > 0 {
+            kept.push(Span::styled(
+                theme::truncate_cols(span.content.as_ref(), remain),
+                span.style,
+            ));
+        }
+        break;
+    }
+    Line::from(kept)
+}
+
+fn studio_tabs_line(app: &App, width: usize) -> Line<'static> {
+    let mut spans = Vec::new();
+    for (i, filter) in StudioMediaFilter::ALL.iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::raw(" "));
+        }
+        let label = format!(" {} ", filter.label());
+        if *filter == app.studio_media_filter {
+            spans.push(Span::styled(
+                label,
+                theme::selected_row_style().fg(theme::BOT_ACTIVE_BORDER),
+            ));
+        } else {
+            spans.push(Span::styled(label, theme::muted_style()));
+        }
+    }
+    spans.push(Span::styled("  [f] cycle", theme::muted_style()));
+    studio_fit_line(Line::from(spans), width)
+}
+
+/// `/dev-studio` 2-pane media browser. Filter tabs default to Final Videos.
 pub fn render_dev_studio(frame: &mut Frame, app: &App, area: Rect, focused: bool) {
-    let rows = Layout::default()
+    let banner = studio_banner_line(app, area.width.max(1) as usize);
+    let mut constraints = vec![Constraint::Length(1)];
+    if banner.is_some() {
+        constraints.push(Constraint::Length(1));
+    }
+    constraints.push(Constraint::Min(6));
+    constraints.push(Constraint::Length(1));
+    let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(2), // 5-stage tab strip + bottom hairline
-            Constraint::Min(10),   // Active stage content
-        ])
+        .constraints(constraints)
         .split(area);
 
-    render_studio_tab_bar(frame, app, rows[0]);
-
-    match app.studio_tab {
-        DevStudioTab::Brief => render_studio_brief(frame, app, rows[1]),
-        DevStudioTab::Bible => render_studio_bible(frame, app, rows[1]),
-        DevStudioTab::Storyboard => render_studio_storyboard(frame, app, rows[1]),
-        DevStudioTab::Render => render_studio_gallery(frame, app, rows[1], focused),
-        DevStudioTab::Publish => render_studio_keys_and_models(frame, app, rows[1], focused),
+    frame.render_widget(
+        Paragraph::new(studio_tabs_line(app, chunks[0].width.max(1) as usize))
+            .style(Style::default().bg(theme::BG)),
+        chunks[0],
+    );
+    let mut pane_idx = 1;
+    if let Some(banner) = banner {
+        frame.render_widget(
+            Paragraph::new(banner).style(Style::default().bg(theme::BOT_ACTIVE_BG)),
+            chunks[pane_idx],
+        );
+        pane_idx += 1;
     }
+    let panes = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
+        .split(chunks[pane_idx]);
+    let table_inner = theme::slate_panel("Media", focused).inner(panes[0]);
+    let inspect_inner = theme::slate_panel("Inspector", focused).inner(panes[1]);
+    let table_w = table_inner.width.max(1) as usize;
+    let table_h = table_inner.height.max(1) as usize;
+    let inspect_w = inspect_inner.width.max(1) as usize;
+    frame.render_widget(
+        Paragraph::new(studio_table_lines(app, focused, table_w, table_h))
+            .block(theme::slate_panel("Media", focused)),
+        panes[0],
+    );
+    frame.render_widget(
+        Paragraph::new(studio_inspector_lines(app, inspect_w))
+            .block(theme::slate_panel("Inspector", focused)),
+        panes[1],
+    );
+    let footer = theme::truncate_cols(
+        " ↑/↓ select · o/Enter open · i model · d folder · r refresh · f filter · Esc close",
+        chunks[chunks.len() - 1].width.max(1) as usize,
+    );
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(footer, theme::muted_style())))
+            .style(Style::default().bg(theme::BG)),
+        chunks[chunks.len() - 1],
+    );
 }
 
-fn render_studio_brief(frame: &mut Frame, app: &App, area: Rect) {
-    let b = &app.studio_project.brief;
-    let lines = vec![
+fn studio_banner_line(app: &App, width: usize) -> Option<Line<'static>> {
+    if app.capture_abort.is_some() {
+        return Some(studio_fit_line(
+            Line::from(Span::styled(
+                " ● CAPTURE RUNNING · Esc/x kill switch",
+                theme::amber_bold(),
+            )),
+            width,
+        ));
+    }
+    if app.capture_plan.is_some() {
+        return Some(studio_fit_line(
+            Line::from(Span::styled(
+                " CAPTURE APPROVAL · [y] run · [m] manual · [n]/Esc reject",
+                theme::amber_bold(),
+            )),
+            width,
+        ));
+    }
+    if let Some(job) = &app.active_studio_job {
+        let stage = job.active_stage_index();
+        let total = job.steps.len().max(1);
+        let pct = job.completion_pct();
+        let kind = match job.kind {
+            crate::app::StudioJobKind::Video => "VIDEO",
+            crate::app::StudioJobKind::Image => "IMAGE",
+        };
+        let glyph = if job.finished {
+            if job.ok { "✓" } else { "✗" }
+        } else {
+            app.spinner_glyph()
+        };
+        return Some(studio_fit_line(
+            Line::from(Span::styled(
+                format!(
+                    " {glyph} {kind} JOB {pct:>3}% · [{stage}/{total}] · [x] cancel · [o] output"
+                ),
+                if job.finished && !job.ok {
+                    theme::coral_style().add_modifier(Modifier::BOLD)
+                } else {
+                    theme::amber_bold()
+                },
+            )),
+            width,
+        ));
+    }
+    None
+}
+
+fn studio_table_lines(
+    app: &App,
+    focused: bool,
+    inner_w: usize,
+    inner_h: usize,
+) -> Vec<Line<'static>> {
+    let filtered = app.filtered_studio_images();
+    let mut lines = vec![studio_fit_line(
         Line::from(Span::styled(
             format!(
-                "  STAGE 1: POSITIONING BRIEF (brief.json) · worktree/studio/{}/{}/",
-                app.studio_project.bot_handle, app.studio_project.slug
+                "  {:<width$} SIZE",
+                "NAME",
+                width = inner_w.saturating_sub(8).max(8)
             ),
-            theme::amber_bold(),
+            theme::muted_style().add_modifier(Modifier::BOLD),
         )),
-        Line::from(""),
-        Line::from(vec![
-            Span::styled("  Product:   ", theme::muted_style()),
-            Span::styled(&b.product_name, Style::default().fg(theme::PRIMARY).add_modifier(Modifier::BOLD)),
-        ]),
-        Line::from(vec![
-            Span::styled("  Tagline:   ", theme::muted_style()),
-            Span::styled(&b.tagline, Style::default().fg(theme::PRIMARY)),
-        ]),
-        Line::from(vec![
-            Span::styled("  Audience:  ", theme::muted_style()),
-            Span::styled(&b.target_audience, Style::default().fg(theme::PRIMARY)),
-        ]),
-        Line::from(vec![
-            Span::styled("  Pain:      ", theme::muted_style()),
-            Span::styled(&b.pain_point, Style::default().fg(theme::PRIMARY)),
-        ]),
-        Line::from(vec![
-            Span::styled("  Proof:     ", theme::muted_style()),
-            Span::styled(&b.key_proof, theme::emerald_style()),
-        ]),
-        Line::from(vec![
-            Span::styled("  CTA:       ", theme::muted_style()),
-            Span::styled(&b.cta, theme::amber_bold()),
-        ]),
-        Line::from(vec![
-            Span::styled("  Channels:  ", theme::muted_style()),
-            Span::styled(b.channels.join(" · "), Style::default().fg(theme::PRIMARY)),
-        ]),
-        Line::from(""),
-        Line::from(Span::styled(
-            "  [r] Save brief.json & studio-bible.json · [R] Full dual 16:9 + 9:16 build · [a] Toggle aspect · [d] Queue drip",
-            theme::muted_style(),
-        )),
-    ];
-    frame.render_widget(
-        Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .block(Block::default().padding(Padding::new(0, 1, 1, 0)).style(Style::default().bg(theme::BG))),
-        area,
-    );
-}
-
-fn render_studio_bible(frame: &mut Frame, app: &App, area: Rect) {
-    let sb = &app.studio_project.bible;
-    let mut lines = vec![
-        Line::from(Span::styled(
-            "  STAGE 2: VISUAL & AUDIO BIBLE (studio-bible.json)",
-            theme::amber_bold(),
-        )),
-        Line::from(""),
-        Line::from(vec![
-            Span::styled("  Palette:       ", theme::muted_style()),
-            Span::styled(sb.palette_hex.join("  "), Style::default().fg(theme::PRIMARY)),
-        ]),
-        Line::from(vec![
-            Span::styled("  Fonts:         ", theme::muted_style()),
-            Span::styled(sb.fonts.join(" · "), Style::default().fg(theme::PRIMARY)),
-        ]),
-        Line::from(vec![
-            Span::styled("  9:16 SafeZone: ", theme::muted_style()),
-            Span::styled(
-                format!(
-                    "top {}px · bottom {}px (Reels/Shorts caption clearance) · left {}px · right {}px",
-                    sb.safe_zone_9x16.top_px,
-                    sb.safe_zone_9x16.bottom_px,
-                    sb.safe_zone_9x16.left_px,
-                    sb.safe_zone_9x16.right_px
-                ),
-                theme::emerald_style(),
-            ),
-        ]),
-        Line::from(vec![
-            Span::styled("  16:9 SafeZone: ", theme::muted_style()),
-            Span::styled(
-                format!(
-                    "top {}px · bottom {}px · left {}px · right {}px",
-                    sb.safe_zone_16x9.top_px,
-                    sb.safe_zone_16x9.bottom_px,
-                    sb.safe_zone_16x9.left_px,
-                    sb.safe_zone_16x9.right_px
-                ),
-                Style::default().fg(theme::PRIMARY),
-            ),
-        ]),
-        Line::from(vec![
-            Span::styled("  Voice Profile: ", theme::muted_style()),
-            Span::styled(
-                format!(
-                    "{} ({} · {:.1}x)",
-                    sb.voice_profile.engine, sb.voice_profile.voice_id, sb.voice_profile.speed
-                ),
-                Style::default().fg(theme::PRIMARY),
-            ),
-        ]),
-        Line::from(""),
-        Line::from(Span::styled(
-            format!("  LOCKED VISUAL ANCHORS ({}):", sb.anchors.len()),
-            theme::muted_style(),
-        )),
-    ];
-    if sb.anchors.is_empty() {
-        lines.push(Line::from(Span::styled(
-            "    (none locked yet — FLUX.2-klein-4B / Soul ID seeds & reference PNGs persist here)",
-            theme::muted_style(),
-        )));
-    } else {
-        for a in &sb.anchors {
-            lines.push(Line::from(format!(
-                "    • {} [seed={}] -> {}",
-                a.label,
-                a.locked_seed,
-                a.reference_png.display()
-            )));
-        }
-    }
-    frame.render_widget(
-        Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .block(Block::default().padding(Padding::new(0, 1, 1, 0)).style(Style::default().bg(theme::BG))),
-        area,
-    );
-}
-
-fn render_studio_tab_bar(frame: &mut Frame, app: &App, area: Rect) {
-    let cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(68), Constraint::Percentage(32)])
-        .split(area);
-
-    let pill = |active: bool| {
-        if active {
-            Style::default()
-                .fg(theme::BG)
-                .bg(theme::AMBER)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            theme::muted_style()
-        }
-    };
-
-    let tabs = Line::from(vec![
-        Span::raw(" "),
-        Span::styled(" [1]Brief ", pill(app.studio_tab == DevStudioTab::Brief)),
-        Span::raw(" "),
-        Span::styled(" [2]Bible ", pill(app.studio_tab == DevStudioTab::Bible)),
-        Span::raw(" "),
-        Span::styled(
-            " [3]Storyboard ",
-            pill(app.studio_tab == DevStudioTab::Storyboard),
-        ),
-        Span::raw(" "),
-        Span::styled(
-            format!(" [4]Render ({}) ", app.state.studio_assets.len()),
-            pill(app.studio_tab == DevStudioTab::Render),
-        ),
-        Span::raw(" "),
-        Span::styled(" [5]Publish ", pill(app.studio_tab == DevStudioTab::Publish)),
-    ]);
-
-    let aspect_badge = Span::styled(
-        if app.studio_aspect_9x16 {
-            "[9:16]  "
-        } else {
-            "[16:9]  "
-        },
-        theme::amber_bold(),
-    );
-    let key_badge = match crate::app::cloud_provider_for_image_provider(app.studio_image_provider) {
-        Some(cid) if app.connected_cloud_providers.contains(&cid) => Span::styled(
-            "● Key Ready ",
-            theme::emerald_style().add_modifier(Modifier::BOLD),
-        ),
-        Some(_) => Span::styled("○ No Key [k] ", theme::amber_bold()),
-        None => Span::styled("● $0 Free ", theme::emerald_style()),
-    };
-    let right_status = Line::from(vec![aspect_badge, key_badge]).right_aligned();
-
-    let bar_block = Block::default()
-        .borders(Borders::BOTTOM)
-        .border_style(Style::default().fg(theme::BORDER))
-        .style(Style::default().bg(theme::BG));
-
-    frame.render_widget(Paragraph::new(tabs).block(bar_block.clone()), cols[0]);
-    frame.render_widget(Paragraph::new(right_status).block(bar_block), cols[1]);
-}
-
-fn render_studio_gallery(frame: &mut Frame, app: &App, area: Rect, focused: bool) {
-    let cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(38), Constraint::Percentage(62)])
-        .split(area);
-
-    let filtered = app.filtered_studio_assets();
-    let sel_idx = if filtered.is_empty() {
-        0
-    } else {
-        app.state.selected_studio_asset.min(filtered.len() - 1)
-    };
-
-    // Left column: compact 1-line-per-asset list with single subtle vertical divider
-    let mut list_lines = vec![
-        Line::from(vec![
-            Span::styled(
-                "  ASSETS  ",
-                Style::default()
-                    .fg(theme::MUTED)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                format!("[a: {}]", app.studio_asset_filter.label()),
-                theme::amber_bold(),
-            ),
-        ]),
-        Line::from(""),
-    ];
-
+        inner_w,
+    )];
     if filtered.is_empty() {
-        list_lines.push(Line::from(Span::styled(
-            "  No matching media assets yet.",
-            theme::muted_style(),
-        )));
-        list_lines.push(Line::from(Span::styled(
-            "  Press [g] or type /imagegen <idea>",
-            theme::muted_style(),
-        )));
-    } else {
-        for (idx, asset) in filtered.iter().enumerate() {
-            let sel = idx == sel_idx;
-            let lower_kind = asset.kind.to_lowercase();
-            let icon = if lower_kind.contains("mp4") || lower_kind.contains("video") {
-                "▶"
-            } else if lower_kind.contains("svg") {
-                "◆"
-            } else {
-                "▪"
-            };
-            let row_style = if sel {
-                Style::default()
-                    .fg(theme::AMBER)
-                    .bg(theme::SURFACE)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(theme::PRIMARY)
-            };
-            let title_trim: String = asset.title.chars().take(28).collect();
-            list_lines.push(Line::from(vec![
-                Span::styled(if sel { " ▸ " } else { "   " }, row_style),
-                Span::styled(
-                    format!("{icon} "),
-                    if sel {
-                        theme::amber_bold()
-                    } else {
-                        theme::muted_style()
-                    },
-                ),
-                Span::styled(format!("{title_trim:<28} "), row_style),
-                Span::styled(&asset.resolution, theme::muted_style()),
-            ]));
-        }
-    }
-
-    let left_block = Block::default()
-        .borders(Borders::RIGHT)
-        .border_style(Style::default().fg(if focused {
-            theme::BORDER
-        } else {
-            theme::SURFACE
-        }))
-        .padding(Padding::new(0, 1, 1, 0))
-        .style(Style::default().bg(theme::BG));
-    frame.render_widget(Paragraph::new(list_lines).block(left_block), cols[0]);
-
-    // Right column: clean Preview card + Engine status + concise Action bar
-    let mut right_lines = Vec::new();
-    let mut pending_raster_rect: Option<Rect> = None;
-    if let Some(asset) = filtered.get(sel_idx) {
-        right_lines.push(Line::from(vec![
-            Span::styled(
-                "  PREVIEW  ",
-                Style::default()
-                    .fg(theme::MUTED)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(&asset.title, theme::amber_bold()),
-        ]));
-        right_lines.push(Line::from(""));
-        right_lines.push(Line::from(vec![
-            Span::styled("  Type:  ", theme::muted_style()),
-            Span::styled(
-                format!("{} · {}", asset.kind, asset.resolution),
-                Style::default().fg(theme::PRIMARY),
-            ),
-        ]));
-        right_lines.push(Line::from(vec![
-            Span::styled("  Path:  ", theme::muted_style()),
-            Span::styled(
-                asset
-                    .resolved_path()
-                    .unwrap_or_else(|| asset.metadata.clone()),
-                theme::muted_style(),
-            ),
-        ]));
-        right_lines.push(Line::from(""));
-
-        // Lazy `ratatui-image` keyframe preview (max 960x540, dropped on screen leave)
-        if let Some(p_str) = asset.resolved_path() {
-            let p = std::path::Path::new(&p_str);
-            app.ensure_studio_preview_loaded(p);
-            if let Some(cache) = app.studio_preview_cache.borrow().as_ref()
-                && cache.source_path == p
-                && cols[1].height > 14
-            {
-                let img_area = Rect::new(
-                    cols[1].x.saturating_add(3),
-                    cols[1].y.saturating_add(6),
-                    cols[1].width.saturating_sub(6).min(56),
-                    8.min(cols[1].height.saturating_sub(12)),
-                );
-                if img_area.width >= 8 && img_area.height >= 4 {
-                    for _ in 0..img_area.height {
-                        right_lines.push(Line::from(""));
-                    }
-                    pending_raster_rect = Some(img_area);
-                }
+        let empty = match app.studio_media_filter {
+            StudioMediaFilter::FinalVideos => {
+                "  No final videos yet. Switch filter [f] or run /videogen."
             }
-        }
-        if pending_raster_rect.is_none() {
-            for row in asset.preview_art.iter().take(6) {
-                right_lines.push(Line::from(Span::styled(
-                    format!("  {row}"),
-                    Style::default().fg(theme::AMBER),
-                )));
+            StudioMediaFilter::Images => {
+                "  No images yet. Run /imggen <prompt> or /rawimage <prompt>."
             }
-        }
-    } else {
-        right_lines.push(Line::from(Span::styled(
-            "  PREVIEW",
-            Style::default()
-                .fg(theme::MUTED)
-                .add_modifier(Modifier::BOLD),
-        )));
-        right_lines.push(Line::from(""));
-        right_lines.push(Line::from(Span::styled(
-            "  Type `/imagegen <idea>` or `/videocreator <idea>` below, or press [g] to test.",
-            theme::muted_style(),
-        )));
-    }
-
-    let img_est = quel_core::estimate_imagegen_cost(app.studio_image_provider, 1);
-    let vid_est = quel_core::estimate_videogen_cost(app.studio_video_provider, 5);
-    let img_key_status =
-        match crate::app::cloud_provider_for_image_provider(app.studio_image_provider) {
-            Some(cid) if app.connected_cloud_providers.contains(&cid) => {
-                Span::styled("  ● Key Ready", theme::emerald_style())
+            StudioMediaFilter::Clips => "  No clips yet. Drop media into .quel/media/clips.",
+            StudioMediaFilter::All => {
+                "  No media yet. Run /imggen or /videogen, or drop files into .quel/media_inbox/."
             }
-            Some(_) => Span::styled("  ○ Not set ([k] to connect)", theme::amber_bold()),
-            None => Span::styled("  ● $0 Zero-Key", theme::emerald_style()),
         };
-
-    right_lines.push(Line::from(""));
-    right_lines.push(Line::from(Span::styled(
-        "  ENGINE",
-        Style::default()
-            .fg(theme::MUTED)
-            .add_modifier(Modifier::BOLD),
-    )));
-    right_lines.push(Line::from(vec![
-        Span::styled("    Image [i]: ", theme::muted_style()),
-        Span::styled(
-            app.studio_image_provider.label(),
-            Style::default()
-                .fg(theme::PRIMARY)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(format!(" (~${:.3})", img_est.est_usd), theme::muted_style()),
-        img_key_status,
-    ]));
-    right_lines.push(Line::from(vec![
-        Span::styled("    Video [v]: ", theme::muted_style()),
-        Span::styled(
-            app.studio_video_provider.label(),
-            Style::default().fg(theme::PRIMARY),
-        ),
-        Span::styled(
-            format!(" (~${:.2}/5s)", vid_est.est_usd),
-            theme::muted_style(),
-        ),
-    ]));
-    right_lines.push(Line::from(""));
-    right_lines.push(Line::from(vec![
-        Span::styled(
-            "  ACTIONS  ",
-            Style::default()
-                .fg(theme::MUTED)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            "[g] Gen  ",
-            theme::emerald_style().add_modifier(Modifier::BOLD),
-        ),
-        Span::styled("[r] Shot  ", Style::default().fg(theme::PRIMARY)),
-        Span::styled("[R] Build  ", theme::amber_bold()),
-        Span::styled("[a] 16:9/9:16  ", Style::default().fg(theme::PRIMARY)),
-        Span::styled("[d] Drip  ", theme::emerald_style()),
-        Span::styled("[o] Open", theme::amber_bold()),
-    ]));
-
-    let right_block = Block::default()
-        .borders(Borders::NONE)
-        .padding(Padding::new(1, 2, 1, 0))
-        .style(Style::default().bg(theme::BG));
-    frame.render_widget(
-        Paragraph::new(right_lines)
-            .block(right_block)
-            .wrap(Wrap { trim: false }),
-        cols[1],
-    );
-    if let Some(img_area) = pending_raster_rect
-        && let Some(cache) = app.studio_preview_cache.borrow_mut().as_mut()
-    {
-        frame.render_stateful_widget(
-            ratatui_image::StatefulImage::default(),
-            img_area,
-            &mut cache.protocol,
-        );
+        lines.push(studio_fit_line(
+            Line::from(Span::styled(empty, theme::muted_style())),
+            inner_w,
+        ));
+        return lines;
     }
-}
-
-fn render_studio_storyboard(frame: &mut Frame, app: &App, area: Rect) {
-    let lines = vec![
-        Line::from(vec![
-            Span::styled("  5-STAGE VISUAL BIBLE PIPELINE  ", theme::amber_bold()),
-            Span::styled(
-                "storyboard.json · Commercial-Safe Only",
-                theme::muted_style(),
-            ),
-        ]),
-        Line::from(""),
-        Line::from(vec![
-            Span::styled(
-                "  [1 Director] ",
-                theme::emerald_style().add_modifier(Modifier::BOLD),
-            ),
-            Span::styled("→ ", theme::muted_style()),
-            Span::styled(
-                "[2 Visual Bible] ",
-                theme::emerald_style().add_modifier(Modifier::BOLD),
-            ),
-            Span::styled("→ ", theme::muted_style()),
-            Span::styled("[3 Keyframes ≥70] ", theme::amber_bold()),
-            Span::styled("→ ", theme::muted_style()),
-            Span::styled("[4 A/B-Roll] ", Style::default().fg(theme::PRIMARY)),
-            Span::styled("→ ", theme::muted_style()),
-            Span::styled("[5 FFmpeg MP4]", Style::default().fg(theme::PRIMARY)),
-        ]),
-        Line::from(""),
-        Line::from(vec![
-            Span::styled("  Stage 1  ", theme::amber_bold()),
-            Span::styled(
-                "Director Agent locks shot durations, camera moves, character IDs, TTS lines, and A-roll/B-roll.",
-                Style::default().fg(theme::PRIMARY),
-            ),
-        ]),
-        Line::from(vec![
-            Span::styled("  Stage 2  ", theme::amber_bold()),
-            Span::styled(
-                "Freeze 1 Style Bible Frame + 3-View Character Turnaround Sheet + Scene Plates before shots.",
-                Style::default().fg(theme::PRIMARY),
-            ),
-        ]),
-        Line::from(vec![
-            Span::styled("  Stage 3  ", theme::amber_bold()),
-            Span::styled(
-                "Condition every keyframe on [Style + Character + Scene]; Vision-LLM auto-regenerates < 70/100.",
-                Style::default().fg(theme::PRIMARY),
-            ),
-        ]),
-        Line::from(vec![
-            Span::styled("  Stage 4  ", theme::amber_bold()),
-            Span::styled(
-                "A-roll -> I2V anchored on exact approved keyframe (frame 1); B-roll -> free ffmpeg Ken Burns.",
-                Style::default().fg(theme::PRIMARY),
-            ),
-        ]),
-        Line::from(vec![
-            Span::styled("  Stage 5  ", theme::amber_bold()),
-            Span::styled(
-                "Assemble final MP4 (-movflags +faststart), audio & captions via external ffmpeg subprocess.",
-                Style::default().fg(theme::PRIMARY),
-            ),
-        ]),
-        Line::from(""),
-        Line::from(vec![
-            Span::styled("  Active Models: ", theme::muted_style()),
-            Span::styled(app.studio_image_provider.label(), theme::emerald_style()),
-            Span::styled("  ·  ", theme::muted_style()),
-            Span::styled(
-                app.studio_video_provider.label(),
-                Style::default().fg(theme::PRIMARY),
-            ),
-        ]),
-        Line::from(""),
-        Line::from(vec![
-            Span::styled("  [p] ", theme::amber_bold()),
-            Span::styled(
-                "Create 4-Scene Storyboard Plan   ",
-                Style::default().fg(theme::PRIMARY),
-            ),
-            Span::styled("[3] ", theme::amber_bold()),
-            Span::styled(
-                "Configure API Keys & Colab GPU   ",
-                Style::default().fg(theme::PRIMARY),
-            ),
-            Span::styled("or type `/videocreator <idea>` below", theme::muted_style()),
-        ]),
-    ];
-
-    let block = Block::default()
-        .borders(Borders::NONE)
-        .padding(Padding::new(1, 2, 1, 0))
-        .style(Style::default().bg(theme::BG));
-    frame.render_widget(
-        Paragraph::new(lines)
-            .block(block)
-            .wrap(Wrap { trim: false }),
-        area,
-    );
-}
-
-fn render_studio_keys_and_models(frame: &mut Frame, app: &App, area: Rect, focused: bool) {
-    let mut lines = vec![
-        Line::from(vec![
-            Span::styled(
-                "  PROVIDER                                       ",
-                Style::default()
-                    .fg(theme::MUTED)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                "STATUS          ",
-                Style::default()
-                    .fg(theme::MUTED)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                "KEY PAGE / AUTH",
-                Style::default()
-                    .fg(theme::MUTED)
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ]),
-        Line::from(Span::styled(
-            "  ─────────────────────────────────────────────────────────────────────────────────────────",
-            Style::default().fg(theme::BORDER),
-        )),
-    ];
-
-    let cur = app
-        .studio_key_cursor
-        .min(quel_core::CLOUD_PROVIDER_SPECS.len().saturating_sub(1));
-
-    for (idx, spec) in quel_core::CLOUD_PROVIDER_SPECS.iter().enumerate() {
-        let sel = focused && idx == cur;
-        let connected = app.connected_cloud_providers.contains(&spec.id);
+    let cursor = app.list_cursor.min(filtered.len().saturating_sub(1));
+    let vis = inner_h.saturating_sub(1).max(1);
+    let start = cursor.saturating_sub(vis.saturating_sub(1));
+    let name_w = inner_w.saturating_sub(12).max(8);
+    for (idx, img) in filtered.iter().enumerate().skip(start).take(vis) {
+        let sel = focused && idx == cursor;
         let row_style = if sel {
-            Style::default()
-                .fg(theme::AMBER)
-                .bg(theme::SURFACE)
-                .add_modifier(Modifier::BOLD)
+            theme::selected_row_style()
         } else {
             Style::default().fg(theme::PRIMARY)
         };
-        let status_span = if connected {
-            Span::styled(
-                "● Connected     ",
-                theme::emerald_style().add_modifier(Modifier::BOLD),
-            )
-        } else {
-            Span::styled("○ Not set       ", theme::muted_style())
-        };
-        lines.push(Line::from(vec![
-            Span::styled(if sel { " ▸ " } else { "   " }, row_style),
-            Span::styled(format!("{:<44} ", spec.label), row_style),
-            status_span,
-            Span::styled(spec.deep_link_url, theme::muted_style()),
-        ]));
+        let marker = if sel { "▎" } else { " " };
+        let name = theme::truncate_cols(&img.name, name_w);
+        let size = format!("{:>9}", format_image_size(img.bytes));
+        lines.push(studio_fit_line(
+            Line::from(vec![
+                Span::styled(
+                    marker.to_string(),
+                    if sel {
+                        Style::default()
+                            .fg(theme::BOT_ACTIVE_BORDER)
+                            .bg(theme::BOT_ACTIVE_BG)
+                    } else {
+                        Style::default()
+                    },
+                ),
+                Span::styled(format!("{name:<name_w$}{size}"), row_style),
+            ]),
+            inner_w,
+        ));
     }
-
-    lines.push(Line::from(""));
-    lines.push(Line::from(vec![
-        Span::styled("  [↑/↓] ", theme::amber_bold()),
-        Span::styled("Select provider   ", Style::default().fg(theme::PRIMARY)),
-        Span::styled(
-            "[Enter] ",
-            theme::emerald_style().add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            "Open Key Link + Masked Prompt Bar   ",
-            Style::default().fg(theme::PRIMARY),
-        ),
-        Span::styled("[x] ", theme::coral_style()),
-        Span::styled("Remove Key   ", Style::default().fg(theme::PRIMARY)),
-        Span::styled("· All secrets stored in OS Keychain", theme::muted_style()),
-    ]));
-
-    let block = Block::default()
-        .borders(Borders::NONE)
-        .padding(Padding::new(1, 2, 1, 0))
-        .style(Style::default().bg(theme::BG));
-    frame.render_widget(
-        Paragraph::new(lines)
-            .block(block)
-            .wrap(Wrap { trim: false }),
-        area,
-    );
+    lines
 }
 
-/// Phase 4.3: /lab Screen (ModelCheck A/B Arena + Cost Router + quel-rea Explorer)
+fn studio_inspector_lines(app: &App, inner_w: usize) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    let mut push = |line: Line<'static>| {
+        lines.push(studio_fit_line(line, inner_w));
+    };
+    let dir = app.active_project_dir().join(".quel/media/images");
+    push(Line::from(vec![
+        Span::styled("Model [i]  ", theme::muted_style()),
+        Span::styled(
+            app.studio_image_provider.label().to_string(),
+            theme::emerald_style().add_modifier(Modifier::BOLD),
+        ),
+    ]));
+    push(Line::from(vec![
+        Span::styled("Folder [d] ", theme::muted_style()),
+        Span::styled(
+            dir.display().to_string(),
+            Style::default().fg(theme::PRIMARY),
+        ),
+    ]));
+    push(Line::from(Span::styled(
+        format!(
+            "Library {} files · showing {}",
+            app.studio_images.len(),
+            app.filtered_studio_images().len()
+        ),
+        theme::muted_style(),
+    )));
+    push(Line::from(""));
+
+    if let Some(plan) = &app.capture_plan {
+        push(Line::from(Span::styled(
+            "Capture plan",
+            theme::amber_bold(),
+        )));
+        for l in plan.describe().lines().take(8) {
+            push(Line::from(Span::styled(
+                l.to_string(),
+                Style::default().fg(theme::PRIMARY),
+            )));
+        }
+        push(Line::from(Span::styled(
+            "[y] run · [m] manual · [n]/Esc reject",
+            theme::emerald_style(),
+        )));
+        push(Line::from(""));
+    }
+
+    if let Some(job) = &app.active_studio_job {
+        let spinner = app.spinner_glyph();
+        push(Line::from(Span::styled("Job", theme::amber_bold())));
+        if !job.scenes.is_empty() {
+            let mut scene_spans = Vec::new();
+            for (label, st) in &job.scenes {
+                let (g, style) = match st {
+                    crate::app::StudioStepStatus::Done => ("✓", theme::emerald_style()),
+                    crate::app::StudioStepStatus::Active => (spinner, theme::amber_bold()),
+                    crate::app::StudioStepStatus::Pending => ("○", theme::muted_style()),
+                    crate::app::StudioStepStatus::Failed => ("✗", theme::coral_style()),
+                };
+                scene_spans.push(Span::styled(format!("[{g} {label}] "), style));
+            }
+            push(Line::from(scene_spans));
+        }
+        if let Some(path) = &job.output_path {
+            push(Line::from(Span::styled(
+                format!("out: {path}"),
+                theme::muted_style(),
+            )));
+        }
+        push(Line::from(""));
+    }
+
+    if let Some(img) = app.selected_studio_image() {
+        push(Line::from(Span::styled(
+            img.name.clone(),
+            Style::default()
+                .fg(theme::BOT_ACTIVE_BORDER)
+                .add_modifier(Modifier::BOLD),
+        )));
+        push(Line::from(Span::styled(
+            format!("{} · {}", format_image_size(img.bytes), img.path.display()),
+            theme::muted_style(),
+        )));
+        push(Line::from(Span::styled(
+            "[o/Enter] open in OS viewer",
+            theme::muted_style(),
+        )));
+    } else {
+        push(Line::from(Span::styled(
+            "Select a file, or drop media into .quel/media_inbox/ / shots/ (auto-imported).",
+            theme::muted_style(),
+        )));
+    }
+    lines
+}
+
+/// Phase 4.1b: /market-yourself Screen (Trend Radar + taste.rs + $0 Buffer/IG/YT Queue)
 pub fn render_lab(frame: &mut Frame, app: &App, area: Rect, focused: bool) {
     let rows = Layout::default()
         .direction(Direction::Vertical)
@@ -895,4 +493,143 @@ pub fn render_lab(frame: &mut Frame, app: &App, area: Rect, focused: bool) {
             .wrap(Wrap { trim: false }),
         rows[1],
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::App;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::text::Line;
+
+    fn line_text(line: &Line<'_>) -> String {
+        line.spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect::<String>()
+    }
+
+    fn buffer_rows(term: &Terminal<TestBackend>) -> Vec<String> {
+        let buf = term.backend().buffer();
+        (0..buf.area.height)
+            .map(|y| {
+                let mut s = String::new();
+                for x in 0..buf.area.width {
+                    s.push_str(buf[(x, y)].symbol());
+                }
+                s.trim_end().to_string()
+            })
+            .collect()
+    }
+
+    fn has_selected_accent(term: &Terminal<TestBackend>) -> bool {
+        let buf = term.backend().buffer();
+        (0..buf.area.height)
+            .any(|y| (0..buf.area.width).any(|x| buf[(x, y)].bg == theme::BOT_ACTIVE_BG))
+    }
+
+    fn seed_studio(app: &mut App) -> std::path::PathBuf {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("quel-dev-studio-ui-{}-{stamp}", std::process::id()));
+        let images = dir.join(".quel/media/images");
+        std::fs::create_dir_all(&images).unwrap();
+        std::fs::write(images.join("a.jpg"), b"aaa").unwrap();
+        std::fs::write(images.join("b.png"), b"bbbb").unwrap();
+        let clips = dir.join(".quel/media/clips");
+        std::fs::create_dir_all(&clips).unwrap();
+        std::fs::write(clips.join("take.mp4"), b"clip").unwrap();
+        let bench_videos = dir.join("bench/dev_studio_results/videos/tech");
+        std::fs::create_dir_all(&bench_videos).unwrap();
+        std::fs::write(bench_videos.join("bench.mp4"), b"vvvv").unwrap();
+        app.state.projects[0].path = dir.to_string_lossy().into_owned();
+        dir
+    }
+
+    #[test]
+    fn dev_studio_defaults_to_final_videos_and_fits_narrow_rows() {
+        let mut app = App::new_demo();
+        let dir = seed_studio(&mut app);
+        app.execute_slash_command("/dev-studio");
+        assert_eq!(app.studio_media_filter, StudioMediaFilter::FinalVideos);
+        let filtered = app.filtered_studio_images();
+        assert_eq!(filtered.len(), 1);
+        assert!(filtered[0].name.contains("bench.mp4"));
+
+        let table: String = studio_table_lines(&app, true, 40, 8)
+            .iter()
+            .map(line_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(table.contains("bench.mp4"), "{table}");
+        assert!(
+            !table.contains("a.jpg"),
+            "images hidden by default: {table}"
+        );
+        assert!(
+            !table.contains("take.mp4"),
+            "clips hidden by default: {table}"
+        );
+
+        for line in studio_table_lines(&app, true, 18, 6) {
+            assert!(
+                studio_line_width(&line) <= 18,
+                "table overflow: {}",
+                line_text(&line)
+            );
+        }
+        for line in studio_inspector_lines(&app, 18) {
+            assert!(
+                studio_line_width(&line) <= 18,
+                "inspector overflow: {}",
+                line_text(&line)
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dev_studio_modal_fits_100_and_130_cols_with_filter_tabs() {
+        let mut app = App::new_demo();
+        let dir = seed_studio(&mut app);
+        app.execute_slash_command("/dev-studio");
+        for width in [100u16, 130u16] {
+            let mut term = Terminal::new(TestBackend::new(width, 28)).unwrap();
+            term.draw(|f| crate::ui::render(f, &app)).unwrap();
+            let rendered = buffer_rows(&term).join("\n");
+            assert!(
+                rendered.contains("Final Videos"),
+                "width {width}: {rendered}"
+            );
+            assert!(
+                rendered.contains("Media") && rendered.contains("Inspector"),
+                "width {width}: {rendered}"
+            );
+            assert!(rendered.contains("bench.mp4"), "width {width}: {rendered}");
+            assert!(
+                !rendered.contains("a.jpg"),
+                "default filter must hide images at width {width}: {rendered}"
+            );
+            assert!(
+                has_selected_accent(&term),
+                "width {width} selected row must use BOT_ACTIVE_BG"
+            );
+        }
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+        assert_eq!(app.studio_media_filter, StudioMediaFilter::Images);
+        let mut term = Terminal::new(TestBackend::new(100, 28)).unwrap();
+        term.draw(|f| crate::ui::render(f, &app)).unwrap();
+        let rendered = buffer_rows(&term).join("\n");
+        assert!(
+            rendered.contains("a.jpg") || rendered.contains("b.png"),
+            "{rendered}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

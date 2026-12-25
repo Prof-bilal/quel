@@ -1,0 +1,46 @@
+{
+  "date": "2026-12-20",
+  "timestamp": "2026-12-20T09:17:00+0500",
+  "host": {
+    "cpu_model": "AMD Ryzen 5 7430U with Radeon Graphics",
+    "cpus": 12,
+    "mem_total_kib": 7500384,
+    "mem_total_gib": 7.15,
+    "kernel": "7.2.15-4-omarchy",
+    "distro": "Omarchy",
+    "os_release": {
+      "NAME": "Omarchy",
+      "PRETTY_NAME": "Omarchy",
+      "ID": "omarchy",
+      "ID_LIKE": "arch",
+      "BUILD_ID": "4.5.0",
+      "VERSION_ID": "4.5.0",
+      "ANSI_COLOR": "38;2;158;206;106",
+      "HOME_URL": "https://omarchy.org/",
+      "DOCUMENTATION_URL": "https://learn.omacom.io/2/the-omarchy-manual",
+      "SUPPORT_URL": "https://discord.gg/tXFUdasqhY",
+      "BUG_REPORT_URL": "https://github.com/omacom/omarchy/issues",
+      "LOGO": "omarchy"
+    },
+    "hostname": "bilal"
+  },
+  "machine": "AMD Ryzen 5 7430U with Radeon Graphics / 12 vCPU / 7.2 GiB RAM / Linux 7.2.15-4-omarchy / Omarchy",
+  "commit": "70a73af032e09a592503371719aecf1185a450c2",
+  "commit_short": "70a73af",
+  "tools": {
+    "opencode_path": "/home/abullah/.local/bin/opencode",
+    "opencode_version": "opencode v2.6.4",
+    "warden_path": "/home/abullah/.local/bin/warden",
+    "warden_version": "warden version v0.1.16",
+    "warden_mtime": "2026-12-19T09:53:42",
+    "warden_doctor_ready": true,
+    "WARDEN_AUDIT_TRACE": null
+  },
+  "run": {
+    "model": "openai/mock-model",
+    "prompt": "Inspect this project top-level files and README. Do not modify any files. Then reply with a 100-word summary of what the project does.",
+    "timeout_s": 90,
+    "runs_per_condition": 3,
+    "cooldown_s": 10
+  }
+}

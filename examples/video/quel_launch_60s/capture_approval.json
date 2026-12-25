@@ -1,0 +1,23 @@
+{
+  "id": "quel-approval",
+  "target_type": "terminal",
+  "shots_dir": "examples/video/quel_launch_60s/shots",
+  "terminal_cols": 104,
+  "terminal_rows": 26,
+  "app_command": [
+    "target/debug/quel",
+    "--demo"
+  ],
+  "steps": [
+    { "action": "wait", "ms": 2400 },
+    { "action": "type", "value": "/approve", "ms": 300 },
+    { "action": "enter" },
+    { "action": "wait", "ms": 2600 },
+    { "action": "key", "value": "down" },
+    { "action": "wait", "ms": 1400 },
+    { "action": "key", "value": "up" },
+    { "action": "wait", "ms": 2200 },
+    { "action": "wait", "ms": 3000 }
+  ],
+  "min_duration_s": 12.0
+}

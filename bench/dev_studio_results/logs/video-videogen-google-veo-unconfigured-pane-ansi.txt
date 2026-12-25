@@ -1,0 +1,46 @@
+[1m[38;2;255;189;78m[48;2;18;19;22m  quel[0m[38;2;130;138;153m[48;2;18;19;22m  ·  [1m[38;2;74;222;128m▪ work[0m[38;2;130;138;153m[48;2;18;19;22m  ·  [1m[38;2;236;238;242m@builder[0m[38;2;236;238;242m[48;2;18;19;22m                                                          [38;2;130;138;153m1● 0◐ 0○ · 227 MiB  [1m[38;2;255;189;78m⠸ @builder · devin/swe-2-flash-medium [full-access]
+[0m[38;2;236;238;242m[48;2;18;19;22m                       [38;2;38;41;50m│[38;2;236;238;242m
+ [1m[38;2;130;138;153m ▾ PROJECTS[38;2;255;189;78m  [+][0m[38;2;236;238;242m[48;2;18;19;22m      [38;2;38;41;50m│[38;2;236;238;242m  [1m[38;2;96;165;250m> [0m[38;2;236;238;242m[48;2;18;19;22m=== QUEL STUDIO CREATIVE DIRECTOR PROTOCOL (/videogen) ===
+ [38;2;74;222;128m   ▸ [1mwork[0m[38;2;236;238;242m[48;2;18;19;22m             [38;2;38;41;50m│[38;2;236;238;242m  [38;2;96;165;250m  [38;2;236;238;242mTarget Deliverable: a deterministic, voiced video clip using HyperFrames (`npx hyperframes`) + Nano Banana 3 raster visuals +
+ [1m[38;2;130;138;153m ▾ BOTS[0m[38;2;236;238;242m[48;2;18;19;22m               [38;2;38;41;50m│[38;2;236;238;242m  auto-TTS voiceover (saved to `.quel/media/clips/`)
+ [38;2;74;222;128m   ● [38;2;255;189;78m⚡ [1m@builder ⠸ Wo[0m[38;2;236;238;242m[48;2;18;19;22m [38;2;38;41;50m│[38;2;236;238;242m  [38;2;96;165;250m  [38;2;236;238;242mSelected Engine: Google Veo (Vertex AI)
+                       [38;2;38;41;50m│[38;2;236;238;242m  [38;2;96;165;250m  [38;2;236;238;242mAuto-Matched Visual Style: Marketing / Launch (Apple/Linear Kinetic Lighting · Rich Brand Gradients · Bold Display Type)
+                       [38;2;38;41;50m│[38;2;236;238;242m  [38;2;96;165;250m  [38;2;236;238;242mUser Request: "15-second 9:16 launch teaser for Hush, a calm local-first personal assistant: messy tools and privacy worry give
+                       [38;2;38;41;50m│[38;2;236;238;242m  way to one quiet, safe outcome, ending on a warm brand mark and 'Start calm today — hush.local'. Plain language for non-technical
+                       [38;2;38;41;50m│[38;2;236;238;242m  founders."
+                       [38;2;38;41;50m│[38;2;236;238;242m  [38;2;96;165;250m  [38;2;236;238;242mCRITICAL RULES:
+                       [38;2;38;41;50m│[38;2;236;238;242m  [38;2;96;165;250m  [38;2;236;238;242m- NEVER repeat a boring default gray background with grid lines unless explicitly requested.
+                       [38;2;38;41;50m│[38;2;236;238;242m  [38;2;96;165;250m  [38;2;236;238;242m- NEVER jump straight into generic AI slop. Follow these stages strictly:
+                       [38;2;38;41;50m│[38;2;236;238;242m  [38;2;96;165;250m  [38;2;236;238;242m1. [UNDERSTAND]: Identify purpose, audience, mood, aspect ratio (16:9 / 9:16 / 1:1), and bespoke palette. Ask 1-2 crisp questions
+                       [38;2;38;41;50m│[38;2;236;238;242m  only if critical info is missing.
+                       [38;2;38;41;50m│[38;2;236;238;242m  [38;2;96;165;250m  [38;2;236;238;242m2. [RESEARCH]: Research real visual references, motion/typography patterns, and editorial layouts tailored to this exact format.
+                       [38;2;38;41;50m│[38;2;236;238;242m  [38;2;96;165;250m  [38;2;236;238;242m3. [ART DIRECTION PLAN]: Write a crisp Creative Brief (Concept, Bespoke Palette hex codes, Visual Assets to generate via Gemini
+                       [38;2;38;41;50m│[38;2;236;238;242m  Nano Banana 3, Typography, Negative Constraints).
+                       [38;2;38;41;50m│[38;2;236;238;242m  [38;2;96;165;250m  [38;2;236;238;242m4. [GENERATE REAL VISUAL ASSETS]: Generate crisp raster PNG visuals/characters via Gemini Nano Banana 3 (`agy` subscription $0 or
+                       [38;2;38;41;50m│[38;2;236;238;242m  `gemini-3.1-flash-image` / `gemini-3-pro-image`) and save to `.quel/media/images/` (embed real PNGs inside HyperFrames HTML — avoid
+                       [38;2;38;41;50m│[38;2;236;238;242m  crude placeholder boxes).
+                       [38;2;38;41;50m│[38;2;236;238;242m  [38;2;96;165;250m  [38;2;236;238;242m5. [AUTO-VOICEOVER & CAPTIONS (MANDATORY — NEVER SILENT)]:
+                       [38;2;38;41;50m│[38;2;236;238;242m  [38;2;96;165;250m  [38;2;236;238;242m- Generate natural voiceover audio using `HyperFrames TTS (`npx hyperframes tts` + `transcribe`)`:
+                       [38;2;38;41;50m│[38;2;236;238;242m  [38;2;96;165;250m  [38;2;236;238;242m`npx hyperframes tts --input .quel/media/audio/script.txt --output .quel/media/audio/voice.mp3 && npx hyperframes transcribe
+                       [38;2;38;41;50m│[38;2;236;238;242m  .quel/media/audio/voice.mp3 --output .quel/media/audio/subtitles.json`
+                       [38;2;38;41;50m│[38;2;236;238;242m  [38;2;96;165;250m  [38;2;236;238;242m- Run `npx hyperframes normalize-audio` and `npx hyperframes transcribe` for word-level timestamps.
+                       [38;2;38;41;50m│[38;2;236;238;242m  [38;2;96;165;250m  [38;2;236;238;242m- Sync every HyperFrames scene `data-duration` to exact voiceover duration so speech is NEVER cut off, and render synced captions.
+                       [38;2;38;41;50m│[38;2;236;238;242m  [38;2;96;165;250m  [38;2;236;238;242m6. [MANDATORY HYPERFRAMES VISUAL QA BEFORE FINAL RENDER]:
+                       [38;2;38;41;50m│[38;2;236;238;242m  [38;2;96;165;250m  [38;2;236;238;242m- Run `npx hyperframes lint --json` (fix ALL layout overflow, contrast & timeline errors).
+                       [38;2;38;41;50m│[38;2;236;238;242m  [38;2;96;165;250m  [38;2;236;238;242m- Run `npx hyperframes snapshot --range 0,10` and `npx hyperframes measure frames --every 30` to catch overlapping text or clipped
+                       [38;2;38;41;50m│[38;2;236;238;242m  frames BEFORE running `npx hyperframes render --quality high --fps 30`.
+                       [38;2;38;41;50m│[38;2;236;238;242m  [38;2;96;165;250m  [38;2;236;238;242mSave final output in `.quel/media/` so the user can press `[o]` in `/dev-studio` immediately.
+                       [38;2;38;41;50m│[38;2;236;238;242m
+                       [38;2;38;41;50m│[38;2;236;238;242m  [38;2;74;222;128m● [38;2;255;189;78m⚡ [1m@builder · ⠸ Hook failed: /home/abullah/.local/bin/agent-status devin working (pre_tool): Command exited with code 1…[0m[38;2;130;138;153m[48;2;18;19;22m · 24[38;2;236;238;242m
+                       [38;2;38;41;50m│[38;2;236;238;242m  [38;2;130;138;153mtools[1m[38;2;255;189;78m · 125.1s[0m[38;2;236;238;242m[48;2;18;19;22m
+                       [38;2;38;41;50m│[38;2;236;238;242m  [38;2;130;138;153m  │ I’ll inspect the workspace and available integrations first, then build the video package under `.quel/media/`.The workspace is[38;2;236;238;242m
+                       [38;2;38;41;50m│[38;2;236;238;242m  [38;2;130;138;153mmostly media assets already present; there’s no project package yet. I’m checking whether the HyperFrames CLI is available in this[38;2;236;238;242m
+                       [38;2;38;41;50m│[38;2;236;238;242m  [38;2;130;138;153menvironment.I found no MCP image/TTS providers and shell execution is being skipped, so I’m going to stage the complete HyperFrames[38;2;236;238;242m
+                       [38;2;38;41;50m│[38;2;236;238;242m  [38;2;130;138;153mproject and caption timing now, using the existing raster assets and a remote TTS source that the renderer can localize on render.[38;2;236;238;242m
+                       [38;2;38;41;50m│[38;2;236;238;242m
+                       [38;2;38;41;50m│[38;2;236;238;242m  [38;2;59;81;107m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────[38;2;236;238;242m
+                       [38;2;38;41;50m│[38;2;236;238;242m  [1m[38;2;96;165;250m> [0m[38;2;236;238;242m[48;2;18;19;22m█[38;2;130;138;153mMessage @builder, type @ to switch bot, or / for commands...[38;2;236;238;242m
+                       [38;2;38;41;50m│[38;2;236;238;242m  [38;2;59;81;107m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────[38;2;236;238;242m
+                       [38;2;38;41;50m│[38;2;236;238;242m  [38;2;130;138;153mRunning devin (swe-2-flash-medium · high) [full-access] in /home/abul[38;2;236;238;242m        [1m[38;2;255;189;78m@builder[0m[38;2;130;138;153m[48;2;18;19;22m · swe-2-flash-medium · high · [1m[38;2;248;113;113m[⚡ full access][0m[38;2;236;238;242m[48;2;18;19;22m
+                       [38;2;38;41;50m│[38;2;236;238;242m  [2m[38;2;130;138;153mTip: Press t in chat to expand/collapse Thinking & tool pills · y copies · c copies code[0m[38;2;236;238;242m[48;2;18;19;22m
+                       [38;2;38;41;50m│[38;2;236;238;242m

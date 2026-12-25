@@ -1,0 +1,46 @@
+  quel  ·  ▪ work                                                                                                                0● 0◐ 0○ · 0 MiB  ● 0.0% idle
+                       │
+  ▾ PROJECTS  [+]      │
+    ▸ work             │
+  ▾ BOTS   ╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────Dev Studio [Esc to close] ╮
+           │  [1]Brief   [2]Bible   [3]Storyboard   [4]Render (1)   [5]Publish                                                   [16:9]  ● $0 Free │
+           │───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────│
+           │                                                  │                                                                                    │
+           │  ASSETS  [a: All]                                │   PREVIEW  Quel Asset #1                                                           │
+           │                                                  │                                                                                    │
+           │ ▸ ◆ Quel Asset #1                1280x720        │   Type:  imagegen (Local SVG $0) · 1280x720                                        │
+           │                                                  │   Path:                                                                            │
+           │                                                  │ /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/.quel/media  │
+           │                                                  │ /images/quel-asset-1.svg                                                           │
+           │                                                  │                                                                                    │
+           │                                                  │   ┏━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓                                         │
+           │                                                  │   ┃  [QUEL STUDIO]                       ┃                                         │
+           │                                                  │   ┃  Quel Asset #1                       ┃                                         │
+           │                                                  │   ┃  3.76 MiB Idle · 0.0% CPU            ┃                                         │
+           │                                                  │   ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛                                         │
+           │                                                  │                                                                                    │
+           │                                                  │   ENGINE                                                                           │
+           │                                                  │     Image [i]: Local Brand SVG ($0 Offline · Pure Rust) (~$0.000)  ● $0 Zero-Key   │
+           │                                                  │     Video [v]: HyperFrames ($0 · Apache-2.0 HTML/CSS/GSAP · npx hyperframes)       │
+           │                                                  │ (~$0.00/5s)                                                                        │
+           │                                                  │                                                                                    │
+           │                                                  │   ACTIONS  [g] Gen  [r] Shot  [R] Build  [a] 16:9/9:16  [d] Drip  [o] Open         │
+           │                                                  │                                                                                    │
+           │                                                  │                                                                                    │
+           │                                                  │                                                                                    │
+           │                                                  │                                                                                    │
+           │                                                  │                                                                                    │
+           │                                                  │                                                                                    │
+           │                                                  │                                                                                    │
+           │                                                  │                                                                                    │
+           │                                                  │                                                                                    │
+           │                                                  │                                                                                    │
+           │                                                  │                                                                                    │
+           │                                                  │                                                                                    │
+           │                                                  │                                                                                    │
+           │                                                  │                                                                                    │──────────
+           ╰───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+                       │  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+                       │  Generated $0 SVG -> /home/abullah/Documents/agent-lean/quel/bench/dev           devin · swe-2-flash-medium · high · [⚡ full access]
+                       │  Tip: Shift+Tab switches permission mode · Ctrl+V pastes screenshots · @bot joins mid-chat · /thread new to branch
+                       │

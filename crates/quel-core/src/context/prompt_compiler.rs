@@ -242,19 +242,22 @@ pub fn build_creative_director_system_rule(bot: &Bot) -> Option<String> {
     };
 
     Some(format!(
-        "=== CREATIVE DIRECTOR IMAGE GENERATION RULE ===\n\
+                    "=== CREATIVE DIRECTOR IMAGE GENERATION RULE ===\n\
          Whenever the user asks to create, design, or generate an image, follow these steps strictly:\n\
          Step 1: Read your bot instructions, `studio-bible.json` (if present), and relevant repo context.\n\
          {step_2}\n\
-         Step 3: Decide the exact image type, aspect ratio, composition, palette, and lighting, then emit a structured JSON block wrapped in `<quel_image_gen>` tags:\n\
+         Step 3: Decide the exact image type, aspect ratio, composition, palette, and lighting, then emit ONE structured JSON block wrapped in `<quel_image_gen>` tags (at most two blocks only when the user asks for two visuals; never repeat the same block):\n\
          <quel_image_gen>\n\
          {{\n\
-           \"image_type\": \"x_launch_card\",\n\
+           \"image_type\": \"benchmark_chart\",\n\
            \"aspect_ratio\": \"16:9\",\n\
            \"rationale\": \"Short 1-line explanation of visual direction\",\n\
            \"prompt\": \"Full engineered prompt tailored for FLUX/Nano Banana/Higgsfield...\"\n\
          }}\n\
          </quel_image_gen>\n\
+         Prefer these image types when they fit the request: `benchmark_chart`, `x_post_card`, `linkedin_post_card`, `github_social_preview`.\n\
+         For benchmark charts, post cards, and GitHub social previews, put the exact headline, labels, values, and platform (X/LinkedIn/GitHub) in `prompt`; Quel routes these text-heavy prompts to the local vector template engine, which checks text fit/overlap and prompt coverage and retries once in compact mode. Never invent numbers, labels, or claims that the user did not provide.\n\
+         For GitHub social previews, include the `owner/repo`, one short tagline, and only factual chips (for example language/license only when known).\n\
          Quel will automatically execute your engineered `prompt` through the active image provider on turn completion and attach the resulting PNG to this thread."
     ))
 }
@@ -790,18 +793,38 @@ Let me know if you want a 9:16 Reels variant too.\n\n\
             extracted.requests[0].rationale,
             "High-contrast dark graphite card with warm amber typography"
         );
-        assert!(extracted.requests[0].prompt.contains("Editorial Swiss tech launch card"));
+        assert!(
+            extracted.requests[0]
+                .prompt
+                .contains("Editorial Swiss tech launch card")
+        );
 
         assert_eq!(extracted.requests[1].image_type, "ig_story_ad");
         assert_eq!(extracted.requests[1].aspect_ratio, "9:16");
-        assert!(extracted.requests[1].prompt.contains("Vertical dark graphite hero poster"));
+        assert!(
+            extracted.requests[1]
+                .prompt
+                .contains("Vertical dark graphite hero poster")
+        );
 
         // Raw XML tags and JSON payloads must be stripped from displayed prose
         assert!(!extracted.cleaned_text.contains("<quel_image_gen>"));
         assert!(!extracted.cleaned_text.contains("</quel_image_gen>"));
-        assert!(!extracted.cleaned_text.contains("Editorial Swiss tech launch card"));
-        assert!(extracted.cleaned_text.contains("Here is the launch visual plan"));
-        assert!(extracted.cleaned_text.contains("Let me know if you want a 9:16 Reels variant too."));
+        assert!(
+            !extracted
+                .cleaned_text
+                .contains("Editorial Swiss tech launch card")
+        );
+        assert!(
+            extracted
+                .cleaned_text
+                .contains("Here is the launch visual plan")
+        );
+        assert!(
+            extracted
+                .cleaned_text
+                .contains("Let me know if you want a 9:16 Reels variant too.")
+        );
     }
 
     #[test]
@@ -889,14 +912,17 @@ Let me know if you want a 9:16 Reels variant too.\n\n\
         coder.powers.edit_worktree = true;
         coder.powers.run_shell = true;
         coder.powers.imagegen = true;
-        let coding_prompt = build_role_boundary_prompt_for_turn(&coder, "fix borrow checker in lib.rs");
+        let coding_prompt =
+            build_role_boundary_prompt_for_turn(&coder, "fix borrow checker in lib.rs");
         assert!(!coding_prompt.contains("QUEL_CREATE_BOT"));
         assert!(!coding_prompt.contains("<quel_image_gen>"));
 
         // Explicit bot creation / image prompt enables the matching block
-        let spawn_prompt = build_role_boundary_prompt_for_turn(&coder, "create a specialist bot for docs");
+        let spawn_prompt =
+            build_role_boundary_prompt_for_turn(&coder, "create a specialist bot for docs");
         assert!(spawn_prompt.contains("QUEL_CREATE_BOT"));
-        let img_prompt = build_role_boundary_prompt_for_turn(&coder, "generate a hero banner image");
+        let img_prompt =
+            build_role_boundary_prompt_for_turn(&coder, "generate a hero banner image");
         assert!(img_prompt.contains("<quel_image_gen>"));
     }
 }

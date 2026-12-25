@@ -1,0 +1,55 @@
+{
+  "label": "cf-vector-route-note",
+  "command": "/imggen Benchmark comparison card: 3,300 MiB and 48 processes vs 609 MiB and 10 processes. Dark mode, crisp text.",
+  "status": "done",
+  "elapsed_s": 2.335,
+  "baseline_pss_mib": 10.09,
+  "peak_pss_mib": 40.07,
+  "post_settle_pss_mib": 11.96,
+  "pss_samples": 45,
+  "new_messages": [
+    {
+      "id": "01a29e90-60c8-7701-9109-418d9ab287d3",
+      "thread": "direct:@builder",
+      "handle": "@you",
+      "is_user": true,
+      "body": "/imggen Benchmark comparison card: 3,300 MiB and 48 processes vs 609 MiB and 10 processes. Dark mode, crisp text.",
+      "created_at": 1797956591
+    },
+    {
+      "id": "01a29e90-68c6-76a4-8194-0d1ed674f706",
+      "thread": "direct:@builder",
+      "handle": "@studio",
+      "is_user": false,
+      "body": "Generated real raster image via **`local/resvg-svg ($0 offline)`** (59.3 KiB):\n- Saved to `/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22/.quel/media/images/benchmark-comparison-card-5a3c8fe6.png`\n- File: `/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22/.quel/media/images/benchmark-comparison-card-5a3c8fe6.png`\n\nTemplate: `benchmark_chart` \u00b7 1600\u00d7900 px \u00b7 Review: passed \u00b7 template `benchmark_chart` \u00b7 1600\u00d7900 px \u00b7 prompt coverage 100% \u00b7 attempts 1\nRendered locally with resvg ($0 offline). SVG source: `/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22/.quel/media/images/benchmark-comparison-card-5a3c8fe6.svg`\nPrompt requests a text/data/social template, so Quel routed it to the local vector engine instead of `Cloudflare Workers AI FLUX ($0 Free)` (exact text, deterministic layout, $0).\nHTTP provider `Cloudflare Workers AI FLUX ($0 Free)` failed; rendered local SVG fallback.",
+      "created_at": 1797956593
+    }
+  ],
+  "new_artifacts": [
+    {
+      "id": "art-1797956593-10",
+      "thread": "direct:@builder",
+      "path": "/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22/.quel/media/images/benchmark-comparison-card-5a3c8fe6.png",
+      "kind": "generated_image",
+      "prompt": "Benchmark comparison card: 3,300 MiB and 48 processes vs 609 MiB and 10 processes. Dark mode, crisp text.",
+      "style_type": "imggen",
+      "provider": "Cloudflare Workers AI FLUX ($0 Free)",
+      "created_at": 1797956593
+    }
+  ],
+  "new_files": [
+    {
+      "path": "/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22/.quel/media/images/benchmark-comparison-card-5a3c8fe6.svg",
+      "mtime_ns": 1797956593861200576,
+      "size": 1250
+    },
+    {
+      "path": "/home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22/.quel/media/images/benchmark-comparison-card-5a3c8fe6.png",
+      "mtime_ns": 1797956593861200576,
+      "size": 60694
+    }
+  ],
+  "pane_tail": "                                                        0\u25cf 1\u25d0 0\u25cb \u00b7 0 MiB  \u25cf 0.0% idle\n                       \u2502\n  \u25be PROJECTS  [+]      \u2502  > /imggen Clean terminal dashboard interface mockup for a local AI coding studio: dark charcoal UI with a left sidebar of ten\n    \u25b8 retest-images-20 \u2502  compact bot indicators, central terminal log panel, green status pills and a security shield badge in the header. Crisp typography,\n  \u25be BOTS               \u2502  minimal labels.\n    \u25d0 \u26a1 @builder      \u2502\n                       \u2502  \u25cf \ud83e\udd16 @studio \u00b7 just now\n                       \u2502    \u25b8 [\u2713 imagegen /home/abullah/Documents/agent-l\u2026 \u00b7 5.2s] [t to expand]\n                       \u2502    Generated real raster image via `cloudflare/flux-1-schnell` (420.5 KiB):\n                       \u2502    \u2022 Saved to\n                       \u2502      /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-\n                       \u2502      22/.quel/media/images/clean-terminal-dashboard-interface-m-215d09.jpg\n                       \u2502    \u2022 File:\n                       \u2502      /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-\n                       \u2502      22/.quel/media/images/clean-terminal-dashboard-interface-m-215d09.jpg\n                       \u2502\n                       \u2502    Generated 1024\u00d71024 JPG via cloudflare/flux-1-schnell. File name and extension match the real\n                       \u2502    image bytes.\n                       \u2502\n                       \u2502  > /imggen Benchmark comparison card: 3,300 MiB and 48 processes vs 609 MiB and 10 processes. Dark mode, crisp text.\n                       \u2502\n                       \u2502  \u25cf \ud83e\udd16 @studio \u00b7 just now\n                       \u2502    \u25b8 [\u2713 imagegen /home/abullah/Documents/agent-l\u2026 \u00b7 2.0s] [t to expand]\n                       \u2502    Generated real raster image via `local/resvg-svg ($0 offline)` (59.3 KiB):\n                       \u2502    \u2022 Saved to\n                       \u2502      /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-\n                       \u2502      22/.quel/media/images/benchmark-comparison-card-5a3c8fe6.png\n                       \u2502    \u2022 File:\n                       \u2502      /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-\n                       \u2502      22/.quel/media/images/benchmark-comparison-card-5a3c8fe6.png\n                       \u2502\n                       \u2502    Template: benchmark_chart \u00b7 1600\u00d7900 px \u00b7 Review: passed \u00b7 template benchmark_chart \u00b7 1600\u00d7900\n                       \u2502    px \u00b7 prompt coverage 100% \u00b7 attempts 1\n                       \u2502    Rendered locally with resvg ($0 offline). SVG source:\n                       \u2502    /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/retest-images-2026-12-22\n                       \u2502    /.quel/media/images/benchmark-comparison-card-5a3c8fe6.svg\n                       \u2502    Prompt requests a text/data/social template, so Quel routed it to the local vector engine\n                       \u2502    instead of Cloudflare Workers AI FLUX ($0 Free) (exact text, deterministic layout, $0).\n                       \u2502    HTTP provider Cloudflare Workers AI FLUX ($0 Free) failed; rendered local SVG fallback.\n                       \u2502\n                       \u2502  \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n                       \u2502  > \u2588Message @builder, type @ to switch bot, or / for commands...\n                       \u2502  \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n                       \u2502  \u2713 local/resvg-svg ($0 offline) saved /home/abullah/Documents/agent-le        @builder \u00b7 swe-2-flash-medium \u00b7 high \u00b7 [\u26a1 full access]\n                       \u2502  Tip: Shift+Tab switches permission mode \u00b7 Ctrl+V pastes screenshots \u00b7 @bot joins mid-chat \u00b7 /thread new to branch\n                       \u2502\n",
+  "baseline_detail": "10329 215809:quel:10329",
+  "post_detail": "12247 215809:quel:12247"
+}

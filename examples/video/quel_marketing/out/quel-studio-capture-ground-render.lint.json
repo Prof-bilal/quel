@@ -1,0 +1,29 @@
+{
+  "passed": true,
+  "failures": [],
+  "checks_run": [
+    "text_overlap",
+    "fallback_svg",
+    "media_cover",
+    "product_relevance",
+    "editorial_cap"
+  ],
+  "samples_checked": 33,
+  "product_relevance_ratio": 1,
+  "grounded_scenes": 7,
+  "total_scenes": 7,
+  "editorial_art_scenes": 0,
+  "keyframes": [
+    "/home/abullah/Documents/agent-lean/quel/.quel/media/video_work/quel-studio-capture-ground-render-f4ecff/keyframes/scene-01.png",
+    "/home/abullah/Documents/agent-lean/quel/.quel/media/video_work/quel-studio-capture-ground-render-f4ecff/keyframes/scene-02.png",
+    "/home/abullah/Documents/agent-lean/quel/.quel/media/video_work/quel-studio-capture-ground-render-f4ecff/keyframes/scene-03.png",
+    "/home/abullah/Documents/agent-lean/quel/.quel/media/video_work/quel-studio-capture-ground-render-f4ecff/keyframes/scene-04.png",
+    "/home/abullah/Documents/agent-lean/quel/.quel/media/video_work/quel-studio-capture-ground-render-f4ecff/keyframes/scene-05.png",
+    "/home/abullah/Documents/agent-lean/quel/.quel/media/video_work/quel-studio-capture-ground-render-f4ecff/keyframes/scene-06.png",
+    "/home/abullah/Documents/agent-lean/quel/.quel/media/video_work/quel-studio-capture-ground-render-f4ecff/keyframes/scene-07.png"
+  ],
+  "total_duration": 52,
+  "capture_fps": 30,
+  "width": 1920,
+  "height": 1080
+}

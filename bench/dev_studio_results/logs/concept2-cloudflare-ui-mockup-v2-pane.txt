@@ -1,0 +1,46 @@
+  quel  ·  ▪ work  ·  @builder                                                                                                   0● 1◐ 0○ · 0 MiB  ● 0.0% idle
+                       │
+  ▾ PROJECTS  [+]      │    • Saved to
+    ▸ work             │      /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/.quel/media/images/cle
+  ▾ BOTS               │      an-terminal-dashboard-interface-mockup-for-a--9297629a.png
+    ◐ ⚡ @builder      │    • Open /dev-studio and press `o` to view it!
+                       │
+                       │    Rendered locally with resvg at 2560×1440 px (2× crisp vector raster, $0 offline). SVG source:
+                       │    /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/.quel/media/images/clean
+                       │    -terminal-dashboard-interface-mockup-for-a--9297629a.svg
+                       │
+                       │  > /image --type diagram System architecture diagram of 10 bot actors in one pooled process inside a Warden bwrap wall blocking
+                       │  ~/.ssh and egress
+                       │
+                       │  ● 🤖 @studio · just now
+                       │    ▸ [✓ imagegen /home/abullah/Documents/agent-l… · 77ms] [t to expand]
+                       │    Generated real raster image via `local/resvg-svg ($0 offline)` (91.3 KiB):
+                       │    • Saved to
+                       │      /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/.quel/media/images/sys
+                       │      tem-architecture-diagram-of-10-bot-actors-in--895a28f1.png
+                       │    • Open /dev-studio and press `o` to view it!
+                       │
+                       │    Rendered locally with resvg at 2560×1440 px (2× crisp vector raster, $0 offline). SVG source:
+                       │    /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/.quel/media/images/syste
+                       │    m-architecture-diagram-of-10-bot-actors-in--895a28f1.svg
+                       │
+                       │  > /image --type ui-mockup Clean terminal dashboard interface mockup for a local AI coding studio: dark charcoal UI with a left
+                       │  sidebar of ten compact bot indicators, a central terminal log panel, green status pills and a security shield badge in the header.
+                       │  Crisp legible lettering, minimal labels, no code clutter.
+                       │
+                       │  ● 🤖 @studio · just now
+                       │    ▸ [✓ imagegen /home/abullah/Documents/agent-l… · 1.5s] [t to expand]
+                       │    Generated real raster image via `cloudflare/flux-1-schnell ($0 free)` (426.6 KiB):
+                       │    • Saved to
+                       │      /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/.quel/media/images/cle
+                       │      an-terminal-dashboard-interface-m-c82eff.png
+                       │    • Open /dev-studio and press `o` to view it!
+                       │
+                       │    Generated via Cloudflare Workers AI FLUX.1-schnell
+                       │
+                       │  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+                       │  > █Message @builder, type @ to switch bot, or / for commands...
+                       │  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+                       │  ✓ cloudflare/flux-1-schnell ($0 free) saved /home/abullah/Documents/a        @builder · swe-2-flash-medium · high · [⚡ full access]
+                       │  Tip: Shift+Tab switches permission mode · Ctrl+V pastes screenshots · @bot joins mid-chat · /thread new to branch
+                       │

@@ -1,0 +1,46 @@
+  quel  ·  ▪ work  ·  @builder                                                                                                   0● 1◐ 0○ · 0 MiB  ● 0.0% idle
+                       │
+  ▾ PROJECTS  [+]      │  fill="#22D3EE"/> </g></svg>
+    ▸ work             │
+  ▾ BOTS   ╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────Dev Studio [Esc to close] ╮
+    ◐ ⚡ @b│  [1]Brief   [2]Bible   [3]Storyboard   [4]Render (4)   [5]Publish                                                   [16:9]  ● $0 Free │
+           │───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────│
+           │                                                  │                                                                                    │
+           │  ASSETS  [a: All]                                │   PREVIEW  local-svg-3dd99721.png                                                  │
+           │                                                  │                                                                                    │
+           │   ◆ local-svg-3dd99721.svg       Image           │   Type:  PNG (59.5 KiB) · Image                                                    │
+           │ ▸ ▪ local-svg-3dd99721.png       Image           │   Path:                                                                            │
+           │   ◆ local-svg-40d3a45c.svg       Image           │ /home/abullah/Documents/agent-lean/quel/bench/dev_studio_results/work/.quel/media  │
+           │   ▪ local-svg-40d3a45c.png       Image           │ /i  ▄▄   ▄▄   ▄▄▄ 3dd99721.png                                                     │
+           │                                                  │       ▄▄▄▄▄▄▄▄                                                                     │
+           │                                                  │       ▀▀▀▄▄▀▀▀                                                                     │
+           │                                                  │    ▀▀  ▀▀▀▀▀▀  ▀▀                                                                  │hield
+           │                                                  │   ▀▀▀▀   ▀▀   ▀▀▀▀                                                                 │5
+           │                                                  │    ▀▀▀▀▀    ▀▀▀▀▀                                                                  │2
+           │                                                  │      ▀▀▀▀▀▀▀▀▀▀                                                                    │agonal
+           │                                                  │        ▀▀▀▀▀▀                                                                      │L12,84
+           │                                                  │                                                                                    │6,-116
+           │                                                  │                                                                                    │
+           │                                                  │                                                                                    │width="32"
+           │                                                  │   ENGINE                                                                           │"/> <rect
+           │                                                  │     Image [i]: Local Brand SVG ($0 Offline · Pure Rust) (~$0.000)  ● $0 Zero-Key   │
+           │                                                  │     Video [v]: HyperFrames ($0 · Apache-2.0 HTML/CSS/GSAP · npx hyperframes)       │
+           │                                                  │ (~$0.00/5s)                                                                        │
+           │                                                  │                                                                                    │
+           │                                                  │   ACTIONS  [g] Gen  [r] Shot  [R] Build  [a] 16:9/9:16  [d] Drip  [o] Open         │
+           │                                                  │                                                                                    │
+           │                                                  │                                                                                    │
+           │                                                  │                                                                                    │
+           │                                                  │                                                                                    │
+           │                                                  │                                                                                    │
+           │                                                  │                                                                                    │
+           │                                                  │                                                                                    │
+           │                                                  │                                                                                    │
+           │                                                  │                                                                                    │
+           │                                                  │                                                                                    │
+           │                                                  │                                                                                    │──────────
+           ╰───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+                       │  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+                       │  Dev Studio (6 assets) · [1]Brief [2]Bible [3]Storyboard [4]Render [5][quel-pool] idle reclaim runtime=devin pid=46797 freed=64.14 MiB
+                       │  Tip: Shift+Enter / Alt+Enter inserts a newline · Enter sends · /clear resets thread
+                       │

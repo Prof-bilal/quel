@@ -1,0 +1,109 @@
+{
+  "arm": "base",
+  "condition": "A",
+  "run_id": "3",
+  "valid": false,
+  "retry_events": [],
+  "task_retry_count": 0,
+  "warden_audit_trace_env": null,
+  "failure_classes": [
+    "provider_quota"
+  ],
+  "attempt_used": 1,
+  "attempts": [
+    {
+      "attempt": 1,
+      "valid": false,
+      "retryable": false,
+      "failure_classes": [
+        "other"
+      ],
+      "tasks_ok": 0,
+      "tasks_total": 1,
+      "log_dir": "/home/abullah/Documents/agent-lean/quel/bench/results/2026-12-20-final/logs/base-3/attempt-1"
+    }
+  ],
+  "opencode_version": "opencode v2.6.4",
+  "opencode_bin": "/home/abullah/.local/bin/opencode",
+  "started_at": "2026-12-20T08:18:07",
+  "model": "opencode/deepseek-v4.1-flash-free",
+  "prompt": "Inspect this project top-level files and README. Do not modify any files. Then reply with a 100-word summary of what the project does.",
+  "timeout_s": 120.0,
+  "interval_s": 1.0,
+  "launch_stagger_s": 0.1,
+  "projects": [
+    "/home/abullah/Projects/ModelChecker"
+  ],
+  "summary": {
+    "peak_process_count": 4,
+    "disk_write_mb": 2.29,
+    "swap_delta_mib": -0.6,
+    "first_answer_s": 2.244,
+    "samples": 4,
+    "peak_total_pss_mib": 542.06,
+    "peak_total_rss_mib": 651.4,
+    "min_mem_available_mib": 4000.1,
+    "min_mem_available_pct": 54.61,
+    "psi_memory_some_max_avg10": 16.51,
+    "psi_memory_full_max_avg10": 15.64,
+    "psi_memory_some_stall_ms": 58.5,
+    "psi_memory_full_stall_ms": 51.8,
+    "psi_io_some_stall_ms": 155.1,
+    "psi_cpu_some_stall_ms": 7.6,
+    "psi_io_some_max_avg10": 83.57,
+    "disk_sectors_read": 351056,
+    "disk_sectors_written": 4688,
+    "vmstat_delta": {
+      "pswpin": 0,
+      "pswpout": 0,
+      "pgscan_direct": 0,
+      "pgsteal_direct": 0,
+      "pgmajfault": 242
+    },
+    "swap_used_start_mib": 1359.7,
+    "swap_used_end_mib": 1359.1,
+    "cgroup_memory_events_delta": {
+      "oom": 0,
+      "sock_throttled": 0,
+      "low": 0,
+      "oom_group_kill": 0,
+      "high": 0,
+      "oom_kill": 0,
+      "max": 0
+    },
+    "tasks_ok": 0,
+    "tasks_total": 1,
+    "time_to_first_output_s": [
+      2.244
+    ],
+    "time_to_complete_s": [
+      2.402
+    ],
+    "wall_time_s": 2.327,
+    "usability_max_lag_ms": 0.3,
+    "usability_p95_lag_ms": 0.1,
+    "usability_note": "smooth",
+    "task_retry_count": 0
+  },
+  "agent_results": [
+    {
+      "index": 1,
+      "project": "/home/abullah/Projects/ModelChecker",
+      "pid": 25230,
+      "exit_code": 1,
+      "timed_out": false,
+      "duration_s": 2.402,
+      "first_output_s": 2.244,
+      "stdout_bytes": 892,
+      "stderr_bytes": 0,
+      "stdout_tail": "{\"type\":\"step_start\",\"timestamp\":1797736687643,\"sessionID\":\"ses_d6e8b1cadffe6eROsDQ24jTjD5\",\"part\":{\"id\":\"prt_29174e81b001dUrto5XczUdqiz\",\"sessionID\":\"ses_d6e8b1cadffe6eROsDQ24jTjD5\",\"messageID\":\"msg_29174e6a000112u8PtjA5FYoFo\",\"type\":\"step-start\",\"snapshot\":\"0dacc54145956d78b24bc9e6b337c3bfd714d8fb\"}}\n{\"type\":\"error\",\"timestamp\":1797736687680,\"sessionID\":\"ses_d6e8b1cadffe6eROsDQ24jTjD5\",\"error\":{\"type\":\"provider.free-limit\",\"message\":\"Free usage limit reached. Connect a provider or subscribe to OpenCode Go to keep going, or switch models.\",\"status\":429,\"response\":{\"body\":\"{\\\"type\\\":\\\"error\\\",\\\"error\\\":{\\\"type\\\":\\\"FreeUsageLimitError\\\",\\\"message\\\":\\\"Free usage limit reached. Free models work in OpenCode (https://opencode.ai); subscribe to OpenCode Go to keep going: https://opencode.ai/go?utm_source=gateway&utm_medium=refusal&utm_campaign=free-limit\\\"}}\"},\"retryAfterMs\":4359000}}\n",
+      "stderr_tail": "",
+      "ok": false,
+      "stdout_log": "/home/abullah/Documents/agent-lean/quel/bench/results/2026-12-20-final/logs/base-3/attempt-1/base-3-1.stdout.log",
+      "stderr_log": "/home/abullah/Documents/agent-lean/quel/bench/results/2026-12-20-final/logs/base-3/attempt-1/base-3-1.stderr.log",
+      "retries": 0,
+      "failure_class": "provider_quota"
+    }
+  ],
+  "agents": 1
+}

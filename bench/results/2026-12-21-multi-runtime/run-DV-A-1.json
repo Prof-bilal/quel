@@ -1,0 +1,113 @@
+{
+  "arm": "base",
+  "condition": "DV-A",
+  "agents": 1,
+  "pool_enabled": false,
+  "run_id": "1",
+  "valid": true,
+  "retry_events": [],
+  "task_retry_count": 0,
+  "warden_audit_trace_env": null,
+  "failure_classes": [],
+  "attempt_used": 1,
+  "attempts": [
+    {
+      "attempt": 1,
+      "valid": true,
+      "retryable": false,
+      "failure_classes": [],
+      "tasks_ok": 1,
+      "tasks_total": 1,
+      "log_dir": "/home/abullah/Documents/agent-lean/quel/bench/results/2026-12-21-multi-runtime/logs/devin-base-1/attempt-1"
+    }
+  ],
+  "runtime": "devin",
+  "cli_version": "devin 3000.17.27 (42de450d5a72)",
+  "cli_bin": "/home/abullah/.local/bin/devin",
+  "opencode_version": null,
+  "devin_version": "devin 3000.17.27 (42de450d5a72)",
+  "opencode_bin": null,
+  "devin_bin": "/home/abullah/.local/bin/devin",
+  "started_at": "2026-12-21T10:20:01",
+  "model": "swe-2-flash-medium",
+  "prompt": "Inspect this project top-level files and README. Do not modify any files. Then reply with a 100-word summary of what the project does.",
+  "timeout_s": 120.0,
+  "interval_s": 1.0,
+  "launch_stagger_s": 0.1,
+  "projects": [
+    "/home/abullah/Projects/ModelChecker"
+  ],
+  "summary": {
+    "peak_process_count": 5,
+    "disk_write_mb": 3.24,
+    "swap_delta_mib": 0.0,
+    "zram_delta_mib": 0.0,
+    "total_mem_mb": 553.27,
+    "first_answer_s": 4.461,
+    "samples": 6,
+    "peak_total_pss_mib": 553.27,
+    "peak_total_rss_mib": 660.45,
+    "min_mem_available_mib": 3681.6,
+    "min_mem_available_pct": 50.26,
+    "psi_memory_some_max_avg10": 0.0,
+    "psi_memory_full_max_avg10": 0.0,
+    "psi_memory_some_stall_ms": 4.2,
+    "psi_memory_full_stall_ms": 3.5,
+    "psi_io_some_stall_ms": 72.5,
+    "psi_cpu_some_stall_ms": 15.3,
+    "psi_io_some_max_avg10": 1.4,
+    "disk_sectors_read": 171824,
+    "disk_sectors_written": 6640,
+    "vmstat_delta": {
+      "pswpin": 18,
+      "pswpout": 0,
+      "pgscan_direct": 0,
+      "pgsteal_direct": 0,
+      "pgmajfault": 155
+    },
+    "swap_used_start_mib": 1562.1,
+    "swap_used_end_mib": 1562.1,
+    "cgroup_memory_events_delta": {
+      "max": 0,
+      "oom_kill": 0,
+      "low": 0,
+      "oom": 0,
+      "high": 0,
+      "oom_group_kill": 0,
+      "sock_throttled": 0
+    },
+    "tasks_ok": 1,
+    "tasks_total": 1,
+    "time_to_first_output_s": [
+      4.461
+    ],
+    "time_to_complete_s": [
+      4.608
+    ],
+    "wall_time_s": 4.522,
+    "usability_max_lag_ms": 0.7,
+    "usability_p95_lag_ms": 0.4,
+    "usability_note": "smooth",
+    "task_retry_count": 0
+  },
+  "agent_results": [
+    {
+      "index": 1,
+      "project": "/home/abullah/Projects/ModelChecker",
+      "pid": 125412,
+      "exit_code": 0,
+      "timed_out": false,
+      "duration_s": 4.608,
+      "first_output_s": 4.461,
+      "stdout_bytes": 769,
+      "stderr_bytes": 0,
+      "stdout_tail": "**ModelCheck** measures what a model change does to your shipped capability. It runs a small, versioned, deterministic evaluation suite against a model you choose, compares it with your current baseline, and produces a portable report where every number traces back to raw model output and the rule that scored it. The repo contains a Next.js 16 landing page (`app/`, `components/`) and a published CLI (`cli/`, `modelcheck-cli@0.2.0`) supporting `run`, `init`, `baseline`, `verify`, and `compare` workflows with local JSONL evidence. No API route, database, hosted service, or telemetry exists \u2014 the hosted product is unbuilt. Extensively documented: PRD, MVP, ARCHITECTURE, EVALUATIONS, SECURITY, TESTING, and a strict AGENTS.md governing scope and evidence rules.\n",
+      "stderr_tail": "",
+      "ok": true,
+      "stdout_log": "/home/abullah/Documents/agent-lean/quel/bench/results/2026-12-21-multi-runtime/logs/devin-base-1/attempt-1/base-1-1.stdout.log",
+      "stderr_log": "/home/abullah/Documents/agent-lean/quel/bench/results/2026-12-21-multi-runtime/logs/devin-base-1/attempt-1/base-1-1.stderr.log",
+      "retries": 0,
+      "failure_class": null
+    }
+  ]
+}
