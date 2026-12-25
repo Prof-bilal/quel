@@ -607,6 +607,12 @@ impl App {
         let mut parts = rewritten.split_whitespace();
         let canonical = parts.next().unwrap_or("").to_lowercase();
         let arg = parts.next();
+        if let Some(phase) = quel_core::command_stub_phase(&canonical) {
+            self.state.status_toast = Some(format!(
+                "`{original_cmd}` is a {phase} stub and is not implemented yet"
+            ));
+            return false;
+        }
 
         // Utility screens open as modals over chat: keep the chat scroll position intact.
         if !quel_core::command_opens_modal(&original_cmd) {
@@ -635,9 +641,9 @@ impl App {
         }
 
         match canonical.as_str() {
-            "/create-bot" => {
+            "/agent" | "/create-bot" => {
                 self.open_wizard(arg);
-                self.state.status_toast = Some("Launched interactive /create-bot wizard".into());
+                self.state.status_toast = Some(format!("Launched interactive {canonical} wizard"));
             }
             "/spawn" => {
                 let role_arg = arg.unwrap_or("").trim();
@@ -1058,7 +1064,7 @@ impl App {
                 }
             }
 
-            "/lab" | "/bench" => {
+            "/lab" => {
                 self.state.screen = Screen::Lab;
                 self.focus = FocusPane::Main;
                 self.state.status_toast = Some("ModelCheck A/B Arena & quel-rea Explorer".into());

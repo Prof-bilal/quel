@@ -3259,6 +3259,33 @@ mod tests {
     }
 
     #[test]
+    fn visible_palette_stubs_toast_and_agent_dispatches() {
+        let mut app = App::new();
+        for cmd in ["/mission", "/split", "/scan", "/learn", "/bench", "/scout"] {
+            app.execute_slash_command(cmd);
+            assert!(
+                app.state
+                    .status_toast
+                    .as_deref()
+                    .is_some_and(|t| t.contains("stub") && t.contains(cmd)),
+                "{cmd}"
+            );
+            assert!(app.wizard.is_none());
+            assert_ne!(app.state.screen, Screen::Lab);
+        }
+        app.execute_slash_command("/agent @growth");
+        assert!(app.wizard.is_some());
+        assert_eq!(app.wizard.as_ref().unwrap().handle, "@growth");
+        app.wizard = None;
+        app.execute_slash_command("/lab");
+        assert_eq!(app.state.screen, Screen::Lab);
+        app.execute_slash_command("/board");
+        assert_eq!(app.active_modal, Some(Screen::Board));
+        app.execute_slash_command("/vault");
+        assert_eq!(app.active_modal, Some(Screen::Vault));
+    }
+
+    #[test]
     fn slash_command_navigation_and_wizard_spawn() {
         let mut app = App::new();
         app.execute_slash_command("/create-bot @growth");
@@ -4183,7 +4210,7 @@ mod tests {
             app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
         }
         let filtered = app.filtered_slash_commands();
-        assert_eq!(filtered[0].name, "/chat");
+        assert!(filtered.iter().all(|c| c.name != "/delete-bot"));
 
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(matches!(app.state.screen, Screen::DirectChat { .. }));
@@ -4209,6 +4236,7 @@ mod tests {
     #[test]
     fn destructive_commands_require_exact_or_explicit_selection_and_confirmation() {
         let mut app = App::new_demo();
+        let initial_bots = app.state.bots.len();
         app.open_direct_chat("@builder");
         app.state.direct_messages.push(ChatMessage {
             sender: "You".into(),
@@ -4230,31 +4258,19 @@ mod tests {
         }
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(app.pending_destructive_command.is_none());
-        assert!(app.slash_popup_open);
+        assert_eq!(app.state.bots.len(), initial_bots);
 
-        // Explicit Arrow selection (Down then Up back to /delete-bot) + Enter opens [y/N] confirmation
-        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
-        app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
-        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert_eq!(
-            app.pending_destructive_command.as_deref(),
-            Some("/delete-bot")
-        );
-        // Pressing 'n' cancels
-        app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
-        assert!(app.pending_destructive_command.is_none());
-
-        // Tab selection on fuzzy `/del` completes `/delete-bot ` and Enter opens [y/N] confirmation
-        for ch in "/del".chars() {
+        // Exact silent alias `/delete-bot` + Enter opens [y/N] confirmation
+        app.focus = FocusPane::Composer;
+        for ch in "/delete-bot".chars() {
             app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
         }
-        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(
             app.pending_destructive_command.as_deref(),
             Some("/delete-bot")
         );
-        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
         assert!(app.pending_destructive_command.is_none());
 
         // Exact `/clear` + Enter opens [y/N] confirmation; Enter defaults to No (cancels)
