@@ -540,6 +540,23 @@ pub fn format_studio_footer_ticker(
     clipped
 }
 
+/// Live activity phase for an in-flight turn. Display priority is derived in
+/// `ui::phase1::live_phase_label` (Warden approval, tool, writing, reasoning,
+/// starting/waiting, thinking). This field tracks states that cannot be inferred
+/// from buffers alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LiveRunPhase {
+    #[default]
+    Starting,
+    LaunchingWarden,
+    WaitingForModel,
+    Thinking,
+    Reasoning,
+    Writing,
+    Tool,
+    AwaitingWardenApproval,
+}
+
 #[derive(Debug, Clone)]
 pub struct ThreadRunState {
     pub thread_id: String,
@@ -548,6 +565,7 @@ pub struct ThreadRunState {
     pub spinner_tick: usize,
     pub started_at: std::time::Instant,
     pub runtime_label: String,
+    pub phase: LiveRunPhase,
     pub thinking_buffer: String,
     pub stream_buffer: String,
     pub tool_calls: Vec<ToolCallRecord>,
@@ -587,6 +605,46 @@ impl ThreadRunState {
         self
     }
 
+    pub fn with_phase(mut self, phase: LiveRunPhase) -> Self {
+        self.phase = phase;
+        self
+    }
+
+    pub fn note_spawned(&mut self) {
+        if matches!(
+            self.phase,
+            LiveRunPhase::Starting | LiveRunPhase::LaunchingWarden
+        ) {
+            self.phase = LiveRunPhase::WaitingForModel;
+        }
+    }
+
+    pub fn set_activity_phase(&mut self, next: LiveRunPhase) {
+        if self.phase != LiveRunPhase::AwaitingWardenApproval {
+            self.phase = next;
+        }
+    }
+
+    pub fn refresh_phase(&mut self) {
+        if self.phase == LiveRunPhase::AwaitingWardenApproval {
+            return;
+        }
+        if self.tool_calls.iter().any(|tc| tc.ok.is_none()) {
+            self.phase = LiveRunPhase::Tool;
+        } else if !self.stream_buffer.trim().is_empty() {
+            self.phase = LiveRunPhase::Writing;
+        } else if !self.thinking_buffer.trim().is_empty() {
+            self.phase = LiveRunPhase::Reasoning;
+        } else if matches!(
+            self.phase,
+            LiveRunPhase::Starting | LiveRunPhase::LaunchingWarden | LiveRunPhase::WaitingForModel
+        ) {
+            // Keep pre-token phases until the first thinking/stream/tool event.
+        } else {
+            self.phase = LiveRunPhase::Thinking;
+        }
+    }
+
     pub fn new(
         runtime_label: String,
         delegation_origin: Option<DelegationOrigin>,
@@ -599,6 +657,7 @@ impl ThreadRunState {
             spinner_tick: 0,
             started_at: std::time::Instant::now(),
             runtime_label,
+            phase: LiveRunPhase::Starting,
             thinking_buffer: String::new(),
             stream_buffer: String::new(),
             tool_calls: Vec::new(),
@@ -1799,7 +1858,14 @@ impl App {
         changed
     }
 
-    pub fn record_turn_pid(&mut self, thread_id: &str, pid: u32) {
+    pub fn record_turn_pid(&mut self, turn_id: u64, thread_id: &str, pid: u32) {
+        if let Some(run) = self.thread_runs.get_mut(&turn_id) {
+            run.note_spawned();
+        } else if let Some(fallback_id) = self.latest_turn_id_for_thread(thread_id)
+            && let Some(run) = self.thread_runs.get_mut(&fallback_id)
+        {
+            run.note_spawned();
+        }
         if let (Some(pool), Some(handle)) = (self.pool.as_mut(), thread_id.strip_prefix("direct:"))
         {
             pool.set_pid(handle, pid);
@@ -2632,6 +2698,7 @@ impl App {
             }
             let total = 1 + self.pending_egress_queue.len();
             self.emit_osc(Osc7501State::NeedsApproval { count: total });
+            self.mark_warden_approval_phase(turn_id, thread_id);
             self.state.status_toast = Some(format!(
                 "Warden blocked `{host}` (+{} queued) — ↑/↓ + Enter or 1/2/3 (Esc to keep blocked)",
                 self.pending_egress_queue.len()
@@ -2641,9 +2708,37 @@ impl App {
         self.pending_action_approval = Some(card);
         self.auto_follow = true;
         self.emit_osc(Osc7501State::NeedsApproval { count: 1 });
+        self.mark_warden_approval_phase(turn_id, thread_id);
         self.state.status_toast = Some(format!(
             "Warden blocked `{host}` — ↑/↓ + Enter or 1/2/3 (Esc to keep blocked)"
         ));
+    }
+
+    fn mark_warden_approval_phase(&mut self, turn_id: u64, thread_id: &str) {
+        if let Some(run) = self.thread_runs.get_mut(&turn_id) {
+            run.phase = LiveRunPhase::AwaitingWardenApproval;
+        } else if let Some(fallback_id) = self.latest_turn_id_for_thread(thread_id)
+            && let Some(run) = self.thread_runs.get_mut(&fallback_id)
+        {
+            run.phase = LiveRunPhase::AwaitingWardenApproval;
+        }
+    }
+
+    fn refresh_live_phase_after_approval(&mut self, thread_id: &str) {
+        let still_blocked = self.pending_action_approval.as_ref().is_some_and(|c| {
+            c.thread_id == thread_id
+                && matches!(c.kind, PendingActionKind::WardenEgressBlocked { .. })
+        });
+        for run in self.thread_runs.values_mut() {
+            if run.thread_id != thread_id {
+                continue;
+            }
+            if still_blocked {
+                run.phase = LiveRunPhase::AwaitingWardenApproval;
+            } else if run.phase == LiveRunPhase::AwaitingWardenApproval {
+                run.refresh_phase();
+            }
+        }
     }
 
     /// Resolve an inline per-action approval card using quick keys `1`, `2`, `3`.
@@ -2723,6 +2818,7 @@ impl App {
             if self.pending_action_approval.is_none() {
                 self.pending_action_approval = self.pending_egress_queue.pop_front();
             }
+            self.refresh_live_phase_after_approval(&card.thread_id);
             return;
         }
         if let PendingActionKind::CreatePrivilegedBot {
@@ -4341,6 +4437,29 @@ mod tests {
         assert_eq!(app.spinner_tick, before, "spinner must not tick while idle");
 
         let mut run = ThreadRunState::new("claude".into(), None, false);
+        assert_eq!(
+            crate::ui::phase1::live_phase_label(&run, ""),
+            "Starting claude…"
+        );
+        run.phase = LiveRunPhase::LaunchingWarden;
+        assert_eq!(
+            crate::ui::phase1::live_phase_label(&run, ""),
+            "Starting claude…"
+        );
+        run.phase = LiveRunPhase::WaitingForModel;
+        assert_eq!(
+            crate::ui::phase1::live_phase_label(&run, ""),
+            "Waiting for model…"
+        );
+        run.thinking_buffer = "planning".into();
+        assert_eq!(crate::ui::phase1::live_phase_label(&run, ""), "Reasoning…");
+        run.thinking_buffer.clear();
+        run.phase = LiveRunPhase::AwaitingWardenApproval;
+        assert_eq!(
+            crate::ui::phase1::live_phase_label(&run, ""),
+            "Warden approval…"
+        );
+        run.phase = LiveRunPhase::Thinking;
         assert_eq!(crate::ui::phase1::live_phase_label(&run, ""), "Thinking…");
 
         run.tool_calls.push(ToolCallRecord {
@@ -4407,6 +4526,12 @@ mod tests {
             crate::ui::phase1::live_phase_label(&run, "Here is the fix:"),
             "Writing…"
         );
+        run.phase = LiveRunPhase::AwaitingWardenApproval;
+        assert_eq!(
+            crate::ui::phase1::live_phase_label(&run, "Here is the fix:"),
+            "Warden approval…"
+        );
+        run.phase = LiveRunPhase::Writing;
 
         // Collapsible tool pills grouping
         let pills = crate::ui::phase1::format_tool_pills(&[

@@ -1463,6 +1463,11 @@ impl App {
                             .flatten()
                     })
             };
+            let start_phase = if allow_unsandboxed {
+                LiveRunPhase::Starting
+            } else {
+                LiveRunPhase::LaunchingWarden
+            };
             self.thread_runs.insert(
                 turn_id,
                 ThreadRunState::new(runtime_label, req.delegation_origin, req.is_kickoff)
@@ -1471,6 +1476,7 @@ impl App {
                         req.bot_handle.clone(),
                         placeholder_idx,
                     )
+                    .with_phase(start_phase)
                     .bind_turn(turn_id, cancel)
                     .with_retry(retry_req, effective_mode),
             );
@@ -1515,6 +1521,7 @@ impl App {
                 run.thinking_buffer.push('\n');
             }
             run.thinking_buffer.push_str(text);
+            run.set_activity_phase(LiveRunPhase::Reasoning);
             (run.bot_handle.clone(), run.placeholder_idx)
         } else {
             (String::new(), None)
@@ -1594,6 +1601,7 @@ impl App {
             duration_ms: None,
         });
         run.tool_started_at.push(std::time::Instant::now());
+        run.set_activity_phase(LiveRunPhase::Tool);
         if run.tool_calls.len() > 24 {
             run.tool_calls.remove(0);
             run.tool_started_at.remove(0);
@@ -1651,6 +1659,7 @@ impl App {
                 run.tool_started_at.remove(0);
             }
         }
+        run.refresh_phase();
     }
 
     #[cfg(test)]
@@ -1662,6 +1671,7 @@ impl App {
     pub fn append_stream_delta_for_turn(&mut self, turn_id: u64, thread_id: &str, delta: &str) {
         let (bot_handle, placeholder_idx) = if let Some(run) = self.thread_runs.get_mut(&turn_id) {
             run.stream_buffer.push_str(delta);
+            run.set_activity_phase(LiveRunPhase::Writing);
             (run.bot_handle.clone(), run.placeholder_idx)
         } else {
             (String::new(), None)

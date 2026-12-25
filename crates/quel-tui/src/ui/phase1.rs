@@ -212,8 +212,9 @@ pub fn format_live_tool_summary(tool_calls: &[quel_core::ToolCallRecord]) -> Str
     parts.join(", ")
 }
 
-/// Compute the concise live phase label for an active turn (`Thinking…`, `Reading <arg>…`,
-/// `Running <tool> (<arg>)…`, `Generating image (<type>)…`, or `Writing…`).
+/// Compute the concise live phase label for an active turn (`Warden approval…`,
+/// `Reading <arg>…`, `Writing…`, `Reasoning…`, `Starting <runtime>…`, `Waiting for model…`,
+/// or `Thinking…`).
 fn hash_body(body: &str) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -267,7 +268,44 @@ fn push_cached_markdown_body<'a>(
     wrapped_height
 }
 
+fn short_runtime_name(run: &crate::app::ThreadRunState) -> String {
+    if let Some((req, _)) = run.retry_request.as_ref() {
+        let rt = req.runtime.trim();
+        if !rt.is_empty() {
+            return rt.to_string();
+        }
+    }
+    let label = run.runtime_label.trim();
+    let core = label.split('·').nth(1).unwrap_or(label);
+    let name = core.split('[').next().unwrap_or(core).trim();
+    if name.is_empty() {
+        label.to_string()
+    } else {
+        name.to_string()
+    }
+}
+
+fn latest_nonempty_line(text: &str) -> Option<&str> {
+    text.lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+}
+
+fn live_thinking_fallback(run: &crate::app::ThreadRunState) -> String {
+    match run.phase {
+        crate::app::LiveRunPhase::LaunchingWarden => "Launching Warden sandbox…".to_string(),
+        crate::app::LiveRunPhase::Starting => {
+            format!("Starting {}…", short_runtime_name(run))
+        }
+        _ => "Waiting for first token…".to_string(),
+    }
+}
+
 pub fn live_phase_label(run: &crate::app::ThreadRunState, msg_body: &str) -> String {
+    if run.phase == crate::app::LiveRunPhase::AwaitingWardenApproval {
+        return "Warden approval…".to_string();
+    }
     if let Some(tc) = run.tool_calls.iter().rev().find(|tc| tc.ok.is_none()) {
         let name = tc.name.trim();
         let lower = name.to_ascii_lowercase();
@@ -327,9 +365,17 @@ pub fn live_phase_label(run: &crate::app::ThreadRunState, msg_body: &str) -> Str
         };
     }
     if !msg_body.trim().is_empty() || !run.stream_buffer.trim().is_empty() {
-        "Writing…".to_string()
-    } else {
-        "Thinking…".to_string()
+        return "Writing…".to_string();
+    }
+    if !run.thinking_buffer.trim().is_empty() {
+        return "Reasoning…".to_string();
+    }
+    match run.phase {
+        crate::app::LiveRunPhase::Starting | crate::app::LiveRunPhase::LaunchingWarden => {
+            format!("Starting {}…", short_runtime_name(run))
+        }
+        crate::app::LiveRunPhase::WaitingForModel => "Waiting for model…".to_string(),
+        _ => "Thinking…".to_string(),
     }
 }
 
@@ -361,16 +407,20 @@ fn truncate_unicode_width(text: &str, max_w: usize) -> String {
 }
 
 /// Event-driven Claude Code-style live activity label:
-/// 1. Active tool call (verb + target, e.g. `Reading README.md…`)
-/// 2. Active Director planning stage (e.g. `Drafting x-launch storyboard`)
-/// 3. Active Video Studio step + detail (e.g. `Voiceover · 3/8`)
-/// 4. Fallback to `live_phase_label` (`Writing…` / `Thinking…`).
+/// 1. Warden approval
+/// 2. Active tool call (verb + target, e.g. `Reading README.md…`)
+/// 3. Active Director planning stage (e.g. `Drafting x-launch storyboard`)
+/// 4. Active Video Studio step + detail (e.g. `Voiceover · 3/8`)
+/// 5. Fallback to `live_phase_label` (`Writing…` / `Reasoning…` / `Starting…` / `Thinking…`).
 pub fn live_activity_label(
     run: &crate::app::ThreadRunState,
     msg_body: &str,
     pending_plan: Option<&crate::app::PendingVideoPlan>,
     studio_job: Option<&crate::app::ActiveStudioJob>,
 ) -> String {
+    if run.phase == crate::app::LiveRunPhase::AwaitingWardenApproval {
+        return live_phase_label(run, msg_body);
+    }
     if run.tool_calls.iter().any(|tc| tc.ok.is_none()) {
         return live_phase_label(run, msg_body);
     }
@@ -387,7 +437,12 @@ pub fn live_activity_label(
             .iter()
             .find(|s| s.status == crate::app::StudioStepStatus::Active)
     {
-        return match step.detail.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
+        return match step
+            .detail
+            .as_deref()
+            .map(str::trim)
+            .filter(|d| !d.is_empty())
+        {
             Some(detail) => format!("{} · {detail}", step.label),
             None => step.label.clone(),
         };
@@ -395,38 +450,38 @@ pub fn live_activity_label(
     live_phase_label(run, msg_body)
 }
 
-fn push_live_header_status<'a>(
-    spans: &mut Vec<Span<'a>>,
+fn push_live_activity_header<'a>(
+    lines: &mut Vec<Line<'a>>,
     run: &crate::app::ThreadRunState,
     msg_body: &str,
     spinner: &'static str,
+    expanded: bool,
     pending_plan: Option<&crate::app::PendingVideoPlan>,
     studio_job: Option<&crate::app::ActiveStudioJob>,
     max_width: usize,
 ) {
-    let elapsed_txt = format!(" · {:.1}s", run.started_at.elapsed().as_secs_f32());
-    let live_summary = format_live_tool_summary(&run.tool_calls);
-    let summary_txt = if live_summary.is_empty() {
-        String::new()
+    let elapsed_txt = format!("{:.1}s", run.started_at.elapsed().as_secs_f32());
+    let hint = if expanded {
+        "[t collapse]"
     } else {
-        format!(" · {live_summary}")
+        "[t details]"
     };
-    let used_cols = spans.iter().map(|s| s.width()).sum::<usize>()
-        + 5 // " · " + spinner + " "
-        + elapsed_txt.len();
     let phase_raw = live_activity_label(run, msg_body, pending_plan, studio_job);
-    let avail = max_width.saturating_sub(used_cols).max(12);
+    let spinner_w = unicode_width::UnicodeWidthStr::width(spinner).max(1);
+    let used = 2 + spinner_w + 1 + 3 + elapsed_txt.len() + 1 + hint.len();
+    let avail = max_width.saturating_sub(used).max(8);
     let phase = truncate_unicode_width(&phase_raw, avail);
-    spans.push(Span::styled(
-        format!(" · {spinner} {phase}"),
-        theme::amber_bold(),
-    ));
-    if !summary_txt.is_empty()
-        && used_cols + phase.len() + summary_txt.len() <= max_width
-    {
-        spans.push(Span::styled(summary_txt, theme::muted_style()));
-    }
-    spans.push(Span::styled(elapsed_txt, theme::amber_bold()));
+    lines.push(Line::from(vec![
+        Span::styled(format!("  {spinner} "), theme::amber_bold()),
+        Span::styled(
+            phase,
+            Style::default()
+                .fg(theme::PRIMARY)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(format!(" · {elapsed_txt} "), theme::amber_bold()),
+        Span::styled(hint, theme::muted_style()),
+    ]));
 }
 
 #[derive(Default)]
@@ -569,64 +624,73 @@ fn push_activity_section<'a>(
     msg: &'a quel_core::ChatMessage,
     active_run: Option<&'a crate::app::ThreadRunState>,
     spinner: &'static str,
+    pending_plan: Option<&crate::app::PendingVideoPlan>,
+    studio_job: Option<&crate::app::ActiveStudioJob>,
+    inner_width: u16,
 ) {
     if let Some(run) = active_run {
-        // Streaming stays strictly 1 line on the message header unless the user expands with `t`.
-        if !msg.thinking_expanded {
-            return;
-        }
-        // Expanded live view: show live thinking preview (last 4 lines) + tool rows
+        let max_w = inner_width.max(1) as usize;
+        push_live_activity_header(
+            lines,
+            run,
+            &msg.body,
+            spinner,
+            msg.thinking_expanded,
+            pending_plan,
+            studio_job,
+            max_w,
+        );
         let live_thinking = if !run.thinking_buffer.trim().is_empty() {
             Some(run.thinking_buffer.as_str())
         } else {
             msg.thinking.as_deref()
         };
-        if let Some(thinking) = live_thinking
-            && !thinking.trim().is_empty()
-        {
-            lines.push(Line::from(vec![
-                Span::styled(format!("  ▾ {spinner} "), theme::amber_bold()),
-                Span::styled(
-                    format!("Thinking · {:.1}s", run.started_at.elapsed().as_secs_f32()),
-                    Style::default()
-                        .fg(theme::PRIMARY)
-                        .add_modifier(Modifier::BOLD),
-                ),
-            ]));
-            let all_lines: Vec<&str> = thinking.lines().collect();
-            let hidden = all_lines.len().saturating_sub(4);
-            if hidden > 0 {
-                lines.push(Line::from(Span::styled(
-                    format!("    │ … +{hidden} earlier lines"),
-                    theme::muted_style(),
-                )));
+        if msg.thinking_expanded {
+            if let Some(thinking) = live_thinking.filter(|t| !t.trim().is_empty()) {
+                let all_lines: Vec<&str> = thinking.lines().collect();
+                let hidden = all_lines.len().saturating_sub(4);
+                if hidden > 0 {
+                    lines.push(Line::from(Span::styled(
+                        format!("  │ … +{hidden}"),
+                        theme::muted_style(),
+                    )));
+                }
+                for tl in all_lines.into_iter().rev().take(4).rev() {
+                    lines.push(Line::from(Span::styled(
+                        format!("  │ {tl}"),
+                        theme::muted_style(),
+                    )));
+                }
             }
-            for tl in all_lines.into_iter().rev().take(4).rev() {
-                lines.push(Line::from(Span::styled(
-                    format!("    │ {tl}"),
-                    theme::muted_style(),
-                )));
+            for tc in tool_calls_for_display(&run.tool_calls) {
+                let (glyph, st) = match tc.ok {
+                    None => (spinner, theme::amber_bold()),
+                    Some(true) => ("✓", theme::emerald_style()),
+                    Some(false) => ("✗", theme::coral_style()),
+                };
+                let detail = tool_row_detail(tc);
+                let name_style = Style::default()
+                    .fg(theme::PRIMARY)
+                    .add_modifier(Modifier::BOLD);
+                let mut spans = vec![Span::styled(format!("  {glyph} "), st)];
+                if detail.is_empty() {
+                    spans.push(Span::styled(tc.name.trim().to_string(), name_style));
+                } else {
+                    spans.push(Span::styled(format!("{} ", tc.name.trim()), name_style));
+                    spans.push(Span::styled(detail, theme::muted_style()));
+                }
+                lines.push(Line::from(spans));
             }
-        }
-        // Expanded live view only: show real tool rows without timing spam or duplicate names.
-        for tc in tool_calls_for_display(&run.tool_calls) {
-            let (glyph, st) = match tc.ok {
-                None => (spinner, theme::amber_bold()),
-                Some(true) => ("✓", theme::emerald_style()),
-                Some(false) => ("✗", theme::coral_style()),
-            };
-            let detail = tool_row_detail(tc);
-            let name_style = Style::default()
-                .fg(theme::PRIMARY)
-                .add_modifier(Modifier::BOLD);
-            let mut spans = vec![Span::styled(format!("  {glyph} "), st)];
-            if detail.is_empty() {
-                spans.push(Span::styled(tc.name.trim().to_string(), name_style));
+        } else {
+            let preview = if let Some(line) = live_thinking.and_then(latest_nonempty_line) {
+                truncate_unicode_width(line, max_w.saturating_sub(4))
             } else {
-                spans.push(Span::styled(format!("{} ", tc.name.trim()), name_style));
-                spans.push(Span::styled(detail, theme::muted_style()));
-            }
-            lines.push(Line::from(spans));
+                live_thinking_fallback(run)
+            };
+            lines.push(Line::from(Span::styled(
+                format!("  │ {preview}"),
+                theme::muted_style(),
+            )));
         }
         return;
     }
@@ -778,7 +842,8 @@ fn render_scrolled_chat_with_hits<'a>(
         let inner = block.inner(chat_area);
         let w = inner.width.max(1);
         for (line_idx, tid, msg_idx) in header_hits {
-            let y_before = crate::ui::word_wrapped_line_count(&lines[..line_idx.min(lines.len())], w);
+            let y_before =
+                crate::ui::word_wrapped_line_count(&lines[..line_idx.min(lines.len())], w);
             if y_before >= scroll_y as usize {
                 let rel_y = (y_before - scroll_y as usize) as u16;
                 if rel_y < inner.height {
@@ -893,17 +958,7 @@ pub fn render_team_chat(frame: &mut Frame, app: &App, area: Rect, focused: bool)
             ),
             Span::styled(msg.handle.clone(), theme::amber_bold()),
         ];
-        if let Some(run) = team_run.filter(|_| is_streaming) {
-            push_live_header_status(
-                &mut header_spans,
-                run,
-                &msg.body,
-                app.spinner_glyph(),
-                app.pending_video_plan.as_ref(),
-                app.active_studio_job.as_ref(),
-                area.width.saturating_sub(4) as usize,
-            );
-        } else {
+        if !is_streaming {
             header_spans.push(Span::styled(
                 format!(" · {}", msg.timestamp),
                 theme::muted_style(),
@@ -917,6 +972,9 @@ pub fn render_team_chat(frame: &mut Frame, app: &App, area: Rect, focused: bool)
             msg,
             if is_streaming { team_run } else { None },
             app.spinner_glyph(),
+            app.pending_video_plan.as_ref(),
+            app.active_studio_job.as_ref(),
+            team_inner_w,
         );
         if lines.len() > activity_before {
             team_header_hits.push((activity_before, "team".to_string(), idx));
@@ -1141,17 +1199,7 @@ pub fn render_direct_chat(
             ),
             Span::styled(msg.handle.clone(), theme::amber_bold()),
         ];
-        if let Some(run) = dm_run.filter(|_| is_streaming) {
-            push_live_header_status(
-                &mut header_spans,
-                run,
-                &msg.body,
-                app.spinner_glyph(),
-                app.pending_video_plan.as_ref(),
-                app.active_studio_job.as_ref(),
-                area.width.saturating_sub(4) as usize,
-            );
-        } else {
+        if !is_streaming {
             header_spans.push(Span::styled(
                 format!(" · {}", msg.timestamp),
                 theme::muted_style(),
@@ -1165,6 +1213,9 @@ pub fn render_direct_chat(
             msg,
             if is_streaming { dm_run } else { None },
             app.spinner_glyph(),
+            app.pending_video_plan.as_ref(),
+            app.active_studio_job.as_ref(),
+            dm_inner_w,
         );
         if lines.len() > activity_before {
             dm_header_hits.push((activity_before, dm_thread_id.clone(), idx));
@@ -1373,6 +1424,22 @@ mod tests {
     use crate::app::ThreadRunState;
     use quel_core::{ChatMessage, Screen, ToolCallRecord};
 
+    fn push_section<'a>(
+        lines: &mut Vec<Line<'a>>,
+        msg: &'a ChatMessage,
+        run: Option<&'a ThreadRunState>,
+        spinner: &'static str,
+    ) {
+        push_activity_section(lines, msg, run, spinner, None, None, 80);
+    }
+
+    fn line_text(line: &Line<'_>) -> String {
+        line.spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect::<String>()
+    }
+
     fn streaming_msg(thinking_expanded: bool) -> ChatMessage {
         ChatMessage {
             sender: "Builder".into(),
@@ -1403,7 +1470,8 @@ mod tests {
             sender: "reviewer".into(),
             handle: "@reviewer".into(),
             timestamp: "now".into(),
-            body: "## Heading\n\n**1. bold**\n\nSee [chat.rs](file:///tmp/chat.rs) for details.".into(),
+            body: "## Heading\n\n**1. bold**\n\nSee [chat.rs](file:///tmp/chat.rs) for details."
+                .into(),
             thinking: None,
             thinking_expanded: false,
             tool_calls: Vec::new(),
@@ -1433,9 +1501,9 @@ mod tests {
     }
 
     #[test]
-    fn streaming_activity_section_emits_zero_lines_unless_expanded() {
+    fn streaming_activity_section_shows_collapsed_preview_and_expanded_tools() {
         let mut run = ThreadRunState::new("opencode".into(), None, false);
-        run.thinking_buffer = "planning the change".into();
+        run.thinking_buffer = "planning the change\nnext step is the edit".into();
         run.tool_calls.push(ToolCallRecord {
             name: "read_file".into(),
             summary: "src/main.rs".into(),
@@ -1445,19 +1513,113 @@ mod tests {
 
         let msg = streaming_msg(false);
         let mut lines = Vec::new();
-        push_activity_section(&mut lines, &msg, Some(&run), "⠋");
+        push_section(&mut lines, &msg, Some(&run), "⠋");
+        let collapsed: Vec<String> = lines.iter().map(line_text).collect();
         assert!(
-            lines.is_empty(),
-            "live streaming must emit 0 extra activity lines by default"
+            collapsed.iter().any(|l| l.contains("⠋")
+                && l.contains("Reading src/main.rs…")
+                && l.contains("[t details]")),
+            "collapsed live header must show spinner, phase, and [t details], got: {collapsed:?}"
+        );
+        assert!(
+            collapsed
+                .iter()
+                .any(|l| l.contains("│") && l.contains("next step is the edit")),
+            "collapsed live view must show the latest thinking line, got: {collapsed:?}"
+        );
+        assert!(
+            collapsed.iter().all(|l| !l.contains("planning the change")),
+            "collapsed live view must not dump earlier thinking lines, got: {collapsed:?}"
+        );
+        assert_eq!(
+            collapsed.len(),
+            2,
+            "collapsed live view is header + 1 preview"
         );
 
         let expanded = streaming_msg(true);
         let mut expanded_lines = Vec::new();
-        push_activity_section(&mut expanded_lines, &expanded, Some(&run), "⠋");
+        push_section(&mut expanded_lines, &expanded, Some(&run), "⠋");
+        let rendered: Vec<String> = expanded_lines.iter().map(line_text).collect();
         assert!(
-            !expanded_lines.is_empty(),
-            "pressing t must still show live thinking/tools"
+            rendered.iter().any(|l| l.contains("[t collapse]")),
+            "expanded live header must offer collapse, got: {rendered:?}"
         );
+        assert!(
+            rendered.iter().any(|l| l.contains("planning the change")),
+            "expanded live view must show thinking lines, got: {rendered:?}"
+        );
+        assert!(
+            rendered
+                .iter()
+                .any(|l| l.contains("⠋ read_file") || l.contains("src/main.rs")),
+            "pressing t must still show live thinking/tools, got: {rendered:?}"
+        );
+    }
+
+    #[test]
+    fn collapsed_live_fallback_and_truncated_thinking_line() {
+        let mut run = ThreadRunState::new("opencode".into(), None, false)
+            .with_phase(crate::app::LiveRunPhase::LaunchingWarden);
+        let mut msg = streaming_msg(false);
+        msg.thinking = None;
+        let mut lines = Vec::new();
+        push_section(&mut lines, &msg, Some(&run), "⠋");
+        let rendered: Vec<String> = lines.iter().map(line_text).collect();
+        assert!(
+            rendered.iter().any(|l| l.contains("Starting opencode…")),
+            "launching warden uses Starting <runtime> phase label, got: {rendered:?}"
+        );
+        assert!(
+            rendered
+                .iter()
+                .any(|l| l.contains("Launching Warden sandbox…")),
+            "collapsed fallback must show Launching Warden sandbox, got: {rendered:?}"
+        );
+
+        run.phase = crate::app::LiveRunPhase::WaitingForModel;
+        let mut waiting = Vec::new();
+        push_section(&mut waiting, &msg, Some(&run), "⠋");
+        let waiting_txt: Vec<String> = waiting.iter().map(line_text).collect();
+        assert!(waiting_txt.iter().any(|l| l.contains("Waiting for model…")));
+        assert!(
+            waiting_txt
+                .iter()
+                .any(|l| l.contains("Waiting for first token…"))
+        );
+
+        run.thinking_buffer = "this is a very long reasoning line that should be truncated so the live preview never wraps the activity rail".into();
+        let mut truncated = Vec::new();
+        push_activity_section(&mut truncated, &msg, Some(&run), "⠋", None, None, 24);
+        let preview = truncated
+            .iter()
+            .map(line_text)
+            .find(|l| l.contains('│'))
+            .unwrap();
+        assert!(
+            preview.contains('…'),
+            "long thinking preview must truncate: {preview:?}"
+        );
+        assert!(
+            unicode_width::UnicodeWidthStr::width(preview.as_str()) <= 24,
+            "preview must fit inner width, got {preview:?} width {}",
+            unicode_width::UnicodeWidthStr::width(preview.as_str())
+        );
+    }
+
+    #[test]
+    fn expanded_live_thinking_keeps_last_four_lines_and_hidden_count() {
+        let mut run = ThreadRunState::new("claude".into(), None, false);
+        run.thinking_buffer = "l1\nl2\nl3\nl4\nl5\nl6".into();
+        let expanded = streaming_msg(true);
+        let mut lines = Vec::new();
+        push_section(&mut lines, &expanded, Some(&run), "⠹");
+        let rendered: Vec<String> = lines.iter().map(line_text).collect();
+        assert!(rendered.iter().any(|l| l.contains("… +2")));
+        assert!(rendered.iter().any(|l| l.contains("│ l3")));
+        assert!(rendered.iter().any(|l| l.contains("│ l6")));
+        assert!(rendered.iter().all(|l| !l.contains("│ l1")));
+        assert!(rendered.iter().all(|l| !l.contains("│ l2")));
     }
 
     #[test]
@@ -1580,16 +1742,8 @@ mod tests {
             is_user: false,
         };
         let mut lines = Vec::new();
-        push_activity_section(&mut lines, &msg, None, "⠋");
-        let rendered: Vec<String> = lines
-            .iter()
-            .map(|l| {
-                l.spans
-                    .iter()
-                    .map(|s| s.content.as_ref())
-                    .collect::<String>()
-            })
-            .collect();
+        push_section(&mut lines, &msg, None, "⠋");
+        let rendered: Vec<String> = lines.iter().map(line_text).collect();
         assert!(rendered.iter().all(|l| !l.contains("0ms")));
         assert!(rendered.iter().all(|l| !l.contains("read · read")));
         assert!(rendered.iter().any(|l| l.contains("src/main.rs")));
@@ -1613,16 +1767,8 @@ mod tests {
             is_user: false,
         };
         let mut lines = Vec::new();
-        push_activity_section(&mut lines, &msg, None, "⠹");
-        let rendered: Vec<String> = lines
-            .iter()
-            .map(|l| {
-                l.spans
-                    .iter()
-                    .map(|s| s.content.as_ref())
-                    .collect::<String>()
-            })
-            .collect();
+        push_section(&mut lines, &msg, None, "⠹");
+        let rendered: Vec<String> = lines.iter().map(line_text).collect();
         assert!(
             rendered.iter().any(|l| l.contains("⠹ local_tts")),
             "running tool call must render animated spinner, got: {rendered:?}"

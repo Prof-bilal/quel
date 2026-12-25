@@ -1859,7 +1859,7 @@ async fn main() -> Result<()> {
     let mut next_stream_draw: Option<tokio::time::Instant> = None;
 
     // Strictly event-driven tokio::select! loop:
-    // Sleeps at 0.0% CPU when idle; arms a 120ms spinner tick ONLY while a bot turn is actively running,
+    // Sleeps at 0.0% CPU when idle; arms a 100ms spinner tick ONLY while a bot turn is actively running,
     // or a one-shot timer when a timed status toast (e.g. 2s "Copied to clipboard") is active.
     loop {
         let busy = app.is_busy();
@@ -2109,7 +2109,7 @@ async fn main() -> Result<()> {
                         }
                         CoreEvent::TurnSpawned { turn_id, thread_id, pid } => {
                             if app.is_turn_active(turn_id) {
-                                app.record_turn_pid(&thread_id, pid);
+                                app.record_turn_pid(turn_id, &thread_id, pid);
                             }
                         }
                         CoreEvent::SessionId {
@@ -2271,7 +2271,7 @@ async fn main() -> Result<()> {
                 next_stream_draw = None;
                 terminal.draw(|f| ui::render(f, &app))?;
             }
-            _ = tokio::time::sleep(std::time::Duration::from_millis(120)), if busy => {
+            _ = tokio::time::sleep(std::time::Duration::from_millis(100)), if busy => {
                 app.advance_spinner();
                 // ~1 Hz off-thread `/proc` RSS/PSS sampling, ONLY while a turn is running (no idle cost)
                 if app.spinner_tick % 8 == 0 {
