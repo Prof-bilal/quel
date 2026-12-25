@@ -6,6 +6,7 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
+use unicode_width::UnicodeWidthStr;
 
 /// Phase 3.1: Embedded Live Agent PTY Pane (standalone /pty or Ctrl+P split pane)
 pub fn render_pty_pane(frame: &mut Frame, app: &App, area: Rect, focused: bool) {
@@ -422,176 +423,356 @@ pub fn render_skills(frame: &mut Frame, app: &App, area: Rect, focused: bool) {
     );
 }
 
-/// Phase 3.3a: Providers & Keychain
+fn line_width(line: &Line<'_>) -> usize {
+    line.spans
+        .iter()
+        .map(|s| UnicodeWidthStr::width(s.content.as_ref()))
+        .sum()
+}
+
+fn fit_line<'a>(mut line: Line<'a>, max_w: usize) -> Line<'a> {
+    if max_w == 0 || line_width(&line) <= max_w {
+        return line;
+    }
+    let mut kept = Vec::new();
+    let mut used = 0usize;
+    for span in line.spans.drain(..) {
+        let w = UnicodeWidthStr::width(span.content.as_ref());
+        if used + w <= max_w {
+            used += w;
+            kept.push(span);
+            continue;
+        }
+        let remain = max_w.saturating_sub(used);
+        if remain > 0 {
+            kept.push(Span::styled(
+                theme::truncate_cols(span.content.as_ref(), remain),
+                span.style,
+            ));
+        }
+        break;
+    }
+    Line::from(kept)
+}
+
+fn pad_trunc(text: &str, width: usize) -> String {
+    let trimmed = theme::truncate_cols(text, width);
+    let w = UnicodeWidthStr::width(trimmed.as_str());
+    if w >= width {
+        trimmed
+    } else {
+        format!("{trimmed}{}", " ".repeat(width - w))
+    }
+}
+
+/// Phase 3.3a: Providers & Keychain (2-pane table + inspector).
 pub fn render_providers(frame: &mut Frame, app: &App, area: Rect, focused: bool) {
-    let mut lines = vec![
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(6), Constraint::Length(1)])
+        .split(area);
+    let panes = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
+        .split(chunks[0]);
+
+    let table_inner = theme::slate_panel("Providers", focused).inner(panes[0]);
+    let inspect_inner = theme::slate_panel("Inspector", focused).inner(panes[1]);
+    let table_w = table_inner.width.max(1) as usize;
+    let inspect_w = inspect_inner.width.max(1) as usize;
+
+    frame.render_widget(
+        Paragraph::new(provider_table_lines(app, focused, table_w))
+            .block(theme::slate_panel("Providers", focused)),
+        panes[0],
+    );
+    frame.render_widget(
+        Paragraph::new(provider_inspector_lines(app, inspect_w))
+            .block(theme::slate_panel("Inspector", focused)),
+        panes[1],
+    );
+    let footer = theme::truncate_cols(
+        " ↑/↓ select · Enter activate · r sync · a add · b backend · 1-9 connect · Esc close",
+        chunks[1].width.max(1) as usize,
+    );
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(footer, theme::muted_style())))
+            .style(Style::default().bg(theme::BG)),
+        chunks[1],
+    );
+}
+
+fn provider_table_lines(app: &App, focused: bool, inner_w: usize) -> Vec<Line<'static>> {
+    let mut lines = vec![fit_line(
+        Line::from(Span::styled(
+            pad_trunc("  STATUS   NAME              STORAGE        MODEL", inner_w),
+            theme::muted_style().add_modifier(Modifier::BOLD),
+        )),
+        inner_w,
+    )];
+    if app.state.providers.is_empty() {
+        lines.push(fit_line(
+            Line::from(Span::styled(
+                "  No providers yet. Press [r] to sync PATH, shims & custom configs.",
+                theme::muted_style(),
+            )),
+            inner_w,
+        ));
+        return lines;
+    }
+    let len = app.state.providers.len().max(1);
+    let cursor = app.list_cursor % len;
+    let name_w = 16usize.min(inner_w.saturating_sub(28).max(8));
+    let storage_w = 12usize.min(inner_w.saturating_sub(20).max(6));
+    let model_w = inner_w.saturating_sub(10 + name_w + storage_w + 4).max(6);
+    for (idx, p) in app.state.providers.iter().enumerate() {
+        let sel = focused && idx == cursor;
+        let is_active = p.name == app.active_provider;
+        let health = if is_active {
+            "★ ACTIVE"
+        } else if p.healthy {
+            "● READY "
+        } else {
+            "○ DOWN  "
+        };
+        let key = quel_core::canonical_provider_key(&p.name);
+        let model_label = match app.synced_models.get(&key) {
+            Some(list) if list.len() > 1 => format!("{} +{}", list[0], list.len() - 1),
+            Some(list) if !list.is_empty() => list[0].clone(),
+            _ => p.default_model.clone(),
+        };
+        let row_style = if sel {
+            theme::selected_row_style()
+        } else if is_active {
+            Style::default()
+                .fg(theme::BOT_ACTIVE_BORDER)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme::PRIMARY)
+        };
+        let marker = if sel { "▎" } else { " " };
+        let body = format!(
+            "{health} {} {} {}",
+            pad_trunc(&p.name, name_w),
+            pad_trunc(&p.storage, storage_w),
+            pad_trunc(&model_label, model_w),
+        );
+        lines.push(fit_line(
+            Line::from(vec![
+                Span::styled(
+                    marker.to_string(),
+                    if sel {
+                        Style::default()
+                            .fg(theme::BOT_ACTIVE_BORDER)
+                            .bg(theme::BOT_ACTIVE_BG)
+                    } else {
+                        Style::default()
+                    },
+                ),
+                Span::styled(
+                    theme::truncate_cols(&body, inner_w.saturating_sub(1)),
+                    row_style,
+                ),
+            ]),
+            inner_w,
+        ));
+    }
+    lines
+}
+
+fn provider_inspector_lines(app: &App, inner_w: usize) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    let push = |lines: &mut Vec<Line<'static>>, line: Line<'static>| {
+        lines.push(fit_line(line, inner_w));
+    };
+    push(
+        &mut lines,
         Line::from(vec![
-            Span::styled("  ExecutionBackend [b: toggle]: ", theme::muted_style()),
-            Span::styled(app.state.execution_backend.label(), theme::amber_bold()),
+            Span::styled("Backend ", theme::muted_style()),
+            Span::styled(
+                app.state.execution_backend.label().to_string(),
+                theme::amber_bold(),
+            ),
         ]),
+    );
+    push(
+        &mut lines,
         Line::from(vec![
-            Span::styled("  Active Chat Override:         ", theme::muted_style()),
+            Span::styled("Active  ", theme::muted_style()),
             Span::styled(
                 format!(
-                    "{} · {} · effort: {}",
+                    "{} · {} · {}",
                     app.active_provider, app.active_model, app.active_effort
                 ),
                 theme::emerald_style().add_modifier(Modifier::BOLD),
             ),
-            Span::styled(
-                "   [r: Sync All Models · a: Add Custom Provider / CLI · Enter: select]",
-                theme::muted_style(),
-            ),
         ]),
-        Line::from(""),
-    ];
-    lines.push(Line::from(vec![
-        Span::styled(
-            "  [a] ",
-            theme::emerald_style().add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            "Add Custom Provider / CLI (Groq, DeepSeek, LM Studio, aider, goose, ...)",
-            Style::default().fg(theme::PRIMARY),
-        ),
-    ]));
+    );
+    push(&mut lines, Line::from(""));
+
+    let selected = if app.state.providers.is_empty() {
+        None
+    } else {
+        app.state
+            .providers
+            .get(app.list_cursor % app.state.providers.len())
+    };
+    if let Some(p) = selected {
+        let key = quel_core::canonical_provider_key(&p.name);
+        push(
+            &mut lines,
+            Line::from(Span::styled(
+                p.name.clone(),
+                Style::default()
+                    .fg(theme::BOT_ACTIVE_BORDER)
+                    .add_modifier(Modifier::BOLD),
+            )),
+        );
+        push(
+            &mut lines,
+            Line::from(Span::styled(
+                format!("{} · {}", p.storage, p.key_status),
+                theme::muted_style(),
+            )),
+        );
+        if let Some(warn) = app.model_sync_warnings.get(&key) {
+            push(
+                &mut lines,
+                Line::from(Span::styled(
+                    format!("⚠ sync: {warn}"),
+                    Style::default().fg(theme::AMBER),
+                )),
+            );
+        }
+        if let Some(summary) = app.model_sync_summaries.get(&key) {
+            push(
+                &mut lines,
+                Line::from(Span::styled(
+                    format!("models: {summary}"),
+                    theme::muted_style(),
+                )),
+            );
+        }
+        if let Some(list) = app.synced_models.get(&key) {
+            for model in list.iter().take(8) {
+                push(
+                    &mut lines,
+                    Line::from(Span::styled(
+                        format!("  · {model}"),
+                        Style::default().fg(theme::PRIMARY),
+                    )),
+                );
+            }
+            if list.len() > 8 {
+                push(
+                    &mut lines,
+                    Line::from(Span::styled(
+                        format!("  · +{} more", list.len() - 8),
+                        theme::muted_style(),
+                    )),
+                );
+            }
+        }
+    } else {
+        push(
+            &mut lines,
+            Line::from(Span::styled(
+                "Select a provider to inspect sync diagnostics.",
+                theme::muted_style(),
+            )),
+        );
+    }
+
+    push(&mut lines, Line::from(""));
+    push(
+        &mut lines,
+        Line::from(Span::styled(
+            "Cloud connect (keychain)",
+            theme::muted_style().add_modifier(Modifier::BOLD),
+        )),
+    );
+    for (idx, spec) in quel_core::CLOUD_PROVIDER_SPECS.iter().enumerate() {
+        push(
+            &mut lines,
+            Line::from(vec![
+                Span::styled(
+                    format!("[{}] ", idx + 1),
+                    theme::emerald_style().add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(spec.label.to_string(), Style::default().fg(theme::PRIMARY)),
+            ]),
+        );
+    }
+
     if let Some(form) = &app.custom_add_form {
-        lines.push(Line::from(""));
         let kind_label = if form.kind == CustomAddKind::ApiProvider {
             "API Provider"
         } else {
             "Agent CLI"
         };
-        lines.push(Line::from(Span::styled(
-            format!("  ▸ Add Custom {kind_label} ({})", form.step_label()),
-            theme::amber_bold(),
-        )));
+        push(&mut lines, Line::from(""));
+        push(
+            &mut lines,
+            Line::from(Span::styled(
+                format!("Add Custom {kind_label} ({})", form.step_label()),
+                theme::amber_bold(),
+            )),
+        );
         match form.step {
             CustomAddStep::Kind => {
-                lines.push(Line::from(
-                    "    Choose type: [1] API Provider (OpenAI/Anthropic/Gemini compatible)  [2] Agent CLI",
-                ));
+                push(
+                    &mut lines,
+                    Line::from("[1] API Provider  [2] Agent CLI".to_string()),
+                );
             }
             CustomAddStep::Id => {
-                lines.push(Line::from(format!("    ID: {}", form.id)));
+                push(&mut lines, Line::from(format!("ID: {}", form.id)));
             }
             CustomAddStep::Target => {
                 if form.kind == CustomAddKind::ApiProvider {
-                    lines.push(Line::from(format!(
-                        "    Base URL: {}   (format: {} · Tab cycles format)",
-                        form.target,
-                        form.format.as_str()
-                    )));
+                    push(
+                        &mut lines,
+                        Line::from(format!("URL: {} ({})", form.target, form.format.as_str())),
+                    );
                 } else {
-                    lines.push(Line::from(format!(
-                        "    Binary (name in PATH or path): {}",
-                        form.target
-                    )));
+                    push(&mut lines, Line::from(format!("Binary: {}", form.target)));
                 }
             }
             CustomAddStep::Key => {
                 let masked = "•".repeat(form.key.chars().count());
-                lines.push(Line::from(format!(
-                    "    API key (optional, saved to OS keychain): {masked}"
-                )));
+                push(
+                    &mut lines,
+                    Line::from(format!("API key (optional): {masked}")),
+                );
             }
         }
         if let Some(err) = &form.error {
-            lines.push(Line::from(Span::styled(
-                format!("    ⚠ {err}"),
-                Style::default()
-                    .fg(theme::AMBER)
-                    .add_modifier(Modifier::BOLD),
-            )));
-        }
-        lines.push(Line::from(Span::styled(
-            "    [Enter] next/save   [Esc] cancel",
-            theme::muted_style(),
-        )));
-    }
-    if app.state.providers.is_empty() {
-        lines.push(Line::from(Span::styled(
-            "  No local AI providers detected yet. Press [r] to sync PATH, shims & custom configs.",
-            theme::muted_style(),
-        )));
-    } else {
-        let len = app.state.providers.len().max(1);
-        let cursor = app.list_cursor % len;
-        for (idx, p) in app.state.providers.iter().enumerate() {
-            let sel = focused && idx == cursor;
-            let is_active = p.name == app.active_provider;
-            let health = if is_active {
-                "★ ACTIVE "
-            } else if p.healthy {
-                "● READY  "
-            } else {
-                "○ DOWN   "
-            };
-            let st = if sel {
-                Style::default()
-                    .fg(theme::AMBER)
-                    .bg(theme::BORDER)
-                    .add_modifier(Modifier::BOLD)
-            } else if is_active {
-                theme::amber_bold()
-            } else {
-                theme::emerald_style()
-            };
-            let key = quel_core::canonical_provider_key(&p.name);
-            let model_label = match app.synced_models.get(&key) {
-                Some(list) if list.len() > 1 => {
-                    format!("{} (+{} live)", list[0], list.len() - 1)
-                }
-                Some(list) if !list.is_empty() => format!("{} (live)", list[0]),
-                _ => p.default_model.clone(),
-            };
-            lines.push(Line::from(vec![
-                Span::styled(format!("  {health} "), st),
-                Span::styled(
-                    format!("{:<16} ", p.name),
+            push(
+                &mut lines,
+                Line::from(Span::styled(
+                    format!("⚠ {err}"),
                     Style::default()
-                        .fg(theme::PRIMARY)
+                        .fg(theme::AMBER)
                         .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(format!("{:<14} ", p.storage), theme::muted_style()),
-                Span::styled(
-                    format!("{:<28} ", model_label),
-                    Style::default().fg(theme::AMBER),
-                ),
-                Span::styled(&p.key_status, theme::muted_style()),
-            ]));
-            if let Some(warn) = app.model_sync_warnings.get(&key) {
-                lines.push(Line::from(Span::styled(
-                    format!("      ⚠ sync: {warn}"),
-                    Style::default().fg(theme::AMBER),
-                )));
-            }
-            if let Some(summary) = app.model_sync_summaries.get(&key) {
-                lines.push(Line::from(Span::styled(
-                    format!("      models: {summary}"),
-                    theme::muted_style(),
-                )));
-            }
+                )),
+            );
         }
-    }
-
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        "  Zero-Friction Studio & Cloud Auth (OS Keychain Only · Zero `export API_KEY=...`)",
-        theme::amber_bold(),
-    )));
-    for (idx, spec) in quel_core::CLOUD_PROVIDER_SPECS.iter().enumerate() {
-        lines.push(Line::from(vec![
-            Span::styled(
-                format!("  [{}] ", idx + 1),
-                theme::emerald_style().add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                format!("{:<44} ", spec.label),
-                Style::default().fg(theme::PRIMARY),
-            ),
-            Span::styled(spec.key_hint, theme::muted_style()),
-        ]));
+        push(
+            &mut lines,
+            Line::from(Span::styled(
+                "[Enter] next/save · [Esc] cancel",
+                theme::muted_style(),
+            )),
+        );
+    } else {
+        push(&mut lines, Line::from(""));
+        push(
+            &mut lines,
+            Line::from(Span::styled(
+                "[a] Add custom provider / CLI",
+                theme::muted_style(),
+            )),
+        );
     }
 
     if let Some(prompt) = &app.provider_auth_prompt {
@@ -599,44 +780,47 @@ pub fn render_providers(frame: &mut Frame, app: &App, area: Rect, focused: bool)
         let masked = "•".repeat(prompt.masked_input.chars().count());
         let needs_secondary =
             spec.auth_kind == quel_core::ProviderAuthKind::DeepLinkApiKeyAndAccountId;
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            format!("  ▸ Connect {} — {}", spec.label, prompt.status_line),
-            theme::amber_bold(),
-        )));
+        push(&mut lines, Line::from(""));
+        push(
+            &mut lines,
+            Line::from(Span::styled(
+                format!("Connect {} · {}", spec.label, prompt.status_line),
+                theme::amber_bold(),
+            )),
+        );
         let key_cursor = if !prompt.editing_secondary { "█" } else { "" };
-        lines.push(Line::from(vec![
-            Span::styled("    API Key / Code: ", theme::muted_style()),
-            Span::styled(
-                format!("{masked}{key_cursor}"),
-                theme::emerald_style().add_modifier(Modifier::BOLD),
-            ),
-        ]));
+        push(
+            &mut lines,
+            Line::from(vec![
+                Span::styled("Key: ", theme::muted_style()),
+                Span::styled(
+                    format!("{masked}{key_cursor}"),
+                    theme::emerald_style().add_modifier(Modifier::BOLD),
+                ),
+            ]),
+        );
         if needs_secondary {
             let sec_cursor = if prompt.editing_secondary { "█" } else { "" };
-            lines.push(Line::from(vec![
-                Span::styled("    Account ID (32-hex) [Tab]: ", theme::muted_style()),
-                Span::styled(
-                    format!("{}{sec_cursor}", prompt.secondary_input),
-                    Style::default().fg(theme::PRIMARY),
-                ),
-            ]));
+            push(
+                &mut lines,
+                Line::from(vec![
+                    Span::styled("Account [Tab]: ", theme::muted_style()),
+                    Span::styled(
+                        format!("{}{sec_cursor}", prompt.secondary_input),
+                        Style::default().fg(theme::PRIMARY),
+                    ),
+                ]),
+            );
         }
-        lines.push(Line::from(Span::styled(
-            "    [Enter] Validate with live ping & save to OS Keychain   [Esc] Cancel",
-            theme::muted_style(),
-        )));
+        push(
+            &mut lines,
+            Line::from(Span::styled(
+                "[Enter] save to keychain · [Esc] cancel",
+                theme::muted_style(),
+            )),
+        );
     }
-
-    frame.render_widget(
-        Paragraph::new(lines)
-            .block(theme::panel_block(
-                "Providers & Keychain (/providers)",
-                focused,
-            ))
-            .wrap(Wrap { trim: false }),
-        area,
-    );
+    lines
 }
 
 /// Phase 3.3b: Settings
@@ -704,4 +888,118 @@ pub fn render_settings(frame: &mut Frame, app: &App, area: Rect, focused: bool) 
             .wrap(Wrap { trim: false }),
         area,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::App;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::text::Line;
+
+    fn line_text(line: &Line<'_>) -> String {
+        line.spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect::<String>()
+    }
+
+    fn buffer_rows(term: &Terminal<TestBackend>) -> Vec<String> {
+        let buf = term.backend().buffer();
+        (0..buf.area.height)
+            .map(|y| {
+                let mut s = String::new();
+                for x in 0..buf.area.width {
+                    s.push_str(buf[(x, y)].symbol());
+                }
+                s.trim_end().to_string()
+            })
+            .collect()
+    }
+
+    fn has_selected_accent(term: &Terminal<TestBackend>) -> bool {
+        let buf = term.backend().buffer();
+        (0..buf.area.height)
+            .any(|y| (0..buf.area.width).any(|x| buf[(x, y)].bg == theme::BOT_ACTIVE_BG))
+    }
+
+    #[test]
+    fn providers_table_omits_sync_noise_inspector_keeps_it() {
+        let mut app = App::new_demo();
+        let key = quel_core::canonical_provider_key(&app.state.providers[0].name);
+        app.model_sync_warnings
+            .insert(key.clone(), "PATH shim missing".into());
+        app.model_sync_summaries
+            .insert(key.clone(), "3 live · 1 stale".into());
+        app.synced_models
+            .insert(key, vec!["sonnet".into(), "haiku".into()]);
+        app.list_cursor = 0;
+
+        let table: String = provider_table_lines(&app, true, 52)
+            .iter()
+            .map(line_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(table.contains("STATUS"), "table header: {table}");
+        assert!(table.contains("▎"), "selected row marker: {table}");
+        assert!(
+            !table.contains("sync:") && !table.contains("PATH shim"),
+            "sync diagnostics must not live in the table: {table}"
+        );
+        assert!(
+            !table.contains("models:") && !table.contains("  · sonnet"),
+            "model lists must not spam the table: {table}"
+        );
+
+        let inspect: String = provider_inspector_lines(&app, 36)
+            .iter()
+            .map(line_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(inspect.contains("⚠ sync:"), "inspector: {inspect}");
+        assert!(
+            inspect.contains("PATH shim missing"),
+            "inspector: {inspect}"
+        );
+        assert!(inspect.contains("models:"), "inspector: {inspect}");
+        assert!(inspect.contains("sonnet"), "inspector: {inspect}");
+        for line in provider_inspector_lines(&app, 20) {
+            assert!(
+                line_width(&line) <= 20,
+                "inspector line overflow: {}",
+                line_text(&line)
+            );
+        }
+        for line in provider_table_lines(&app, true, 20) {
+            assert!(
+                line_width(&line) <= 20,
+                "table line overflow: {}",
+                line_text(&line)
+            );
+        }
+    }
+
+    #[test]
+    fn providers_modal_fits_100_and_130_cols_with_selected_accent() {
+        for width in [100u16, 130u16] {
+            let mut app = App::new_demo();
+            app.execute_slash_command("/providers");
+            let mut term = Terminal::new(TestBackend::new(width, 28)).unwrap();
+            term.draw(|f| crate::ui::render(f, &app)).unwrap();
+            let rendered = buffer_rows(&term).join("\n");
+            assert!(
+                rendered.contains("Providers") && rendered.contains("Inspector"),
+                "width {width}: {rendered}"
+            );
+            assert!(
+                rendered.contains("STATUS") && rendered.contains("STORAGE"),
+                "width {width}: {rendered}"
+            );
+            assert!(
+                has_selected_accent(&term),
+                "width {width} selected row must use BOT_ACTIVE_BG"
+            );
+        }
+    }
 }

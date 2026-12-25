@@ -16,8 +16,8 @@ use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use quel_core::{
-    CliSandbox, NativeHttpProvider, QuelStore, SecretStore, TailscalePeer,
-    Tier1OllamaClient, TurnEvent, WardenRunner, discover_tailscale_linux_peers,
+    CliSandbox, NativeHttpProvider, QuelStore, SecretStore, TailscalePeer, Tier1OllamaClient,
+    TurnEvent, WardenRunner, discover_tailscale_linux_peers,
     dispatch_cli_turn_with_mode_and_session, native_http_provider_from_runtime,
     stream_native_http_cancellable_with_key, sync_models_for_provider_report_with_secrets,
 };
@@ -150,6 +150,10 @@ enum CoreEvent {
         ok: bool,
         message: String,
     },
+    StudioModesListed {
+        thread_id: String,
+        text: String,
+    },
 }
 
 /// Running backend jobs keyed by `turn_id` (storing `(thread_id, AbortHandle)`), so parallel
@@ -247,7 +251,9 @@ fn spawn_agent_login_reader<R: AsyncRead + Unpin + Send + 'static>(
                         last_url = parsed.url.clone();
                         last_code = parsed.code.clone();
                         let status = match (&parsed.url, &parsed.code) {
-                            (Some(_), Some(_)) => "Sign-in URL ready. Use the code in your browser.",
+                            (Some(_), Some(_)) => {
+                                "Sign-in URL ready. Use the code in your browser."
+                            }
                             (Some(_), None) => "Sign-in URL ready. Continue in your browser.",
                             (None, Some(_)) => "Waiting for browser sign-in...",
                             (None, None) => "Starting login...",
@@ -498,228 +504,90 @@ async fn image_credentials_from_store(ks: &dyn SecretStore) -> quel_core::ImageC
 async fn run_video_cli(args: &[String]) -> Result<()> {
     let sub = args.first().map(|s| s.as_str()).unwrap_or("help");
     match sub {
-        "archetypes" | "list" => {
-            for spec in quel_core::all_archetypes() {
-                println!(
-                    "{:<15} {:<18} {}",
-                    spec.id, spec.label, spec.description
-                );
-                println!(
-                    "  beat {:.1}–{:.1}s · hook max {:.1}s · end card >= {:.1}s · aspects: {}",
-                    spec.motion.beat_sec.min,
-                    spec.motion.beat_sec.max,
-                    spec.motion.hook_max_sec,
-                    spec.motion.end_card_min_sec,
-                    spec.layout.aspects.keys().cloned().collect::<Vec<_>>().join(", ")
-                );
-            }
-            Ok(())
-        }
-        "modes" => {
-            for mode in quel_core::VideoMode::ALL {
-                let (min, max) = mode.scene_duration_bounds(false);
-                let (tmin, tmax) = mode.total_duration_bounds();
-                println!(
-                    "{:<10} scenes {:.0}–{:.0}s · total {:.0}–{:.0}s · grounded >= {:.0}% · editorial_art cap {}",
-                    mode.as_str(),
-                    min,
-                    max,
-                    tmin,
-                    tmax,
-                    mode.min_product_grounded_ratio() * 100.0,
-                    mode.editorial_art_cap()
-                );
-            }
+        "archetypes" | "list" | "modes" => {
+            let value = quel_core::call_studio_tool_async(
+                quel_core::STUDIO_TOOL_LIST_VIDEO_MODES,
+                serde_json::json!({}),
+            )
+            .await
+            .with_context(|| quel_core::missing_studio_hint())?;
+            println!("{}", serde_json::to_string_pretty(&value)?);
             Ok(())
         }
         "render" => {
-            let prompt_brief: Option<String> = if args.get(1).map(String::as_str) == Some("--prompt") {
-                Some(args.get(2).context("--prompt needs a prompt string")?.clone())
-            } else {
-                None
-            };
-            let storyboard_arg = if prompt_brief.is_some() {
-                None
-            } else {
-                Some(
-                    args.get(1)
-                        .context("usage: quel video render <storyboard.json> [--out <dir>] [--project <dir>] [--mode x-launch|reels-short|landing-loop|technical|youtube-explainer|changelog|documentary|concept] [--shots <dir>] [--target-url <url>] [--capture-fps <n>] [--embed-subs] [--keep-frames] [--grain]\n       quel video render --prompt <text> [--mode x-launch|reels-short|landing-loop|technical|youtube-explainer|changelog|documentary|concept] [--out <dir>] [--project <dir>] [--embed-subs] [--keep-frames] [--grain]")?
-                        .clone(),
-                )
-            };
-            let mut out_dir: Option<std::path::PathBuf> = None;
-            let mut project_dir: std::path::PathBuf = std::env::current_dir()?;
-            let mut embed_subs = false;
-            let mut keep_frames = false;
-            let mut grain = false;
-            let mut mode: Option<quel_core::VideoMode> = None;
-            let mut blueprint_id: Option<String> = None;
-            let mut shots_dir: Option<std::path::PathBuf> = None;
-            let mut target_url: Option<String> = None;
-            let mut capture_fps: Option<u32> = None;
-            let mut i = if prompt_brief.is_some() { 3 } else { 2 };
+            let mut prompt: Option<String> = None;
+            let mut storyboard: Option<String> = None;
+            let mut out_dir: Option<String> = None;
+            let mut project_dir: Option<String> = None;
+            let mut mode = "x-launch".to_string();
+            let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
+                    "--prompt" => {
+                        prompt = Some(
+                            args.get(i + 1)
+                                .context("--prompt needs a prompt string")?
+                                .clone(),
+                        );
+                        i += 2;
+                    }
                     "--out" => {
-                        out_dir = args.get(i + 1).map(std::path::PathBuf::from);
+                        out_dir = args.get(i + 1).cloned();
                         i += 2;
                     }
                     "--project" => {
-                        if let Some(p) = args.get(i + 1) {
-                            project_dir = std::path::PathBuf::from(p);
-                        }
+                        project_dir = args.get(i + 1).cloned();
                         i += 2;
                     }
                     "--mode" => {
-                        let raw = args.get(i + 1).context("--mode needs one of the 8 video modes (x-launch|reels-short|landing-loop|technical|youtube-explainer|changelog|documentary|concept)")?;
-                        let (canonical, _) = quel_core::video::resolve_mode_alias(raw);
-                        let bp = quel_core::video::load_blueprint(&canonical, None)?;
-                        mode = Some(quel_core::video::video_mode_for_blueprint(&bp.id));
-                        blueprint_id = Some(bp.id);
+                        let raw = args.get(i + 1).context(
+                            "--mode needs one of auto|x-launch|reels-short|landing-loop|technical|youtube-explainer|changelog|documentary|concept",
+                        )?;
+                        let (canonical, _) = quel_core::resolve_video_mode_alias(raw);
+                        if !quel_core::is_known_video_mode(&canonical) {
+                            anyhow::bail!("unknown video mode `{raw}`");
+                        }
+                        mode = if canonical == "auto" {
+                            "x-launch".into()
+                        } else {
+                            canonical
+                        };
                         i += 2;
                     }
-                    "--shots" => {
-                        shots_dir = args.get(i + 1).map(std::path::PathBuf::from);
-                        i += 2;
-                    }
-                    "--target-url" => {
-                        target_url = args.get(i + 1).cloned();
-                        i += 2;
-                    }
-                    "--capture-fps" => {
-                        let raw = args.get(i + 1).context("--capture-fps needs a number")?;
-                        capture_fps = Some(raw.parse().with_context(|| format!("invalid --capture-fps `{raw}`"))?);
-                        i += 2;
-                    }
-                    "--embed-subs" => {
-                        embed_subs = true;
-                        i += 1;
-                    }
-                    "--keep-frames" => {
-                        keep_frames = true;
-                        i += 1;
-                    }
-                    "--grain" => {
-                        grain = true;
+                    "--shots" | "--target-url" | "--capture-fps" => i += 2,
+                    "--embed-subs" | "--keep-frames" | "--grain" => i += 1,
+                    other
+                        if !other.starts_with('-') && storyboard.is_none() && prompt.is_none() =>
+                    {
+                        storyboard = Some(other.to_string());
                         i += 1;
                     }
                     other => anyhow::bail!("unknown video render option `{other}`"),
                 }
             }
-            let storyboard_path = if let Some(prompt) = prompt_brief {
-                let board_mode = mode.unwrap_or(quel_core::VideoMode::Marketing);
-                let mut ctx = quel_core::build_product_context(&quel_core::ProductContextInput {
-                    project_dir: project_dir.clone(),
-                    shots_dir: shots_dir
-                        .clone()
-                        .unwrap_or_else(|| project_dir.join(".quel/video/shots")),
-                    brand_override: None,
-                    target_url: target_url.clone(),
-                    palette: None,
-                    extra_metrics: Vec::new(),
-                })?;
-                if let Some(git_url) = quel_core::video::detect_git_origin_url(&project_dir) {
-                    ctx.repo_url = Some(git_url);
-                }
-                let llm_cfg = if let Ok(key) = std::env::var("OPENAI_API_KEY")
-                    && !key.trim().is_empty()
-                {
-                    Some(quel_core::DirectorLlmConfig {
-                        endpoint: "https://api.openai.com/v1/chat/completions".into(),
-                        api_key: Some(key),
-                        model: std::env::var("QUEL_VIDEO_MODEL")
-                            .unwrap_or_else(|_| "gpt-4o-mini".into()),
-                    })
-                } else if let Ok(key) = std::env::var("OPENROUTER_API_KEY")
-                    && !key.trim().is_empty()
-                {
-                    Some(quel_core::DirectorLlmConfig {
-                        endpoint: "https://openrouter.ai/api/v1/chat/completions".into(),
-                        api_key: Some(key),
-                        model: std::env::var("QUEL_VIDEO_MODEL")
-                            .unwrap_or_else(|_| "openai/gpt-4o-mini".into()),
-                    })
-                } else if let Ok(host) = std::env::var("OLLAMA_HOST")
-                    && !host.trim().is_empty()
-                {
-                    Some(quel_core::DirectorLlmConfig {
-                        endpoint: format!("{}/v1/chat/completions", host.trim_end_matches('/')),
-                        api_key: None,
-                        model: std::env::var("QUEL_VIDEO_MODEL")
-                            .unwrap_or_else(|_| "qwen2.5:7b".into()),
-                    })
-                } else {
-                    None
-                };
-                let plan = quel_core::plan_video_with_llm(
-                    &prompt,
-                    board_mode,
-                    &project_dir,
-                    &ctx,
-                    llm_cfg.as_ref(),
-                )
-                .await?;
-                let dir = project_dir.join(".quel/video");
-                std::fs::create_dir_all(&dir)?;
-                let path = dir.join("storyboard.json");
-                std::fs::write(&path, serde_json::to_string_pretty(&plan.storyboard)?)?;
-                std::fs::write(
-                    dir.join("capture_plan.json"),
-                    serde_json::to_string_pretty(&plan.capture_plan)?,
-                )?;
-                if !plan.capture_plan.is_empty() {
-                    let cap_dir = shots_dir
-                        .clone()
-                        .unwrap_or_else(|| project_dir.join(".quel/video/shots"));
-                    std::fs::create_dir_all(&cap_dir)?;
-                    let abort = quel_core::AbortFlag::new();
-                    let timeout = std::time::Duration::from_secs(
-                        quel_core::studio::capture::DEFAULT_SHOT_TIMEOUT_SECS,
-                    );
-                    for mut shot in plan.capture_plan {
-                        if shot.target_type == quel_core::CaptureTargetType::Desktop {
-                            continue;
-                        }
-                        shot.shots_dir = cap_dir.clone();
-                        let (entries, warn) =
-                            quel_core::studio::capture::capture_shot_with_timeout(
-                                &shot, &abort, timeout,
-                            )
-                            .await;
-                        if let Some(w) = warn {
-                            eprintln!("[quel-video] {w}");
-                        } else {
-                            for entry in entries {
-                                let _ = quel_core::ShotManifest::upsert(&cap_dir, entry);
-                            }
-                        }
-                    }
-                    shots_dir = Some(cap_dir);
-                }
-                path
-            } else {
-                std::path::PathBuf::from(storyboard_arg.context("missing storyboard path")?)
-            };
-            let ks = quel_core::KeychainSecretStore::new();
-            let image_credentials = image_credentials_from_store(&ks).await;
-            let options = quel_core::RenderOptions {
-                project_dir,
-                out_dir,
-                embed_subtitles: embed_subs,
-                keep_frames,
-                image_credentials,
-                mode,
-                shots_dir,
-                target_url,
-                capture_fps,
-                on_progress: None,
-                grain,
-                blueprint_id,
-                style_kit: None,
-                mascot_path: None,
-            };
-            let report = quel_core::render_storyboard(&storyboard_path, options).await?;
-            println!("{}", serde_json::to_string_pretty(&report)?);
+            if prompt.is_none() && storyboard.is_none() {
+                anyhow::bail!(
+                    "usage: quel video render <storyboard.json> | --prompt <text> [--mode auto|x-launch|…] [--out <dir>] [--project <dir>]"
+                );
+            }
+            let mut payload = serde_json::json!({ "mode": mode });
+            if let Some(p) = prompt {
+                payload["prompt"] = serde_json::json!(p);
+            }
+            if let Some(s) = storyboard {
+                payload["storyboard"] = serde_json::json!(s);
+            }
+            if let Some(p) = project_dir {
+                payload["project_dir"] = serde_json::json!(p);
+            }
+            if let Some(o) = out_dir {
+                payload["out_dir"] = serde_json::json!(o);
+            }
+            let value =
+                quel_core::call_studio_tool_async(quel_core::STUDIO_TOOL_GENERATE_VIDEO, payload)
+                    .await
+                    .with_context(|| quel_core::missing_studio_hint())?;
+            println!("{}", serde_json::to_string_pretty(&value)?);
             Ok(())
         }
         "capture" => {
@@ -778,7 +646,9 @@ async fn run_video_cli(args: &[String]) -> Result<()> {
                 );
             };
             if plan.manual_guided && !approved {
-                println!("Manual-guided mode approved: you drive the app; Quel records only the target window.");
+                println!(
+                    "Manual-guided mode approved: you drive the app; Quel records only the target window."
+                );
             }
             let abort = quel_core::AbortFlag::new();
             let ctrlc = quel_core::install_ctrl_c_abort(abort.clone());
@@ -791,7 +661,7 @@ async fn run_video_cli(args: &[String]) -> Result<()> {
         }
         _ => {
             println!(
-                "Quel Studio Video & Capture Engine\n\nUsage: quel video <command>\n  archetypes                         List the 5 playbooks and specs\n  modes                              List legacy marketing | technical | presenter pacing defaults\n  render <storyboard.json> [--mode x-launch|reels-short|landing-loop|technical|youtube-explainer|changelog|documentary|concept] [--out <dir>] [--project <dir>] [--shots <dir>] [--target-url <url>] [--capture-fps <n>] [--embed-subs] [--keep-frames]\n  render --prompt <text> [--mode x-launch|reels-short|landing-loop|technical|youtube-explainer|changelog|documentary|concept] [--out <dir>] [--project <dir>] [--embed-subs] [--keep-frames]\n  capture <plan.json> [--approve] [--manual-guided] [--shots <dir>]"
+                "Quel Studio Video (via quel-studio MCP)\n\nUsage: quel video <command>\n  modes                              List auto + 8 blueprints (list_video_modes)\n  render <storyboard.json> [--mode auto|x-launch|…] [--out <dir>] [--project <dir>]\n  render --prompt <text> [--mode auto|x-launch|…] [--out <dir>] [--project <dir>]\n  capture <plan.json> [--approve] [--manual-guided] [--shots <dir>]"
             );
             Ok(())
         }
@@ -811,12 +681,11 @@ Options:\n  \
   box cloud-init         Print Oracle Cloud init script\n  \
   -h, --help             Show this help\n  \
   -V, --version          Show version\n\n\
-Inside the TUI: /dev-studio changes the image model and browses media, /imggen <prompt> generates images, /videogen:<x-launch|reels-short|landing-loop|technical|youtube-explainer|changelog|documentary|concept> <prompt|storyboard.json> renders a video (aliases: marketing, presenter).\n\n\
-Video Direction Engine (headless):\n  \
-  quel video archetypes\n  \
+Inside the TUI: /dev-studio browses media ([o] opener), /imggen <prompt> generates images via quel-studio, /videogen:<auto|x-launch|reels-short|landing-loop|technical|youtube-explainer|changelog|documentary|concept> <prompt|storyboard.json> renders a video (aliases: marketing, presenter). /videogen --modes lists studio modes.\n\n\
+Video (headless, lazy quel-studio MCP):\n  \
   quel video modes\n  \
-  quel video render <storyboard.json> [--mode x-launch|reels-short|landing-loop|technical|youtube-explainer|changelog|documentary|concept] [--out <dir>] [--project <dir>]\n  \
-  quel video render --prompt <text> [--mode x-launch|reels-short|landing-loop|technical|youtube-explainer|changelog|documentary|concept] [--out <dir>] [--project <dir>]\n  \
+  quel video render <storyboard.json> [--mode auto|x-launch|…] [--out <dir>] [--project <dir>]\n  \
+  quel video render --prompt <text> [--mode auto|x-launch|…] [--out <dir>] [--project <dir>]\n  \
   quel video capture <plan.json> [--approve] [--manual-guided]"
     );
 }
@@ -838,7 +707,7 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
-    // Headless video direction engine CLI (`quel video render|lint|archetypes`)
+    // Headless video CLI (`quel video modes|render|capture`) via lazy quel-studio MCP.
     if args.get(1).map(|s| s.as_str()) == Some("video") {
         return run_video_cli(&args[2..]).await;
     }
@@ -875,6 +744,7 @@ async fn main() -> Result<()> {
     // Install panic hook so terminal raw mode / alt-screen / paste mode are always restored on panic
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        quel_core::shutdown_shared_studio();
         let _ = disable_raw_mode();
         let _ = execute!(
             io::stdout(),
@@ -903,17 +773,16 @@ async fn main() -> Result<()> {
     let (core_tx, mut core_rx) = mpsc::unbounded_channel::<CoreEvent>();
     let (dispatch_tx, mut dispatch_rx) = mpsc::unbounded_channel::<BackendDispatch>();
 
-    // Start shared Unix-socket MCP multiplexer with periodic idle-server reaping.
-    // quel-studio is registered lazily and is not spawned until /imggen or /videogen.
+    // Shared Unix-socket MCP multiplexer for catalog servers.
+    // quel-studio is never registered here; QuelStudioClient spawns it only
+    // when /videogen, /imggen, or a studio tool is invoked.
     if !demo_mode {
         let mux_sock = quel_core::QuelMcpMux::default_socket_path();
         let mux = quel_core::QuelMcpMux::new();
-        quel_core::companion::set_mux(mux.clone());
         tokio::spawn(async move {
             if let Ok(listener) = quel_core::QuelMcpMux::bind_listener(&mux_sock).await {
-                let idle_ttl = std::time::Duration::from_secs(
-                    quel_core::mcp_mux::DEFAULT_MCP_IDLE_TTL_SECS,
-                );
+                let idle_ttl =
+                    std::time::Duration::from_secs(quel_core::mcp_mux::DEFAULT_MCP_IDLE_TTL_SECS);
                 let _ = mux.serve_listener(listener, idle_ttl).await;
             }
         });
@@ -1196,7 +1065,11 @@ async fn main() -> Result<()> {
                         job.cancel.cancel();
                     }
                 }
-                BackendDispatch::RunCapture { plan, approval, abort } => {
+                BackendDispatch::RunCapture {
+                    plan,
+                    approval,
+                    abort,
+                } => {
                     let tx_out = worker_core_tx.clone();
                     tokio::spawn(async move {
                         let ctrlc = quel_core::install_ctrl_c_abort(abort.clone());
@@ -1222,163 +1095,106 @@ async fn main() -> Result<()> {
                         }
                     });
                 }
-                BackendDispatch::RenderVideo {
-                    mode,
-                    blueprint_id,
-                    storyboard,
-                    project_dir,
-                    out_dir,
-                    shots_dir,
-                    capture_plan,
-                    abort,
-                } => {
+                BackendDispatch::ListVideoModes { thread_id } => {
                     let tx_out = worker_core_tx.clone();
-                    let ks = secret_store.clone();
                     tokio::spawn(async move {
-                        // Execute planned captures BEFORE rendering when capture_plan is non-empty.
-                        let supports_capture = matches!(
-                            blueprint_id.as_str(),
-                            "x-launch"
-                                | "reels-short"
-                                | "landing-loop"
-                                | "technical"
-                                | "youtube-explainer"
-                                | "changelog"
-                        );
-                        let effective_shots_dir = if !capture_plan.is_empty() && supports_capture {
-                            let dir = shots_dir
-                                .unwrap_or_else(|| project_dir.join(".quel/video/shots"));
-                            let _ = std::fs::create_dir_all(&dir);
-                            let total_shots = capture_plan.len();
-                            let timeout = std::time::Duration::from_secs(
-                                quel_core::studio::capture::DEFAULT_SHOT_TIMEOUT_SECS,
-                            );
-                            for (idx, mut shot) in capture_plan.into_iter().enumerate() {
-                                if abort.is_triggered() {
-                                    break;
-                                }
-                                if shot.target_type == quel_core::CaptureTargetType::Desktop {
-                                    continue;
-                                }
-                                shot.shots_dir = dir.clone();
-                                let cmd_preview = if !shot.app_command.is_empty() {
-                                    shot.app_command.join(" ")
-                                } else {
-                                    shot.url.clone().unwrap_or_else(|| shot.id.clone())
-                                };
-                                let safe_cmd = crate::app::sanitize_footer_paths(&cmd_preview);
-                                let start_msg = format!(
-                                    "Capturing shot {}/{}: {safe_cmd}",
-                                    idx + 1,
-                                    total_shots
-                                );
-                                let _ = tx_out.send(CoreEvent::VideoRenderProgress(start_msg.clone()));
-                                let _ = tx_out.send(CoreEvent::StudioEvent(
-                                    quel_core::RenderEvent::StageProgress {
-                                        stage: 3,
-                                        detail: start_msg.clone(),
-                                        done: idx + 1,
-                                        total: total_shots,
-                                    },
-                                ));
-                                let _ = tx_out.send(CoreEvent::StudioEvent(
-                                    quel_core::RenderEvent::ToolStarted {
-                                        name: format!("capture:{}", shot.id),
-                                        detail: start_msg,
-                                    },
-                                ));
-                                let shot_t0 = std::time::Instant::now();
-                                let (entries, warn) =
-                                    quel_core::studio::capture::capture_shot_with_timeout(
-                                        &shot, &abort, timeout,
-                                    )
-                                    .await;
-                                let elapsed_ms = shot_t0.elapsed().as_millis() as u64;
-                                if let Some(w) = warn {
-                                    let skip_msg =
-                                        format!("Shot {}/{} skipped: {w}", idx + 1, total_shots);
-                                    let _ = tx_out.send(CoreEvent::VideoRenderProgress(skip_msg.clone()));
-                                    let _ = tx_out.send(CoreEvent::StudioEvent(
-                                        quel_core::RenderEvent::ToolFinished {
-                                            name: format!("capture:{}", shot.id),
-                                            detail: skip_msg,
-                                            ok: false,
-                                            elapsed_ms,
-                                        },
-                                    ));
-                                } else {
-                                    for entry in entries {
-                                        let _ = quel_core::ShotManifest::upsert(&dir, entry);
-                                    }
-                                    let done_msg = format!(
-                                        "Shot {}/{} done ({:.1}s)",
-                                        idx + 1,
-                                        total_shots,
-                                        shot_t0.elapsed().as_secs_f32()
-                                    );
-                                    let _ = tx_out.send(CoreEvent::VideoRenderProgress(done_msg.clone()));
-                                    let _ = tx_out.send(CoreEvent::StudioEvent(
-                                        quel_core::RenderEvent::ToolFinished {
-                                            name: format!("capture:{}", shot.id),
-                                            detail: done_msg,
-                                            ok: true,
-                                            elapsed_ms,
-                                        },
-                                    ));
-                                }
-                            }
-                            Some(dir)
-                        } else {
-                            shots_dir
-                        };
-
-                        let image_credentials = image_credentials_from_store(ks.as_ref()).await;
-                        let tx_event = tx_out.clone();
-                        let on_progress: quel_core::RenderEventCallback =
-                            std::sync::Arc::new(move |ev| {
-                                let _ = tx_event.send(CoreEvent::StudioEvent(ev));
-                            });
-                        let options = quel_core::RenderOptions {
-                            project_dir,
-                            out_dir: Some(out_dir),
-                            embed_subtitles: true,
-                            keep_frames: false,
-                            image_credentials,
-                            mode: Some(mode),
-                            shots_dir: effective_shots_dir,
-                            target_url: None,
-                            capture_fps: None,
-                            on_progress: Some(on_progress),
-                            grain: blueprint_id == "documentary",
-                            blueprint_id: Some(blueprint_id),
-                            style_kit: None,
-                            mascot_path: None,
-                        };
-                        let tx_progress = tx_out.clone();
-                        let progress: quel_core::RenderProgress = std::sync::Arc::new(
-                            move |_stage, detail| {
-                                let _ = tx_progress
-                                    .send(CoreEvent::VideoRenderProgress(detail));
-                            },
-                        );
-                        match quel_core::render_storyboard_with_progress(
-                            &storyboard,
-                            options,
-                            Some(progress),
+                        match quel_core::call_studio_tool_async(
+                            quel_core::STUDIO_TOOL_LIST_VIDEO_MODES,
+                            serde_json::json!({}),
                         )
                         .await
                         {
-                            Ok(report) => {
+                            Ok(value) => {
+                                let mut lines = vec![
+                                    "Video modes (auto + 8 blueprints):".to_string(),
+                                    "- auto".to_string(),
+                                ];
+                                if let Some(arr) = value.get("modes").and_then(|v| v.as_array()) {
+                                    for mode in arr {
+                                        let id =
+                                            mode.get("id").and_then(|v| v.as_str()).unwrap_or("?");
+                                        let title = mode
+                                            .get("title")
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or("");
+                                        if id != "auto" {
+                                            lines.push(format!("- {id}  {title}"));
+                                        }
+                                    }
+                                }
+                                let _ = tx_out.send(CoreEvent::StudioModesListed {
+                                    thread_id,
+                                    text: lines.join("\n"),
+                                });
+                            }
+                            Err(err) => {
+                                let _ = tx_out.send(CoreEvent::StatusToast(format!(
+                                    "list_video_modes failed: {err:#}"
+                                )));
+                            }
+                        }
+                    });
+                }
+                BackendDispatch::GenerateVideo {
+                    mode,
+                    prompt,
+                    storyboard,
+                    project_dir,
+                    out_dir,
+                } => {
+                    let tx_out = worker_core_tx.clone();
+                    tokio::spawn(async move {
+                        let _ = tx_out.send(CoreEvent::StudioEvent(
+                            quel_core::RenderEvent::ToolStarted {
+                                name: "generate_video".into(),
+                                detail: format!("{mode} · quel-studio"),
+                            },
+                        ));
+                        let mut payload = serde_json::json!({
+                            "mode": mode,
+                            "project_dir": project_dir.to_string_lossy(),
+                            "out_dir": out_dir.to_string_lossy(),
+                        });
+                        if let Some(p) = prompt {
+                            payload["prompt"] = serde_json::json!(p);
+                        }
+                        if let Some(path) = storyboard {
+                            payload["storyboard"] = serde_json::json!(path.to_string_lossy());
+                        }
+                        let t0 = std::time::Instant::now();
+                        match quel_core::call_studio_tool_async(
+                            quel_core::STUDIO_TOOL_GENERATE_VIDEO,
+                            payload,
+                        )
+                        .await
+                        {
+                            Ok(value) => {
+                                let output =
+                                    value.get("output").and_then(|v| v.as_str()).unwrap_or("ok");
+                                let elapsed_ms = t0.elapsed().as_millis() as u64;
+                                let _ = tx_out.send(CoreEvent::StudioEvent(
+                                    quel_core::RenderEvent::ToolFinished {
+                                        name: "generate_video".into(),
+                                        detail: output.to_string(),
+                                        ok: true,
+                                        elapsed_ms,
+                                    },
+                                ));
                                 let _ = tx_out.send(CoreEvent::VideoRenderFinished {
                                     ok: true,
-                                    message: format!(
-                                        "✓ {} video saved to {}",
-                                        mode.label(),
-                                        report.output_mp4
-                                    ),
+                                    message: format!("✓ {mode} video saved to {output}"),
                                 });
                             }
                             Err(e) => {
+                                let elapsed_ms = t0.elapsed().as_millis() as u64;
+                                let _ = tx_out.send(CoreEvent::StudioEvent(
+                                    quel_core::RenderEvent::ToolFinished {
+                                        name: "generate_video".into(),
+                                        detail: format!("{e:#}"),
+                                        ok: false,
+                                        elapsed_ms,
+                                    },
+                                ));
                                 let _ = tx_out.send(CoreEvent::VideoRenderFinished {
                                     ok: false,
                                     message: format!("Video render failed: {e:#}"),
@@ -1427,44 +1243,64 @@ async fn main() -> Result<()> {
                         }
                         // Step 1: Load brand kit
                         let t1 = std::time::Instant::now();
-                        let _ = tx_out.send(CoreEvent::StudioEvent(quel_core::RenderEvent::StageStarted {
-                            stage: 1,
-                            total: 4,
-                            label: "Load brand kit".into(),
-                        }));
-                        let _ = tx_out.send(CoreEvent::StudioEvent(quel_core::RenderEvent::ToolStarted {
-                            name: "brand_kit".into(),
-                            detail: "read .quel/media/brand_kit.json".into(),
-                        }));
+                        let _ = tx_out.send(CoreEvent::StudioEvent(
+                            quel_core::RenderEvent::StageStarted {
+                                stage: 1,
+                                total: 4,
+                                label: "Load brand kit".into(),
+                            },
+                        ));
+                        let _ = tx_out.send(CoreEvent::StudioEvent(
+                            quel_core::RenderEvent::ToolStarted {
+                                name: "brand_kit".into(),
+                                detail: "read .quel/media/brand_kit.json".into(),
+                            },
+                        ));
                         let brand_kit_path = project_dir.join(".quel/media/brand_kit.json");
                         let brand_ok = brand_kit_path.is_file();
-                        let _ = tx_out.send(CoreEvent::StudioEvent(quel_core::RenderEvent::ToolFinished {
-                            name: "brand_kit".into(),
-                            detail: if brand_ok { "loaded".into() } else { "using defaults".into() },
-                            ok: true,
-                            elapsed_ms: t1.elapsed().as_millis() as u64,
-                        }));
-                        let _ = tx_out.send(CoreEvent::StudioEvent(quel_core::RenderEvent::StageCompleted {
-                            stage: 1,
-                            summary: if brand_ok { "brand kit loaded".into() } else { "default palette".into() },
-                            elapsed_ms: t1.elapsed().as_millis() as u64,
-                        }));
+                        let _ = tx_out.send(CoreEvent::StudioEvent(
+                            quel_core::RenderEvent::ToolFinished {
+                                name: "brand_kit".into(),
+                                detail: if brand_ok {
+                                    "loaded".into()
+                                } else {
+                                    "using defaults".into()
+                                },
+                                ok: true,
+                                elapsed_ms: t1.elapsed().as_millis() as u64,
+                            },
+                        ));
+                        let _ = tx_out.send(CoreEvent::StudioEvent(
+                            quel_core::RenderEvent::StageCompleted {
+                                stage: 1,
+                                summary: if brand_ok {
+                                    "brand kit loaded".into()
+                                } else {
+                                    "default palette".into()
+                                },
+                                elapsed_ms: t1.elapsed().as_millis() as u64,
+                            },
+                        ));
 
                         // Step 2: Validate prompt & cliché guard
                         let t2 = std::time::Instant::now();
-                        let _ = tx_out.send(CoreEvent::StudioEvent(quel_core::RenderEvent::StageStarted {
-                            stage: 2,
-                            total: 4,
-                            label: "Validate prompt & cliché guard".into(),
-                        }));
+                        let _ = tx_out.send(CoreEvent::StudioEvent(
+                            quel_core::RenderEvent::StageStarted {
+                                stage: 2,
+                                total: 4,
+                                label: "Validate prompt & cliché guard".into(),
+                            },
+                        ));
                         let cliche = quel_core::editorial_prompt_violation(&prompt);
-                        let _ = tx_out.send(CoreEvent::StudioEvent(quel_core::RenderEvent::StageCompleted {
-                            stage: 2,
-                            summary: cliche
-                                .map(|c| format!("warn: {c}"))
-                                .unwrap_or_else(|| "clean".into()),
-                            elapsed_ms: t2.elapsed().as_millis() as u64,
-                        }));
+                        let _ = tx_out.send(CoreEvent::StudioEvent(
+                            quel_core::RenderEvent::StageCompleted {
+                                stage: 2,
+                                summary: cliche
+                                    .map(|c| format!("warn: {c}"))
+                                    .unwrap_or_else(|| "clean".into()),
+                                elapsed_ms: t2.elapsed().as_millis() as u64,
+                            },
+                        ));
 
                         let creds = image_credentials_from_store(ks.as_ref()).await;
                         let prefers_vector = quel_core::prompt_prefers_vector_template(&prompt);
@@ -1484,15 +1320,23 @@ async fn main() -> Result<()> {
 
                         // Step 3: Generate via <provider>
                         let t3 = std::time::Instant::now();
-                        let _ = tx_out.send(CoreEvent::StudioEvent(quel_core::RenderEvent::StageStarted {
-                            stage: 3,
-                            total: 4,
-                            label: format!("Generate via {}", effective.label()),
-                        }));
-                        let _ = tx_out.send(CoreEvent::StudioEvent(quel_core::RenderEvent::ToolStarted {
-                            name: "imagegen".into(),
-                            detail: format!("{} · {}", effective.label(), prompt.chars().take(48).collect::<String>()),
-                        }));
+                        let _ = tx_out.send(CoreEvent::StudioEvent(
+                            quel_core::RenderEvent::StageStarted {
+                                stage: 3,
+                                total: 4,
+                                label: format!("Generate via {}", effective.label()),
+                            },
+                        ));
+                        let _ = tx_out.send(CoreEvent::StudioEvent(
+                            quel_core::RenderEvent::ToolStarted {
+                                name: "imagegen".into(),
+                                detail: format!(
+                                    "{} · {}",
+                                    effective.label(),
+                                    prompt.chars().take(48).collect::<String>()
+                                ),
+                            },
+                        ));
                         let req = quel_core::ImageGenRequest {
                             prompt: prompt.clone(),
                             out_dir: out_dir.clone(),
@@ -1513,34 +1357,49 @@ async fn main() -> Result<()> {
                         let gen_ms = t3.elapsed().as_millis() as u64;
                         match result {
                             Ok(res) => {
-                                let _ = tx_out.send(CoreEvent::StudioEvent(quel_core::RenderEvent::ToolFinished {
-                                    name: "imagegen".into(),
-                                    detail: format!("{} ({:.1} KiB)", res.model, res.bytes_written as f64 / 1024.0),
-                                    ok: true,
-                                    elapsed_ms: gen_ms,
-                                }));
-                                let _ = tx_out.send(CoreEvent::StudioEvent(quel_core::RenderEvent::StageCompleted {
-                                    stage: 3,
-                                    summary: format!("{:.1} KiB", res.bytes_written as f64 / 1024.0),
-                                    elapsed_ms: gen_ms,
-                                }));
+                                let _ = tx_out.send(CoreEvent::StudioEvent(
+                                    quel_core::RenderEvent::ToolFinished {
+                                        name: "imagegen".into(),
+                                        detail: format!(
+                                            "{} ({:.1} KiB)",
+                                            res.model,
+                                            res.bytes_written as f64 / 1024.0
+                                        ),
+                                        ok: true,
+                                        elapsed_ms: gen_ms,
+                                    },
+                                ));
+                                let _ = tx_out.send(CoreEvent::StudioEvent(
+                                    quel_core::RenderEvent::StageCompleted {
+                                        stage: 3,
+                                        summary: format!(
+                                            "{:.1} KiB",
+                                            res.bytes_written as f64 / 1024.0
+                                        ),
+                                        elapsed_ms: gen_ms,
+                                    },
+                                ));
                                 // Step 4: Save & inspect dimensions
                                 let t4 = std::time::Instant::now();
-                                let _ = tx_out.send(CoreEvent::StudioEvent(quel_core::RenderEvent::StageStarted {
-                                    stage: 4,
-                                    total: 4,
-                                    label: "Save & inspect dimensions".into(),
-                                }));
-                                let _ = tx_out.send(CoreEvent::StudioEvent(quel_core::RenderEvent::StageCompleted {
-                                    stage: 4,
-                                    summary: res
-                                        .path
-                                        .file_name()
-                                        .and_then(|n| n.to_str())
-                                        .unwrap_or("saved")
-                                        .to_string(),
-                                    elapsed_ms: t4.elapsed().as_millis() as u64,
-                                }));
+                                let _ = tx_out.send(CoreEvent::StudioEvent(
+                                    quel_core::RenderEvent::StageStarted {
+                                        stage: 4,
+                                        total: 4,
+                                        label: "Save & inspect dimensions".into(),
+                                    },
+                                ));
+                                let _ = tx_out.send(CoreEvent::StudioEvent(
+                                    quel_core::RenderEvent::StageCompleted {
+                                        stage: 4,
+                                        summary: res
+                                            .path
+                                            .file_name()
+                                            .and_then(|n| n.to_str())
+                                            .unwrap_or("saved")
+                                            .to_string(),
+                                        elapsed_ms: t4.elapsed().as_millis() as u64,
+                                    },
+                                ));
                                 let mut res = res;
                                 let mut notes: Vec<String> = Vec::new();
                                 if let Some(note) = route_note {
@@ -1560,7 +1419,9 @@ async fn main() -> Result<()> {
                                 }
                                 if !notes.is_empty() {
                                     res.caption = Some(match res.caption.take() {
-                                        Some(base) if !base.trim().is_empty() => format!("{base}\n{}", notes.join("\n")),
+                                        Some(base) if !base.trim().is_empty() => {
+                                            format!("{base}\n{}", notes.join("\n"))
+                                        }
                                         _ => notes.join("\n"),
                                     });
                                 }
@@ -1574,16 +1435,20 @@ async fn main() -> Result<()> {
                                 });
                             }
                             Err(err) => {
-                                let _ = tx_out.send(CoreEvent::StudioEvent(quel_core::RenderEvent::ToolFinished {
-                                    name: "imagegen".into(),
-                                    detail: format!("{err:#}"),
-                                    ok: false,
-                                    elapsed_ms: gen_ms,
-                                }));
-                                let _ = tx_out.send(CoreEvent::StudioEvent(quel_core::RenderEvent::StageFailed {
-                                    stage: 3,
-                                    error: format!("{err:#}"),
-                                }));
+                                let _ = tx_out.send(CoreEvent::StudioEvent(
+                                    quel_core::RenderEvent::ToolFinished {
+                                        name: "imagegen".into(),
+                                        detail: format!("{err:#}"),
+                                        ok: false,
+                                        elapsed_ms: gen_ms,
+                                    },
+                                ));
+                                let _ = tx_out.send(CoreEvent::StudioEvent(
+                                    quel_core::RenderEvent::StageFailed {
+                                        stage: 3,
+                                        error: format!("{err:#}"),
+                                    },
+                                ));
                                 let _ = tx_out.send(CoreEvent::ImageError {
                                     turn_id,
                                     thread_id,
@@ -1810,7 +1675,8 @@ async fn main() -> Result<()> {
                             {
                                 Ok(_) => None,
                                 Err(err) => {
-                                    let mut msg = format!("[{bot_handle}] `{runtime}` failed: {err}");
+                                    let mut msg =
+                                        format!("[{bot_handle}] `{runtime}` failed: {err}");
                                     if quel_core::agent_login_spec(&runtime).is_some()
                                         && quel_core::is_agent_login_error(&msg)
                                     {
@@ -1859,7 +1725,7 @@ async fn main() -> Result<()> {
     let mut next_stream_draw: Option<tokio::time::Instant> = None;
 
     // Strictly event-driven tokio::select! loop:
-    // Sleeps at 0.0% CPU when idle; arms a 120ms spinner tick ONLY while a bot turn is actively running,
+    // Sleeps at 0.0% CPU when idle; arms a 100ms spinner tick ONLY while a bot turn is actively running,
     // or a one-shot timer when a timed status toast (e.g. 2s "Copied to clipboard") is active.
     loop {
         let busy = app.is_busy();
@@ -1967,14 +1833,7 @@ async fn main() -> Result<()> {
                     match core_ev {
                         CoreEvent::TurnDelta { turn_id, thread_id, delta } => {
                             if app.is_turn_active(turn_id) {
-                                // Hide raw Director JSON deltas from main chat during planning.
-                                let is_internal_plan = app
-                                    .pending_video_plan
-                                    .as_ref()
-                                    .is_some_and(|p| p.thread_id == thread_id);
-                                if !is_internal_plan {
-                                    app.append_stream_delta_for_turn(turn_id, &thread_id, &delta);
-                                }
+                                app.append_stream_delta_for_turn(turn_id, &thread_id, &delta);
                             }
                         }
                         CoreEvent::ThinkingDelta { turn_id, thread_id, text } => {
@@ -2080,21 +1939,7 @@ async fn main() -> Result<()> {
                                 continue;
                             }
                             app.complete_turn_id(turn_id);
-                            let is_plan_turn = app
-                                .pending_video_plan
-                                .as_ref()
-                                .is_some_and(|p| p.thread_id == thread_id);
-                            let plan_reply = is_plan_turn.then(|| full_text.clone());
-                            // Do NOT emit "Planning complete" until validation succeeds inside `on_video_plan_turn_finished`.
-                            let visible_text = if is_plan_turn {
-                                String::new()
-                            } else {
-                                full_text
-                            };
-                            app.finish_stream_turn_for_turn(turn_id, &thread_id, visible_text, &model);
-                            if let Some(reply) = plan_reply {
-                                app.on_video_plan_turn_finished(&thread_id, &reply);
-                            }
+                            app.finish_stream_turn_for_turn(turn_id, &thread_id, full_text, &model);
                         }
                         CoreEvent::TurnCancelled { thread_id } => {
                             app.clear_pending_video_plan(&thread_id);
@@ -2109,7 +1954,7 @@ async fn main() -> Result<()> {
                         }
                         CoreEvent::TurnSpawned { turn_id, thread_id, pid } => {
                             if app.is_turn_active(turn_id) {
-                                app.record_turn_pid(&thread_id, pid);
+                                app.record_turn_pid(turn_id, &thread_id, pid);
                             }
                         }
                         CoreEvent::SessionId {
@@ -2229,6 +2074,9 @@ async fn main() -> Result<()> {
                         CoreEvent::VideoRenderFinished { ok, message } => {
                             app.on_video_render_finished(ok, message);
                         }
+                        CoreEvent::StudioModesListed { thread_id, text } => {
+                            app.push_video_modes_message(&thread_id, text);
+                        }
                         CoreEvent::WardenEgressBlocked {
                             turn_id,
                             thread_id,
@@ -2271,7 +2119,7 @@ async fn main() -> Result<()> {
                 next_stream_draw = None;
                 terminal.draw(|f| ui::render(f, &app))?;
             }
-            _ = tokio::time::sleep(std::time::Duration::from_millis(120)), if busy => {
+            _ = tokio::time::sleep(std::time::Duration::from_millis(100)), if busy => {
                 app.advance_spinner();
                 // ~1 Hz off-thread `/proc` RSS/PSS sampling, ONLY while a turn is running (no idle cost)
                 if app.spinner_tick % 8 == 0 {
@@ -2312,7 +2160,8 @@ async fn main() -> Result<()> {
 
     // Cancel all active turns and reap child process groups before leaving the alternate screen.
     app.cancel_active_turns();
-    // Shut down any shared `opencode serve` daemons so zero orphan processes remain on exit.
+    // Reap lazy quel-studio MCP (no-op if never spawned) and pooled daemons.
+    quel_core::shutdown_shared_studio();
     quel_core::global_workspace_pool().shutdown_all().await;
 
     disable_raw_mode()?;

@@ -283,7 +283,8 @@ impl ActiveStudioJob {
                 if *total > 0 && (*stage == 2 || *stage == 3) {
                     if self.scenes.len() < *total {
                         for i in self.scenes.len()..*total {
-                            self.scenes.push((format!("S{}", i + 1), StudioStepStatus::Pending));
+                            self.scenes
+                                .push((format!("S{}", i + 1), StudioStepStatus::Pending));
                         }
                     }
                     let idx = done.saturating_sub(1);
@@ -420,7 +421,11 @@ impl ActiveStudioJob {
                 .filter(|d| !d.trim().is_empty())
                 .map(|d| format!(" · {}", sanitize_footer_paths(d)))
                 .unwrap_or_default();
-            lines.push(format!("{glyph} {}. {}{timing}{detail}", idx + 1, step.label));
+            lines.push(format!(
+                "{glyph} {}. {}{timing}{detail}",
+                idx + 1,
+                step.label
+            ));
         }
         if let Some(out) = &self.output_path {
             let openable = format_openable_output_path(out, workspace_root);
@@ -432,10 +437,7 @@ impl ActiveStudioJob {
 
 /// Return a real openable path (workspace-relative when inside `workspace_root`,
 /// otherwise the exact full path). Never middle-truncates to `~/…/file`.
-pub fn format_openable_output_path(
-    path: &str,
-    workspace_root: Option<&std::path::Path>,
-) -> String {
+pub fn format_openable_output_path(path: &str, workspace_root: Option<&std::path::Path>) -> String {
     let trimmed = path.trim();
     if let Some(root) = workspace_root
         && let Ok(rel) = std::path::Path::new(trimmed).strip_prefix(root)
@@ -538,6 +540,23 @@ pub fn format_studio_footer_ticker(
     clipped
 }
 
+/// Live activity phase for an in-flight turn. Display priority is derived in
+/// `ui::phase1::live_phase_label` (Warden approval, tool, writing, reasoning,
+/// starting/waiting, thinking). This field tracks states that cannot be inferred
+/// from buffers alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LiveRunPhase {
+    #[default]
+    Starting,
+    LaunchingWarden,
+    WaitingForModel,
+    Thinking,
+    Reasoning,
+    Writing,
+    Tool,
+    AwaitingWardenApproval,
+}
+
 #[derive(Debug, Clone)]
 pub struct ThreadRunState {
     pub thread_id: String,
@@ -546,6 +565,7 @@ pub struct ThreadRunState {
     pub spinner_tick: usize,
     pub started_at: std::time::Instant,
     pub runtime_label: String,
+    pub phase: LiveRunPhase,
     pub thinking_buffer: String,
     pub stream_buffer: String,
     pub tool_calls: Vec<ToolCallRecord>,
@@ -585,6 +605,46 @@ impl ThreadRunState {
         self
     }
 
+    pub fn with_phase(mut self, phase: LiveRunPhase) -> Self {
+        self.phase = phase;
+        self
+    }
+
+    pub fn note_spawned(&mut self) {
+        if matches!(
+            self.phase,
+            LiveRunPhase::Starting | LiveRunPhase::LaunchingWarden
+        ) {
+            self.phase = LiveRunPhase::WaitingForModel;
+        }
+    }
+
+    pub fn set_activity_phase(&mut self, next: LiveRunPhase) {
+        if self.phase != LiveRunPhase::AwaitingWardenApproval {
+            self.phase = next;
+        }
+    }
+
+    pub fn refresh_phase(&mut self) {
+        if self.phase == LiveRunPhase::AwaitingWardenApproval {
+            return;
+        }
+        if self.tool_calls.iter().any(|tc| tc.ok.is_none()) {
+            self.phase = LiveRunPhase::Tool;
+        } else if !self.stream_buffer.trim().is_empty() {
+            self.phase = LiveRunPhase::Writing;
+        } else if !self.thinking_buffer.trim().is_empty() {
+            self.phase = LiveRunPhase::Reasoning;
+        } else if matches!(
+            self.phase,
+            LiveRunPhase::Starting | LiveRunPhase::LaunchingWarden | LiveRunPhase::WaitingForModel
+        ) {
+            // Keep pre-token phases until the first thinking/stream/tool event.
+        } else {
+            self.phase = LiveRunPhase::Thinking;
+        }
+    }
+
     pub fn new(
         runtime_label: String,
         delegation_origin: Option<DelegationOrigin>,
@@ -597,6 +657,7 @@ impl ThreadRunState {
             spinner_tick: 0,
             started_at: std::time::Instant::now(),
             runtime_label,
+            phase: LiveRunPhase::Starting,
             thinking_buffer: String::new(),
             stream_buffer: String::new(),
             tool_calls: Vec::new(),
@@ -869,19 +930,19 @@ pub enum BackendDispatch {
         approval: quel_core::CaptureApproval,
         abort: quel_core::AbortFlag,
     },
-    /// Render a storyboard through the local video engine into Dev Studio media.
-    RenderVideo {
-        mode: quel_core::VideoMode,
-        blueprint_id: String,
-        storyboard: std::path::PathBuf,
+    /// List video modes through quel-studio `list_video_modes`.
+    ListVideoModes {
+        thread_id: String,
+    },
+    /// Render through quel-studio `generate_video` (spawned lazily).
+    GenerateVideo {
+        mode: String,
+        prompt: Option<String>,
+        storyboard: Option<std::path::PathBuf>,
         project_dir: std::path::PathBuf,
         out_dir: std::path::PathBuf,
-        shots_dir: Option<std::path::PathBuf>,
-        capture_plan: Vec<quel_core::CapturePlan>,
-        abort: quel_core::AbortFlag,
     },
 }
-
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ComposerPopupKind {
@@ -962,6 +1023,76 @@ pub struct StudioImageEntry {
     pub modified: std::time::SystemTime,
 }
 
+impl StudioImageEntry {
+    pub fn ext(&self) -> String {
+        self.path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default()
+    }
+
+    pub fn is_video(&self) -> bool {
+        matches!(self.ext().as_str(), "mp4" | "webm" | "mov")
+    }
+
+    pub fn is_clip(&self) -> bool {
+        self.name.contains("clips/") || self.name.starts_with("clips")
+    }
+
+    pub fn is_image(&self) -> bool {
+        matches!(
+            self.ext().as_str(),
+            "png" | "jpg" | "jpeg" | "webp" | "svg" | "gif"
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StudioMediaFilter {
+    #[default]
+    FinalVideos,
+    Images,
+    Clips,
+    All,
+}
+
+impl StudioMediaFilter {
+    pub const ALL: [StudioMediaFilter; 4] = [
+        StudioMediaFilter::FinalVideos,
+        StudioMediaFilter::Images,
+        StudioMediaFilter::Clips,
+        StudioMediaFilter::All,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            StudioMediaFilter::FinalVideos => "Final Videos",
+            StudioMediaFilter::Images => "Images",
+            StudioMediaFilter::Clips => "Clips",
+            StudioMediaFilter::All => "All",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            StudioMediaFilter::FinalVideos => StudioMediaFilter::Images,
+            StudioMediaFilter::Images => StudioMediaFilter::Clips,
+            StudioMediaFilter::Clips => StudioMediaFilter::All,
+            StudioMediaFilter::All => StudioMediaFilter::FinalVideos,
+        }
+    }
+
+    pub fn matches(self, entry: &StudioImageEntry) -> bool {
+        match self {
+            StudioMediaFilter::FinalVideos => entry.is_video() && !entry.is_clip(),
+            StudioMediaFilter::Images => entry.is_image(),
+            StudioMediaFilter::Clips => entry.is_clip(),
+            StudioMediaFilter::All => true,
+        }
+    }
+}
+
 fn collect_studio_images(
     dir: &std::path::Path,
     root: &std::path::Path,
@@ -996,9 +1127,7 @@ fn collect_studio_images(
         let name = path
             .strip_prefix(root)
             .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_else(|_| {
-                entry.file_name().to_string_lossy().to_string()
-            });
+            .unwrap_or_else(|_| entry.file_name().to_string_lossy().to_string());
         let meta = entry.metadata().ok();
         let bytes = meta.as_ref().map(|m| m.len()).unwrap_or(0);
         let modified = meta
@@ -1013,20 +1142,14 @@ fn collect_studio_images(
     }
 }
 
-/// A `/videogen:<mode> <prompt>` Director planning turn running through the
-/// active provider / agent runtime; its reply is parsed + validated on finish.
+/// In-flight `/videogen` job, used only for live activity labels.
 #[derive(Debug, Clone)]
 pub struct PendingVideoPlan {
     pub thread_id: String,
-    pub mode: quel_core::VideoMode,
-    pub blueprint: quel_core::video::ModeBlueprint,
-    pub project_dir: std::path::PathBuf,
-    pub user_prompt: String,
-    pub route_label: String,
+    pub mode_id: String,
     pub attempt: u8,
-    /// Short text shown as the user bubble instead of the long Director contract.
+    /// Short text shown as the user bubble.
     pub display_text: String,
-    pub summary: String,
 }
 
 pub struct App {
@@ -1074,6 +1197,8 @@ pub struct App {
     /// Guided `[a] Add Custom Provider / CLI` form state.
     pub custom_add_form: Option<CustomAddForm>,
     pub sidebar_open: bool,
+    /// Right THREADS column; shown when open and the terminal is at least 118 cols.
+    pub threads_sidebar_open: bool,
 
     // Multi-session concurrent background PTY playground manager (replaces blocking TTY handoff)
     pub pty_manager: crate::pty_manager::PtyManager,
@@ -1097,6 +1222,7 @@ pub struct App {
     pub lesson_domain_idx: usize,
     pub studio_image_provider: ImageGenProvider,
     pub studio_images: Vec<StudioImageEntry>,
+    pub studio_media_filter: StudioMediaFilter,
     /// Capture plan waiting for explicit user approval in Dev Studio (`y` approve, `m` manual-guided, `n`/Esc reject).
     pub capture_plan: Option<quel_core::CapturePlan>,
     /// Kill-switch handle for the running capture job (`Esc`/`x` triggers it).
@@ -1121,6 +1247,15 @@ pub struct App {
     // Clickable mouse hit-boxes (populated during ui::render)
     pub btn_wizard_browse: std::cell::Cell<Option<ratatui::layout::Rect>>,
     pub btn_sidebar_add_project: std::cell::Cell<Option<ratatui::layout::Rect>>,
+    pub btn_sidebar_add_bot: std::cell::Cell<Option<ratatui::layout::Rect>>,
+    pub btn_threads_add: std::cell::Cell<Option<ratatui::layout::Rect>>,
+    pub btn_bot_edit: std::cell::Cell<Option<ratatui::layout::Rect>>,
+    pub btn_bot_delete: std::cell::Cell<Option<ratatui::layout::Rect>>,
+    pub bot_card_rects: std::cell::RefCell<Vec<(ratatui::layout::Rect, String)>>,
+    pub pty_row_rects: std::cell::RefCell<Vec<(ratatui::layout::Rect, String)>>,
+    pub thread_row_rects: std::cell::RefCell<Vec<(ratatui::layout::Rect, usize)>>,
+    pub threads_sidebar_rect: std::cell::Cell<Option<ratatui::layout::Rect>>,
+    pub pty_panel_rect: std::cell::Cell<Option<ratatui::layout::Rect>>,
     pub btn_folder_choose: std::cell::Cell<Option<ratatui::layout::Rect>>,
     pub folder_list_rect: std::cell::Cell<Option<ratatui::layout::Rect>>,
     /// Clickable `▸ / ▾` tool-call header rows: `(rect, thread_id, msg_idx)`.
@@ -1219,6 +1354,7 @@ impl App {
             model_sync_last_applied: std::collections::HashMap::new(),
             custom_add_form: None,
             sidebar_open: true,
+            threads_sidebar_open: true,
             pty_manager: crate::pty_manager::PtyManager::default(),
             help_open: false,
             active_modal: None,
@@ -1236,6 +1372,7 @@ impl App {
             lessons: starter_lessons(),
             lesson_domain_idx: 0,
             studio_image_provider: ImageGenProvider::LocalSvg,
+            studio_media_filter: StudioMediaFilter::FinalVideos,
             capture_plan: None,
             capture_abort: None,
             video_render_active: false,
@@ -1252,6 +1389,15 @@ impl App {
             list_cursor: 0,
             btn_wizard_browse: std::cell::Cell::new(None),
             btn_sidebar_add_project: std::cell::Cell::new(None),
+            btn_sidebar_add_bot: std::cell::Cell::new(None),
+            btn_threads_add: std::cell::Cell::new(None),
+            btn_bot_edit: std::cell::Cell::new(None),
+            btn_bot_delete: std::cell::Cell::new(None),
+            bot_card_rects: std::cell::RefCell::new(Vec::new()),
+            pty_row_rects: std::cell::RefCell::new(Vec::new()),
+            thread_row_rects: std::cell::RefCell::new(Vec::new()),
+            threads_sidebar_rect: std::cell::Cell::new(None),
+            pty_panel_rect: std::cell::Cell::new(None),
             btn_folder_choose: std::cell::Cell::new(None),
             folder_list_rect: std::cell::Cell::new(None),
             tool_header_rects: std::cell::RefCell::new(Vec::new()),
@@ -1371,21 +1517,7 @@ impl App {
             .first()
             .map(|p| p.path.clone())
             .unwrap_or_else(|| ".".into());
-        let default_bot_for_thread = state
-            .bots
-            .first()
-            .map(|b| b.handle.clone())
-            .unwrap_or_else(|| "@builder".into());
         let cli_session_ids = store.list_cli_session_ids().unwrap_or_default();
-        let mut workspace_threads = store
-            .list_workspace_threads(&active_proj_path)
-            .unwrap_or_default();
-        if workspace_threads.is_empty()
-            && let Ok(t) =
-                store.ensure_default_workspace_thread(&active_proj_path, &default_bot_for_thread)
-        {
-            workspace_threads.push(t);
-        }
         let saved_permission_mode = store
             .get_setting("permission_mode")
             .ok()
@@ -1443,6 +1575,17 @@ impl App {
                 (None, prov, mdl, eff)
             };
 
+        let default_bot_for_thread = initial_bot.clone().unwrap_or_else(|| "@builder".into());
+        let mut workspace_threads = store
+            .list_workspace_threads_for_bot(&active_proj_path, &default_bot_for_thread)
+            .unwrap_or_default();
+        if workspace_threads.is_empty()
+            && let Ok(t) =
+                store.ensure_default_workspace_thread(&active_proj_path, &default_bot_for_thread)
+        {
+            workspace_threads.push(t);
+        }
+
         Self {
             state,
             focus: if first_run_setup {
@@ -1482,6 +1625,7 @@ impl App {
             model_sync_last_applied: std::collections::HashMap::new(),
             custom_add_form: None,
             sidebar_open: true,
+            threads_sidebar_open: true,
             pty_manager: crate::pty_manager::PtyManager::default(),
             help_open: false,
             active_modal: None,
@@ -1499,6 +1643,7 @@ impl App {
             lessons: starter_lessons(),
             lesson_domain_idx: 0,
             studio_image_provider: saved_studio_image_provider,
+            studio_media_filter: StudioMediaFilter::FinalVideos,
             capture_plan: None,
             capture_abort: None,
             video_render_active: false,
@@ -1515,6 +1660,15 @@ impl App {
             list_cursor: 0,
             btn_wizard_browse: std::cell::Cell::new(None),
             btn_sidebar_add_project: std::cell::Cell::new(None),
+            btn_sidebar_add_bot: std::cell::Cell::new(None),
+            btn_threads_add: std::cell::Cell::new(None),
+            btn_bot_edit: std::cell::Cell::new(None),
+            btn_bot_delete: std::cell::Cell::new(None),
+            bot_card_rects: std::cell::RefCell::new(Vec::new()),
+            pty_row_rects: std::cell::RefCell::new(Vec::new()),
+            thread_row_rects: std::cell::RefCell::new(Vec::new()),
+            threads_sidebar_rect: std::cell::Cell::new(None),
+            pty_panel_rect: std::cell::Cell::new(None),
             btn_folder_choose: std::cell::Cell::new(None),
             folder_list_rect: std::cell::Cell::new(None),
             tool_header_rects: std::cell::RefCell::new(Vec::new()),
@@ -1629,30 +1783,103 @@ impl App {
     }
 
     pub fn reload_workspace_threads_for_active_project(&mut self) {
-        let proj_path = self.active_project_dir().to_string_lossy().into_owned();
         let default_bot = self
             .resolved_active_bot()
             .unwrap_or_else(|| "@builder".to_string());
+        self.reload_workspace_threads_for_bot(&default_bot);
+    }
+
+    pub fn reload_workspace_threads_for_bot(&mut self, bot_handle: &str) {
+        let handle = quel_core::store::normalize_bot_handle(bot_handle);
+        let proj_path = self.active_project_dir().to_string_lossy().into_owned();
         if let Some(store) = &self.store {
-            let mut threads = store.list_workspace_threads(&proj_path).unwrap_or_default();
+            let mut threads = store
+                .list_workspace_threads_for_bot(&proj_path, &handle)
+                .unwrap_or_default();
             if threads.is_empty()
-                && let Ok(t) = store.ensure_default_workspace_thread(&proj_path, &default_bot)
+                && let Ok(t) = store.ensure_default_workspace_thread(&proj_path, &handle)
             {
                 threads.push(t);
             }
             self.workspace_threads = threads;
         } else {
-            self.workspace_threads = vec![WorkspaceThread {
-                id: "default".into(),
-                project_path: proj_path,
-                default_bot_handle: default_bot,
-                title: "default".into(),
-                created_at: 0,
-                updated_at: 0,
-            }];
+            let owned: Vec<WorkspaceThread> = self
+                .workspace_threads
+                .iter()
+                .filter(|t| {
+                    quel_core::store::thread_belongs_to_bot(
+                        &t.id,
+                        &t.default_bot_handle,
+                        &t.default_bot_handle,
+                        &handle,
+                    )
+                })
+                .cloned()
+                .collect();
+            self.workspace_threads = if owned.is_empty() {
+                vec![WorkspaceThread {
+                    id: format!("direct:{handle}"),
+                    project_path: proj_path,
+                    default_bot_handle: handle,
+                    title: "default".into(),
+                    created_at: 0,
+                    updated_at: 0,
+                }]
+            } else {
+                owned
+            };
         }
-        self.active_thread_idx = 0;
-        self.thread_switcher_cursor = 0;
+        if self.active_thread_idx >= self.workspace_threads.len() {
+            self.active_thread_idx = 0;
+        }
+        self.thread_switcher_cursor = self.active_thread_idx;
+    }
+
+    pub fn left_sidebar_width(term_width: u16) -> u16 {
+        if term_width >= 130 { 30 } else { 28 }
+    }
+
+    pub fn threads_sidebar_visible(&self, term_width: u16) -> bool {
+        self.threads_sidebar_open && term_width >= 118
+    }
+
+    pub fn toggle_threads_sidebar(&mut self) {
+        self.threads_sidebar_open = !self.threads_sidebar_open;
+        self.state.status_toast = Some(if self.threads_sidebar_open {
+            "THREADS column shown (Ctrl+Shift+T or Ctrl+R to hide)".into()
+        } else {
+            "THREADS column hidden (Ctrl+Shift+T or Ctrl+R to show)".into()
+        });
+    }
+
+    pub fn prompt_delete_bot(&mut self, handle: &str) {
+        let handle = quel_core::store::normalize_bot_handle(handle);
+        self.pending_destructive_command = Some(format!("/delete-bot {handle}"));
+        self.state.status_toast = Some(format!("Delete {handle}? [y/N]"));
+    }
+
+    pub fn select_bot_card(&mut self, handle: &str) {
+        self.open_direct_chat(handle);
+        self.reload_workspace_threads_for_bot(handle);
+        self.state.status_toast = Some(format!(
+            "Chatting with {handle} ({}/{})",
+            self.active_provider, self.active_model
+        ));
+    }
+
+    pub fn focus_split_pty_session(&mut self, session_id: &str) {
+        if self.pty_manager.get(session_id).is_none() {
+            return;
+        }
+        self.split_pty_open = true;
+        self.pty_manager.set_focused(Some(session_id));
+        if matches!(
+            self.state.screen,
+            Screen::Playground { .. } | Screen::Pty { .. }
+        ) {
+            self.focus_playground(session_id);
+        }
+        self.state.status_toast = Some(format!("Focused PTY `{session_id}` in split pane"));
     }
 
     /// Bot handles currently running a turn (in either their `direct:<handle>` or a shared thread).
@@ -1699,7 +1926,14 @@ impl App {
         changed
     }
 
-    pub fn record_turn_pid(&mut self, thread_id: &str, pid: u32) {
+    pub fn record_turn_pid(&mut self, turn_id: u64, thread_id: &str, pid: u32) {
+        if let Some(run) = self.thread_runs.get_mut(&turn_id) {
+            run.note_spawned();
+        } else if let Some(fallback_id) = self.latest_turn_id_for_thread(thread_id)
+            && let Some(run) = self.thread_runs.get_mut(&fallback_id)
+        {
+            run.note_spawned();
+        }
         if let (Some(pool), Some(handle)) = (self.pool.as_mut(), thread_id.strip_prefix("direct:"))
         {
             pool.set_pid(handle, pid);
@@ -1986,10 +2220,11 @@ impl App {
     pub fn open_direct_chat(&mut self, handle: &str) {
         self.sync_active_brain_from_bot(handle);
         self.unread_threads.remove(&format!("direct:{handle}"));
-        self.load_direct_history(handle);
         self.state.screen = Screen::DirectChat {
             bot_handle: handle.to_string(),
         };
+        self.reload_workspace_threads_for_bot(handle);
+        self.load_direct_history(handle);
         self.active_modal = None;
         self.focus = FocusPane::Composer;
         self.auto_follow = true;
@@ -2005,9 +2240,12 @@ impl App {
 
     /// Open a utility screen as a floating modal over the chat canvas.
     pub fn open_modal(&mut self, screen: Screen) {
-        self.active_modal = Some(screen);
         self.focus = FocusPane::Main;
         self.list_cursor = 0;
+        if screen == Screen::DevStudio {
+            self.studio_media_filter = StudioMediaFilter::FinalVideos;
+        }
+        self.active_modal = Some(screen);
         self.slash_popup_open = false;
         self.slash_explicitly_selected = false;
     }
@@ -2409,21 +2647,11 @@ impl App {
         let mut entries = Vec::new();
         let media_root = project.join(".quel/media");
         for (sub, depth) in [("images", 4u8), ("videos", 2), ("clips", 2)] {
-            collect_studio_images(
-                &media_root.join(sub),
-                &media_root,
-                depth,
-                &mut entries,
-            );
+            collect_studio_images(&media_root.join(sub), &media_root, depth, &mut entries);
         }
         let bench_root = project.join("bench/dev_studio_results");
         for (sub, depth) in [("images", 2u8), ("videos", 4)] {
-            collect_studio_images(
-                &bench_root.join(sub),
-                &bench_root,
-                depth,
-                &mut entries,
-            );
+            collect_studio_images(&bench_root.join(sub), &bench_root, depth, &mut entries);
         }
         entries.sort_by(|a, b| {
             b.modified
@@ -2431,9 +2659,34 @@ impl App {
                 .then_with(|| a.name.cmp(&b.name))
         });
         self.studio_images = entries;
-        if self.list_cursor >= self.studio_images.len() {
+        self.clamp_studio_cursor();
+    }
+
+    pub fn filtered_studio_images(&self) -> Vec<&StudioImageEntry> {
+        self.studio_images
+            .iter()
+            .filter(|e| self.studio_media_filter.matches(e))
+            .collect()
+    }
+
+    pub fn selected_studio_image(&self) -> Option<&StudioImageEntry> {
+        self.filtered_studio_images()
+            .into_iter()
+            .nth(self.list_cursor)
+    }
+
+    fn clamp_studio_cursor(&mut self) {
+        let len = self.filtered_studio_images().len();
+        if len == 0 {
             self.list_cursor = 0;
+        } else if self.list_cursor >= len {
+            self.list_cursor = len - 1;
         }
+    }
+
+    pub fn cycle_studio_media_filter(&mut self) {
+        self.studio_media_filter = self.studio_media_filter.next();
+        self.list_cursor = 0;
     }
 
     pub fn is_action_auto_allowed(&self, kind: &PendingActionKind) -> bool {
@@ -2541,6 +2794,7 @@ impl App {
             }
             let total = 1 + self.pending_egress_queue.len();
             self.emit_osc(Osc7501State::NeedsApproval { count: total });
+            self.mark_warden_approval_phase(turn_id, thread_id);
             self.state.status_toast = Some(format!(
                 "Warden blocked `{host}` (+{} queued) — ↑/↓ + Enter or 1/2/3 (Esc to keep blocked)",
                 self.pending_egress_queue.len()
@@ -2550,9 +2804,37 @@ impl App {
         self.pending_action_approval = Some(card);
         self.auto_follow = true;
         self.emit_osc(Osc7501State::NeedsApproval { count: 1 });
+        self.mark_warden_approval_phase(turn_id, thread_id);
         self.state.status_toast = Some(format!(
             "Warden blocked `{host}` — ↑/↓ + Enter or 1/2/3 (Esc to keep blocked)"
         ));
+    }
+
+    fn mark_warden_approval_phase(&mut self, turn_id: u64, thread_id: &str) {
+        if let Some(run) = self.thread_runs.get_mut(&turn_id) {
+            run.phase = LiveRunPhase::AwaitingWardenApproval;
+        } else if let Some(fallback_id) = self.latest_turn_id_for_thread(thread_id)
+            && let Some(run) = self.thread_runs.get_mut(&fallback_id)
+        {
+            run.phase = LiveRunPhase::AwaitingWardenApproval;
+        }
+    }
+
+    fn refresh_live_phase_after_approval(&mut self, thread_id: &str) {
+        let still_blocked = self.pending_action_approval.as_ref().is_some_and(|c| {
+            c.thread_id == thread_id
+                && matches!(c.kind, PendingActionKind::WardenEgressBlocked { .. })
+        });
+        for run in self.thread_runs.values_mut() {
+            if run.thread_id != thread_id {
+                continue;
+            }
+            if still_blocked {
+                run.phase = LiveRunPhase::AwaitingWardenApproval;
+            } else if run.phase == LiveRunPhase::AwaitingWardenApproval {
+                run.refresh_phase();
+            }
+        }
     }
 
     /// Resolve an inline per-action approval card using quick keys `1`, `2`, `3`.
@@ -2632,6 +2914,7 @@ impl App {
             if self.pending_action_approval.is_none() {
                 self.pending_action_approval = self.pending_egress_queue.pop_front();
             }
+            self.refresh_live_phase_after_approval(&card.thread_id);
             return;
         }
         if let PendingActionKind::CreatePrivilegedBot {
@@ -2922,7 +3205,6 @@ impl App {
             self.pty_manager.set_focused(None);
         }
     }
-
 }
 
 fn extract_last_code_block(markdown: &str) -> Option<String> {
@@ -2969,6 +3251,33 @@ mod tests {
         };
         app.active_bot = Some("@builder".into());
         assert_eq!(app.effective_permission_mode(), PermissionMode::FullAccess);
+    }
+
+    #[test]
+    fn visible_palette_stubs_toast_and_agent_dispatches() {
+        let mut app = App::new();
+        for cmd in ["/mission", "/split", "/scan", "/learn", "/bench", "/scout"] {
+            app.execute_slash_command(cmd);
+            assert!(
+                app.state
+                    .status_toast
+                    .as_deref()
+                    .is_some_and(|t| t.contains("stub") && t.contains(cmd)),
+                "{cmd}"
+            );
+            assert!(app.wizard.is_none());
+            assert_ne!(app.state.screen, Screen::Lab);
+        }
+        app.execute_slash_command("/agent @growth");
+        assert!(app.wizard.is_some());
+        assert_eq!(app.wizard.as_ref().unwrap().handle, "@growth");
+        app.wizard = None;
+        app.execute_slash_command("/lab");
+        assert_eq!(app.state.screen, Screen::Lab);
+        app.execute_slash_command("/board");
+        assert_eq!(app.active_modal, Some(Screen::Board));
+        app.execute_slash_command("/vault");
+        assert_eq!(app.active_modal, Some(Screen::Vault));
     }
 
     #[test]
@@ -3896,7 +4205,7 @@ mod tests {
             app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
         }
         let filtered = app.filtered_slash_commands();
-        assert_eq!(filtered[0].name, "/chat");
+        assert!(filtered.iter().all(|c| c.name != "/delete-bot"));
 
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(matches!(app.state.screen, Screen::DirectChat { .. }));
@@ -3922,6 +4231,7 @@ mod tests {
     #[test]
     fn destructive_commands_require_exact_or_explicit_selection_and_confirmation() {
         let mut app = App::new_demo();
+        let initial_bots = app.state.bots.len();
         app.open_direct_chat("@builder");
         app.state.direct_messages.push(ChatMessage {
             sender: "You".into(),
@@ -3943,31 +4253,19 @@ mod tests {
         }
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(app.pending_destructive_command.is_none());
-        assert!(app.slash_popup_open);
+        assert_eq!(app.state.bots.len(), initial_bots);
 
-        // Explicit Arrow selection (Down then Up back to /delete-bot) + Enter opens [y/N] confirmation
-        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
-        app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
-        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert_eq!(
-            app.pending_destructive_command.as_deref(),
-            Some("/delete-bot")
-        );
-        // Pressing 'n' cancels
-        app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
-        assert!(app.pending_destructive_command.is_none());
-
-        // Tab selection on fuzzy `/del` completes `/delete-bot ` and Enter opens [y/N] confirmation
-        for ch in "/del".chars() {
+        // Exact silent alias `/delete-bot` + Enter opens [y/N] confirmation
+        app.focus = FocusPane::Composer;
+        for ch in "/delete-bot".chars() {
             app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
         }
-        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(
             app.pending_destructive_command.as_deref(),
             Some("/delete-bot")
         );
-        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
         assert!(app.pending_destructive_command.is_none());
 
         // Exact `/clear` + Enter opens [y/N] confirmation; Enter defaults to No (cancels)
@@ -4251,6 +4549,29 @@ mod tests {
         assert_eq!(app.spinner_tick, before, "spinner must not tick while idle");
 
         let mut run = ThreadRunState::new("claude".into(), None, false);
+        assert_eq!(
+            crate::ui::phase1::live_phase_label(&run, ""),
+            "Starting claude…"
+        );
+        run.phase = LiveRunPhase::LaunchingWarden;
+        assert_eq!(
+            crate::ui::phase1::live_phase_label(&run, ""),
+            "Starting claude…"
+        );
+        run.phase = LiveRunPhase::WaitingForModel;
+        assert_eq!(
+            crate::ui::phase1::live_phase_label(&run, ""),
+            "Waiting for model…"
+        );
+        run.thinking_buffer = "planning".into();
+        assert_eq!(crate::ui::phase1::live_phase_label(&run, ""), "Reasoning…");
+        run.thinking_buffer.clear();
+        run.phase = LiveRunPhase::AwaitingWardenApproval;
+        assert_eq!(
+            crate::ui::phase1::live_phase_label(&run, ""),
+            "Warden approval…"
+        );
+        run.phase = LiveRunPhase::Thinking;
         assert_eq!(crate::ui::phase1::live_phase_label(&run, ""), "Thinking…");
 
         run.tool_calls.push(ToolCallRecord {
@@ -4317,6 +4638,12 @@ mod tests {
             crate::ui::phase1::live_phase_label(&run, "Here is the fix:"),
             "Writing…"
         );
+        run.phase = LiveRunPhase::AwaitingWardenApproval;
+        assert_eq!(
+            crate::ui::phase1::live_phase_label(&run, "Here is the fix:"),
+            "Warden approval…"
+        );
+        run.phase = LiveRunPhase::Writing;
 
         // Collapsible tool pills grouping
         let pills = crate::ui::phase1::format_tool_pills(&[
@@ -4485,7 +4812,9 @@ mod tests {
 
         app.execute_slash_command("/imggen --local dark product card");
         match rx.try_recv().expect("expected GenerateImage for /imggen") {
-            BackendDispatch::GenerateImage { provider, prompt, .. } => {
+            BackendDispatch::GenerateImage {
+                provider, prompt, ..
+            } => {
                 assert_eq!(provider, ImageGenProvider::LocalSvg);
                 assert_eq!(prompt, "dark product card");
             }
@@ -4494,7 +4823,9 @@ mod tests {
 
         app.execute_slash_command("/rawimage raw amber cube");
         match rx.try_recv().expect("expected GenerateImage for /rawimage") {
-            BackendDispatch::GenerateImage { prompt, provider, .. } => {
+            BackendDispatch::GenerateImage {
+                prompt, provider, ..
+            } => {
                 assert_eq!(prompt, "raw amber cube");
                 assert_eq!(provider, app.studio_image_provider);
             }
@@ -4512,11 +4843,10 @@ mod tests {
     }
 
     #[test]
-    fn videogen_prompt_refuses_mechanical_slicing_without_llm_and_accepts_storyboard_json() {
+    fn videogen_prompt_dispatches_generate_video_without_local_planner() {
         let mut app = App::new_demo();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         app.dispatch_tx = Some(tx);
-        // No /providers key and no active @bot: must refuse mechanical slicing and explain both options.
         app.active_provider = "unconfigured-test-provider".into();
         app.native_keychain_providers.clear();
         app.connected_cloud_providers.clear();
@@ -4524,74 +4854,43 @@ mod tests {
         app.state.bots.clear();
         app.state.screen = Screen::TeamChat;
         app.execute_slash_command("/videogen:technical make a video about Warden in 1080p 30fps");
-        assert!(
-            rx.try_recv().is_err(),
-            "raw prompt must NOT bypass LLM planning to slice narration mechanically"
-        );
-        let toast = app.state.status_toast.unwrap_or_default();
-        assert!(toast.contains("/providers"), "expected /providers hint, got: {toast}");
-        assert!(toast.contains("@bot"), "expected @bot hint, got: {toast}");
-
-        // With no /providers key BUT an active CLI bot selected: routes Director planning through the agent.
-        let mut app_with_bot = App::new_demo();
-        let (tx2, mut rx2) = tokio::sync::mpsc::unbounded_channel();
-        app_with_bot.dispatch_tx = Some(tx2);
-        app_with_bot.active_provider = "unconfigured-test-provider".into();
-        app_with_bot.native_keychain_providers.clear();
-        app_with_bot.connected_cloud_providers.clear();
-        assert!(
-            app_with_bot.resolved_active_bot().is_some(),
-            "demo app should have an active bot for fallback"
-        );
-        app_with_bot.execute_slash_command("/videogen:technical make a video about Warden");
-        match rx2.try_recv().expect("expected ChatTurn for active-agent Director planning") {
-            BackendDispatch::ChatTurn { user_prompt, .. } => {
-                assert!(
-                    user_prompt.contains("ModeBlueprint"),
-                    "agent fallback must include the ModeBlueprint contract"
+        match rx.try_recv().expect("prompt must dispatch generate_video") {
+            BackendDispatch::GenerateVideo {
+                mode,
+                prompt,
+                storyboard,
+                ..
+            } => {
+                assert_eq!(mode, "technical");
+                assert_eq!(
+                    prompt.as_deref(),
+                    Some("make a video about Warden in 1080p 30fps")
                 );
+                assert!(storyboard.is_none());
             }
-            other => panic!("expected ChatTurn, got {other:?}"),
+            other => panic!("expected GenerateVideo, got {other:?}"),
         }
-        assert!(
-            app_with_bot.pending_video_plan.is_some(),
-            "pending_video_plan must be tracked until TurnFinished validates JSON"
-        );
 
-        // Agent-routed /videogen:x-launch shows the 6-step Todo Card without raw JSON in chat.
         let mut app_launch = App::new_demo();
         let (tx3, mut rx3) = tokio::sync::mpsc::unbounded_channel();
         app_launch.dispatch_tx = Some(tx3);
-        app_launch.active_provider = "unconfigured-test-provider".into();
-        app_launch.native_keychain_providers.clear();
-        app_launch.connected_cloud_providers.clear();
+        app_launch.state.screen = Screen::TeamChat;
         app_launch.execute_slash_command("/videogen:x-launch launch reel for quel");
-        assert!(matches!(rx3.try_recv(), Ok(BackendDispatch::ChatTurn { .. })));
+        assert!(matches!(
+            rx3.try_recv(),
+            Ok(BackendDispatch::GenerateVideo { .. })
+        ));
         let job = app_launch
             .active_studio_job
             .as_ref()
             .expect("6-step Live Todo Card must appear immediately");
         assert_eq!(job.steps.len(), 6);
-        assert_eq!(job.steps[0].label, "Grounding");
-        assert_eq!(job.steps[0].status, StudioStepStatus::Done);
-        assert_eq!(job.steps[1].label, "Director Plan");
-        assert_eq!(job.steps[1].status, StudioStepStatus::Active);
-        assert_eq!(job.steps[2].label, "Capture");
-        assert_eq!(job.steps[3].label, "Voiceover");
-        assert_eq!(job.steps[4].label, "Render & QA");
-        assert_eq!(job.steps[5].label, "Encode");
-        for m in app_launch.state.direct_messages.iter().chain(app_launch.state.team_messages.iter()) {
-            assert!(
-                !m.body.contains("\"capture_plan\""),
-                "raw Director JSON must never be dumped into chat messages"
-            );
-        }
-        // Chronological order: user's `/videogen:x-launch` prompt MUST precede the `@studio` card.
-        let msgs = if !app_launch.state.direct_messages.is_empty() {
-            &app_launch.state.direct_messages
-        } else {
-            &app_launch.state.team_messages
-        };
+        let msgs: Vec<_> = app_launch
+            .state
+            .direct_messages
+            .iter()
+            .chain(app_launch.state.team_messages.iter())
+            .collect();
         let user_pos = msgs
             .iter()
             .position(|m| m.is_user && m.body.contains("/videogen:x-launch"))
@@ -4604,7 +4903,6 @@ mod tests {
             user_pos < studio_pos,
             "user prompt (idx {user_pos}) must appear before @studio todo card (idx {studio_pos})"
         );
-        // Live activity status reflects planning stage & retry & video step instead of static "Thinking...".
         let mut run = ThreadRunState::new("t".into(), None, false);
         assert_eq!(
             crate::ui::phase1::live_activity_label(
@@ -4613,19 +4911,7 @@ mod tests {
                 app_launch.pending_video_plan.as_ref(),
                 app_launch.active_studio_job.as_ref()
             ),
-            "Drafting x-launch storyboard"
-        );
-        if let Some(plan) = app_launch.pending_video_plan.as_mut() {
-            plan.attempt = 1;
-        }
-        assert_eq!(
-            crate::ui::phase1::live_activity_label(
-                &run,
-                "",
-                app_launch.pending_video_plan.as_ref(),
-                app_launch.active_studio_job.as_ref()
-            ),
-            "Retrying plan schema (1/1)"
+            "Generating x-launch video"
         );
         run.tool_calls.push(quel_core::ToolCallRecord {
             name: "read".into(),
@@ -4645,6 +4931,7 @@ mod tests {
         run.tool_calls.clear();
         app_launch.pending_video_plan = None;
         if let Some(job) = app_launch.active_studio_job.as_mut() {
+            job.steps[0].status = StudioStepStatus::Done;
             job.steps[1].status = StudioStepStatus::Done;
             job.steps[3].status = StudioStepStatus::Active;
             job.steps[3].detail = Some("3/8".into());
@@ -4658,80 +4945,9 @@ mod tests {
             ),
             "Voiceover · 3/8"
         );
-
-        // Director final validation failure marks step 2 Failed (finished = true), zero `~/…/`, no "Planning complete".
-        let mut app_fail = App::new_demo();
-        let (tx4, _rx4) = tokio::sync::mpsc::unbounded_channel();
-        app_fail.dispatch_tx = Some(tx4);
-        app_fail.active_provider = "unconfigured-test-provider".into();
-        app_fail.native_keychain_providers.clear();
-        app_fail.connected_cloud_providers.clear();
-        app_fail.execute_slash_command("/videogen:x-launch launch reel");
-        let tid = app_fail
-            .pending_video_plan
-            .as_ref()
-            .unwrap()
-            .thread_id
-            .clone();
-        // Force final retry attempt so failure path executes immediately.
-        app_fail.pending_video_plan.as_mut().unwrap().attempt = 1;
-        app_fail.on_video_plan_turn_finished(&tid, "not valid json at all{{{");
-        let failed_job = app_fail.active_studio_job.as_ref().unwrap();
-        assert!(failed_job.finished, "failed Director plan must stop spinner");
-        assert!(!failed_job.ok);
-        assert_eq!(failed_job.steps[1].status, StudioStepStatus::Failed);
-        let toast = app_fail.state.status_toast.unwrap_or_default();
         assert!(
-            toast.contains(".quel/video/last_failed_director_plan.json"),
-            "toast must contain openable path, got: {toast}"
+            !sanitize_footer_paths("/home/alice/proj/.quel/media/videos/out.mp4").contains("~/…/")
         );
-        assert!(!toast.contains("~/…/"), "toast must never use ~/…/ truncation");
-        assert!(
-            !toast.contains("Planning complete"),
-            "failed turn must never emit Planning complete"
-        );
-        // Verify sanitize_footer_paths never emits `~/…/`.
-        assert!(!sanitize_footer_paths("/home/alice/proj/.quel/video/last_failed_director_plan.json").contains("~/…/"));
-
-        // Non-empty capture_plan passes shots_dir: Some(<project>/.quel/video/shots) into RenderVideo.
-        let mut app_cap = App::new_demo();
-        let (tx5, mut rx5) = tokio::sync::mpsc::unbounded_channel();
-        app_cap.dispatch_tx = Some(tx5);
-        app_cap.active_provider = "unconfigured-test-provider".into();
-        app_cap.native_keychain_providers.clear();
-        app_cap.connected_cloud_providers.clear();
-        let tmp_dir = std::env::temp_dir().join(format!("quel-cap-dir-{}", std::process::id()));
-        std::fs::create_dir_all(&tmp_dir).unwrap();
-        app_cap.state.projects[0].path = tmp_dir.to_string_lossy().into_owned();
-        let plan_json = r#"{
-          "capture_plan": [
-            { "id": "shot_1", "target_type": "terminal", "app_command": ["quel", "--version"] }
-          ],
-          "storyboard": {
-            "title": "Quel Capture Test",
-            "scenes": [
-              { "id": "s1", "kind": "hook", "headline": "One terminal.", "voiceover": "Run ten agents locally.", "visual_type": "live_tui_mockup", "layout": "title_hook", "duration_sec": 15 },
-              { "id": "s2", "kind": "end_card", "headline": "Try Quel.", "voiceover": "Clone the repo today.", "layout": "kinetic_cta", "duration_sec": 18 }
-            ]
-          }
-        }"#;
-        app_cap.execute_slash_command("/videogen:x-launch launch video");
-        let _ = rx5.try_recv(); // consume ChatTurn
-        let cap_tid = app_cap.pending_video_plan.as_ref().unwrap().thread_id.clone();
-        app_cap.on_video_plan_turn_finished(&cap_tid, plan_json);
-        match rx5.try_recv().expect("expected RenderVideo with shots_dir") {
-            BackendDispatch::RenderVideo {
-                shots_dir,
-                capture_plan,
-                ..
-            } => {
-                assert_eq!(shots_dir, Some(tmp_dir.join(".quel/video/shots")));
-                assert_eq!(capture_plan.len(), 1);
-                assert_eq!(capture_plan[0].id, "shot_1");
-            }
-            other => panic!("expected RenderVideo, got {other:?}"),
-        }
-        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
     #[test]
@@ -4743,92 +4959,91 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!(
-            "quel-videogen-test-{}-{stamp}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("quel-videogen-test-{}-{stamp}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let storyboard = dir.join("storyboard.json");
         std::fs::write(&storyboard, "{}").unwrap();
         app.state.projects[0].path = dir.to_string_lossy().into_owned();
 
-        use quel_core::VideoMode::{Marketing, Presenter, Technical};
-        for (cmd, expected_id, expected_mode) in [
-            ("/videogen:x-launch", "x-launch", Marketing),
-            ("/videogen:reels-short", "reels-short", Marketing),
-            ("/videogen:landing-loop", "landing-loop", Marketing),
-            ("/videogen:technical", "technical", Technical),
-            ("/videogen:youtube-explainer", "youtube-explainer", Presenter),
-            ("/videogen:changelog", "changelog", Marketing),
-            ("/videogen:documentary", "documentary", Marketing),
-            ("/videogen:concept", "concept", Marketing),
-            // Legacy aliases resolve to the canonical blueprints.
-            ("/videogen:marketing", "x-launch", Marketing),
-            ("/videogen:presenter", "youtube-explainer", Presenter),
+        for (cmd, expected_id) in [
+            ("/videogen:auto", "x-launch"),
+            ("/videogen:x-launch", "x-launch"),
+            ("/videogen:reels-short", "reels-short"),
+            ("/videogen:landing-loop", "landing-loop"),
+            ("/videogen:technical", "technical"),
+            ("/videogen:youtube-explainer", "youtube-explainer"),
+            ("/videogen:changelog", "changelog"),
+            ("/videogen:documentary", "documentary"),
+            ("/videogen:concept", "concept"),
+            ("/videogen:marketing", "x-launch"),
+            ("/videogen:presenter", "youtube-explainer"),
         ] {
             app.execute_slash_command(cmd);
-            match rx.try_recv().expect("expected RenderVideo") {
-                BackendDispatch::RenderVideo {
+            match rx.try_recv().expect("expected GenerateVideo") {
+                BackendDispatch::GenerateVideo {
                     mode,
-                    blueprint_id,
                     storyboard: picked,
                     out_dir,
+                    prompt,
                     ..
                 } => {
-                    assert_eq!(mode, expected_mode, "{cmd}");
-                    assert_eq!(blueprint_id, expected_id, "{cmd}");
-                    assert_eq!(picked, storyboard);
+                    assert_eq!(mode, expected_id, "{cmd}");
+                    assert_eq!(picked.as_deref(), Some(storyboard.as_path()), "{cmd}");
+                    assert!(prompt.is_none(), "{cmd}");
                     assert_eq!(out_dir, dir.join(".quel/media/videos"));
                 }
-                other => panic!("expected RenderVideo for {cmd}, got {other:?}"),
+                other => panic!("expected GenerateVideo for {cmd}, got {other:?}"),
             }
             assert!(app.video_render_active, "render must mark itself active");
             app.video_render_active = false;
+        }
+
+        app.execute_slash_command("/videogen --modes");
+        match rx.try_recv().expect("expected ListVideoModes") {
+            BackendDispatch::ListVideoModes { .. } => {}
+            other => panic!("expected ListVideoModes, got {other:?}"),
         }
 
         app.execute_slash_command("/videogen:bogus");
         assert!(rx.try_recv().is_err());
         let toast = app.state.status_toast.clone().unwrap_or_default();
         assert!(toast.contains("Unknown video mode"), "got: {toast}");
-        for id in [
-            "x-launch", "reels-short", "landing-loop", "technical",
-            "youtube-explainer", "changelog", "documentary", "concept",
-        ] {
-            assert!(toast.contains(id), "unknown-mode hint must list `{id}`: {toast}");
+        for id in quel_core::VIDEO_MODE_IDS {
+            assert!(
+                toast.contains(id),
+                "unknown-mode hint must list `{id}`: {toast}"
+            );
         }
 
-        // Raw free-form prompt without a /providers key AND without any @bot must fail cleanly (never slice prompt).
-        let saved_bots = std::mem::take(&mut app.state.bots);
-        let saved_active = app.active_bot.take();
-        let saved_prov = std::mem::replace(&mut app.active_provider, "unconfigured-test-provider".into());
         app.state.screen = Screen::TeamChat;
         app.execute_slash_command(
             "/videogen:technical Render a 70-second, 1080p 30fps technical video about local agents",
         );
-        assert!(
-            rx.try_recv().is_err(),
-            "raw prompt without LLM or @bot must not start mechanical prompt slicing"
-        );
-        assert!(
-            app.state
-                .status_toast
-                .as_deref()
-                .is_some_and(|t| t.contains("/providers") && t.contains("@bot")),
-            "must tell user to select a model in /providers or an active @bot"
-        );
-        app.state.bots = saved_bots;
-        app.active_bot = saved_active;
-        app.active_provider = saved_prov;
+        match rx.try_recv().expect("prompt must dispatch GenerateVideo") {
+            BackendDispatch::GenerateVideo { mode, prompt, .. } => {
+                assert_eq!(mode, "technical");
+                assert!(prompt.as_deref().unwrap().contains("70-second"));
+            }
+            other => panic!("expected GenerateVideo, got {other:?}"),
+        }
+        app.video_render_active = false;
 
         // Explicit storyboard.json dispatches and blocks a second concurrent render.
         app.execute_slash_command(&format!("/videogen:technical {}", storyboard.display()));
-        match rx.try_recv().expect("expected RenderVideo for storyboard.json") {
-            BackendDispatch::RenderVideo { mode, .. } => {
-                assert_eq!(mode, quel_core::VideoMode::Technical);
+        match rx
+            .try_recv()
+            .expect("expected GenerateVideo for storyboard.json")
+        {
+            BackendDispatch::GenerateVideo { mode, .. } => {
+                assert_eq!(mode, "technical");
             }
-            other => panic!("expected RenderVideo, got {other:?}"),
+            other => panic!("expected GenerateVideo, got {other:?}"),
         }
-        assert!(app.video_render_active, "storyboard render must mark itself active");
+        assert!(
+            app.video_render_active,
+            "storyboard render must mark itself active"
+        );
         app.execute_slash_command(&format!("/videogen:technical {}", storyboard.display()));
         assert!(
             rx.try_recv().is_err(),
@@ -5053,6 +5268,154 @@ mod tests {
     }
 
     #[test]
+    fn sidebar_hitboxes_threads_toggle_and_per_bot_thread_isolation() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        assert_eq!(crate::ui::ellipsize_chars("@short", 17), "@short");
+        assert_eq!(
+            crate::ui::ellipsize_chars("@verylongbotnamehere", 17),
+            "@verylongbotname…"
+        );
+        assert!(
+            !crate::ui::ellipsize_chars("@verylongbotnamehere", 17).contains('\u{2014}'),
+            "ellipsis must use … not an em-dash"
+        );
+
+        let mut app = App::new_demo();
+        app.sidebar_open = true;
+        app.threads_sidebar_open = true;
+        app.active_bot = Some("@builder".into());
+        let mut term = Terminal::new(TestBackend::new(130, 40)).unwrap();
+        term.draw(|f| crate::ui::render(f, &app)).unwrap();
+
+        let add_proj = app
+            .btn_sidebar_add_project
+            .get()
+            .expect("PROJECTS [+] hit-box");
+        assert!(add_proj.width >= 3 && add_proj.height == 1);
+        let add_bot = app.btn_sidebar_add_bot.get().expect("BOTS [+] hit-box");
+        assert!(add_bot.width >= 3 && add_bot.height == 1);
+        assert!(
+            !app.bot_card_rects.borrow().is_empty(),
+            "bot cards must record mouse hit-boxes"
+        );
+        assert!(
+            app.btn_bot_edit.get().is_some(),
+            "active bot card must expose [e]"
+        );
+        assert!(
+            app.btn_bot_delete.get().is_some(),
+            "active bot card must expose [x]"
+        );
+        assert!(app.btn_threads_add.get().is_some(), "THREADS [+] hit-box");
+        assert!(
+            app.threads_sidebar_rect.get().is_some(),
+            "THREADS column at width 130"
+        );
+        assert_eq!(App::left_sidebar_width(130), 30);
+        assert_eq!(App::left_sidebar_width(120), 28);
+
+        let add_bot = app.btn_sidebar_add_bot.get().unwrap();
+        assert!(app.handle_mouse_click(add_bot.x, add_bot.y));
+        assert!(app.wizard.is_some(), "BOTS [+] opens create modal");
+        app.wizard = None;
+
+        term.draw(|f| crate::ui::render(f, &app)).unwrap();
+        let del = app.btn_bot_delete.get().expect("[x] hit-box after redraw");
+        assert!(app.handle_mouse_click(del.x, del.y));
+        assert_eq!(
+            app.pending_destructive_command.as_deref(),
+            Some("/delete-bot @builder")
+        );
+        assert!(
+            app.state
+                .status_toast
+                .as_deref()
+                .is_some_and(|t| t.starts_with("Delete @builder?") && t.contains("[y/N]"))
+        );
+        app.pending_destructive_command = None;
+
+        term.draw(|f| crate::ui::render(f, &app)).unwrap();
+        let (card, handle) = app
+            .bot_card_rects
+            .borrow()
+            .iter()
+            .find(|(_, h)| h != "@builder")
+            .cloned()
+            .expect("another bot card");
+        assert!(app.handle_mouse_click(card.x, card.y));
+        assert_eq!(app.active_bot.as_deref(), Some(handle.as_str()));
+        assert!(
+            app.workspace_threads
+                .iter()
+                .all(|t| quel_core::store::thread_belongs_to_bot(
+                    &t.id,
+                    &t.default_bot_handle,
+                    &t.default_bot_handle,
+                    &handle
+                ))
+        );
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
+        assert!(!app.threads_sidebar_open);
+        term.draw(|f| crate::ui::render(f, &app)).unwrap();
+        assert!(app.threads_sidebar_rect.get().is_none());
+        app.handle_key(KeyEvent::new(
+            KeyCode::Char('t'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ));
+        assert!(app.threads_sidebar_open);
+
+        let mut narrow = App::new_demo();
+        narrow.threads_sidebar_open = true;
+        let mut term_n = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        term_n.draw(|f| crate::ui::render(f, &narrow)).unwrap();
+        assert!(
+            narrow.threads_sidebar_rect.get().is_none(),
+            "THREADS column hidden below 118 cols"
+        );
+
+        let (mut live, _rx) = live_app_two_bots();
+        live.open_direct_chat("@bot1");
+        live.create_workspace_thread(Some("Bot1 only"));
+        let bot1_ids: Vec<String> = live
+            .workspace_threads
+            .iter()
+            .map(|t| t.id.clone())
+            .collect();
+        assert!(
+            live.workspace_threads
+                .iter()
+                .any(|t| t.title == "Bot1 only")
+        );
+        live.open_direct_chat("@bot2");
+        assert!(
+            live.workspace_threads
+                .iter()
+                .all(|t| !bot1_ids.contains(&t.id) && t.title != "Bot1 only"),
+            "botA threads must never appear in botB's THREADS list"
+        );
+        live.create_workspace_thread(Some("Bot2 only"));
+        assert!(
+            live.workspace_threads
+                .iter()
+                .any(|t| t.title == "Bot2 only")
+        );
+        live.open_direct_chat("@bot1");
+        assert!(
+            live.workspace_threads
+                .iter()
+                .any(|t| t.title == "Bot1 only")
+        );
+        assert!(
+            live.workspace_threads
+                .iter()
+                .all(|t| t.title != "Bot2 only")
+        );
+    }
+
+    #[test]
     fn parallel_multi_bot_in_shared_thread_streams_independently_without_drift() {
         let (mut app, mut rx) = live_app_two_bots();
         app.state.screen = Screen::TeamChat;
@@ -5167,13 +5530,26 @@ mod tests {
         app.execute_slash_command("/dev-studio");
         assert_eq!(app.active_modal, Some(Screen::DevStudio));
         assert_eq!(app.studio_images.len(), 4);
+        assert_eq!(app.studio_media_filter, StudioMediaFilter::FinalVideos);
+        assert_eq!(app.filtered_studio_images().len(), 1);
         assert!(app.studio_images.iter().any(|i| i.name == "images/a.jpg"));
         assert!(app.studio_images.iter().any(|i| i.name == "images/b.png"));
-        assert!(app.studio_images.iter().any(|i| i.name == "images/bench.png"));
-        assert!(app.studio_images.iter().any(|i| i.name == "videos/tech/bench.mp4"));
+        assert!(
+            app.studio_images
+                .iter()
+                .any(|i| i.name == "images/bench.png")
+        );
+        assert!(
+            app.studio_images
+                .iter()
+                .any(|i| i.name == "videos/tech/bench.mp4")
+        );
 
         app.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
         assert_eq!(app.studio_image_provider, before.next());
+        app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+        assert_eq!(app.studio_media_filter, StudioMediaFilter::Images);
+        assert_eq!(app.filtered_studio_images().len(), 3);
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert_eq!(app.active_modal, None);
         let _ = std::fs::remove_dir_all(&dir);
@@ -5814,7 +6190,9 @@ mod tests {
         let narrow = format_studio_footer_ticker(&job, "⠹", 24);
         assert!(narrow.chars().count() <= 24);
         assert!(narrow.ends_with('…'));
-        assert!(!sanitize_footer_paths("Rendering /home/alice/work/storyboard.json").contains("/home/"));
+        assert!(
+            !sanitize_footer_paths("Rendering /home/alice/work/storyboard.json").contains("/home/")
+        );
     }
 
     #[test]
@@ -5822,7 +6200,10 @@ mod tests {
         let mut app = App::new_demo();
         assert!(!app.is_busy());
         app.active_studio_job = Some(ActiveStudioJob::new_video("team".into(), 0, "demo"));
-        assert!(app.is_busy(), "active studio job must mark app busy for animation ticks");
+        assert!(
+            app.is_busy(),
+            "active studio job must mark app busy for animation ticks"
+        );
         let before = app.spinner_tick;
         app.advance_spinner();
         assert_eq!(app.spinner_tick, before.wrapping_add(1));
@@ -5840,16 +6221,17 @@ mod tests {
             analysis.target_url.as_deref(),
             Some("https://github.com/acme/demo-app")
         );
-        assert!(analysis.summary().contains("github=https://github.com/acme/demo-app"));
+        assert!(
+            analysis
+                .summary()
+                .contains("github=https://github.com/acme/demo-app")
+        );
     }
 
     #[test]
     fn footer_ticker_respects_column_widths_and_output_path_stays_openable() {
-        let mut job = ActiveStudioJob::new_video(
-            "team".into(),
-            0,
-            "/home/alice/project/storyboard.json",
-        );
+        let mut job =
+            ActiveStudioJob::new_video("team".into(), 0, "/home/alice/project/storyboard.json");
         job.apply_event(&quel_core::RenderEvent::StageProgress {
             stage: 3,
             detail: "scene 4/6 · 2400 frames".into(),
@@ -5874,10 +6256,7 @@ mod tests {
             format_openable_output_path(inside, Some(ws)),
             "out/warden-technical.mp4"
         );
-        assert_eq!(
-            format_openable_output_path(outside, Some(ws)),
-            outside
-        );
+        assert_eq!(format_openable_output_path(outside, Some(ws)), outside);
         assert!(!format_openable_output_path(inside, None).contains("~/…/"));
 
         job.output_path = Some(inside.to_string());

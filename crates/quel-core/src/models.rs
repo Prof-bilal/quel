@@ -658,6 +658,8 @@ pub struct CreateBotWizard {
     pub avatar_cursor: usize,
     pub field_focus: usize, // used on step 1 (name/handle/worktree)
     pub spawned_handle: Option<String>,
+    /// When set, the wizard updates this existing bot instead of spawning a new one.
+    pub editing_handle: Option<String>,
 }
 
 impl CreateBotWizard {
@@ -747,6 +749,7 @@ impl CreateBotWizard {
             avatar_cursor,
             field_focus: 0,
             spawned_handle: None,
+            editing_handle: None,
         }
     }
 

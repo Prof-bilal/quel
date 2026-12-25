@@ -1,8 +1,57 @@
 pub mod capture;
+pub mod mcp_client;
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+
+pub use mcp_client::{
+    QuelStudioClient, STUDIO_TOOL_GENERATE_IMAGE, STUDIO_TOOL_GENERATE_VIDEO,
+    STUDIO_TOOL_LIST_VIDEO_MODES, STUDIO_TOOL_RUN_LAUNCH_PACK, VIDEO_MODE_IDS, call_studio_tool,
+    call_studio_tool_async, discover_quel_studio, is_known_video_mode, mcp_connect_hint,
+    resolve_video_mode_alias, run_launch_pack, setup_error, shutdown_shared_studio,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RenderEvent {
+    StageStarted {
+        stage: usize,
+        total: usize,
+        label: String,
+    },
+    StageProgress {
+        stage: usize,
+        detail: String,
+        done: usize,
+        total: usize,
+    },
+    StageCompleted {
+        stage: usize,
+        summary: String,
+        elapsed_ms: u64,
+    },
+    StageFailed {
+        stage: usize,
+        error: String,
+    },
+    ToolStarted {
+        name: String,
+        detail: String,
+    },
+    ToolFinished {
+        name: String,
+        detail: String,
+        ok: bool,
+        elapsed_ms: u64,
+    },
+}
+
+pub type RenderEventCallback = std::sync::Arc<dyn Fn(RenderEvent) + Send + Sync>;
+
+/// Local hint only. The real editorial guard lives in quel-studio.
+pub fn editorial_prompt_violation(_prompt: &str) -> Option<&'static str> {
+    None
+}
 
 #[derive(Debug, Clone)]
 pub struct NanoBananaResult {
@@ -71,7 +120,9 @@ impl ImageGenProvider {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::CloudflareWorkersAi => "Cloudflare Workers AI FLUX ($0 free · BYOK account + token)",
+            Self::CloudflareWorkersAi => {
+                "Cloudflare Workers AI FLUX ($0 free · BYOK account + token)"
+            }
             Self::HuggingFaceInference => "Hugging Face Inference FLUX (BYOK HF token)",
             Self::LocalSvg => "Local SVG ($0 offline · pure Rust resvg)",
             Self::GeminiNanoBanana3 => {
@@ -129,8 +180,12 @@ impl ImageGenProvider {
                 "CLOUDFLARE_ACCOUNT_ID (keychain: cloudflare_account_id)",
                 "CLOUDFLARE_API_TOKEN (keychain: cloudflare_api_token)",
             ],
-            Self::HuggingFaceInference => &["HUGGINGFACE_API_TOKEN or HF_TOKEN (keychain: hf_token)"],
-            Self::GeminiNanoBanana3 => &["GEMINI_API_KEY or GOOGLE_API_KEY (keychain: gemini_api_key)"],
+            Self::HuggingFaceInference => {
+                &["HUGGINGFACE_API_TOKEN or HF_TOKEN (keychain: hf_token)"]
+            }
+            Self::GeminiNanoBanana3 => {
+                &["GEMINI_API_KEY or GOOGLE_API_KEY (keychain: gemini_api_key)"]
+            }
             Self::OpenAiGptImage => &["OPENAI_API_KEY (keychain: openai_api_key)"],
             Self::FalAi => &["FAL_API_KEY (keychain: fal_api_key)"],
             Self::OpenRouterImage => &["OPENROUTER_API_KEY (keychain: openrouter_api_key)"],
@@ -172,7 +227,11 @@ impl ImageCredentials {
         Self {
             cloudflare_account_id: env_nonempty(&["CLOUDFLARE_ACCOUNT_ID", "CF_ACCOUNT_ID"]),
             cloudflare_api_token: env_nonempty(&["CLOUDFLARE_API_TOKEN", "CF_API_TOKEN"]),
-            hf_token: env_nonempty(&["HUGGINGFACE_API_TOKEN", "HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"]),
+            hf_token: env_nonempty(&[
+                "HUGGINGFACE_API_TOKEN",
+                "HF_TOKEN",
+                "HUGGING_FACE_HUB_TOKEN",
+            ]),
             gemini_api_key: env_nonempty(&["GEMINI_API_KEY", "GOOGLE_API_KEY"]),
             openai_api_key: env_nonempty(&["OPENAI_API_KEY"]),
             fal_api_key: env_nonempty(&["FAL_API_KEY", "FAL_KEY"]),
@@ -189,7 +248,10 @@ impl ImageCredentials {
                 *dst = Some(v.to_string());
             }
         }
-        merge(&mut self.cloudflare_account_id, &other.cloudflare_account_id);
+        merge(
+            &mut self.cloudflare_account_id,
+            &other.cloudflare_account_id,
+        );
         merge(&mut self.cloudflare_api_token, &other.cloudflare_api_token);
         merge(&mut self.hf_token, &other.hf_token);
         merge(&mut self.gemini_api_key, &other.gemini_api_key);
@@ -197,10 +259,6 @@ impl ImageCredentials {
         merge(&mut self.fal_api_key, &other.fal_api_key);
         merge(&mut self.openrouter_api_key, &other.openrouter_api_key);
     }
-}
-
-fn nonempty(value: &Option<String>) -> Option<&str> {
-    value.as_deref().map(str::trim).filter(|v| !v.is_empty())
 }
 
 /// Extra controls shared by remote image adapters.
@@ -267,7 +325,6 @@ pub fn image_dimensions_for_aspect(aspect: Option<&str>) -> (u32, u32) {
     }
 }
 
-
 #[derive(Debug, Clone)]
 pub struct MediaInboxImport {
     pub source: PathBuf,
@@ -321,38 +378,23 @@ pub async fn generate_image(
     req: &ImageGenRequest,
     creds: &ImageCredentials,
 ) -> Result<NanoBananaResult> {
+    let _ = creds;
     let mut args = serde_json::json!({
         "prompt": req.prompt,
         "provider": provider.key(),
-        "out_dir": req.out_dir,
-        "width": req.width,
-        "height": req.height,
+        "out_dir": req.out_dir.to_string_lossy(),
     });
+    if req.width > 0 {
+        args["width"] = serde_json::json!(req.width);
+    }
+    if req.height > 0 {
+        args["height"] = serde_json::json!(req.height);
+    }
     if let Some(aspect) = &req.options.aspect_ratio {
         args["aspect_ratio"] = serde_json::Value::String(aspect.clone());
     }
-    if let Some(v) = nonempty(&creds.cloudflare_account_id) {
-        args["cloudflare_account_id"] = serde_json::Value::String(v.to_string());
-    }
-    if let Some(v) = nonempty(&creds.cloudflare_api_token) {
-        args["cloudflare_api_token"] = serde_json::Value::String(v.to_string());
-    }
-    if let Some(v) = nonempty(&creds.hf_token) {
-        args["hf_token"] = serde_json::Value::String(v.to_string());
-    }
-    if let Some(v) = nonempty(&creds.gemini_api_key) {
-        args["gemini_api_key"] = serde_json::Value::String(v.to_string());
-    }
-    if let Some(v) = nonempty(&creds.openai_api_key) {
-        args["openai_api_key"] = serde_json::Value::String(v.to_string());
-    }
-    if let Some(v) = nonempty(&creds.fal_api_key) {
-        args["fal_api_key"] = serde_json::Value::String(v.to_string());
-    }
-    if let Some(v) = nonempty(&creds.openrouter_api_key) {
-        args["openrouter_api_key"] = serde_json::Value::String(v.to_string());
-    }
-    let value = crate::companion::call_studio_tool_async("studio_generate_image", args).await?;
+    let value =
+        mcp_client::call_studio_tool_async(mcp_client::STUDIO_TOOL_GENERATE_IMAGE, args).await?;
     let path = value
         .get("path")
         .and_then(|v| v.as_str())
@@ -364,8 +406,14 @@ pub async fn generate_image(
             .and_then(|v| v.as_str())
             .unwrap_or("quel-studio")
             .to_string(),
-        caption: value.get("caption").and_then(|v| v.as_str()).map(str::to_string),
-        bytes_written: value.get("bytes_written").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+        caption: value
+            .get("caption")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+        bytes_written: value
+            .get("bytes_written")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize,
         review: None,
     })
 }
