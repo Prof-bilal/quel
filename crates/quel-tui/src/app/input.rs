@@ -893,11 +893,9 @@ impl App {
             return;
         }
 
-        if self.btw_card.is_some() {
-            if key.code == KeyCode::Esc {
-                self.close_btw_card();
-                return;
-            }
+        if self.btw_card.is_some() && key.code == KeyCode::Esc {
+            self.close_btw_card();
+            return;
         }
 
         if self.mission_brief_open {
