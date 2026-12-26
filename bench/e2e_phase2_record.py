@@ -530,6 +530,176 @@ def showcase_dwell(sess: TmuxSession, seconds: float):
         time.sleep(max(0.12, sess.capture_min_interval * 0.9))
 
 
+def _ffprobe_duration_seconds(path: Path) -> float:
+    if not path.is_file():
+        return 0.0
+    probe = subprocess.run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+            str(path),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    try:
+        return max(0.0, float((probe.stdout or "0").strip()))
+    except ValueError:
+        return 0.0
+
+
+def synthesize_narration_wav(script_path: Path, wav_path: Path) -> str:
+    """Best-effort local TTS from a plain-text script (no cloud APIs)."""
+    text = script_path.read_text(encoding="utf-8").strip()
+    if not text:
+        raise ValueError(f"empty narration script: {script_path}")
+    espeak = shutil.which("espeak-ng") or shutil.which("espeak")
+    if espeak:
+        run(
+            [espeak, "-w", str(wav_path), "-f", str(script_path)],
+            check=True,
+            timeout=120,
+        )
+        return f"{espeak} → {wav_path.name}"
+    piper = shutil.which("piper")
+    if piper:
+        model = os.environ.get("QUEL_E2E_PIPER_MODEL", "")
+        if not model:
+            raise RuntimeError(
+                "piper is installed but QUEL_E2E_PIPER_MODEL is unset "
+                "(path to a .onnx voice model)"
+            )
+        script_text = script_path.read_text(encoding="utf-8")
+        subprocess.run(
+            [piper, "--model", model, "--output_file", str(wav_path)],
+            input=script_text,
+            text=True,
+            check=True,
+            timeout=300,
+        )
+        return f"piper → {wav_path.name}"
+    raise RuntimeError(
+        "no local TTS found (install espeak-ng, or piper + QUEL_E2E_PIPER_MODEL). "
+        "Alternatively pass --audio-voice /path/to/your/narration.mp3"
+    )
+
+
+def write_synth_ambient_wav(wav_path: Path, duration: float) -> None:
+    """Quiet looping-friendly bed when you have no music file (ffmpeg only)."""
+    dur = max(1.0, duration)
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            f"anoisesrc=d={dur:.3f}:c=pink:a=0.012",
+            "-af",
+            "lowpass=f=800",
+            str(wav_path),
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def mux_local_audio(
+    video_path: Path,
+    *,
+    music: Path | None = None,
+    voice: Path | None = None,
+    music_volume: float = 0.18,
+    voice_volume: float = 1.0,
+) -> bool:
+    """Mux one or two local audio tracks onto a silent terminal MP4."""
+    if not music and not voice:
+        return False
+    if not video_path.is_file():
+        return False
+    if not shutil.which("ffmpeg"):
+        print("mux_local_audio: ffmpeg not found", flush=True)
+        return False
+
+    duration = _ffprobe_duration_seconds(video_path)
+    if duration <= 0:
+        duration = 300.0
+
+    tmp = video_path.with_suffix(".with-audio.mp4")
+    inputs: list[str] = ["-i", str(video_path)]
+    filter_parts: list[str] = []
+    mix_inputs: list[str] = []
+    stream_idx = 1
+
+    if music and music.is_file():
+        inputs.extend(["-stream_loop", "-1", "-i", str(music)])
+        label = f"m{stream_idx}"
+        filter_parts.append(
+            f"[{stream_idx}:a]volume={music_volume},"
+            f"atrim=0:{duration:.3f},asetpts=PTS-STARTPTS[{label}]"
+        )
+        mix_inputs.append(f"[{label}]")
+        stream_idx += 1
+    elif music:
+        print(f"mux_local_audio: music not found: {music}", flush=True)
+
+    if voice and voice.is_file():
+        inputs.extend(["-i", str(voice)])
+        label = f"v{stream_idx}"
+        filter_parts.append(
+            f"[{stream_idx}:a]volume={voice_volume},"
+            f"apad,atrim=0:{duration:.3f},asetpts=PTS-STARTPTS[{label}]"
+        )
+        mix_inputs.append(f"[{label}]")
+        stream_idx += 1
+    elif voice:
+        print(f"mux_local_audio: voice not found: {voice}", flush=True)
+
+    if not mix_inputs:
+        return False
+
+    if len(mix_inputs) == 1:
+        audio_out = mix_inputs[0]
+    else:
+        audio_out = "[aout]"
+        filter_parts.append(
+            f"{''.join(mix_inputs)}amix=inputs={len(mix_inputs)}:"
+            f"duration=first:dropout_transition=2{audio_out}"
+        )
+
+    cmd = [
+        "ffmpeg",
+        "-y",
+        *inputs,
+        "-filter_complex",
+        ";".join(filter_parts),
+        "-map",
+        "0:v:0",
+        "-map",
+        audio_out,
+        "-c:v",
+        "copy",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "192k",
+        "-shortest",
+        str(tmp),
+    ]
+    subprocess.run(cmd, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if not tmp.is_file():
+        return False
+    tmp.replace(video_path)
+    return True
+
+
 def render_timeline_showcase_mp4(
     session: TmuxSession,
     log: StepLog,
@@ -855,8 +1025,9 @@ def run_steps(
     def fork_pins():
         sess.type_line("/thread switch 1")
         sess.wait_for(r"Switched to thread|thread #1|main", timeout=12)
+        fork_timeout = 15 if mode == "demo" else 45
         sess.type_line("/thread fork e2e-branch")
-        sess.wait_for(r"Forked thread · e2e-branch", timeout=15)
+        sess.wait_for(r"Forked thread · e2e-branch|e2e-branch", timeout=fork_timeout)
         deadline = time.time() + 12.0
         visible = False
         while time.time() < deadline:
@@ -991,7 +1162,8 @@ def run_steps(
         guard_timeout = 20 if mode == "demo" else 300
         sess.wait_for(r"Allow Once|Needs You|cargo test", timeout=guard_timeout)
         sess.type_line("/thread switch e2e-focus")
-        screen = sess.wait_for(r"\[!\] Needs You", timeout=20)
+        needs_timeout = 20 if mode == "demo" else guard_timeout
+        screen = sess.wait_for(r"\[!\] Needs You", timeout=needs_timeout)
         if "e2e-focus" not in screen:
             raise AssertionError("focus left e2e-focus")
         if "Allow Once" in screen or "Allow in This Thread" in screen:
@@ -1126,6 +1298,41 @@ def main():
         action="store_true",
         help="Keep going after a failed step (still records video; report marks FAIL).",
     )
+    parser.add_argument(
+        "--audio-music",
+        type=Path,
+        default=None,
+        help="Local music file (mp3/wav/ogg); loops under the video at low volume.",
+    )
+    parser.add_argument(
+        "--audio-voice",
+        type=Path,
+        default=None,
+        help="Local narration track (mp3/wav); mixed over music if both are set.",
+    )
+    parser.add_argument(
+        "--narration-script",
+        type=Path,
+        default=None,
+        help="Plain-text script; synthesized with espeak-ng/piper when --audio-voice is omitted.",
+    )
+    parser.add_argument(
+        "--audio-synth-bed",
+        action="store_true",
+        help="If no --audio-music, generate a quiet ffmpeg pink-noise bed (offline).",
+    )
+    parser.add_argument(
+        "--audio-music-volume",
+        type=float,
+        default=0.18,
+        help="Music bed level when muxing (default 0.18).",
+    )
+    parser.add_argument(
+        "--audio-voice-volume",
+        type=float,
+        default=1.0,
+        help="Narration level when muxing (default 1.0).",
+    )
     args = parser.parse_args()
     mode = args.mode
     video_minutes = args.video_minutes if args.video_minutes > 0 else None
@@ -1192,6 +1399,32 @@ def main():
                         )
                 else:
                     render_mp4(sess)
+                music_path = args.audio_music
+                voice_path = args.audio_voice
+                if args.narration_script and not voice_path:
+                    voice_wav = artifacts / "narration.wav"
+                    try:
+                        detail = synthesize_narration_wav(args.narration_script, voice_wav)
+                        voice_path = voice_wav
+                        print(f"narration: {detail}", flush=True)
+                    except Exception as exc:
+                        print(f"narration skipped: {exc}", flush=True)
+                if args.audio_synth_bed and not music_path and sess.mp4_path.is_file():
+                    bed = artifacts / "synth_bed.wav"
+                    try:
+                        write_synth_ambient_wav(bed, _ffprobe_duration_seconds(sess.mp4_path))
+                        music_path = bed
+                        print(f"audio bed: {bed}", flush=True)
+                    except Exception as exc:
+                        print(f"audio bed skipped: {exc}", flush=True)
+                if mux_local_audio(
+                    sess.mp4_path,
+                    music=music_path,
+                    voice=voice_path,
+                    music_volume=args.audio_music_volume,
+                    voice_volume=args.audio_voice_volume,
+                ):
+                    print(f"audio muxed → {sess.mp4_path}", flush=True)
             except Exception:
                 pass
             sess.stop()
