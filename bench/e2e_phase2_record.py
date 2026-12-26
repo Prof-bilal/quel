@@ -22,7 +22,7 @@ from pathlib import Path
 
 
 COLS = 140
-ROWS = 40
+ROWS = 44
 KEY_DELAY = 0.035
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -481,12 +481,12 @@ def _write_terminal_png(text: str, png: Path):
             "-font",
             font,
             "-pointsize",
-            "16",
+            "14",
             f"label:@{txt}",
             "-gravity",
             "northwest",
-            "-extent",
-            "1280x720",
+            "-resize",
+            "1280x720!",
             str(png),
         ],
         check=False,
@@ -980,7 +980,11 @@ def run_steps(
             detail = ensure_live_devin(sess)
             sess.type_line("/mode manual")
             sess.wait_for(r"Manual|manual", timeout=12)
-            return detail
+            sess.type_line("/clear")
+            sess.wait_for(r"Message @devin|Message @devin-e2e|cleared|Clear", timeout=15)
+            time.sleep(1.2)
+            sess.capture()
+            return f"{detail}; chat cleared"
         sess.wait_for(r"@builder|builder", timeout=20)
         return "booted"
 
