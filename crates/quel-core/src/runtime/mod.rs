@@ -1,4 +1,6 @@
+pub mod cgroup_limits;
 pub mod custom_registry;
+pub mod exec_gate;
 pub mod memory_governor;
 pub mod model_sync;
 pub mod opencode_pool;
@@ -2609,15 +2611,16 @@ async fn dispatch_cli_turn_once(
         }
     };
     let _policy_guard = PolicyFileGuard(policy_path);
-    let mut group_guard = ProcessGroupGuard(child.id());
-    let _memory_guard = child.id().map(|pid| {
+    let spawned_pid = child.id();
+    let mut group_guard = ProcessGroupGuard(spawned_pid);
+    let _memory_guard = spawned_pid.map(|pid| {
         crate::runtime::memory_governor::AgentMemoryGuard::start(
             pid,
             &rt_lower,
             crate::runtime::memory_governor::AgentKind::CliProcess,
         )
     });
-    if let Some(pid) = child.id() {
+    if let Some(pid) = spawned_pid {
         let _ = tx.send(TurnEvent::Spawned { pid }).await;
     }
     if !warden_ready {
@@ -2800,6 +2803,12 @@ async fn dispatch_cli_turn_once(
         st = child.wait() => st?,
     };
     group_guard.disarm();
+    if !status.success()
+        && let Some(pid) = spawned_pid
+        && crate::runtime::cgroup_limits::exit_status_looks_like_oom(&status, Some(pid))
+    {
+        let _ = tx.send(TurnEvent::OomKilled { pid }).await;
+    }
     let tampered_hooks = git_hook_guard.verify_and_restore(&canonical_cwd);
     if !tampered_hooks.is_empty() {
         let _ = tx
@@ -3612,6 +3621,10 @@ pub(crate) fn redact_turn_event(event: TurnEvent) -> TurnEvent {
             partial_text: redact_secrets(&partial_text),
         },
         TurnEvent::Error(message) => TurnEvent::Error(redact_secrets(&message)),
+        TurnEvent::CgroupDegraded { reason } => TurnEvent::CgroupDegraded {
+            reason: redact_secrets(&reason),
+        },
+        TurnEvent::OomKilled { pid } => TurnEvent::OomKilled { pid },
         other => other,
     }
 }

@@ -124,7 +124,7 @@ impl ExecutionBackend for SshQuelBox {
             run_shell: req.policy.run_shell,
             memory_mb: req.policy.memory_mb,
             timeout_s: req.policy.timeout_secs.min(u32::MAX as u64) as u32,
-            pids_max: Some(256),
+            pids_max: Some(crate::runtime::cgroup_limits::PerBotCgroupLimits::DEFAULT.tasks_max),
             cpu_quota_pct: None,
             tmpfs_mb: Some(64),
         };

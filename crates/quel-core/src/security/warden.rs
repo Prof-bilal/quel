@@ -66,9 +66,9 @@ impl WardenPolicySpec {
             allow_hosts: Vec::new(), // default: total egress block unless Dev/runtime profile adds hosts
             allow_env: vec!["PATH".into(), "HOME".into(), "TERM".into()],
             run_shell: true,
-            memory_mb: 2048,
+            memory_mb: crate::runtime::cgroup_limits::PerBotCgroupLimits::DEFAULT.memory_max_mb,
             timeout_s: 3600,
-            pids_max: Some(256),
+            pids_max: Some(crate::runtime::cgroup_limits::PerBotCgroupLimits::DEFAULT.tasks_max),
             cpu_quota_pct: None,
             tmpfs_mb: Some(64),
         }
@@ -144,7 +144,9 @@ impl WardenPolicySpec {
         } else {
             Vec::new()
         };
-        let memory_mb = if has_video_powers { 3072 } else { 2048 };
+        // Video render is offloaded to lazy quel-studio MCP; keep every Warden sandbox inside
+        // the Phase 1B per-bot cap (768 high / 1024 max / 128 tasks) even if video powers are set.
+        let limits = crate::runtime::cgroup_limits::PerBotCgroupLimits::DEFAULT;
 
         Self {
             command,
@@ -155,9 +157,9 @@ impl WardenPolicySpec {
             allow_hosts,
             allow_env: vec!["PATH".into(), "HOME".into(), "TERM".into()],
             run_shell,
-            memory_mb,
+            memory_mb: limits.memory_max_mb,
             timeout_s: 3600,
-            pids_max: Some(256),
+            pids_max: Some(limits.tasks_max),
             cpu_quota_pct: None,
             tmpfs_mb: Some(64),
         }
@@ -272,7 +274,9 @@ impl WardenPolicySpec {
             "limits:\n  memory_mb: {}\n  timeout_s: {}\n",
             self.memory_mb, self.timeout_s
         ));
-        let pids = self.pids_max.unwrap_or(256);
+        let pids = self
+            .pids_max
+            .unwrap_or(crate::runtime::cgroup_limits::PerBotCgroupLimits::DEFAULT.tasks_max);
         if pids > 0 {
             out.push_str(&format!("  pids_max: {pids}\n"));
         }
@@ -1819,7 +1823,8 @@ mod tests {
         assert!(!yaml.contains("protect_secrets: true"));
         assert!(yaml.contains("version: 2\n"));
         assert!(!yaml.contains("audit:"));
-        assert!(yaml.contains("pids_max: 256"));
+        assert!(yaml.contains("pids_max: 128"));
+        assert!(yaml.contains("memory_mb: 1024"));
         assert!(yaml.contains("cpu_quota_pct: 75"));
         assert!(yaml.contains("tmpfs_mb: 64"));
 

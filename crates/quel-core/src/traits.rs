@@ -59,6 +59,14 @@ pub enum TurnEvent {
     AskQuestion(crate::models::AskQuestionCard),
     /// Session ID emitted by a CLI runtime (`opencode` / `claude`). Empty clears a saved ID.
     SessionId(String),
+    /// systemd/cgroup v2 limits could not be applied (missing controller, slice, or reload).
+    CgroupDegraded {
+        reason: String,
+    },
+    /// Child was killed by the cgroup OOM killer (SIGKILL / exit 137 / memory.events).
+    OomKilled {
+        pid: u32,
+    },
 }
 
 /// Scheduled background job persisted in SQLite and driven by `systemd --user` timers.

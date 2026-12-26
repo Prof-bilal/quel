@@ -14,7 +14,7 @@ license = "AGPL-3.0-only"
 
 [workspace.dependencies]
 anyhow = "1"
-arboard = "3"
+arboard = { version = "3", default-features = false }
 async-trait = "0.1"
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
@@ -46,6 +46,8 @@ opt-level = 0
 debug = 0
 
 [profile.release]
-strip = true
-lto = "thin"
+opt-level = "z"
+lto = true
 codegen-units = 1
+panic = "abort"
+strip = true

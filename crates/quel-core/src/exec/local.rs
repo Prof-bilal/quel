@@ -1,8 +1,8 @@
 use crate::exec::{BackendError, ExecOutput, ExecPolicy, ExecRequest, ExecutionBackend};
+use crate::runtime::exec_gate::{HeavyExecCancelled, HeavyExecGate};
 use crate::runtime::find_in_path;
 use crate::security::{WardenError, WardenPolicySpec, WardenRunner};
 use async_trait::async_trait;
-use quel_mux::HeavyCmdSemaphore;
 use tokio_util::sync::CancellationToken;
 
 /// Translate an `ExecPolicy` into the per-run Warden policy without dropping
@@ -25,30 +25,52 @@ fn build_warden_policy(command: &[String], policy: &ExecPolicy) -> WardenPolicyS
     spec
 }
 
-/// Local fail-closed execution backend wrapping `WardenRunner` + `HeavyCmdSemaphore(4)`.
+/// Local fail-closed execution backend wrapping `WardenRunner` + `HeavyExecGate` (default 1 slot).
 pub struct WardenLocal {
     warden: WardenRunner,
-    heavy_sem: HeavyCmdSemaphore,
+    heavy_gate: HeavyExecGate,
 }
 
 impl WardenLocal {
     pub fn new(warden: WardenRunner, heavy_slots: usize) -> Self {
         Self {
             warden,
-            heavy_sem: HeavyCmdSemaphore::new(heavy_slots),
+            heavy_gate: HeavyExecGate::new(heavy_slots),
         }
     }
 
     pub fn default_local() -> Self {
-        Self::new(WardenRunner::default_runner(), 4)
+        Self::new(WardenRunner::default_runner(), 1)
     }
 
-    pub fn heavy_semaphore(&self) -> &HeavyCmdSemaphore {
-        &self.heavy_sem
+    pub fn heavy_gate(&self) -> &HeavyExecGate {
+        &self.heavy_gate
+    }
+
+    async fn acquire_heavy_slot(
+        &self,
+        cmd_str: &str,
+        heavy_burst: bool,
+        cancel: &CancellationToken,
+    ) -> Result<Option<crate::runtime::exec_gate::HeavyExecPermit>, BackendError> {
+        let classified = HeavyExecGate::is_heavy_command(cmd_str);
+        if !classified && !heavy_burst {
+            return Ok(None);
+        }
+        // `heavy_burst` jobs that the classifier misses still take the global slot.
+        let acquire_cmd = if classified {
+            cmd_str
+        } else {
+            "cargo build --release"
+        };
+        self.heavy_gate
+            .acquire_for_command("local-exec", acquire_cmd, cancel, |_| {})
+            .await
+            .map_err(|HeavyExecCancelled| BackendError::ExecFailed("cancelled".into()))
     }
 
     /// Execute a command with immediate `CancellationToken` support, ensuring any acquired
-    /// `HeavyCmdSemaphore` permit is dropped and released immediately upon cancellation.
+    /// heavy-exec permit is dropped and released immediately upon cancellation.
     pub async fn execute_cancellable(
         &self,
         req: ExecRequest,
@@ -57,19 +79,9 @@ impl WardenLocal {
         let mut req = req;
         req.command = wrap_heavy_command_for_priority(req.command);
         let cmd_str = req.command.join(" ");
-        let _permit = if req.heavy_burst || HeavyCmdSemaphore::is_heavy_command(&cmd_str) {
-            match self
-                .heavy_sem
-                .acquire_cancellable(&cancel)
-                .await
-                .map_err(|e| BackendError::ExecFailed(e.to_string()))?
-            {
-                Some(p) => Some(p),
-                None => return Err(BackendError::ExecFailed("cancelled".into())),
-            }
-        } else {
-            None
-        };
+        let _permit = self
+            .acquire_heavy_slot(&cmd_str, req.heavy_burst, &cancel)
+            .await?;
 
         let spec = build_warden_policy(&req.command, &req.policy);
 
@@ -95,7 +107,7 @@ impl WardenLocal {
 /// desktop compositor and Quel TUI stay responsive on low-memory laptops.
 fn wrap_heavy_command_for_priority(command: Vec<String>) -> Vec<String> {
     let cmd_str = command.join(" ");
-    if !HeavyCmdSemaphore::is_heavy_command(&cmd_str) {
+    if !HeavyExecGate::is_heavy_command(&cmd_str) {
         return command;
     }
     let first = command.first().map(|s| s.as_str()).unwrap_or_default();
@@ -132,16 +144,10 @@ impl ExecutionBackend for WardenLocal {
         let mut req = req;
         req.command = wrap_heavy_command_for_priority(req.command);
         let cmd_str = req.command.join(" ");
-        let _permit = if req.heavy_burst || HeavyCmdSemaphore::is_heavy_command(&cmd_str) {
-            Some(
-                self.heavy_sem
-                    .acquire()
-                    .await
-                    .map_err(|e| BackendError::ExecFailed(e.to_string()))?,
-            )
-        } else {
-            None
-        };
+        let cancel = CancellationToken::new();
+        let _permit = self
+            .acquire_heavy_slot(&cmd_str, req.heavy_burst, &cancel)
+            .await?;
 
         let spec = build_warden_policy(&req.command, &req.policy);
 
