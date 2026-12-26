@@ -63,8 +63,8 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
     SlashCommand {
         name: "/thread",
         aliases: &["/threads"],
-        args_hint: "<new|list|switch|rename|clear|reset> [arg]",
-        description: "Branch, list, switch, rename, clear, or reset workspace threads",
+        args_hint: "<new|list|switch|rename|fork|btw|pin|compact|rewind|export|mission|clear|reset> [arg]",
+        description: "Branch, fork, pin, compact, rewind, export, or reset workspace threads",
         group: CommandGroup::Work,
         destructive: false,
         opens_modal: false,
@@ -378,7 +378,7 @@ pub fn command_is_destructive(raw: &str) -> bool {
     let mut parts = rewritten.split_whitespace();
     let canon = parts.next().unwrap_or("");
     let sub = parts.next();
-    if canon == "/thread" && matches!(sub, Some("clear") | Some("reset")) {
+    if canon == "/thread" && matches!(sub, Some("clear") | Some("reset") | Some("rewind")) {
         return true;
     }
     if DESTRUCTIVE_SILENT.contains(&canon) {
@@ -803,7 +803,10 @@ mod tests {
         assert!(command_is_destructive("/reset"));
         assert!(command_is_destructive("/thread clear"));
         assert!(command_is_destructive("/thread reset"));
+        assert!(command_is_destructive("/thread rewind"));
         assert!(!command_is_destructive("/thread list"));
+        assert!(!command_is_destructive("/thread compact"));
+        assert!(!command_is_destructive("/thread fork"));
         assert!(!command_is_destructive("/chat"));
         assert!(!command_is_destructive("/agent"));
     }

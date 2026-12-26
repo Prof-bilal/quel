@@ -434,6 +434,47 @@ pub struct WorkspaceThread {
     pub title: String,
     pub created_at: i64,
     pub updated_at: i64,
+    #[serde(default)]
+    pub owner_bot_id: String,
+    #[serde(default)]
+    pub parent_thread_id: String,
+    #[serde(default)]
+    pub mission_task_id: String,
+    #[serde(default)]
+    pub compacted_summary: String,
+    #[serde(default)]
+    pub compacted_through_seq: i64,
+    #[serde(default)]
+    pub rewind_seq: i64,
+    #[serde(default = "default_thread_kind")]
+    pub thread_kind: String,
+    #[serde(default)]
+    pub pin_count: usize,
+}
+
+fn default_thread_kind() -> String {
+    "main".into()
+}
+
+impl Default for WorkspaceThread {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            project_path: String::new(),
+            default_bot_handle: String::new(),
+            title: String::new(),
+            created_at: 0,
+            updated_at: 0,
+            owner_bot_id: String::new(),
+            parent_thread_id: String::new(),
+            mission_task_id: String::new(),
+            compacted_summary: String::new(),
+            compacted_through_seq: 0,
+            rewind_seq: 0,
+            thread_kind: default_thread_kind(),
+            pin_count: 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

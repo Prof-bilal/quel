@@ -1427,8 +1427,8 @@ impl App {
                 project_path: ".".into(),
                 default_bot_handle: "@builder".into(),
                 title: "default".into(),
-                created_at: 0,
-                updated_at: 0,
+                owner_bot_id: "@builder".into(),
+                ..WorkspaceThread::default()
             }],
             active_thread_idx: 0,
             thread_switcher_open: false,
@@ -1821,10 +1821,10 @@ impl App {
                 vec![WorkspaceThread {
                     id: format!("direct:{handle}"),
                     project_path: proj_path,
-                    default_bot_handle: handle,
+                    default_bot_handle: handle.clone(),
                     title: "default".into(),
-                    created_at: 0,
-                    updated_at: 0,
+                    owner_bot_id: handle,
+                    ..WorkspaceThread::default()
                 }]
             } else {
                 owned
@@ -2392,8 +2392,8 @@ impl App {
                 project_path: proj_path,
                 default_bot_handle: default_bot.clone(),
                 title: clean,
-                created_at: 0,
-                updated_at: 0,
+                owner_bot_id: default_bot.clone(),
+                ..WorkspaceThread::default()
             }
         });
         let label = created.title.clone();
@@ -2468,6 +2468,229 @@ impl App {
                 "Renamed thread #{} -> {clean}",
                 self.active_thread_idx + 1
             ));
+        }
+    }
+
+    fn active_engine_thread_id(&self) -> Option<String> {
+        match &self.state.screen {
+            Screen::DirectChat { bot_handle } => Some(self.active_thread_key_for_bot(bot_handle)),
+            Screen::TeamChat => Some("team".into()),
+            _ => self.focused_thread_id(),
+        }
+    }
+
+    fn reload_focused_thread_history(&mut self) {
+        if let Screen::DirectChat { bot_handle } = self.state.screen.clone() {
+            if let Some(tid) = self.active_engine_thread_id() {
+                self.thread_messages_cache.remove(&tid);
+            }
+            self.load_direct_history(&bot_handle);
+        }
+    }
+
+    pub fn fork_active_workspace_thread(&mut self, title: Option<&str>) {
+        let Some(src) = self.active_engine_thread_id() else {
+            self.state.status_toast = Some("Open a bot thread to fork".into());
+            return;
+        };
+        let bot = self
+            .resolved_active_bot()
+            .unwrap_or_else(|| "@builder".to_string());
+        if let Some(store) = self.store.clone() {
+            match store.fork_workspace_thread(&src, &bot, title) {
+                Ok(created) => {
+                    self.reload_workspace_threads_for_bot(&bot);
+                    if let Some(idx) = self
+                        .workspace_threads
+                        .iter()
+                        .position(|t| t.id == created.id)
+                    {
+                        self.switch_workspace_thread_by_index(idx);
+                    }
+                    self.state.status_toast = Some(format!("Forked thread · {}", created.title));
+                }
+                Err(err) => {
+                    self.state.status_toast = Some(format!("Fork failed: {err}"));
+                }
+            }
+        } else {
+            self.create_workspace_thread(title.or(Some("fork")));
+        }
+    }
+
+    pub fn open_btw_workspace_thread(&mut self, title: Option<&str>) {
+        let Some(src) = self.active_engine_thread_id() else {
+            self.state.status_toast = Some("Open a bot thread for /thread btw".into());
+            return;
+        };
+        let bot = self
+            .resolved_active_bot()
+            .unwrap_or_else(|| "@builder".to_string());
+        if let Some(store) = self.store.clone() {
+            match store.create_btw_thread(&src, &bot, title) {
+                Ok(created) => {
+                    self.reload_workspace_threads_for_bot(&bot);
+                    if let Some(idx) = self
+                        .workspace_threads
+                        .iter()
+                        .position(|t| t.id == created.id)
+                    {
+                        self.switch_workspace_thread_by_index(idx);
+                    }
+                    self.state.status_toast =
+                        Some(format!("Opened btw thread · {}", created.title));
+                }
+                Err(err) => {
+                    self.state.status_toast = Some(format!("btw failed: {err}"));
+                }
+            }
+        } else {
+            self.create_workspace_thread(title.or(Some("btw")));
+        }
+    }
+
+    pub fn pin_active_thread_message(&mut self, arg: &str, pinned: bool) {
+        let Some(tid) = self.active_engine_thread_id() else {
+            self.state.status_toast = Some("Open a thread to pin a message".into());
+            return;
+        };
+        let idx = arg.trim().parse::<usize>().unwrap_or(0);
+        if let Some(store) = self.store.clone() {
+            match store.pin_visible_index(&tid, idx, pinned) {
+                Ok(seq) => {
+                    self.reload_workspace_threads_for_active_project();
+                    let verb = if pinned { "Pinned" } else { "Unpinned" };
+                    self.state.status_toast = Some(format!("{verb} message seq {seq}"));
+                }
+                Err(err) => {
+                    self.state.status_toast = Some(format!("Pin failed: {err}"));
+                }
+            }
+        } else {
+            self.state.status_toast = Some("Pin requires the live store".into());
+        }
+    }
+
+    pub fn compact_active_workspace_thread(&mut self, arg: &str) {
+        let Some(tid) = self.active_engine_thread_id() else {
+            self.state.status_toast = Some("Open a thread to compact".into());
+            return;
+        };
+        let keep = arg.trim().parse::<usize>().unwrap_or(8);
+        if let Some(store) = self.store.clone() {
+            match store.compact_thread_lossless(&tid, keep) {
+                Ok(summary) => {
+                    self.reload_workspace_threads_for_active_project();
+                    let preview: String = summary.chars().take(48).collect();
+                    self.state.status_toast = Some(if preview.is_empty() {
+                        "Nothing to compact".into()
+                    } else {
+                        format!("Compacted losslessly · {preview}")
+                    });
+                }
+                Err(err) => {
+                    self.state.status_toast = Some(format!("Compact failed: {err}"));
+                }
+            }
+        } else {
+            self.state.status_toast = Some("Compact requires the live store".into());
+        }
+    }
+
+    pub fn rewind_active_workspace_thread(&mut self, arg: &str) {
+        let Some(tid) = self.active_engine_thread_id() else {
+            self.state.status_toast = Some("Open a thread to rewind".into());
+            return;
+        };
+        let idx = arg.trim().parse::<usize>().unwrap_or(0);
+        if let Some(store) = self.store.clone() {
+            match store.rewind_visible_index(&tid, idx) {
+                Ok(n) => {
+                    self.reload_focused_thread_history();
+                    self.reload_workspace_threads_for_active_project();
+                    self.state.status_toast =
+                        Some(format!("Rewound thread · hid {n} later messages"));
+                }
+                Err(err) => {
+                    self.state.status_toast = Some(format!("Rewind failed: {err}"));
+                }
+            }
+        } else {
+            self.state.status_toast = Some("Rewind requires the live store".into());
+        }
+    }
+
+    pub fn export_active_workspace_thread(&mut self, arg: &str) {
+        let Some(tid) = self.active_engine_thread_id() else {
+            self.state.status_toast = Some("Open a thread to export".into());
+            return;
+        };
+        let Some(store) = self.store.clone() else {
+            self.state.status_toast = Some("Export requires the live store".into());
+            return;
+        };
+        match store.export_thread_markdown(&tid) {
+            Ok(export) => {
+                let path = if arg.trim().is_empty() {
+                    let safe: String = tid
+                        .chars()
+                        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                        .collect();
+                    self.active_project_dir()
+                        .join(".quel")
+                        .join("exports")
+                        .join(format!("{safe}.md"))
+                } else {
+                    std::path::PathBuf::from(arg.trim())
+                };
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                match std::fs::write(&path, export.markdown) {
+                    Ok(()) => {
+                        self.state.status_toast =
+                            Some(format!("Exported thread to {}", path.display()));
+                    }
+                    Err(err) => {
+                        self.state.status_toast = Some(format!("Export write failed: {err}"));
+                    }
+                }
+            }
+            Err(err) => {
+                self.state.status_toast = Some(format!("Export failed: {err}"));
+            }
+        }
+    }
+
+    pub fn set_active_thread_mission(&mut self, mission_task_id: &str) {
+        let clean = mission_task_id.trim();
+        if clean.is_empty() {
+            self.state.status_toast = Some("Usage: /thread mission <task-id>".into());
+            return;
+        }
+        let Some(tid) = self.active_engine_thread_id() else {
+            self.state.status_toast = Some("Open a thread to set mission_task_id".into());
+            return;
+        };
+        if let Some(store) = self.store.clone() {
+            match store.set_thread_mission_task_id(&tid, clean) {
+                Ok(true) => {
+                    if let Some(t) = self.workspace_threads.get_mut(self.active_thread_idx) {
+                        t.mission_task_id = clean.to_string();
+                    }
+                    self.reload_workspace_threads_for_active_project();
+                    self.state.status_toast = Some(format!("mission_task_id → {clean}"));
+                }
+                Ok(false) => {
+                    self.state.status_toast = Some("Thread not found for mission update".into());
+                }
+                Err(err) => {
+                    self.state.status_toast = Some(format!("Mission update failed: {err}"));
+                }
+            }
+        } else if let Some(t) = self.workspace_threads.get_mut(self.active_thread_idx) {
+            t.mission_task_id = clean.to_string();
+            self.state.status_toast = Some(format!("mission_task_id → {clean}"));
         }
     }
 
@@ -4766,6 +4989,61 @@ mod tests {
             app.state.direct_messages[0]
                 .body
                 .contains("Message in thread 2")
+        );
+    }
+
+    #[test]
+    fn thread_engine_fork_pin_compact_rewind_and_bot_isolation() {
+        let (mut app, _rx) = live_app_two_bots();
+        app.open_direct_chat("@bot1");
+        app.send_chat_message("alpha context for fork".into());
+        app.send_chat_message("beta follow up".into());
+        let src_id = app.active_thread_key_for_bot("@bot1");
+        app.execute_slash_command("/thread pin 1");
+        app.execute_slash_command("/thread mission task-alpha");
+        app.execute_slash_command("/thread fork cloned work");
+        assert!(
+            app.workspace_threads
+                .iter()
+                .any(|t| t.title == "cloned work" && t.thread_kind == "fork")
+        );
+        assert_eq!(
+            app.active_workspace_thread().unwrap().1.owner_bot_id,
+            "@bot1"
+        );
+        app.execute_slash_command("/thread btw side note");
+        assert!(app.workspace_threads.iter().any(|t| {
+            t.thread_kind == "btw"
+                && (t.parent_thread_id == src_id || t.title.contains("side note"))
+        }));
+        app.execute_slash_command("/thread switch 1");
+        for i in 0..10 {
+            app.send_chat_message(format!("compact filler {i}"));
+        }
+        app.execute_slash_command("/thread compact 4");
+        let store = app.store.as_ref().unwrap();
+        let lossless = store.list_lossless_messages(&src_id).unwrap();
+        assert!(lossless.len() >= 4);
+        let active = store.list_active_context_messages(&src_id, 50).unwrap();
+        assert!(active.len() <= lossless.len());
+        app.execute_slash_command("/thread rewind 1");
+        assert!(app.pending_destructive_command.is_some());
+        app.execute_confirmed_slash_command("/thread rewind 1");
+        app.pending_destructive_command = None;
+        assert!(app.state.direct_messages.len() <= 2);
+
+        app.open_direct_chat("@bot2");
+        assert!(
+            app.workspace_threads
+                .iter()
+                .all(|t| t.owner_bot_id.is_empty()
+                    || t.owner_bot_id == "@bot2"
+                    || t.default_bot_handle == "@bot2")
+        );
+        assert!(
+            app.workspace_threads
+                .iter()
+                .all(|t| t.title != "cloned work")
         );
     }
 

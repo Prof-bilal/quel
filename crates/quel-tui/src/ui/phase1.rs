@@ -1109,7 +1109,10 @@ pub fn render_direct_chat(
             Span::styled("· default ", theme::muted_style()),
             Span::styled(format!("{av} "), Style::default().fg(av_color)),
             Span::styled(bot_handle, theme::emerald_style()),
-            Span::styled("  (/thread new | /thread list)", theme::muted_style()),
+            Span::styled(
+                "  (/thread new | fork | pin | compact)",
+                theme::muted_style(),
+            ),
         ]));
     }
     if let Some(bot) = app.state.bots.iter().find(|b| b.handle == bot_handle) {
