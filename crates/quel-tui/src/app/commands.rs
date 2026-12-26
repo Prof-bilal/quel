@@ -1203,6 +1203,16 @@ impl App {
                     ));
                 }
             }
+            "/mission" => {
+                let rest: Vec<&str> = parts.collect();
+                let tail = rest.join(" ");
+                self.handle_mission_command(arg, &tail);
+            }
+            "/split" => {
+                let rest: Vec<&str> = parts.collect();
+                let tail = rest.join(" ");
+                self.handle_split_command(arg, &tail);
+            }
             "/home" => {
                 self.state.screen = Screen::Entry;
                 self.state.status_toast = Some("Entry Screen".into());

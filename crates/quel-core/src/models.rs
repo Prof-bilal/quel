@@ -456,6 +456,36 @@ fn default_thread_kind() -> String {
     "main".into()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Mission {
+    pub id: String,
+    pub project_path: String,
+    pub owner_bot_id: String,
+    pub mode: String,
+    pub goal: String,
+    pub status: String,
+    pub brief: String,
+    pub repo_pulse: String,
+    pub locked: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MissionTask {
+    pub id: String,
+    pub mission_id: String,
+    pub title: String,
+    pub bot_handle: String,
+    pub thread_id: String,
+    pub worktree_path: String,
+    pub file_scope: String,
+    pub status: String,
+    pub race_group: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
 impl Default for WorkspaceThread {
     fn default() -> Self {
         Self {

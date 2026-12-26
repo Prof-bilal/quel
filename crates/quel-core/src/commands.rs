@@ -45,8 +45,8 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
     SlashCommand {
         name: "/mission",
         aliases: &[],
-        args_hint: "",
-        description: "Set the workspace mission (typed stub)",
+        args_hint: "<plan|build|review|fix|race|unsure|lock|run|brief|pin> [goal]",
+        description: "Set a 6-mode workspace mission, brief, lock, or run",
         group: CommandGroup::Work,
         destructive: false,
         opens_modal: false,
@@ -54,8 +54,8 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
     SlashCommand {
         name: "/split",
         aliases: &[],
-        args_hint: "",
-        description: "Split a thread or workspace (typed stub)",
+        args_hint: "[a|b|race|status|merge|abort]",
+        description: "Split, race, merge, or abort a locked mission",
         group: CommandGroup::Work,
         destructive: false,
         opens_modal: false,
@@ -262,12 +262,11 @@ const LEGACY_ALIASES: &[(&str, &str)] = &[
     ("/perm", "/mode"),
     ("/permissions", "/mode"),
     ("/videocreator", "/videogen"),
+    ("/brainstorm", "/mission unsure"),
 ];
 
 /// Typed stubs: resolve, then toast (do not dispatch). Visible names may overlap the palette.
 const STUB_COMMANDS: &[(&str, &str)] = &[
-    ("/mission", "Phase 2"),
-    ("/split", "Phase 2"),
     ("/scan", "Phase 2"),
     ("/learn", "Phase 2"),
     ("/bench", "Phase 2"),
@@ -379,6 +378,9 @@ pub fn command_is_destructive(raw: &str) -> bool {
     let canon = parts.next().unwrap_or("");
     let sub = parts.next();
     if canon == "/thread" && matches!(sub, Some("clear") | Some("reset") | Some("rewind")) {
+        return true;
+    }
+    if canon == "/split" && matches!(sub, Some("abort")) {
         return true;
     }
     if DESTRUCTIVE_SILENT.contains(&canon) {
@@ -777,9 +779,13 @@ mod tests {
                 .all(|c| c.name != "/market-yourself")
         );
         assert!(find_command_exact("/market-yourself").is_none());
+        assert_eq!(
+            resolve_command_alias("/brainstorm").as_deref(),
+            Some("/mission unsure")
+        );
+        assert_eq!(command_stub_phase("/mission"), None);
+        assert_eq!(command_stub_phase("/split"), None);
         for (name, phase) in [
-            ("/mission", "Phase 2"),
-            ("/split", "Phase 2"),
             ("/scan", "Phase 2"),
             ("/learn", "Phase 2"),
             ("/bench", "Phase 2"),
@@ -807,6 +813,7 @@ mod tests {
         assert!(!command_is_destructive("/thread list"));
         assert!(!command_is_destructive("/thread compact"));
         assert!(!command_is_destructive("/thread fork"));
+        assert!(command_is_destructive("/split abort"));
         assert!(!command_is_destructive("/chat"));
         assert!(!command_is_destructive("/agent"));
     }

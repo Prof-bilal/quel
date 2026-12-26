@@ -164,6 +164,9 @@ pub fn render(frame: &mut Frame, app: &App) {
     if app.thread_switcher_open {
         render_thread_switcher_modal(frame, app, area);
     }
+    if app.mission_picker_open {
+        render_mission_picker_modal(frame, app, area);
+    }
     if let Some(fp) = &app.folder_picker {
         folder_picker::render_folder_picker_modal(
             frame,
@@ -747,7 +750,17 @@ fn render_threads_sidebar(frame: &mut Frame, app: &App, area: Rect) {
         } else {
             Style::default().fg(theme::PRIMARY).bg(bg)
         };
-        let title = ellipsize_chars(&thread.title, list_area.width.saturating_sub(4) as usize);
+        let group = if !thread.mission_task_id.is_empty() {
+            "mission"
+        } else if !thread.parent_thread_id.is_empty() {
+            thread.thread_kind.as_str()
+        } else {
+            "main"
+        };
+        let title = ellipsize_chars(
+            &format!("{group} · {}", thread.title),
+            list_area.width.saturating_sub(4) as usize,
+        );
         frame.render_widget(
             Paragraph::new(Line::from(vec![
                 Span::styled(format!(" #{} ", idx + 1), title_style),
@@ -785,6 +798,10 @@ fn render_threads_sidebar(frame: &mut Frame, app: &App, area: Rect) {
             if !thread.mission_task_id.is_empty() {
                 meta.push_str(" · ");
                 meta.push_str(&ellipsize_chars(&thread.mission_task_id, 8));
+            }
+            if is_active && let Some(need) = app.needs_you_label() {
+                meta.push_str(" · ");
+                meta.push_str(&need);
             }
             frame.render_widget(
                 Paragraph::new(Line::from(Span::styled(
@@ -1788,6 +1805,38 @@ fn render_thread_switcher_modal(frame: &mut Frame, app: &App, area: Rect) {
     let p = Paragraph::new(lines)
         .wrap(Wrap { trim: false })
         .block(theme::modal_block(" Workspace Threads (/thread) "));
+    frame.render_widget(p, modal);
+}
+
+fn render_mission_picker_modal(frame: &mut Frame, app: &App, area: Rect) {
+    let modal_h = 12u16;
+    let modal_w = area.width.saturating_sub(8).clamp(52, 72).min(area.width);
+    let x = area.x + area.width.saturating_sub(modal_w) / 2;
+    let y = area.y + area.height.saturating_sub(modal_h) / 2;
+    let modal = Rect::new(x, y, modal_w, modal_h.min(area.height));
+    frame.render_widget(Clear, modal);
+    let mut lines = vec![Line::from("")];
+    for (idx, mode) in quel_core::MissionMode::ALL.iter().enumerate() {
+        let sel = idx == app.mission_picker_cursor;
+        let st = if sel {
+            theme::amber_bold()
+        } else {
+            Style::default().fg(theme::PRIMARY)
+        };
+        let marker = if sel { "▸ " } else { "  " };
+        lines.push(Line::from(Span::styled(
+            format!("  {marker}{}  {}", idx + 1, mode.label()),
+            st,
+        )));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "  1-6 / ↑↓ Enter · /brainstorm = unsure · Esc close",
+        theme::muted_style(),
+    )));
+    let p = Paragraph::new(lines)
+        .wrap(Wrap { trim: false })
+        .block(theme::modal_block(" Mission modes (/mission) "));
     frame.render_widget(p, modal);
 }
 

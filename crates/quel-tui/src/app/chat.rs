@@ -644,6 +644,10 @@ impl App {
             out
         };
         let text = full_text;
+        if self.mission_clarify_id.is_some() && !text.trim_start().starts_with('/') {
+            let _ = self.clarify_active_mission(&text);
+            return;
+        }
         let user_msg = ChatMessage {
             sender: "You".into(),
             handle: "@you".into(),
@@ -1438,6 +1442,15 @@ impl App {
         effective_mode: PermissionMode,
         extra_allow_hosts: &[String],
     ) {
+        if self.thread_runs.len() >= quel_core::max_parallel_bots()
+            && !self.has_running_turn_in_thread(&req.thread_id)
+        {
+            self.state.status_toast = Some(format!(
+                "8 GB safety: max {} concurrent worker bots",
+                quel_core::max_parallel_bots()
+            ));
+            return;
+        }
         let (turn_id, cancel) = self.allocate_turn_token();
         let (worktree, warden_policy) = self.sandbox_inputs_for(
             &req.bot_handle,
