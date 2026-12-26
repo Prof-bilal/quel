@@ -1018,10 +1018,10 @@ def run_steps(
         sess.send_key("Escape")
         sess.wait_absent(r"Q&A stays off the main chat", timeout=10)
         screen = sess.capture()
-        if mode == "demo" and "What Rust edition is this repo using?" in screen and "BTW" not in screen:
-            raise AssertionError("BTW Q&A persisted in main chat")
-        if mode == "live" and not re.search(r"edition 2024|2024", screen, re.I):
-            raise AssertionError("BTW answer missing edition 2024")
+        if "What Rust edition is this repo using?" in screen:
+            raise AssertionError("BTW question persisted in main chat")
+        if re.search(r"This repo uses Rust edition 2024|Rust edition 2024", screen):
+            raise AssertionError("BTW answer persisted in main chat")
         return "btw card closed"
 
     step("03_thread_btw", btw)
@@ -1163,10 +1163,10 @@ def run_steps(
             )
         else:
             sess.type_line("guarded-e2e please run cargo test")
-        guard_timeout = 20 if mode == "demo" else 300
-        sess.wait_for(r"Allow Once|Needs You|cargo test", timeout=guard_timeout)
+        guard_timeout = 20 if mode == "demo" else 90
+        sess.wait_for(r"Allow Once|\[!\] Needs You", timeout=guard_timeout)
         sess.type_line("/thread switch e2e-focus")
-        needs_timeout = 20 if mode == "demo" else guard_timeout
+        needs_timeout = 20 if mode == "demo" else 90
         screen = sess.wait_for(r"\[!\] Needs You", timeout=needs_timeout)
         if "e2e-focus" not in screen:
             raise AssertionError("focus left e2e-focus")

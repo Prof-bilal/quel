@@ -247,10 +247,11 @@ impl MissionRunner {
         }
         let mut created = Vec::new();
         for (title, bot, scope) in tracks {
-            let forked = self.store.fork_workspace_thread(
+            let forked = self.store.fork_workspace_thread_in_project(
                 source_thread_id,
                 &self.owner_bot,
                 Some(&format!("split · {title}")),
+                Some(self.project_path.as_str()),
             )?;
             let task_id = QuelStore::new_mission_task_id();
             self.store
@@ -309,10 +310,11 @@ impl MissionRunner {
         let mut created = Vec::new();
         for (idx, bot) in workers.iter().enumerate() {
             let title = format!("race-{}", idx + 1);
-            let forked = self.store.fork_workspace_thread(
+            let forked = self.store.fork_workspace_thread_in_project(
                 source_thread_id,
                 &self.owner_bot,
                 Some(&format!("race · {bot}")),
+                Some(self.project_path.as_str()),
             )?;
             let task_id = QuelStore::new_mission_task_id();
             self.store

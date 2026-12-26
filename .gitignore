@@ -15,5 +15,6 @@ examples/video/*/tools/
 examples/video/*/shots/.capture-work/
 bench/dev_studio_results/work/
 bench/e2e_artifacts/
+.worktrees/
 __pycache__/
 *.pyc

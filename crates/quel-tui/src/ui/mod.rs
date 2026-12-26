@@ -788,13 +788,7 @@ fn render_threads_sidebar(frame: &mut Frame, app: &App, area: Rect) {
             Rect::new(row.x, row.y, row.width, 1),
         );
         if row.height >= 2 {
-            let key = if idx == 0 {
-                bot.as_deref()
-                    .map(|h| format!("direct:{h}"))
-                    .unwrap_or_else(|| thread.id.clone())
-            } else {
-                thread.id.clone()
-            };
+            let key = thread.id.clone();
             let n = app
                 .thread_messages_cache
                 .get(&key)

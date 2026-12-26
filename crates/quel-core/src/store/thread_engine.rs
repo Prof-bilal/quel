@@ -67,7 +67,24 @@ impl QuelStore {
         bot_handle: &str,
         title: Option<&str>,
     ) -> Result<WorkspaceThread> {
-        self.spawn_child_thread(source_id, bot_handle, title, "fork", true)
+        self.fork_workspace_thread_in_project(source_id, bot_handle, title, None)
+    }
+
+    pub fn fork_workspace_thread_in_project(
+        &self,
+        source_id: &str,
+        bot_handle: &str,
+        title: Option<&str>,
+        project_path_override: Option<&str>,
+    ) -> Result<WorkspaceThread> {
+        self.spawn_child_thread(
+            source_id,
+            bot_handle,
+            title,
+            "fork",
+            true,
+            project_path_override,
+        )
     }
 
     /// Side thread that keeps parent context in the prelude and starts with an empty buffer.
@@ -77,7 +94,24 @@ impl QuelStore {
         bot_handle: &str,
         title: Option<&str>,
     ) -> Result<WorkspaceThread> {
-        self.spawn_child_thread(source_id, bot_handle, title, "btw", false)
+        self.create_btw_thread_in_project(source_id, bot_handle, title, None)
+    }
+
+    pub fn create_btw_thread_in_project(
+        &self,
+        source_id: &str,
+        bot_handle: &str,
+        title: Option<&str>,
+        project_path_override: Option<&str>,
+    ) -> Result<WorkspaceThread> {
+        self.spawn_child_thread(
+            source_id,
+            bot_handle,
+            title,
+            "btw",
+            false,
+            project_path_override,
+        )
     }
 
     fn spawn_child_thread(
@@ -87,6 +121,7 @@ impl QuelStore {
         title: Option<&str>,
         thread_kind: &str,
         copy_messages: bool,
+        project_path_override: Option<&str>,
     ) -> Result<WorkspaceThread> {
         let source = self
             .get_workspace_thread(source_id)?
@@ -105,7 +140,13 @@ impl QuelStore {
         } else {
             normalize_bot_handle(&source.owner_bot_id)
         };
-        let project_path = if !source.project_path.trim().is_empty() {
+        let override_path = project_path_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let project_path = if let Some(path) = override_path {
+            path
+        } else if !source.project_path.trim().is_empty() {
             source.project_path.clone()
         } else {
             self.with_conn(|conn| {
@@ -671,6 +712,60 @@ mod tests {
     }
 
     #[test]
+    fn fork_from_direct_thread_uses_active_project_path() {
+        let store = QuelStore::open_in_memory().unwrap();
+        let msg = ChatMessage {
+            sender: "You".into(),
+            handle: "@you".into(),
+            timestamp: "now".into(),
+            body: "seed direct".into(),
+            thinking: None,
+            thinking_expanded: false,
+            tool_calls: Vec::new(),
+            duration_ms: None,
+            ask_card: None,
+            is_user: true,
+        };
+        store
+            .append_message("direct:@botA", "direct", &msg, None)
+            .unwrap();
+        store
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE threads SET project_path = ?1, owner_bot_id = ?2, default_bot_handle = ?2
+                     WHERE id = ?3",
+                    params!["/tmp/stale-project", "@botA", "direct:@botA"],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let forked = store
+            .fork_workspace_thread_in_project(
+                "direct:@botA",
+                "@botA",
+                Some("e2e-branch"),
+                Some("/tmp/active-project"),
+            )
+            .unwrap();
+        assert_eq!(forked.parent_thread_id, "direct:@botA");
+        assert_eq!(forked.project_path, "/tmp/active-project");
+        let listed = store
+            .list_workspace_threads_for_bot("/tmp/active-project", "@botA")
+            .unwrap();
+        assert!(
+            listed
+                .iter()
+                .any(|t| t.id == forked.id && t.parent_thread_id == "direct:@botA"),
+            "forked thread must appear in the active project sidebar list"
+        );
+        let source = store
+            .get_workspace_thread("direct:@botA")
+            .unwrap()
+            .unwrap();
+        assert_eq!(source.project_path, "/tmp/stale-project");
+    }
+
+    #[test]
     fn btw_thread_starts_empty_and_keeps_parent() {
         let store = QuelStore::open_in_memory().unwrap();
         let src = store
@@ -687,6 +782,13 @@ mod tests {
         let prelude = store.compile_thread_prelude_text(&btw.id).unwrap();
         assert!(prelude.contains("[THREAD_PRELUDE]"));
         assert!(prelude.contains("side question") || prelude.contains("btw"));
+        let listed = store
+            .list_workspace_threads_for_bot("/tmp/p2a", "@botA")
+            .unwrap();
+        assert!(
+            listed.iter().all(|t| t.thread_kind != "btw" && t.id != btw.id),
+            "BTW threads stay off the THREADS sidebar list"
+        );
     }
 
     #[test]

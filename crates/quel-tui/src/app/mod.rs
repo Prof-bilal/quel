@@ -801,6 +801,67 @@ pub struct PendingActionApproval {
     pub selected: usize,
 }
 
+fn pending_actions_match(a: &PendingActionApproval, b: &PendingActionApproval) -> bool {
+    if a.thread_id != b.thread_id {
+        return false;
+    }
+    match (&a.kind, &b.kind) {
+        (
+            PendingActionKind::ShellCommand { command: left },
+            PendingActionKind::ShellCommand { command: right },
+        ) => left == right,
+        (
+            PendingActionKind::FileEdit { path: left, .. },
+            PendingActionKind::FileEdit { path: right, .. },
+        ) => left == right,
+        (
+            PendingActionKind::WardenEgressBlocked { host: left, .. },
+            PendingActionKind::WardenEgressBlocked { host: right, .. },
+        ) => left == right,
+        (
+            PendingActionKind::CreatePrivilegedBot { bot: left, .. },
+            PendingActionKind::CreatePrivilegedBot { bot: right, .. },
+        ) => left.handle == right.handle,
+        _ => false,
+    }
+}
+
+pub(super) fn guarded_action_from_prompt(prompt: &str) -> Option<PendingActionKind> {
+    let low = prompt.to_ascii_lowercase();
+    let shell = [
+        "cargo test",
+        "git push",
+        "bash",
+        "run command",
+        "shell command",
+        "execute",
+    ]
+    .iter()
+    .any(|needle| low.contains(needle));
+    if shell {
+        let command = prompt
+            .lines()
+            .find(|line| {
+                let l = line.to_ascii_lowercase();
+                l.contains("cargo test")
+                    || l.contains("git push")
+                    || l.contains("bash")
+                    || l.contains("run command")
+            })
+            .unwrap_or(prompt)
+            .trim()
+            .to_string();
+        return Some(PendingActionKind::ShellCommand { command });
+    }
+    if low.contains("apply_patch") || low.contains("file edit") || low.contains("edit file") {
+        return Some(PendingActionKind::FileEdit {
+            path: prompt.trim().chars().take(80).collect(),
+            diff_preview: prompt.trim().chars().take(160).collect(),
+        });
+    }
+    None
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct SessionAllowlist {
     pub allow_edits: bool,
@@ -1280,6 +1341,7 @@ pub struct App {
     pub sandbox_network_mode: SandboxNetworkMode,
     pub session_allowlist: SessionAllowlist,
     pub pending_action_approval: Option<PendingActionApproval>,
+    pub pending_action_queue: std::collections::VecDeque<PendingActionApproval>,
     pub pending_egress_queue: std::collections::VecDeque<PendingActionApproval>,
     /// Per-thread Warden allowlists. Never written into global or workspace policy.
     pub thread_allowlists: std::collections::HashMap<String, ThreadApprovalAllowlist>,
@@ -1459,6 +1521,7 @@ impl App {
             sandbox_network_mode: SandboxNetworkMode::Dev,
             session_allowlist: SessionAllowlist::default(),
             pending_action_approval: None,
+            pending_action_queue: std::collections::VecDeque::new(),
             pending_egress_queue: std::collections::VecDeque::new(),
             thread_allowlists: std::collections::HashMap::new(),
             approval_diff_open: false,
@@ -1544,7 +1607,7 @@ impl App {
             last_dispatched_image_meta: std::collections::HashMap::new(),
             unread_threads: std::collections::HashSet::new(),
             workspace_threads: vec![WorkspaceThread {
-                id: "default".into(),
+                id: "direct:@builder".into(),
                 project_path: ".".into(),
                 default_bot_handle: "@builder".into(),
                 title: "default".into(),
@@ -1746,6 +1809,7 @@ impl App {
             sandbox_network_mode: saved_sandbox_mode,
             session_allowlist: SessionAllowlist::default(),
             pending_action_approval: None,
+            pending_action_queue: std::collections::VecDeque::new(),
             pending_egress_queue: std::collections::VecDeque::new(),
             thread_allowlists: std::collections::HashMap::new(),
             approval_diff_open: false,
@@ -1938,6 +2002,7 @@ impl App {
         let handle = quel_core::store::normalize_bot_handle(bot_handle);
         let proj_path = self.active_project_dir().to_string_lossy().into_owned();
         if let Some(store) = &self.store {
+            let _ = store.ensure_direct_bot_thread(&proj_path, &handle);
             let mut threads = store
                 .list_workspace_threads_for_bot(&proj_path, &handle)
                 .unwrap_or_default();
@@ -2510,12 +2575,10 @@ impl App {
     }
 
     pub fn active_thread_key_for_bot(&self, bot_handle: &str) -> String {
-        if self.active_thread_idx > 0
-            && let Some(t) = self.workspace_threads.get(self.active_thread_idx)
-        {
-            return t.id.clone();
-        }
-        format!("direct:{bot_handle}")
+        self.workspace_threads
+            .get(self.active_thread_idx)
+            .map(|t| t.id.clone())
+            .unwrap_or_else(|| format!("direct:{bot_handle}"))
     }
 
     pub fn create_workspace_thread(&mut self, title: Option<&str>) {
@@ -2649,7 +2712,8 @@ impl App {
             .resolved_active_bot()
             .unwrap_or_else(|| "@builder".to_string());
         if let Some(store) = self.store.clone() {
-            match store.fork_workspace_thread(&src, &bot, title) {
+            let proj = self.active_project_dir().to_string_lossy().into_owned();
+            match store.fork_workspace_thread_in_project(&src, &bot, title, Some(&proj)) {
                 Ok(created) => {
                     self.reload_workspace_threads_for_bot(&bot);
                     if let Some(idx) = self
@@ -2684,16 +2748,9 @@ impl App {
             .unwrap_or("btw")
             .to_string();
         if let Some(store) = self.store.clone() {
-            match store.create_btw_thread(&src, &bot, Some(&question)) {
+            let proj = self.active_project_dir().to_string_lossy().into_owned();
+            match store.create_btw_thread_in_project(&src, &bot, Some(&question), Some(&proj)) {
                 Ok(created) => {
-                    self.reload_workspace_threads_for_bot(&bot);
-                    if let Some(idx) = self
-                        .workspace_threads
-                        .iter()
-                        .position(|t| t.id == created.id)
-                    {
-                        self.switch_workspace_thread_by_index(idx);
-                    }
                     self.btw_card = Some(BtwCard {
                         question: question.clone(),
                         answer: String::new(),
@@ -2702,7 +2759,7 @@ impl App {
                     });
                     self.state.status_toast = Some(format!("BTW card · {}", created.title));
                     if question != "btw" {
-                        self.send_chat_message(question);
+                        self.dispatch_btw_question(&created.id, &bot, &question);
                     }
                 }
                 Err(err) => {
@@ -2710,30 +2767,23 @@ impl App {
                 }
             }
         } else {
-            self.create_workspace_thread(Some("btw"));
+            let btw_thread_id = format!("btw:{src}");
             self.btw_card = Some(BtwCard {
-                question,
+                question: question.clone(),
                 answer: String::new(),
                 parent_thread_id: src,
-                btw_thread_id: self
-                    .active_engine_thread_id()
-                    .unwrap_or_else(|| "btw".into()),
+                btw_thread_id: btw_thread_id.clone(),
             });
+            self.state.status_toast = Some("BTW card".into());
+            if question != "btw" {
+                self.dispatch_btw_question(&btw_thread_id, &bot, &question);
+            }
         }
     }
 
     pub fn close_btw_card(&mut self) {
-        let Some(card) = self.btw_card.take() else {
+        if self.btw_card.take().is_none() {
             return;
-        };
-        if let Some(idx) = self
-            .workspace_threads
-            .iter()
-            .position(|t| t.id == card.parent_thread_id)
-        {
-            self.switch_workspace_thread_by_index(idx);
-        } else {
-            self.switch_workspace_thread("1");
         }
         self.state.status_toast = Some("Closed BTW card".into());
     }
@@ -2809,6 +2859,7 @@ impl App {
             match store.compact_thread_lossless(&tid, keep) {
                 Ok(summary) => {
                     self.reload_workspace_threads_for_active_project();
+                    self.reload_focused_thread_history();
                     let preview: String = summary.chars().take(48).collect();
                     self.state.status_toast = Some(if preview.is_empty() {
                         "Nothing to compact".into()
@@ -2935,7 +2986,7 @@ impl App {
     }
 
     pub fn needs_you_label(&self) -> Option<String> {
-        if self.pending_action_approval.is_some() {
+        if self.pending_action_approval.is_some() || !self.pending_action_queue.is_empty() {
             return Some("NeedsYou · approval".into());
         }
         if let Some(reason) = &self.needs_you_reason {
@@ -2998,6 +3049,9 @@ impl App {
                 if let Some(card) = &self.pending_action_approval {
                     items.push(self.board_item_from_approval(card, "pending"));
                 }
+                for (idx, card) in self.pending_action_queue.iter().enumerate() {
+                    items.push(self.board_item_from_approval(card, &format!("queued-{idx}")));
+                }
                 for (idx, card) in self.pending_egress_queue.iter().enumerate() {
                     items.push(self.board_item_from_approval(card, &format!("egress-{idx}")));
                 }
@@ -3008,6 +3062,10 @@ impl App {
                             .pending_action_approval
                             .as_ref()
                             .is_none_or(|c| c.thread_id != req.thread_id)
+                        && self
+                            .pending_action_queue
+                            .iter()
+                            .all(|c| c.thread_id != req.thread_id)
                     {
                         items.push(BoardItem {
                             id: format!("exec:{}", req.thread_id),
@@ -3218,14 +3276,25 @@ impl App {
             .pending_action_approval
             .as_ref()
             .is_some_and(|c| c.thread_id != item.thread_id)
-            && let Some(pos) = self
+        {
+            if let Some(pos) = self
+                .pending_action_queue
+                .iter()
+                .position(|c| c.thread_id == item.thread_id)
+            {
+                let selected = self.pending_action_queue.remove(pos).unwrap();
+                if let Some(current) = self.pending_action_approval.replace(selected) {
+                    self.pending_action_queue.push_front(current);
+                }
+            } else if let Some(pos) = self
                 .pending_egress_queue
                 .iter()
                 .position(|c| c.thread_id == item.thread_id)
-        {
-            let selected = self.pending_egress_queue.remove(pos).unwrap();
-            if let Some(current) = self.pending_action_approval.replace(selected) {
-                self.pending_egress_queue.push_front(current);
+            {
+                let selected = self.pending_egress_queue.remove(pos).unwrap();
+                if let Some(current) = self.pending_action_approval.replace(selected) {
+                    self.pending_egress_queue.push_front(current);
+                }
             }
         }
         if choice == 3 {
@@ -3570,7 +3639,8 @@ impl App {
         match runner.start_race(&id, &src, &bots) {
             Ok(tasks) => {
                 self.reload_workspace_threads_for_active_project();
-                self.needs_you_reason = Some("test".into());
+                self.needs_you_reason = Some("merge review".into());
+                self.sync_needs_you_osc();
                 self.state.status_toast = Some(format!(
                     "Race started · {} worktrees · /split merge <task>",
                     tasks.len()
@@ -3626,6 +3696,7 @@ impl App {
         match runner.merge_race(&id, &pick) {
             Ok(task) => {
                 self.needs_you_reason = None;
+                self.sync_needs_you_osc();
                 self.state.status_toast = Some(format!("Merged winner {}", task.title));
             }
             Err(err) => {
@@ -3642,6 +3713,7 @@ impl App {
         if let Some(runner) = self.mission_runner() {
             let _ = runner.abort(&id);
             self.needs_you_reason = None;
+            self.sync_needs_you_osc();
             self.state.status_toast = Some("Mission aborted".into());
         }
     }
@@ -3930,15 +4002,68 @@ impl App {
         if self.is_action_auto_allowed_for_thread(&thread_id, &kind) {
             return true;
         }
-        self.pending_action_approval = Some(PendingActionApproval {
+        let card = PendingActionApproval {
             thread_id,
             bot_handle,
             kind,
             selected: 0,
-        });
-        self.auto_follow = true;
-        self.emit_osc(Osc7501State::NeedsApproval { count: 1 });
+        };
+        self.enqueue_action_approval(card);
         false
+    }
+
+    fn enqueue_action_approval(&mut self, card: PendingActionApproval) {
+        let duplicate = self
+            .pending_action_approval
+            .as_ref()
+            .is_some_and(|c| pending_actions_match(c, &card))
+            || self
+                .pending_action_queue
+                .iter()
+                .any(|c| pending_actions_match(c, &card));
+        if duplicate {
+            return;
+        }
+        if self.pending_action_approval.is_none() {
+            self.pending_action_approval = Some(card);
+        } else {
+            self.pending_action_queue.push_back(card);
+        }
+        self.auto_follow = true;
+        self.sync_needs_you_osc();
+    }
+
+    pub(super) fn promote_next_action_approval(&mut self) {
+        if self.pending_action_approval.is_some() {
+            return;
+        }
+        self.pending_action_approval = self
+            .pending_action_queue
+            .pop_front()
+            .or_else(|| self.pending_egress_queue.pop_front());
+        self.sync_needs_you_osc();
+    }
+
+    pub(super) fn maybe_enqueue_plainchunks_manual_approval(
+        &mut self,
+        thread_id: &str,
+        bot_handle: &str,
+        runtime: &str,
+        prompt: &str,
+    ) {
+        if self.permission_mode != PermissionMode::Manual {
+            return;
+        }
+        let plain = runtime_descriptor(runtime)
+            .map(|d| d.stream_mode == StreamMode::PlainChunks)
+            .unwrap_or(false);
+        if !plain {
+            return;
+        }
+        let Some(kind) = guarded_action_from_prompt(prompt) else {
+            return;
+        };
+        let _ = self.request_action_approval(thread_id.to_string(), bot_handle.to_string(), kind);
     }
 
     /// Capture an interactive question emitted by a headless CLI (`opencode` `question`,
@@ -4209,9 +4334,7 @@ impl App {
                     self.state.status_toast = Some(format!("Kept `{host}` blocked by Warden"));
                 }
             }
-            if self.pending_action_approval.is_none() {
-                self.pending_action_approval = self.pending_egress_queue.pop_front();
-            }
+            self.promote_next_action_approval();
             self.refresh_live_phase_after_approval(&card.thread_id);
             self.sync_needs_you_osc();
             return;
@@ -4328,6 +4451,7 @@ impl App {
                     Some("Action cancelled — tell the agent what to do instead".into());
             }
         }
+        self.promote_next_action_approval();
         self.sync_needs_you_osc();
     }
 
@@ -4996,9 +5120,7 @@ mod tests {
         let store = QuelStore::open_in_memory().unwrap();
         let (tx, _rx) = mpsc::unbounded_channel();
         let mut app = App::new_live(store.clone(), tx);
-        app.state.screen = Screen::DirectChat {
-            bot_handle: "@builder".into(),
-        };
+        app.open_direct_chat("@builder");
         let tid = "direct:@builder";
         app.push_message_to_thread(
             tid,
@@ -6099,10 +6221,12 @@ mod tests {
         );
         app.execute_slash_command("/thread btw side note");
         assert!(app.btw_card.is_some());
-        assert!(app.workspace_threads.iter().any(|t| {
-            t.thread_kind == "btw"
-                && (t.parent_thread_id == src_id || t.title.contains("side note"))
-        }));
+        assert!(
+            app.workspace_threads
+                .iter()
+                .all(|t| t.thread_kind != "btw"),
+            "BTW cards must not appear in THREADS"
+        );
         app.close_btw_card();
         assert!(app.btw_card.is_none());
         app.execute_slash_command("/thread switch 1");
@@ -7963,6 +8087,106 @@ mod tests {
                     .iter()
                     .any(|m| m.body.contains("use a local fixture"))
         );
+    }
+
+    #[test]
+    fn btw_live_store_keeps_parent_chat_and_sidebar_clean() {
+        let (mut app, _rx) = live_app_two_bots();
+        app.open_direct_chat("@bot1");
+        app.send_chat_message("parent context stays put".into());
+        let parent_before = app.state.direct_messages.clone();
+        let parent_len = parent_before.len();
+        app.execute_slash_command("/thread btw What rust edition?");
+        let card = app.btw_card.clone().expect("btw card");
+        assert_eq!(app.active_thread_key_for_bot("@bot1"), card.parent_thread_id);
+        app.append_stream_delta(&card.btw_thread_id, "edition ");
+        app.append_stream_delta(&card.btw_thread_id, "2024");
+        assert_eq!(
+            app.btw_card.as_ref().map(|c| c.answer.as_str()),
+            Some("edition 2024")
+        );
+        app.finish_stream_turn(
+            &card.btw_thread_id,
+            "This repo uses Rust edition 2024.".into(),
+            "test",
+        );
+        assert_eq!(
+            app.btw_card.as_ref().map(|c| c.answer.as_str()),
+            Some("This repo uses Rust edition 2024.")
+        );
+        assert_eq!(app.state.direct_messages.len(), parent_len);
+        assert!(
+            app.state
+                .direct_messages
+                .iter()
+                .all(|m| !m.body.contains("What rust edition?")
+                    && !m.body.contains("Rust edition 2024"))
+        );
+        assert!(
+            app.workspace_threads
+                .iter()
+                .all(|t| t.thread_kind != "btw" && t.id != card.btw_thread_id)
+        );
+    }
+
+    #[test]
+    fn concurrent_action_approvals_queue_without_overwrite() {
+        let (mut app, _rx) = live_app_two_bots();
+        app.permission_mode = PermissionMode::Manual;
+        assert!(!app.request_action_approval(
+            "direct:@bot1".into(),
+            "@bot1".into(),
+            PendingActionKind::ShellCommand {
+                command: "cargo test".into(),
+            },
+        ));
+        assert!(!app.request_action_approval(
+            "direct:@bot2".into(),
+            "@bot2".into(),
+            PendingActionKind::ShellCommand {
+                command: "git push".into(),
+            },
+        ));
+        assert!(app.needs_you_count() >= 2);
+        let needs = app.board_items_for_tab(BoardTab::NeedsYou);
+        assert!(needs.iter().any(|i| i.thread_id == "direct:@bot1"));
+        assert!(needs.iter().any(|i| i.thread_id == "direct:@bot2"));
+        assert_eq!(
+            app.pending_action_approval
+                .as_ref()
+                .map(|c| c.thread_id.as_str()),
+            Some("direct:@bot1")
+        );
+        assert_eq!(app.pending_action_queue.len(), 1);
+    }
+
+    #[test]
+    fn compact_refreshes_focused_thread_history() {
+        let (mut app, _rx) = live_app_two_bots();
+        app.open_direct_chat("@bot1");
+        for i in 0..10 {
+            app.send_chat_message(format!("compact filler {i}"));
+            if let Some(last) = app.state.direct_messages.last_mut() {
+                last.body = format!("compact filler {i}");
+            }
+        }
+        let tid = app.active_thread_key_for_bot("@bot1");
+        app.thread_messages_cache.insert(
+            tid.clone(),
+            vec![placeholder("@bot1", "stale cached history")],
+        );
+        app.state.direct_messages = vec![placeholder("@bot1", "stale cached history")];
+        app.execute_slash_command("/thread compact 4");
+        assert!(
+            app.state
+                .direct_messages
+                .iter()
+                .all(|m| m.body != "stale cached history"),
+            "compact must reload focused thread history"
+        );
+        let store = app.store.as_ref().unwrap();
+        let visible = store.list_messages(&tid, 50).unwrap();
+        assert!(!visible.is_empty());
     }
 
     fn uuid_like() -> String {
