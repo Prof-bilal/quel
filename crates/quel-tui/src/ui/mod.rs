@@ -769,8 +769,23 @@ fn render_threads_sidebar(frame: &mut Frame, app: &App, area: Rect) {
                 .get(&key)
                 .map(|m| m.len())
                 .unwrap_or(0);
-            let owner = ellipsize_chars(&thread.default_bot_handle, 12);
-            let meta = format!("{n} msgs · {owner}");
+            let owner = ellipsize_chars(&thread.default_bot_handle, 10);
+            let mut meta = format!("{n} msgs · {owner}");
+            if thread.thread_kind == "fork" {
+                meta.push_str(" · fork");
+            } else if thread.thread_kind == "btw" {
+                meta.push_str(" · btw");
+            }
+            if thread.pin_count > 0 {
+                meta.push_str(&format!(" · {} pin", thread.pin_count));
+            }
+            if !thread.compacted_summary.is_empty() {
+                meta.push_str(" · compact");
+            }
+            if !thread.mission_task_id.is_empty() {
+                meta.push_str(" · ");
+                meta.push_str(&ellipsize_chars(&thread.mission_task_id, 8));
+            }
             frame.render_widget(
                 Paragraph::new(Line::from(Span::styled(
                     format!(
@@ -1767,7 +1782,7 @@ fn render_thread_switcher_modal(frame: &mut Frame, app: &App, area: Rect) {
     }
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        "  ↑↓ / 1-9: Switch · Enter: Open · /thread new [title] · Esc: Close",
+        "  ↑↓ / 1-9: Switch · Enter: Open · /thread new|fork|btw|pin|compact · Esc: Close",
         theme::muted_style(),
     )));
     let p = Paragraph::new(lines)

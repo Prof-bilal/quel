@@ -1,4 +1,5 @@
 pub mod migrator;
+pub mod thread_engine;
 
 use crate::models::{
     ApprovalItem, ApprovalStatus, Bot, BotPowers, BotRole, ChatMessage, PoolState, ThreadArtifact,
@@ -14,6 +15,38 @@ use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
 const INIT_SQL: &str = include_str!("../../migrations/0001_init.sql");
+
+pub(crate) const WORKSPACE_THREAD_SELECT: &str = "SELECT id, project_path, default_bot_handle,
+        COALESCE(NULLIF(owner_bot_id, ''), default_bot_handle), title, created_at, updated_at,
+        COALESCE(parent_thread_id, ''), COALESCE(mission_task_id, ''), COALESCE(compacted_summary, ''),
+        COALESCE(compacted_through_seq, 0), COALESCE(rewind_seq, 0), COALESCE(NULLIF(thread_kind, ''), 'main'),
+        (SELECT COUNT(*) FROM messages WHERE messages.thread_id = threads.id AND pinned = 1 AND hidden = 0)
+     FROM threads";
+
+pub(crate) fn map_workspace_thread(row: &rusqlite::Row<'_>) -> rusqlite::Result<WorkspaceThread> {
+    let owner: String = row.get(3)?;
+    let default_bot: String = row.get(2)?;
+    Ok(WorkspaceThread {
+        id: row.get(0)?,
+        project_path: row.get(1)?,
+        default_bot_handle: if owner.is_empty() {
+            default_bot
+        } else {
+            owner.clone()
+        },
+        title: row.get(4)?,
+        created_at: row.get(5)?,
+        updated_at: row.get(6)?,
+        owner_bot_id: owner,
+        parent_thread_id: row.get(7)?,
+        mission_task_id: row.get(8)?,
+        compacted_summary: row.get(9)?,
+        compacted_through_seq: row.get(10)?,
+        rewind_seq: row.get(11)?,
+        thread_kind: row.get(12)?,
+        pin_count: row.get::<_, i64>(13)? as usize,
+    })
+}
 
 pub fn normalize_bot_handle(handle: &str) -> String {
     let trimmed = handle.trim();
@@ -253,6 +286,50 @@ impl QuelStore {
             let now = Utc::now().timestamp();
             tx.execute(
                 "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (4, ?1)",
+                params![now],
+            )?;
+            tx.commit()?;
+        }
+
+        if current_version < 5 {
+            let tx = conn.transaction()?;
+            let alter_stmts = [
+                "ALTER TABLE threads ADD COLUMN parent_thread_id TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE threads ADD COLUMN mission_task_id TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE threads ADD COLUMN compacted_summary TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE threads ADD COLUMN compacted_through_seq INTEGER NOT NULL DEFAULT 0",
+                "ALTER TABLE threads ADD COLUMN rewind_seq INTEGER NOT NULL DEFAULT 0",
+                "ALTER TABLE threads ADD COLUMN thread_kind TEXT NOT NULL DEFAULT 'main'",
+                "ALTER TABLE messages ADD COLUMN seq INTEGER NOT NULL DEFAULT 0",
+                "ALTER TABLE messages ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0",
+                "ALTER TABLE messages ADD COLUMN compacted INTEGER NOT NULL DEFAULT 0",
+                "ALTER TABLE messages ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0",
+            ];
+            for sql in alter_stmts {
+                if let Err(err) = tx.execute(sql, []) {
+                    let msg = err.to_string().to_lowercase();
+                    if !msg.contains("duplicate column name") {
+                        return Err(err.into());
+                    }
+                }
+            }
+            tx.execute_batch(
+                "UPDATE messages SET seq = (
+                    SELECT COUNT(*) FROM messages AS m2
+                    WHERE m2.thread_id = messages.thread_id
+                      AND (m2.created_at < messages.created_at
+                           OR (m2.created_at = messages.created_at AND m2.rowid <= messages.rowid))
+                 ) WHERE seq = 0;
+                 CREATE INDEX IF NOT EXISTS idx_messages_thread_seq
+                    ON messages(thread_id, seq);
+                 CREATE INDEX IF NOT EXISTS idx_threads_parent
+                    ON threads(parent_thread_id);
+                 CREATE INDEX IF NOT EXISTS idx_threads_mission
+                    ON threads(mission_task_id);",
+            )?;
+            let now = Utc::now().timestamp();
+            tx.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (5, ?1)",
                 params![now],
             )?;
             tx.commit()?;
@@ -517,9 +594,14 @@ impl QuelStore {
         let tool_calls_json =
             serde_json::to_string(&msg.tool_calls).unwrap_or_else(|_| "[]".into());
         let duration_ms_i64 = msg.duration_ms.map(|d| d as i64);
+        let seq: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(seq), 0) + 1 FROM messages WHERE thread_id = ?1",
+            params![thread_id],
+            |r| r.get(0),
+        )?;
         tx.execute(
-            "INSERT OR IGNORE INTO messages (id, thread_id, sender_name, sender_handle, is_user, body, thinking_text, tool_calls_json, duration_ms, submission_key, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            "INSERT OR IGNORE INTO messages (id, thread_id, sender_name, sender_handle, is_user, body, thinking_text, tool_calls_json, duration_ms, submission_key, created_at, seq, pinned, compacted, hidden)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0, 0, 0)",
             params![
                 id,
                 thread_id,
@@ -531,7 +613,8 @@ impl QuelStore {
                 tool_calls_json,
                 duration_ms_i64,
                 submission_key,
-                now
+                now,
+                seq
             ],
         )?;
         tx.commit()?;
@@ -542,7 +625,7 @@ impl QuelStore {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn.prepare(
             "SELECT sender_name, sender_handle, is_user, body, thinking_text, tool_calls_json, duration_ms, created_at
-             FROM messages WHERE thread_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT ?2",
+             FROM messages WHERE thread_id = ?1 AND hidden = 0 ORDER BY seq DESC, created_at DESC, rowid DESC LIMIT ?2",
         )?;
         let rows = stmt.query_map(params![thread_id, limit as i64], |row| {
             let ts: i64 = row.get(7)?;
@@ -591,36 +674,28 @@ impl QuelStore {
             .unwrap_or("New thread")
             .to_string();
         conn.execute(
-            "INSERT INTO threads (id, kind, project_path, default_bot_handle, owner_bot_id, title, created_at, updated_at)
-             VALUES (?1, 'direct', ?2, ?3, ?3, ?4, ?5, ?5)",
+            "INSERT INTO threads (id, kind, project_path, default_bot_handle, owner_bot_id, title, created_at, updated_at, thread_kind)
+             VALUES (?1, 'direct', ?2, ?3, ?3, ?4, ?5, ?5, 'main')",
             params![id, project_path, owner, clean_title, now],
         )?;
         Ok(WorkspaceThread {
             id,
             project_path: project_path.to_string(),
-            default_bot_handle: owner,
+            default_bot_handle: owner.clone(),
             title: clean_title,
             created_at: now,
             updated_at: now,
+            owner_bot_id: owner,
+            ..WorkspaceThread::default()
         })
     }
 
     pub fn list_workspace_threads(&self, project_path: &str) -> Result<Vec<WorkspaceThread>> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let mut stmt = conn.prepare(
-            "SELECT id, project_path, default_bot_handle, title, created_at, updated_at
-             FROM threads WHERE project_path = ?1 ORDER BY created_at ASC, rowid ASC",
-        )?;
-        let rows = stmt.query_map(params![project_path], |row| {
-            Ok(WorkspaceThread {
-                id: row.get(0)?,
-                project_path: row.get(1)?,
-                default_bot_handle: row.get(2)?,
-                title: row.get(3)?,
-                created_at: row.get(4)?,
-                updated_at: row.get(5)?,
-            })
-        })?;
+        let mut stmt = conn.prepare(&format!(
+            "{WORKSPACE_THREAD_SELECT} WHERE project_path = ?1 ORDER BY created_at ASC, rowid ASC"
+        ))?;
+        let rows = stmt.query_map(params![project_path], map_workspace_thread)?;
         let threads = rows.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(threads)
     }
@@ -636,9 +711,8 @@ impl QuelStore {
         let direct_id = format!("direct:{bot}");
         let direct_prefix = format!("{direct_id}:%");
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let mut stmt = conn.prepare(
-            "SELECT id, project_path, default_bot_handle, COALESCE(NULLIF(owner_bot_id, ''), default_bot_handle), title, created_at, updated_at
-             FROM threads
+        let mut stmt = conn.prepare(&format!(
+            "{WORKSPACE_THREAD_SELECT}
              WHERE (
                 owner_bot_id = ?2
                 OR (owner_bot_id = '' AND default_bot_handle = ?2)
@@ -650,21 +724,11 @@ impl QuelStore {
                 OR id = ?3
                 OR id LIKE ?4
              )
-             ORDER BY CASE WHEN id = ?3 THEN 0 ELSE 1 END, created_at ASC, rowid ASC",
-        )?;
+             ORDER BY CASE WHEN id = ?3 THEN 0 ELSE 1 END, created_at ASC, rowid ASC"
+        ))?;
         let rows = stmt.query_map(
             params![project_path, bot, direct_id, direct_prefix],
-            |row| {
-                let owner: String = row.get(3)?;
-                Ok(WorkspaceThread {
-                    id: row.get(0)?,
-                    project_path: row.get(1)?,
-                    default_bot_handle: if owner.is_empty() { row.get(2)? } else { owner },
-                    title: row.get(4)?,
-                    created_at: row.get(5)?,
-                    updated_at: row.get(6)?,
-                })
-            },
+            map_workspace_thread,
         )?;
         let threads = rows.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(threads)
@@ -689,23 +753,15 @@ impl QuelStore {
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let owner = normalize_bot_handle(default_bot_handle);
         let existing = {
-            let mut stmt = tx.prepare(
-                "SELECT id, project_path, default_bot_handle, title, created_at, updated_at
-                 FROM threads
+            let mut stmt = tx.prepare(&format!(
+                "{WORKSPACE_THREAD_SELECT}
                  WHERE project_path = ?1
                    AND (owner_bot_id = ?2 OR (owner_bot_id = '' AND default_bot_handle = ?2))
-                 ORDER BY created_at ASC, rowid ASC LIMIT 1",
-            )?;
+                 ORDER BY created_at ASC, rowid ASC LIMIT 1"
+            ))?;
             let mut rows = stmt.query(params![project_path, owner])?;
             if let Some(row) = rows.next()? {
-                Some(WorkspaceThread {
-                    id: row.get(0)?,
-                    project_path: row.get(1)?,
-                    default_bot_handle: row.get(2)?,
-                    title: row.get(3)?,
-                    created_at: row.get(4)?,
-                    updated_at: row.get(5)?,
-                })
+                Some(map_workspace_thread(row)?)
             } else {
                 None
             }
@@ -717,18 +773,20 @@ impl QuelStore {
         let now = Utc::now().timestamp();
         let id = format!("thread:{}", Uuid::now_v7());
         tx.execute(
-            "INSERT INTO threads (id, kind, project_path, default_bot_handle, owner_bot_id, title, created_at, updated_at)
-             VALUES (?1, 'direct', ?2, ?3, ?3, 'default', ?4, ?4)",
+            "INSERT INTO threads (id, kind, project_path, default_bot_handle, owner_bot_id, title, created_at, updated_at, thread_kind)
+             VALUES (?1, 'direct', ?2, ?3, ?3, 'default', ?4, ?4, 'main')",
             params![id, project_path, owner, now],
         )?;
         tx.commit()?;
         Ok(WorkspaceThread {
             id,
             project_path: project_path.to_string(),
-            default_bot_handle: owner,
+            default_bot_handle: owner.clone(),
             title: "default".into(),
             created_at: now,
             updated_at: now,
+            owner_bot_id: owner,
+            ..WorkspaceThread::default()
         })
     }
 
@@ -1233,7 +1291,7 @@ mod tests {
                 )
             })
             .unwrap();
-        assert_eq!(version, 4);
+        assert_eq!(version, 5);
 
         // Index on threads(project_path) exists
         let has_idx: bool = store
@@ -1301,7 +1359,7 @@ mod tests {
                 )
             })
             .unwrap();
-        assert_eq!(v2, 4);
+        assert_eq!(v2, 5);
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 

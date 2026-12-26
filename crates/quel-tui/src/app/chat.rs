@@ -849,8 +849,30 @@ impl App {
                 })
                 .unwrap_or_else(|| "You are a helpful, concise Quel engineering assistant.".into());
 
-            // Include recent conversation memory for the target thread (borrowed slice, zero clone)
-            let history_slice: &[ChatMessage] = if target_thread_id == "team" {
+            if let Some(store) = self.store.clone()
+                && let Ok(prelude) = store.compile_thread_prelude_text(&target_thread_id)
+                && !prelude.trim().is_empty()
+            {
+                system_prompt.push_str("\n\n");
+                system_prompt.push_str(&prelude);
+            }
+
+            // Active context prefers store pins + uncompacted tail; UI cache is the fallback.
+            let active_owned: Vec<ChatMessage> = if target_thread_id != "team" {
+                self.store
+                    .as_ref()
+                    .and_then(|store| {
+                        store
+                            .list_active_context_messages(&target_thread_id, 32)
+                            .ok()
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let history_slice: &[ChatMessage] = if !active_owned.is_empty() {
+                active_owned.as_slice()
+            } else if target_thread_id == "team" {
                 &self.state.team_messages
             } else if let Some(cached) = self.thread_messages_cache.get(&target_thread_id) {
                 cached.as_slice()
@@ -859,7 +881,11 @@ impl App {
             } else {
                 &[]
             };
-            let prev_len = history_slice.len().saturating_sub(1);
+            let prev_len = if !active_owned.is_empty() {
+                history_slice.len()
+            } else {
+                history_slice.len().saturating_sub(1)
+            };
             let start_idx = prev_len.saturating_sub(8);
             if prev_len > start_idx {
                 system_prompt.push_str("\n\n=== RECENT CONVERSATION HISTORY ===\n");

@@ -36,6 +36,9 @@ pub use commands::{
     command_opens_modal, command_stub_phase, filter_commands, find_command_exact, grouped_commands,
     resolve_command_alias, rewrite_slash_line,
 };
+pub use context::prompt_compiler::{
+    ThreadPreludeInput, compile_thread_prelude, summarize_messages_deterministic,
+};
 pub use context::{
     AisSkillsLoader, CacheProvider, CompiledPrompt, CreateBotActionSpec, CreateBotPowersSpec,
     ExtractedCreateBots, ExtractedImageGen, QuelImageGenRequest, RepoSpineReader, SkillLoadOutcome,
@@ -141,6 +144,7 @@ pub use skills::{
     CreatedSkill, SkillDraft, create_skill_on_disk, render_skill_markdown, slugify_skill_name,
 };
 pub use store::QuelStore;
+pub use store::thread_engine::ThreadExport;
 pub use studio::capture::{
     AbortFlag, CaptureApproval, CaptureDriver, CapturePlan, CaptureStep, CaptureTargetType,
     FocusRect, ManualGuidedSession, ShotEntry, ShotManifest, ShotMediaKind, driver_for,

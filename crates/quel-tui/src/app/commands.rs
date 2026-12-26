@@ -751,6 +751,40 @@ impl App {
                     Some("rename") => {
                         self.rename_active_workspace_thread(&tail);
                     }
+                    Some("fork") => {
+                        let title = if tail.trim().is_empty() {
+                            None
+                        } else {
+                            Some(tail.as_str())
+                        };
+                        self.fork_active_workspace_thread(title);
+                    }
+                    Some("btw") => {
+                        let title = if tail.trim().is_empty() {
+                            None
+                        } else {
+                            Some(tail.as_str())
+                        };
+                        self.open_btw_workspace_thread(title);
+                    }
+                    Some("pin") => {
+                        self.pin_active_thread_message(&tail, true);
+                    }
+                    Some("unpin") => {
+                        self.pin_active_thread_message(&tail, false);
+                    }
+                    Some("compact") => {
+                        self.compact_active_workspace_thread(&tail);
+                    }
+                    Some("rewind") => {
+                        self.rewind_active_workspace_thread(&tail);
+                    }
+                    Some("export") => {
+                        self.export_active_workspace_thread(&tail);
+                    }
+                    Some("mission") => {
+                        self.set_active_thread_mission(&tail);
+                    }
                     Some("list") | None => {
                         self.thread_switcher_cursor = self.active_thread_idx;
                         self.thread_switcher_open = true;

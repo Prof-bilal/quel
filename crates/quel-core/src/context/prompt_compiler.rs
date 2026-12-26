@@ -31,6 +31,104 @@ pub struct CompiledPrompt {
     pub cache_breakpoints_used: usize,
 }
 
+/// Inputs for the Phase 2A thread prelude injected ahead of turn history.
+#[derive(Debug, Clone, Default)]
+pub struct ThreadPreludeInput {
+    pub thread_id: String,
+    pub title: String,
+    pub owner_bot_id: String,
+    pub parent_thread_id: String,
+    pub mission_task_id: String,
+    pub thread_kind: String,
+    pub compacted_summary: String,
+    pub pins: Vec<(String, String)>,
+    pub parent_summary: String,
+    pub parent_pins: Vec<(String, String)>,
+}
+
+/// Deterministic extractive summary: first, evenly spaced, and last lines.
+/// Same input always yields the same output. No model call.
+pub fn summarize_messages_deterministic(messages: &[(String, String)], max_lines: usize) -> String {
+    if messages.is_empty() || max_lines == 0 {
+        return String::new();
+    }
+    let mut idxs: Vec<usize> = Vec::new();
+    idxs.push(0);
+    if messages.len() > 1 {
+        idxs.push(messages.len() - 1);
+    }
+    if messages.len() > 2 && max_lines > 2 {
+        let inner = max_lines
+            .saturating_sub(2)
+            .min(messages.len().saturating_sub(2));
+        for i in 1..=inner {
+            let idx = i * (messages.len() - 1) / (inner + 1);
+            if idx > 0 && idx < messages.len() - 1 && !idxs.contains(&idx) {
+                idxs.push(idx);
+            }
+        }
+    }
+    idxs.sort_unstable();
+    idxs.dedup();
+    if idxs.len() > max_lines {
+        idxs.truncate(max_lines);
+    }
+    let mut out = String::new();
+    for idx in idxs {
+        let (role, body) = &messages[idx];
+        let collapsed: String = body.split_whitespace().collect::<Vec<_>>().join(" ");
+        let snippet: String = collapsed.chars().take(140).collect();
+        if snippet.is_empty() {
+            continue;
+        }
+        out.push_str(&format!("- {role}: {snippet}\n"));
+    }
+    out
+}
+
+/// Stable prelude block: identity, mission, compacted summary, pins, optional parent context.
+pub fn compile_thread_prelude(input: &ThreadPreludeInput) -> String {
+    let mut out = String::from("[THREAD_PRELUDE]\n");
+    out.push_str(&format!("thread: {}\n", input.thread_id));
+    if !input.title.is_empty() {
+        out.push_str(&format!("title: {}\n", input.title));
+    }
+    if !input.owner_bot_id.is_empty() {
+        out.push_str(&format!("owner: {}\n", input.owner_bot_id));
+    }
+    if !input.thread_kind.is_empty() {
+        out.push_str(&format!("kind: {}\n", input.thread_kind));
+    }
+    if !input.parent_thread_id.is_empty() {
+        out.push_str(&format!("parent: {}\n", input.parent_thread_id));
+    }
+    if !input.mission_task_id.is_empty() {
+        out.push_str(&format!("mission_task_id: {}\n", input.mission_task_id));
+    }
+    if !input.compacted_summary.trim().is_empty() {
+        out.push_str("[COMPACTED_SUMMARY]\n");
+        out.push_str(input.compacted_summary.trim());
+        out.push('\n');
+    }
+    if !input.pins.is_empty() {
+        out.push_str("[PINNED]\n");
+        for (role, body) in &input.pins {
+            out.push_str(&format!("{role}: {body}\n"));
+        }
+    }
+    if !input.parent_summary.trim().is_empty() || !input.parent_pins.is_empty() {
+        out.push_str("[PARENT_CONTEXT]\n");
+        if !input.parent_summary.trim().is_empty() {
+            out.push_str(input.parent_summary.trim());
+            out.push('\n');
+        }
+        for (role, body) in &input.parent_pins {
+            out.push_str(&format!("{role}: {body}\n"));
+        }
+    }
+    out
+}
+
 /// Compiles prompts in strict universal Prompt-Cache Prefix Order:
 /// `[1. Sorted Compact Tool Defs] -> [2. Static System + Sorted Taste Constitution + Repo Skeleton]`
 /// `-> [3. Stable Turn History with Observation Masking (W=4)] -> [4. Volatile Tail (deltas + user query)]`
@@ -691,6 +789,58 @@ fn build_role_boundary_prompt_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deterministic_summarizer_is_stable_and_extractive() {
+        let msgs = vec![
+            ("User".into(), "Plan the sandbox mounts".into()),
+            ("@builder".into(), "Checking bwrap flags".into()),
+            ("User".into(), "Also pin the workspace".into()),
+            ("@builder".into(), "Pinned /tmp/proj".into()),
+            ("User".into(), "Ship it".into()),
+        ];
+        let a = summarize_messages_deterministic(&msgs, 3);
+        let b = summarize_messages_deterministic(&msgs, 3);
+        assert_eq!(a, b);
+        assert!(a.contains("Plan the sandbox mounts"));
+        assert!(a.contains("Ship it"));
+        assert_eq!(summarize_messages_deterministic(&[], 4), "");
+    }
+
+    #[test]
+    fn thread_prelude_includes_pins_summary_and_mission() {
+        let prelude = compile_thread_prelude(&ThreadPreludeInput {
+            thread_id: "thread:abc".into(),
+            title: "Fix bwrap".into(),
+            owner_bot_id: "@builder".into(),
+            parent_thread_id: "thread:parent".into(),
+            mission_task_id: "task-9".into(),
+            thread_kind: "btw".into(),
+            compacted_summary: "- User: earlier work\n".into(),
+            pins: vec![("User".into(), "keep this".into())],
+            parent_summary: "- User: parent note\n".into(),
+            parent_pins: vec![],
+        });
+        assert!(prelude.starts_with("[THREAD_PRELUDE]"));
+        assert!(prelude.contains("mission_task_id: task-9"));
+        assert!(prelude.contains("[COMPACTED_SUMMARY]"));
+        assert!(prelude.contains("[PINNED]"));
+        assert!(prelude.contains("keep this"));
+        assert!(prelude.contains("[PARENT_CONTEXT]"));
+        let again = compile_thread_prelude(&ThreadPreludeInput {
+            thread_id: "thread:abc".into(),
+            title: "Fix bwrap".into(),
+            owner_bot_id: "@builder".into(),
+            parent_thread_id: "thread:parent".into(),
+            mission_task_id: "task-9".into(),
+            thread_kind: "btw".into(),
+            compacted_summary: "- User: earlier work\n".into(),
+            pins: vec![("User".into(), "keep this".into())],
+            parent_summary: "- User: parent note\n".into(),
+            parent_pins: vec![],
+        });
+        assert_eq!(prelude, again);
+    }
 
     #[test]
     fn enforces_prefix_order_observation_masking_and_anthropic_cap() {
