@@ -259,6 +259,11 @@ impl App {
         }) {
             self.pending_action_approval = None;
         }
+        self.pending_action_queue.retain(|c| {
+            c.thread_id != thread_id
+                || matches!(c.kind, PendingActionKind::WardenEgressBlocked { .. })
+        });
+        self.promote_next_action_approval();
         if let Some(tx) = &self.dispatch_tx {
             let _ = tx.send(BackendDispatch::CancelTurn {
                 thread_id: thread_id.to_string(),
@@ -347,6 +352,11 @@ impl App {
         }) {
             self.pending_action_approval = None;
         }
+        self.pending_action_queue.retain(|c| {
+            c.thread_id != thread_id
+                || matches!(c.kind, PendingActionKind::WardenEgressBlocked { .. })
+        });
+        self.promote_next_action_approval();
         let block = format!("⚠ Turn failed: {}", error.trim());
         let persisted = self.with_turn_message(thread_id, &bot_handle, placeholder_idx, |last| {
             if last.body.trim().is_empty()
@@ -1096,6 +1106,12 @@ impl App {
                 is_kickoff: false,
             };
 
+            self.maybe_enqueue_plainchunks_manual_approval(
+                &prepared.thread_id,
+                &prepared.bot_handle,
+                &prepared.runtime,
+                &prepared.user_prompt,
+            );
             self.dispatch_prepared_turn(prepared, effective_perm);
             return;
         }
@@ -1125,6 +1141,99 @@ impl App {
             bot: active_target_handle,
             task: text,
         });
+    }
+
+    /// Dispatch a BTW question against `btw_thread_id` without touching the parent chat pane.
+    pub fn dispatch_btw_question(&mut self, btw_thread_id: &str, bot_handle: &str, question: &str) {
+        if let Some(store) = &self.store {
+            let user_msg = ChatMessage {
+                sender: "You".into(),
+                handle: "@you".into(),
+                timestamp: "now".into(),
+                body: question.to_string(),
+                thinking: None,
+                thinking_expanded: false,
+                tool_calls: Vec::new(),
+                duration_ms: None,
+                ask_card: None,
+                is_user: true,
+            };
+            let _ = store.append_message(btw_thread_id, "direct", &user_msg, None);
+        }
+
+        let bot_opt = self
+            .state
+            .bots
+            .iter()
+            .find(|b| b.handle == bot_handle)
+            .cloned();
+        if self.dispatch_tx.is_some() {
+            let mut system_prompt = bot_opt
+                .as_ref()
+                .map(|b| {
+                    build_charter_status_context(
+                        b,
+                        &self.state.bots,
+                        &self.state.kanban_tasks,
+                        &self.state.approvals,
+                    )
+                })
+                .unwrap_or_else(|| "You are a helpful, concise Quel engineering assistant.".into());
+            if let Some(store) = self.store.clone()
+                && let Ok(prelude) = store.compile_thread_prelude_text(btw_thread_id)
+                && !prelude.trim().is_empty()
+            {
+                system_prompt.push_str("\n\n");
+                system_prompt.push_str(&prelude);
+            }
+            let (runtime, model, effort) = if let Some(ref bot) = bot_opt {
+                let prov = if !bot.provider.trim().is_empty() {
+                    bot.provider.clone()
+                } else {
+                    bot.runtime.clone()
+                };
+                let mdl = if !bot.model.trim().is_empty() {
+                    bot.model.clone()
+                } else {
+                    default_model_for_provider(&prov).to_string()
+                };
+                let eff = if !bot.effort.trim().is_empty() {
+                    bot.effort.clone()
+                } else {
+                    "high".to_string()
+                };
+                (prov, mdl, eff)
+            } else {
+                (
+                    self.active_provider.clone(),
+                    self.active_model.clone(),
+                    self.active_effort.clone(),
+                )
+            };
+            let (runtime, model) = self.route_non_coding_native(bot_opt.as_ref(), runtime, model);
+            let project_dir = self.active_project_dir();
+            let prepared = PendingExecutionApproval {
+                thread_id: btw_thread_id.to_string(),
+                bot_handle: bot_handle.to_string(),
+                runtime,
+                model,
+                effort,
+                cwd: project_dir,
+                system_prompt,
+                user_prompt: question.to_string(),
+                original_text: question.to_string(),
+                delegation_origin: None,
+                is_kickoff: false,
+            };
+            self.dispatch_prepared_turn(prepared, self.permission_mode);
+            return;
+        }
+
+        if let Some(card) = &mut self.btw_card
+            && card.btw_thread_id == btw_thread_id
+        {
+            card.answer = format!("BTW (demo): {question}");
+        }
     }
 
     pub fn dispatch_bot_in_shared_thread(
@@ -1600,24 +1709,39 @@ impl App {
         summary: String,
     ) {
         let lower_name = name.to_lowercase();
-        let maybe_action = if matches!(
-            lower_name.as_str(),
-            "edit"
-                | "write"
-                | "edit_file"
-                | "write_file"
-                | "patch"
-                | "str_replace"
-                | "notebook_edit"
-        ) {
+        let maybe_action = if [
+            "edit",
+            "write",
+            "edit_file",
+            "write_file",
+            "patch",
+            "str_replace",
+            "notebook_edit",
+            "apply_patch",
+            "file_edit",
+        ]
+        .iter()
+        .any(|n| lower_name.contains(n))
+        {
             Some(PendingActionKind::FileEdit {
                 path: summary.clone(),
                 diff_preview: format!("~ {name} {summary}"),
             })
-        } else if matches!(
-            lower_name.as_str(),
-            "bash" | "shell" | "run_command" | "exec" | "terminal"
-        ) {
+        } else if [
+            "bash",
+            "shell",
+            "run_command",
+            "exec",
+            "terminal",
+            "execute",
+            "run_shell",
+            "shell_exec",
+            "bash_tool",
+            "command",
+        ]
+        .iter()
+        .any(|n| lower_name.contains(n))
+        {
             Some(PendingActionKind::ShellCommand {
                 command: summary.clone(),
             })
@@ -1726,6 +1850,12 @@ impl App {
         } else {
             (String::new(), None)
         };
+        if let Some(card) = &mut self.btw_card
+            && card.btw_thread_id == thread_id
+        {
+            card.answer.push_str(delta);
+            return;
+        }
         self.with_turn_message(thread_id, &bot_handle, placeholder_idx, |target| {
             if target.body.starts_with("(running ") && target.body.ends_with("...)") {
                 target.body.clear();
@@ -1779,7 +1909,6 @@ impl App {
         let captured_ask_card = finished_run
             .as_ref()
             .and_then(|r| r.captured_ask_card.clone());
-
         let is_visible_thread = self.thread_matches_active_direct(thread_id);
         let handle_fallback = thread_id
             .strip_prefix("direct:")
@@ -1787,12 +1916,14 @@ impl App {
             .unwrap_or("@bot")
             .to_string();
 
-        // Clear any stale tool-approval card belonging to this finished turn before checking new bot actions.
-        if self.pending_action_approval.as_ref().is_some_and(|c| {
-            c.thread_id == thread_id
-                && !matches!(c.kind, PendingActionKind::WardenEgressBlocked { .. })
-        }) {
+        // Drop auto-approved tool cards when the turn ends; keep manual approvals until [y]/[a]/[n].
+        if let Some(card) = self.pending_action_approval.as_ref()
+            && card.thread_id == thread_id
+            && !matches!(card.kind, PendingActionKind::WardenEgressBlocked { .. })
+            && self.is_action_auto_allowed_for_thread(thread_id, &card.kind)
+        {
             self.pending_action_approval = None;
+            self.promote_next_action_approval();
         }
 
         let extracted_bots = extract_quel_create_bot_actions(&full_text);
@@ -1800,6 +1931,38 @@ impl App {
             quel_core::extract_quel_image_gen_blocks(&extracted_bots.cleaned_text);
         let image_requests = extracted_images.requests;
         let cleaned_reply_text = extracted_images.cleaned_text;
+
+        if let Some(card) = &mut self.btw_card
+            && card.btw_thread_id == thread_id
+        {
+            card.answer = cleaned_reply_text.clone();
+            if let Some(store) = &self.store {
+                let msg = ChatMessage {
+                    sender: if !run_bot_handle.is_empty() {
+                        run_bot_handle.trim_start_matches('@').to_string()
+                    } else {
+                        "bot".into()
+                    },
+                    handle: if !run_bot_handle.is_empty() {
+                        run_bot_handle.clone()
+                    } else {
+                        "@bot".into()
+                    },
+                    timestamp: "now".into(),
+                    body: cleaned_reply_text,
+                    thinking: run_thinking.clone(),
+                    thinking_expanded: false,
+                    tool_calls: run_tools.clone(),
+                    duration_ms: elapsed_ms,
+                    ask_card: None,
+                    is_user: false,
+                };
+                let _ = store.append_message(thread_id, "direct", &msg, None);
+            }
+            self.thread_runs.remove(&turn_id);
+            self.state.status_toast = Some(format!("Completed BTW ({model})"));
+            return;
+        }
 
         let mut created_bot_cards: Vec<String> = Vec::new();
         let creator_handle = if !run_bot_handle.is_empty() {

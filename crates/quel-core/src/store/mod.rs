@@ -793,6 +793,7 @@ impl QuelStore {
                 OR id = ?3
                 OR id LIKE ?4
              )
+             AND COALESCE(NULLIF(thread_kind, ''), 'main') != 'btw'
              ORDER BY CASE WHEN id = ?3 THEN 0 ELSE 1 END, created_at ASC, rowid ASC"
         ))?;
         let rows = stmt.query_map(
@@ -811,6 +812,42 @@ impl QuelStore {
             params![new_title.trim(), now, thread_id],
         )?;
         Ok(rows > 0)
+    }
+
+    /// Ensure `direct:@bot` exists and is attached to `project_path` when empty.
+    pub fn ensure_direct_bot_thread(
+        &self,
+        project_path: &str,
+        bot_handle: &str,
+    ) -> Result<WorkspaceThread> {
+        let bot = normalize_bot_handle(bot_handle);
+        let id = format!("direct:{bot}");
+        let now = Utc::now().timestamp();
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO threads (id, kind, project_path, default_bot_handle, owner_bot_id, title,
+                    created_at, updated_at, thread_kind)
+                 VALUES (?1, 'direct', ?2, ?3, ?3, 'main', ?4, ?4, 'main')
+                 ON CONFLICT(id) DO UPDATE SET
+                    project_path = CASE
+                        WHEN threads.project_path = '' THEN excluded.project_path
+                        ELSE threads.project_path
+                    END,
+                    owner_bot_id = CASE
+                        WHEN threads.owner_bot_id = '' THEN excluded.owner_bot_id
+                        ELSE threads.owner_bot_id
+                    END,
+                    default_bot_handle = CASE
+                        WHEN threads.default_bot_handle = '' THEN excluded.default_bot_handle
+                        ELSE threads.default_bot_handle
+                    END,
+                    updated_at = excluded.updated_at",
+                params![id, project_path, bot, now],
+            )?;
+            Ok(())
+        })?;
+        self.get_workspace_thread(&id)?
+            .ok_or_else(|| anyhow::anyhow!("direct thread missing after ensure"))
     }
 
     pub fn ensure_default_workspace_thread(

@@ -247,10 +247,11 @@ impl MissionRunner {
         }
         let mut created = Vec::new();
         for (title, bot, scope) in tracks {
-            let forked = self.store.fork_workspace_thread(
+            let forked = self.store.fork_workspace_thread_in_project(
                 source_thread_id,
                 &self.owner_bot,
                 Some(&format!("split · {title}")),
+                Some(self.project_path.as_str()),
             )?;
             let task_id = QuelStore::new_mission_task_id();
             self.store
@@ -289,23 +290,31 @@ impl MissionRunner {
         if !mission.locked {
             bail!("lock the mission before /split race");
         }
-        let workers: Vec<String> = bots
+        let mut workers: Vec<String> = bots
             .iter()
             .map(|b| normalize_bot_handle(b))
             .filter(|b| !b.is_empty())
             .take(max_parallel_bots())
             .collect();
+        if workers.is_empty() {
+            bail!("race needs at least one worker bot");
+        }
+        // One bot can still race two isolated worktrees on an 8 GB laptop.
+        while workers.len() < 2 && workers.len() < max_parallel_bots() {
+            workers.push(workers[0].clone());
+        }
         if workers.len() < 2 {
-            bail!("race needs two worker bots");
+            bail!("race needs two worker slots");
         }
         let race_group = format!("race:{}", mission_id);
         let mut created = Vec::new();
         for (idx, bot) in workers.iter().enumerate() {
             let title = format!("race-{}", idx + 1);
-            let forked = self.store.fork_workspace_thread(
+            let forked = self.store.fork_workspace_thread_in_project(
                 source_thread_id,
                 &self.owner_bot,
                 Some(&format!("race · {bot}")),
+                Some(self.project_path.as_str()),
             )?;
             let task_id = QuelStore::new_mission_task_id();
             self.store
@@ -342,6 +351,7 @@ impl MissionRunner {
             .ok_or_else(|| anyhow!("mission not found"))?;
         for task in self.store.list_mission_tasks(mission_id)? {
             self.store.update_mission_task_status(&task.id, "aborted")?;
+            cleanup_race_worktree(&self.project_path, &task.worktree_path);
         }
         mission.status = "aborted".into();
         mission.updated_at = Utc::now().timestamp();
@@ -363,13 +373,46 @@ impl MissionRunner {
                 "aborted"
             };
             self.store.update_mission_task_status(&task.id, status)?;
+            if task.id != winner.id {
+                cleanup_race_worktree(&self.project_path, &task.worktree_path);
+            }
         }
         if let Some(mut mission) = self.store.get_mission(mission_id)? {
             mission.status = "done".into();
             mission.updated_at = Utc::now().timestamp();
             self.store.update_mission(&mission)?;
         }
+        cleanup_race_worktree(&self.project_path, &winner.worktree_path);
         Ok(winner)
+    }
+}
+
+fn cleanup_race_worktree(project_path: &str, worktree_path: &str) {
+    let root = Path::new(project_path);
+    let dest = Path::new(worktree_path);
+    if worktree_path.trim().is_empty() || dest == root {
+        return;
+    }
+    let race_root = root.join(".quel").join("race");
+    if !dest.starts_with(&race_root) {
+        return;
+    }
+    if root.join(".git").exists() {
+        let _ = Command::new("git")
+            .args(["worktree", "remove", "--force", worktree_path])
+            .current_dir(root)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        let _ = Command::new("git")
+            .args(["worktree", "prune"])
+            .current_dir(root)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    if dest.exists() {
+        let _ = std::fs::remove_dir_all(dest);
     }
 }
 
@@ -392,6 +435,8 @@ fn prepare_race_worktree(project_path: &str, task_id: &str) -> Result<String> {
                 "HEAD",
             ])
             .current_dir(root)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .status();
         if status.map(|s| s.success()).unwrap_or(false) {
             return Ok(dest.to_string_lossy().into_owned());

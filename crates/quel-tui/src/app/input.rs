@@ -893,6 +893,25 @@ impl App {
             return;
         }
 
+        if self.btw_card.is_some() && key.code == KeyCode::Esc {
+            self.close_btw_card();
+            return;
+        }
+
+        if self.mission_brief_open {
+            match key.code {
+                KeyCode::Esc => {
+                    self.mission_brief_open = false;
+                    return;
+                }
+                KeyCode::Enter if self.composer_text().trim().is_empty() => {
+                    self.confirm_mission_brief_split();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
         // /create-bot, /create-skill, /schedule, and [+] folder picker modals take precedence
         if self.folder_picker.is_some() {
             self.handle_folder_picker_key(key);
