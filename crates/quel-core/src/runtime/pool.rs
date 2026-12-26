@@ -1005,9 +1005,8 @@ fn launch_generic_protocol_daemon_with_args(
                 }
             }
         }
-        let read_only_devin = key.runtime_id == "devin"
-            && spec.write_paths.is_empty()
-            && !spec.run_shell;
+        let read_only_devin =
+            key.runtime_id == "devin" && spec.write_paths.is_empty() && !spec.run_shell;
         let real_bin = std::fs::canonicalize(&bin).unwrap_or_else(|_| bin.clone());
         super::apply_runtime_profile(&key.runtime_id, &real_bin, sandbox.network_mode, &mut spec);
         if key.runtime_id == "devin" {
@@ -2429,9 +2428,13 @@ done
             "content": { "type": "text", "text": "checking files" }
         });
         let msg_events = acp_update_to_events(&message, &mut tools);
-        assert!(matches!(msg_events.as_slice(), [TurnEvent::Delta(text)] if text == "## Heading\n**bold**"));
+        assert!(
+            matches!(msg_events.as_slice(), [TurnEvent::Delta(text)] if text == "## Heading\n**bold**")
+        );
         let thought_events = acp_update_to_events(&thought, &mut tools);
-        assert!(matches!(thought_events.as_slice(), [TurnEvent::Thinking(text)] if text == "checking files"));
+        assert!(
+            matches!(thought_events.as_slice(), [TurnEvent::Thinking(text)] if text == "checking files")
+        );
     }
 
     #[test]

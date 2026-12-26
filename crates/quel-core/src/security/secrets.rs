@@ -519,7 +519,6 @@ mod tests {
     }
 }
 
-
 // ---- Consolidated OS keychain secret store (moved from crate::secrets) ----
 use crate::traits::{SecretBackendKind, SecretError, SecretStore};
 use async_trait::async_trait;

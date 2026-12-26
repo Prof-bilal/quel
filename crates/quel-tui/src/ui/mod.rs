@@ -1468,7 +1468,7 @@ fn render_agent_login_modal(frame: &mut Frame, prompt: &crate::app::AgentLoginPr
 
     frame.render_widget(
         Paragraph::new(lines)
-            .block(theme::modal_block(&format!(
+            .block(theme::modal_block(format!(
                 "Agent Login · {}",
                 prompt.label
             )))

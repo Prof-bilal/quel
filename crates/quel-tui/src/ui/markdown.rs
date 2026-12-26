@@ -340,9 +340,7 @@ fn next_markdown_link(text: &str) -> Option<(usize, usize, usize, usize)> {
     while let Some(rel_start) = text[search_from..].find('[') {
         let start = search_from + rel_start;
         let label_start = start + 1;
-        let Some(label_end_rel) = text[label_start..].find(']') else {
-            return None;
-        };
+        let label_end_rel = text[label_start..].find(']')?;
         let label_end = label_start + label_end_rel;
         let after_label = label_end + 1;
         if text[after_label..].starts_with('(') {
@@ -364,7 +362,11 @@ fn parse_inline_spans(text: &str) -> Vec<Span<'static>> {
     let bold = || plain().add_modifier(Modifier::BOLD);
     let italic = || plain().add_modifier(Modifier::ITALIC);
     let code = || Style::default().fg(INLINE_CODE_FG).bg(theme::SURFACE);
-    let link = || Style::default().fg(INLINE_CODE_FG).add_modifier(Modifier::UNDERLINED);
+    let link = || {
+        Style::default()
+            .fg(INLINE_CODE_FG)
+            .add_modifier(Modifier::UNDERLINED)
+    };
 
     let mut spans = Vec::new();
     let mut rest = text;

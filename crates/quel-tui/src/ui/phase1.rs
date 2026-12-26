@@ -109,6 +109,7 @@ fn is_search_tool(lower_name: &str) -> bool {
     )
 }
 
+#[allow(dead_code)]
 fn is_edit_tool(lower_name: &str) -> bool {
     matches!(
         lower_name,
@@ -161,6 +162,7 @@ fn tool_row_detail(tc: &quel_core::ToolCallRecord) -> String {
 }
 
 /// Group live child tool calls into compact Claude Code-style counters.
+#[allow(dead_code)]
 pub fn format_live_tool_summary(tool_calls: &[quel_core::ToolCallRecord]) -> String {
     let (mut reads, mut searches, mut edits, mut cmds, mut other) =
         (0usize, 0usize, 0usize, 0usize, 0usize);
@@ -450,6 +452,7 @@ pub fn live_activity_label(
     live_phase_label(run, msg_body)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_live_activity_header<'a>(
     lines: &mut Vec<Line<'a>>,
     run: &crate::app::ThreadRunState,

@@ -291,7 +291,7 @@ const MODAL_CANONICALS: &[&str] = &[
 ];
 
 fn first_token(raw: &str) -> &str {
-    raw.trim().split_whitespace().next().unwrap_or("")
+    raw.split_whitespace().next().unwrap_or("")
 }
 
 fn normalize_token(raw: &str) -> String {
