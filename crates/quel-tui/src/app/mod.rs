@@ -6222,9 +6222,7 @@ mod tests {
         app.execute_slash_command("/thread btw side note");
         assert!(app.btw_card.is_some());
         assert!(
-            app.workspace_threads
-                .iter()
-                .all(|t| t.thread_kind != "btw"),
+            app.workspace_threads.iter().all(|t| t.thread_kind != "btw"),
             "BTW cards must not appear in THREADS"
         );
         app.close_btw_card();
@@ -8098,7 +8096,10 @@ mod tests {
         let parent_len = parent_before.len();
         app.execute_slash_command("/thread btw What rust edition?");
         let card = app.btw_card.clone().expect("btw card");
-        assert_eq!(app.active_thread_key_for_bot("@bot1"), card.parent_thread_id);
+        assert_eq!(
+            app.active_thread_key_for_bot("@bot1"),
+            card.parent_thread_id
+        );
         app.append_stream_delta(&card.btw_thread_id, "edition ");
         app.append_stream_delta(&card.btw_thread_id, "2024");
         assert_eq!(
@@ -8115,13 +8116,9 @@ mod tests {
             Some("This repo uses Rust edition 2024.")
         );
         assert_eq!(app.state.direct_messages.len(), parent_len);
-        assert!(
-            app.state
-                .direct_messages
-                .iter()
-                .all(|m| !m.body.contains("What rust edition?")
-                    && !m.body.contains("Rust edition 2024"))
-        );
+        assert!(app.state.direct_messages.iter().all(
+            |m| !m.body.contains("What rust edition?") && !m.body.contains("Rust edition 2024")
+        ));
         assert!(
             app.workspace_threads
                 .iter()

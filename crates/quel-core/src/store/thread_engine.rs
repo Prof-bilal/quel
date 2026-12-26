@@ -758,10 +758,7 @@ mod tests {
                 .any(|t| t.id == forked.id && t.parent_thread_id == "direct:@botA"),
             "forked thread must appear in the active project sidebar list"
         );
-        let source = store
-            .get_workspace_thread("direct:@botA")
-            .unwrap()
-            .unwrap();
+        let source = store.get_workspace_thread("direct:@botA").unwrap().unwrap();
         assert_eq!(source.project_path, "/tmp/stale-project");
     }
 
@@ -786,7 +783,9 @@ mod tests {
             .list_workspace_threads_for_bot("/tmp/p2a", "@botA")
             .unwrap();
         assert!(
-            listed.iter().all(|t| t.thread_kind != "btw" && t.id != btw.id),
+            listed
+                .iter()
+                .all(|t| t.thread_kind != "btw" && t.id != btw.id),
             "BTW threads stay off the THREADS sidebar list"
         );
     }
