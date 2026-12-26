@@ -26,3 +26,10 @@ exceptions = [
 [bans]
 multiple-versions = "warn"
 wildcards = "allow"
+
+[advisories]
+# chrono is still widely used; Quel only needs Utc::now / from_timestamp.
+# Tracked follow-up: migrate those call sites to the `time` crate.
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "chrono still required for a few Utc timestamp helpers; migrate to time/jiff in a follow-up" },
+]
