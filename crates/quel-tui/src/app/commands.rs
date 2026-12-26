@@ -818,7 +818,7 @@ impl App {
             "/skills" => {
                 let rest: Vec<&str> = parts.collect();
                 let lessons = arg.is_some_and(|a| a.eq_ignore_ascii_case("list"))
-                    && rest.iter().any(|a| *a == "--lessons");
+                    && rest.contains(&"--lessons");
                 if lessons {
                     self.open_modal(Screen::Lessons);
                     self.state.status_toast = Some("AgentTube .qlesson Library (Phase 7)".into());

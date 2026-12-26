@@ -242,7 +242,7 @@ pub fn build_creative_director_system_rule(bot: &Bot) -> Option<String> {
     };
 
     Some(format!(
-                    "=== CREATIVE DIRECTOR IMAGE GENERATION RULE ===\n\
+        "=== CREATIVE DIRECTOR IMAGE GENERATION RULE ===\n\
          Whenever the user asks to create, design, or generate an image, follow these steps strictly:\n\
          Step 1: Read your bot instructions, `studio-bible.json` (if present), and relevant repo context.\n\
          {step_2}\n\

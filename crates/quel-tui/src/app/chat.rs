@@ -697,7 +697,11 @@ impl App {
         }
 
         // Unknown-@handle quick-spawn check
-        if let Some(unknown) = find_unknown_mention(&text, &self.state.bots) {
+        // Director planning prompts can contain example @handles in the contract
+        // text. Never hijack an in-flight video plan into quick-spawn confirm.
+        if self.pending_video_plan.is_none()
+            && let Some(unknown) = find_unknown_mention(&text, &self.state.bots)
+        {
             self.pending_quick_spawn = Some(PendingQuickSpawn {
                 handle: unknown.clone(),
                 prompt: text,
@@ -1746,7 +1750,8 @@ impl App {
         }
 
         let extracted_bots = extract_quel_create_bot_actions(&full_text);
-        let extracted_images = quel_core::extract_quel_image_gen_blocks(&extracted_bots.cleaned_text);
+        let extracted_images =
+            quel_core::extract_quel_image_gen_blocks(&extracted_bots.cleaned_text);
         let image_requests = extracted_images.requests;
         let cleaned_reply_text = extracted_images.cleaned_text;
 

@@ -147,11 +147,30 @@ Current TUI measurements are recorded in [docs/BENCHMARK_REPORT.md](docs/BENCHMA
 | Idle CPU | **0.0%** |
 | Omarchy JSON status (`quel status --json`) | Valid JSON output |
 
-Reproduce from the repository root:
+### Grant-reviewer verification (no paid API keys)
+
+One copy-pasteable path on Linux. Demo mode needs no keys. Benchmarks need only a local release build. Warden safety checks need the MIT [Warden](https://github.com/Prof-bilal/Warden) binary on `PATH` plus Bubblewrap / cgroup v2 (standard on modern Linux).
 
 ```bash
+# 0) deps (Debian/Ubuntu)
+sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config bubblewrap ffmpeg curl
+# optional: install Warden from GitHub Releases (linux-amd64 example)
+mkdir -p "$HOME/.local/bin"
+curl -fsSL -o "$HOME/.local/bin/warden" \
+  "https://github.com/Prof-bilal/Warden/releases/download/v0.2.0-beta.13/warden-linux-amd64"
+chmod +x "$HOME/.local/bin/warden"
+export PATH="$HOME/.local/bin:$PATH"
+warden doctor
+
+# 1) demo TUI (no API keys)
+cargo run -p quel-tui -- --demo
+
+# 2) reproducible TUI memory/startup benchmarks
 cargo build --release --workspace
 python3 scripts/benchmark-tui.py --binary target/release/quel --runs 20 --idle-secs 10.0 --output docs/BENCHMARK_REPORT.md
+
+# 3) tests + Warden safety canaries (T1–T5)
+bash scripts/verify.sh
 ```
 
 Earlier `omarchy_botd` proof-of-concept daemon measurements are in [bench/BENCHMARK_REPORT.md](bench/BENCHMARK_REPORT.md). They are not full-TUI measurements.
@@ -188,11 +207,11 @@ Related repositories:
 
 - Linux is the primary target. Warden uses Linux sandboxing and the UI targets a modern terminal.
 - Rust stable toolchain with Rust 2024 edition support.
-- `pkg-config` and `libdbus-1-dev` on Debian/Ubuntu for keyring/D-Bus support:
+- `pkg-config` and `libdbus-1-dev` on Debian/Ubuntu for keyring/D-Bus support. `ffmpeg` and `bubblewrap` are needed for media tests and the Warden safety suite:
   ```bash
-  sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config
+  sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config ffmpeg bubblewrap curl
   ```
-- A [Warden](https://github.com/Prof-bilal/Warden) binary on `PATH` for live agent turns. Check readiness with `warden doctor`.
+- A [Warden](https://github.com/Prof-bilal/Warden) binary on `PATH` for live agent turns and safety checks. Check readiness with `warden doctor`.
 
 ## Quickstart
 
@@ -239,5 +258,11 @@ cargo run -p quel-tui -- --run-job <job-id>      # one-shot scheduled job runner
 
 ## License
 
-Open-source use is under **AGPL-3.0-only** (see [LICENSE](LICENSE)). Commercial licensing is available
-separately for organizations that cannot comply with AGPL-3.0.
+| Component | License | What it covers |
+|---|---|---|
+| **Quel** (this repository: TUI, core runtime, orchestration, tests) | **AGPL-3.0-only** | See [LICENSE](LICENSE) |
+| **[Warden](https://github.com/Prof-bilal/Warden)** (sandbox companion) | **MIT** | Separate repository; deny-by-default agent sandbox |
+
+**Open-source guarantee for funders:** all core runtime, TUI, sandboxing integration, and testing features in this repository are fully open source. There is no paywalled core functionality.
+
+**Optional commercial license:** available only as an enterprise exception for organizations that cannot comply with AGPL-3.0 (for example, some proprietary product distributions). It does not replace or shrink the AGPL open-source edition, and it does not unlock otherwise closed core features.

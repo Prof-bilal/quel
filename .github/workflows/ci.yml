@@ -2,6 +2,13 @@ name: CI
 on:
   push:
   pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  # Pin a published Warden preview release (MIT). `releases/latest` can lag
+  # behind the beta channel that Quel's safety suite expects.
+  WARDEN_RELEASE: v0.2.0-beta.13
+
 jobs:
   ci:
     runs-on: ubuntu-latest
@@ -11,10 +18,16 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      - run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config
-      - run: cargo fmt --check
-      - run: cargo clippy --workspace -- -D warnings
-      - run: cargo test --workspace
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libdbus-1-dev pkg-config ffmpeg
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --workspace
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check
@@ -25,7 +38,28 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config bubblewrap curl
-      - run: curl -fsSL https://raw.githubusercontent.com/Prof-bilal/Warden/main/install.sh | sh
-      - run: echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-      - run: bash scripts/verify.sh
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libdbus-1-dev pkg-config bubblewrap curl ffmpeg
+      - name: Install Warden (MIT sandbox binary)
+        run: |
+          set -euo pipefail
+          arch="$(uname -m)"
+          case "$arch" in
+            x86_64|amd64) asset="warden-linux-amd64" ;;
+            aarch64|arm64) asset="warden-linux-arm64" ;;
+            *) echo "Unsupported arch: $arch" >&2; exit 1 ;;
+          esac
+          url="https://github.com/Prof-bilal/Warden/releases/download/${WARDEN_RELEASE}/${asset}"
+          echo "Downloading $url"
+          curl -fsSL -o /tmp/warden "$url"
+          chmod +x /tmp/warden
+          mkdir -p "$HOME/.local/bin"
+          mv /tmp/warden "$HOME/.local/bin/warden"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.local/bin:$PATH"
+          warden --version
+          warden doctor
+      - name: End-to-end verify (tests + Warden safety suite)
+        run: bash scripts/verify.sh

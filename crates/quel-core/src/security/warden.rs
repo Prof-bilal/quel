@@ -544,7 +544,8 @@ const PREFLIGHT_FAIL_TTL: Duration = Duration::from_secs(5);
 static PREFLIGHT_CACHE: LazyLock<RwLock<HashMap<PathBuf, Instant>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
 
-static SECRET_SCAN_CACHE: LazyLock<RwLock<HashMap<PathBuf, (u64, Result<(), String>)>>> =
+type SecretScanCache = HashMap<PathBuf, (u64, Result<(), String>)>;
+static SECRET_SCAN_CACHE: LazyLock<RwLock<SecretScanCache>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
 
 fn worktree_mtime_fingerprint(root: &Path) -> u64 {
@@ -1836,7 +1837,11 @@ mod tests {
             let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "policy file must have 0600 permissions");
         }
-        assert!(runner.write_policy_file_with_digest("../bad", &spec).is_err());
+        assert!(
+            runner
+                .write_policy_file_with_digest("../bad", &spec)
+                .is_err()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

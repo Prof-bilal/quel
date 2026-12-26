@@ -390,6 +390,7 @@ impl ActiveStudioJob {
         (((done + partial) / self.steps.len() as f64) * 100.0).round() as u8
     }
 
+    #[allow(dead_code)]
     pub fn render_markdown(&self, spinner: &str) -> String {
         self.render_markdown_in_workspace(spinner, None)
     }
@@ -465,7 +466,7 @@ pub fn sanitize_footer_paths(raw: &str) -> String {
             out.push_str("~/");
             out.push_str(inner);
         } else {
-            out.push_str("~");
+            out.push('~');
         }
         rest = &after_home[seg_end..];
     }

@@ -1,14 +1,25 @@
-# Quel — Best MIT/Apache-2.0 Base Repo & One-Time-Pay Commercialization Plan
+# Quel — Commercialization Research Notes (Historical)
 
-> **Synthesis of 2 Deep-Research Tracks** (Open-Source Base Repo & License Audit · One-Time Payment Pricing & 2026 Market Viability).
+> **Status for grant reviewers:** this file is **historical research / planning notes**.
+> It is **not** Quel's current license policy.
+>
+> **Current licensing (authoritative):**
+> - **Quel** (this repo: runtime, TUI, orchestration, tests) is **AGPL-3.0-only**.
+> - **[Warden](https://github.com/Prof-bilal/Warden)** is **MIT**.
+> - All core runtime, TUI, sandboxing integration, and testing features are open source with **no paywalled core**.
+> - Any commercial license is an **optional enterprise AGPL exception** for organizations that cannot comply with AGPL-3.0 — it does not unlock closed core features.
+>
+> See the License section in [README.md](../README.md).
+
+> **Synthesis of 2 Deep-Research Tracks** (Open-Source Base Repo & License Audit · One-Time Payment Pricing & 2026 Market Viability). Kept for internal planning context only.
 
 ---
 
-## 1. Best MIT / Apache-2.0 Base Repo to Fork & Commercialize
+## 1. Historical note: permissive base-repo research
 
-### Legal Reality Check
-**YES** — both **MIT** and **Apache-2.0** legally permit forking, modifying/replacing the UI, adding closed-source proprietary features (`quel-mind`, `.qlesson`, REA/Security Lab), rebranding as **Quel**, and selling it commercially. You must only:
-1. Preserve upstream copyright + `LICENSE` text (and any `NOTICE` file for Apache-2.0) in your distributed app/About screen.
+### Legal Reality Check (research context only)
+Permissive licenses such as **MIT** and **Apache-2.0** legally permit forking and commercial redistribution under their terms. **Quel itself is AGPL-3.0-only**; do not treat the tables below as Quel's license. If redistributing third-party MIT/Apache code you must still:
+1. Preserve upstream copyright + `LICENSE` text (and any `NOTICE` file for Apache-2.0) in distributed artifacts.
 2. Mark modified Apache-2.0 files (brief header/changelog note).
 3. Never use upstream trademarks/logos to imply endorsement.
 
@@ -55,7 +66,7 @@
 ### Recommended Launch Pricing Table ("Pay Once, Own Forever + 1 Year of Updates")
 | Tier | Early Bird (First 200) | Standard (Tier-1) | Auto-PPP (Emerging) | Included |
 |---|---:|---:|---:|---|
-| **Free / OSS Core** | **$0** | **$0** | **$0** | Apache-2.0 Linux CLI daemon, basic sandbox, BYOK, up to 3 `.qlesson`s |
+| **Free / OSS Core** | **$0** | **$0** | **$0** | AGPL-3.0-only Quel core (TUI/runtime/tests) + MIT Warden sandbox, BYOK |
 | **Personal** (1–2 Devices) | **$29** | **$49** | **$19–$24** | Native macOS/Win/Linux app (`Alive`/`Low`), unlimited `.qlesson`s, Quel Mind, Docs Vault, 1 yr updates (optional `$24/yr` renewal) |
 | **Pro** (3 Devices) | **$59** | **$89** | **$35–$45** | Everything in Personal + REA Tab, Adversarial Security Lab, UI/Backend Rater, Video Studio, 1 yr updates (optional `$39/yr` renewal) |
 | **Founder Lifetime** | **$149** *(100 cap)* | **$199** | **$79–$99** | Pro + **lifetime updates** + 5 devices *(anchors `$49/$89` + early cash injection)* |

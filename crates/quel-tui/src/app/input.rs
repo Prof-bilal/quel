@@ -34,13 +34,13 @@ impl App {
                 }
                 let input = prompt.input.trim().to_string();
                 if input.is_empty() {
-                    if let Some(url) = &prompt.auth_url {
-                        if quel_core::open_agent_login_url(url).is_ok() {
-                            prompt.opened_browser = true;
-                            prompt.status_line =
-                                "Opened browser again. Finish sign-in there or paste the code below."
-                                    .into();
-                        }
+                    if let Some(url) = &prompt.auth_url
+                        && quel_core::open_agent_login_url(url).is_ok()
+                    {
+                        prompt.opened_browser = true;
+                        prompt.status_line =
+                            "Opened browser again. Finish sign-in there or paste the code below."
+                                .into();
                     }
                     self.agent_login_prompt = Some(prompt);
                     return;
@@ -2095,7 +2095,7 @@ impl App {
                                 .as_ref()
                                 .is_some_and(|j| j.output_path.is_some())
                         {
-                            self.open_active_studio_output();
+                            let _ = self.open_active_studio_output();
                             return;
                         }
                         let selected = self.selected_studio_image().cloned();
@@ -2119,7 +2119,7 @@ impl App {
                                     .as_ref()
                                     .is_some_and(|j| j.output_path.is_some())
                                 {
-                                    self.open_active_studio_output();
+                                    let _ = self.open_active_studio_output();
                                 } else {
                                     self.state.status_toast = Some(
                                         "No generated images yet. Run /imggen <prompt> first."

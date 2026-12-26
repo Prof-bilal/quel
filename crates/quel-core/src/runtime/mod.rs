@@ -905,7 +905,12 @@ pub const RUNTIME_DESCRIPTORS: &[RuntimeDescriptor] = &[
             "DEEPSEEK_API_KEY",
             "OPENROUTER_API_KEY",
         ],
-        home_dirs: &[".cline", ".config/cline", ".cache/cline", ".local/state/cline"],
+        home_dirs: &[
+            ".cline",
+            ".config/cline",
+            ".cache/cline",
+            ".local/state/cline",
+        ],
         dispatchable: true,
     },
     RuntimeDescriptor {
@@ -1128,9 +1133,7 @@ pub fn build_live_providers_with_registry(
     // such as OpenCode, Devin, and Kiro never disappear from the picker because of PATH.
     let mut out: Vec<ProviderEntry> = runtimes
         .iter()
-        .filter(|r| {
-            r.detected || runtime_descriptor(&r.name).is_some_and(|desc| desc.dispatchable)
-        })
+        .filter(|r| r.detected || runtime_descriptor(&r.name).is_some_and(|desc| desc.dispatchable))
         .map(|r| {
             if let Some(cfg) = registry.providers.iter().find(|c| c.id == r.name) {
                 return custom_provider_entry(cfg);
@@ -2453,11 +2456,8 @@ async fn dispatch_cli_turn_once(
         // Apply native CLI permission flags for the chosen PermissionMode (plan / approve-edits / auto / full)
         append_permission_flags(&rt_lower, permission_mode, Some(cwd), &mut args);
 
-        let read_only_turn =
-            sandbox.policy.write_paths.is_empty() && !sandbox.policy.run_shell;
-        if read_only_turn
-            && rt_lower == "cline"
-        {
+        let read_only_turn = sandbox.policy.write_paths.is_empty() && !sandbox.policy.run_shell;
+        if read_only_turn && rt_lower == "cline" {
             // Cline's default yolo mode adds a background-agent prompt that loops on
             // `submit_and_exit`; plan mode keeps read-only turns interactive and read-only.
             args.retain(|a| a != "--act");
@@ -2472,42 +2472,42 @@ async fn dispatch_cli_turn_once(
         if read_only_turn && rt_lower == "claude" {
             args.push("--no-session-persistence".into());
         }
-        if read_only_turn && rt_lower == "crush" {
-            if let Some(home) = dirs::home_dir() {
-                let data_dir = home.join(".local/state/crush/data");
-                let _ = std::fs::create_dir_all(&data_dir);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o700));
-                }
-                args.push("--data-dir".into());
-                args.push(data_dir.to_string_lossy().into_owned());
+        if read_only_turn
+            && rt_lower == "crush"
+            && let Some(home) = dirs::home_dir()
+        {
+            let data_dir = home.join(".local/state/crush/data");
+            let _ = std::fs::create_dir_all(&data_dir);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o700));
             }
+            args.push("--data-dir".into());
+            args.push(data_dir.to_string_lossy().into_owned());
         }
-        if rt_lower == "qwen" && !args.iter().any(|a| a == "--auth-type") {
-            if let Some(home) = dirs::home_dir() {
-                let qwen_dir = home.join(".qwen");
-                let mut auth = None;
-                if let Ok(raw) = std::fs::read_to_string(qwen_dir.join("settings.json"))
-                    && let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw)
-                    && let Some(selected) = v
-                        .pointer("/security/auth/selectedType")
-                        .and_then(|x| x.as_str())
-                        .map(str::trim)
-                        .filter(|x| !x.is_empty())
-                {
-                    auth = Some(selected.to_string());
-                }
-                if auth.is_none()
-                    && qwen_dir.join("subscription_credentials.json").is_file()
-                {
-                    auth = Some("qwen-subscription".to_string());
-                }
-                if let Some(auth) = auth {
-                    args.push("--auth-type".into());
-                    args.push(auth);
-                }
+        if rt_lower == "qwen"
+            && !args.iter().any(|a| a == "--auth-type")
+            && let Some(home) = dirs::home_dir()
+        {
+            let qwen_dir = home.join(".qwen");
+            let mut auth = None;
+            if let Ok(raw) = std::fs::read_to_string(qwen_dir.join("settings.json"))
+                && let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw)
+                && let Some(selected) = v
+                    .pointer("/security/auth/selectedType")
+                    .and_then(|x| x.as_str())
+                    .map(str::trim)
+                    .filter(|x| !x.is_empty())
+            {
+                auth = Some(selected.to_string());
+            }
+            if auth.is_none() && qwen_dir.join("subscription_credentials.json").is_file() {
+                auth = Some("qwen-subscription".to_string());
+            }
+            if let Some(auth) = auth {
+                args.push("--auth-type".into());
+                args.push(auth);
             }
         }
 
@@ -3760,7 +3760,11 @@ fn cline_tool_output_summary(output: &serde_json::Value) -> String {
         for item in arr {
             for key in ["result", "query"] {
                 if let Some(s) = item.get(key).and_then(|v| v.as_str()) {
-                    let line = s.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+                    let line = s
+                        .lines()
+                        .map(str::trim)
+                        .find(|l| !l.is_empty())
+                        .unwrap_or("");
                     if !line.is_empty() {
                         return line.chars().take(72).collect();
                     }
@@ -3770,7 +3774,11 @@ fn cline_tool_output_summary(output: &serde_json::Value) -> String {
         return String::new();
     }
     if let Some(s) = output.as_str() {
-        let line = s.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+        let line = s
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("");
         return line.chars().take(72).collect();
     }
     String::new()
@@ -4039,7 +4047,8 @@ fn parse_cli_stream_json_events_raw(val: &serde_json::Value) -> Option<Vec<TurnE
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("tool")
                                 .to_string();
-                            let summary = cline_tool_input_summary(ev.get("input").unwrap_or(&null));
+                            let summary =
+                                cline_tool_input_summary(ev.get("input").unwrap_or(&null));
                             events.push(TurnEvent::ToolStarted { name, summary });
                         }
                         _ => {}
@@ -5538,9 +5547,15 @@ warden run: resource limit exceeded: memory (2048MB)"#;
         assert!(keys.contains(&"GOGC"));
         assert!(keys.contains(&"OPENCODE_DISABLE_LSP_DOWNLOAD"));
         assert!(keys.contains(&"OPENCODE_DISABLE_LSP"));
-        assert!(defaults.iter().any(|(k, v)| *k == "NODE_OPTIONS"
-            && v == "--max-old-space-size=512 --optimize-for-size"));
-        assert!(defaults.iter().any(|(k, v)| *k == "MALLOC_ARENA_MAX" && v == "2"));
+        assert!(
+            defaults.iter().any(|(k, v)| *k == "NODE_OPTIONS"
+                && v == "--max-old-space-size=512 --optimize-for-size")
+        );
+        assert!(
+            defaults
+                .iter()
+                .any(|(k, v)| *k == "MALLOC_ARENA_MAX" && v == "2")
+        );
         assert!(defaults.iter().any(|(k, v)| *k == "GOGC" && v == "20"));
         assert_eq!(adaptive_health_backoff(0), Duration::from_millis(5));
         assert_eq!(adaptive_health_backoff(1), Duration::from_millis(10));

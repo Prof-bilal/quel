@@ -144,6 +144,7 @@ enum CoreEvent {
         ok: bool,
         message: String,
     },
+    #[allow(dead_code)]
     VideoRenderProgress(String),
     StudioEvent(quel_core::RenderEvent),
     VideoRenderFinished {
@@ -510,7 +511,7 @@ async fn run_video_cli(args: &[String]) -> Result<()> {
                 serde_json::json!({}),
             )
             .await
-            .with_context(|| quel_core::missing_studio_hint())?;
+            .with_context(quel_core::missing_studio_hint)?;
             println!("{}", serde_json::to_string_pretty(&value)?);
             Ok(())
         }
@@ -586,7 +587,7 @@ async fn run_video_cli(args: &[String]) -> Result<()> {
             let value =
                 quel_core::call_studio_tool_async(quel_core::STUDIO_TOOL_GENERATE_VIDEO, payload)
                     .await
-                    .with_context(|| quel_core::missing_studio_hint())?;
+                    .with_context(quel_core::missing_studio_hint)?;
             println!("{}", serde_json::to_string_pretty(&value)?);
             Ok(())
         }

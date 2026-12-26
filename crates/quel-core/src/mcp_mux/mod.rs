@@ -524,7 +524,10 @@ mod tests {
         let mux = QuelMcpMux::new();
         mux.register_lazy_server("github");
         mux.register_lazy_server("postgres");
-        assert!(!mux.is_server_spawned("github"), "must not spawn eagerly on startup");
+        assert!(
+            !mux.is_server_spawned("github"),
+            "must not spawn eagerly on startup"
+        );
 
         let t0 = std::time::Instant::now();
         mux.mark_server_used("github", None, t0);
@@ -533,7 +536,13 @@ mod tests {
         assert!(mux.is_server_spawned("postgres"));
 
         // Disabled TTL (0s) reaps nothing.
-        assert!(mux.reap_idle_servers(t0 + std::time::Duration::from_secs(500), std::time::Duration::ZERO).is_empty());
+        assert!(
+            mux.reap_idle_servers(
+                t0 + std::time::Duration::from_secs(500),
+                std::time::Duration::ZERO
+            )
+            .is_empty()
+        );
 
         // At t0 + 130s with 120s TTL: `github` (idle 130s) is reaped; `postgres` (idle 30s) stays alive.
         let reaped = mux.reap_idle_servers(

@@ -3,8 +3,8 @@ use crate::theme;
 use crate::ui::centered_rect;
 use quel_core::{
     CURATED_MCP_CATALOG, ConnectTab, CreateSkillWizard, McpConnectModal, QuelBoxSpec,
-    ScheduleWizard, check_mcp_bloat_warning, filter_mcp_catalog,
-    generate_oracle_cloud_init, parse_natural_schedule,
+    ScheduleWizard, check_mcp_bloat_warning, filter_mcp_catalog, generate_oracle_cloud_init,
+    parse_natural_schedule,
 };
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};

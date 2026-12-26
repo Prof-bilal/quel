@@ -199,7 +199,10 @@ fn strip_terminal_noise(text: &str) -> String {
 fn extract_url(text: &str) -> Option<String> {
     for raw in text.split_whitespace() {
         let candidate = raw.trim_matches(|c: char| {
-            matches!(c, '"' | '\'' | '(' | ')' | '[' | ']' | '<' | '>' | ',' | ';')
+            matches!(
+                c,
+                '"' | '\'' | '(' | ')' | '[' | ']' | '<' | '>' | ',' | ';'
+            )
         });
         if let Some(pos) = candidate
             .find("https://")
@@ -235,7 +238,11 @@ fn extract_user_code_from_url(url: &str) -> Option<String> {
 
 fn extract_code_token(text: &str) -> Option<String> {
     for raw in text.split(|c: char| {
-        c.is_whitespace() || matches!(c, ':' | ',' | ';' | '"' | '\'' | '(' | ')' | '[' | ']' | '<' | '>')
+        c.is_whitespace()
+            || matches!(
+                c,
+                ':' | ',' | ';' | '"' | '\'' | '(' | ')' | '[' | ']' | '<' | '>'
+            )
     }) {
         let token = raw.trim_matches('.');
         if token.len() < 7 || token.len() > 20 {
@@ -278,14 +285,23 @@ mod tests {
         let text = "\nConfirm the following code in the browser\nCode: VZGM-ZZNP\n\nOpen this URL: https://view.awsapps.com/start/#/device?user_code=VZGM-ZZNP\n\u{1b}[?25l\r▰▱ Logging in...";
         let parsed = parse_agent_login_output("kiro", text);
         assert_eq!(parsed.code.as_deref(), Some("VZGM-ZZNP"));
-        assert!(parsed.url.as_deref().unwrap().contains("user_code=VZGM-ZZNP"));
+        assert!(
+            parsed
+                .url
+                .as_deref()
+                .unwrap()
+                .contains("user_code=VZGM-ZZNP")
+        );
     }
 
     #[test]
     fn parses_codex_one_time_code() {
         let text = "1. Open this link in your browser and sign in\n   https://auth.openai.com/codex/device\n\n2. Enter this one-time code (expires in 15 minutes)\n   G97U-3O0L2\n";
         let parsed = parse_agent_login_output("codex", text);
-        assert_eq!(parsed.url.as_deref(), Some("https://auth.openai.com/codex/device"));
+        assert_eq!(
+            parsed.url.as_deref(),
+            Some("https://auth.openai.com/codex/device")
+        );
         assert_eq!(parsed.code.as_deref(), Some("G97U-3O0L2"));
     }
 
@@ -296,13 +312,21 @@ mod tests {
         assert_eq!(parsed.code.as_deref(), Some("X8YA-2S6B"));
         let claude = "Opening browser to sign in…\nIf the browser didn't open, visit:\nhttps://claude.ai/oauth/authorize?code=abc\nPaste code here if prompted >";
         let parsed = parse_agent_login_output("claude", claude);
-        assert!(parsed.url.as_deref().unwrap().starts_with("https://claude.ai/oauth/authorize"));
+        assert!(
+            parsed
+                .url
+                .as_deref()
+                .unwrap()
+                .starts_with("https://claude.ai/oauth/authorize")
+        );
         assert!(parsed.code.is_none());
     }
 
     #[test]
     fn detects_login_errors() {
-        assert!(is_agent_login_error("kiro exited: Not logged in. Set KIRO_API_KEY"));
+        assert!(is_agent_login_error(
+            "kiro exited: Not logged in. Set KIRO_API_KEY"
+        ));
         assert!(is_agent_login_error("Please log in to use Devin"));
         assert!(!is_agent_login_error("model not found"));
     }
