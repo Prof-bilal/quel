@@ -714,6 +714,75 @@ pub enum PendingActionKind {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BoardTab {
+    #[default]
+    NeedsYou,
+    Active,
+    DraftsQueue,
+    Done,
+}
+
+impl BoardTab {
+    pub const ALL: [BoardTab; 4] = [
+        BoardTab::NeedsYou,
+        BoardTab::Active,
+        BoardTab::DraftsQueue,
+        BoardTab::Done,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NeedsYou => "Needs You",
+            Self::Active => "Active",
+            Self::DraftsQueue => "Drafts & Queue",
+            Self::Done => "Done",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::NeedsYou => Self::Active,
+            Self::Active => Self::DraftsQueue,
+            Self::DraftsQueue => Self::Done,
+            Self::Done => Self::NeedsYou,
+        }
+    }
+
+    pub fn prev(self) -> Self {
+        match self {
+            Self::NeedsYou => Self::Done,
+            Self::Active => Self::NeedsYou,
+            Self::DraftsQueue => Self::Active,
+            Self::Done => Self::DraftsQueue,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoardItemKind {
+    WardenApproval,
+    MissionNeedsYou,
+    MergeReview,
+    Running,
+    Draft,
+    Queued,
+    Done,
+}
+
+#[derive(Debug, Clone)]
+pub struct BoardItem {
+    pub id: String,
+    pub title: String,
+    pub detail: String,
+    pub thread_id: String,
+    pub bot_handle: String,
+    pub kind: BoardItemKind,
+    pub task_id: Option<String>,
+    pub diff_stat: String,
+    pub test_badge: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct PendingActionApproval {
     pub thread_id: String,
@@ -769,16 +838,40 @@ pub fn command_prefix_for_allowlist(cmd: &str) -> Option<String> {
     if is_dangerous_command(cmd) {
         return None;
     }
-    let mut parts = cmd.split_whitespace();
-    let first = parts.next()?;
-    if let Some(second) = parts.next()
-        && !second.starts_with('-')
-        && !second.contains('/')
-        && !second.contains("://")
-    {
-        Some(format!("{first} {second}"))
-    } else {
-        Some(first.to_string())
+    quel_core::safe_command_prefix(cmd)
+}
+
+pub fn risk_card_for_pending(card: &PendingActionApproval) -> ApprovalRiskCard {
+    match &card.kind {
+        PendingActionKind::ShellCommand { command } => {
+            ApprovalRiskCard::from_exec(&card.bot_handle, command)
+        }
+        PendingActionKind::WardenEgressBlocked { host, .. } => {
+            ApprovalRiskCard::from_egress(&card.bot_handle, host)
+        }
+        PendingActionKind::FileEdit { path, .. } => {
+            ApprovalRiskCard::from_write(&card.bot_handle, path, 1)
+        }
+        PendingActionKind::CreatePrivilegedBot { bot, .. } => ApprovalRiskCard {
+            bot_handle: card.bot_handle.clone(),
+            action_summary: format!(
+                "{} wants to create privileged bot {}",
+                card.bot_handle, bot.handle
+            ),
+            blocked_reason: "Creating a bot with extra powers needs your approval".into(),
+            blast_radius: BlastRadius::System,
+        },
+    }
+}
+
+fn live_phase_board_label(run: &ThreadRunState) -> String {
+    match run.phase {
+        LiveRunPhase::Thinking | LiveRunPhase::Reasoning | LiveRunPhase::WaitingForModel => {
+            "Thinking".into()
+        }
+        LiveRunPhase::Writing | LiveRunPhase::Tool => "Editing".into(),
+        LiveRunPhase::AwaitingWardenApproval => "Waiting Warden approval".into(),
+        LiveRunPhase::LaunchingWarden | LiveRunPhase::Starting => "Waiting build slot 1/1".into(),
     }
 }
 
@@ -791,14 +884,6 @@ impl SessionAllowlist {
         self.allowed_command_prefixes
             .iter()
             .any(|prefix| trimmed == prefix || trimmed.starts_with(&format!("{prefix} ")))
-    }
-
-    pub fn allow_command_prefix(&mut self, cmd: &str) -> Option<String> {
-        let prefix = command_prefix_for_allowlist(cmd)?;
-        if !self.allowed_command_prefixes.contains(&prefix) {
-            self.allowed_command_prefixes.push(prefix.clone());
-        }
-        Some(prefix)
     }
 
     pub fn is_allowed(&self, mode: PermissionMode, kind: &PendingActionKind) -> bool {
@@ -1187,6 +1272,17 @@ pub struct App {
     pub session_allowlist: SessionAllowlist,
     pub pending_action_approval: Option<PendingActionApproval>,
     pub pending_egress_queue: std::collections::VecDeque<PendingActionApproval>,
+    /// Per-thread Warden allowlists. Never written into global or workspace policy.
+    pub thread_allowlists: std::collections::HashMap<String, ThreadApprovalAllowlist>,
+    pub approval_diff_open: bool,
+    pub approval_diff_scroll: u16,
+    /// `Some` while the user is typing an optional 1-line reject reason.
+    pub approval_reject_reason: Option<String>,
+    pub last_rejection_for_bot: Option<(String, String)>,
+    pub board_tab: BoardTab,
+    pub board_cursor: usize,
+    pub board_diff_open: bool,
+    pub board_diff_scroll: u16,
     pub workspace_warden_allow_hosts: std::collections::HashMap<(String, String), Vec<String>>,
     pub synced_models: std::collections::HashMap<String, Vec<String>>,
     /// Concise model-sync warning per provider, shown in `/providers`.
@@ -1353,6 +1449,15 @@ impl App {
             session_allowlist: SessionAllowlist::default(),
             pending_action_approval: None,
             pending_egress_queue: std::collections::VecDeque::new(),
+            thread_allowlists: std::collections::HashMap::new(),
+            approval_diff_open: false,
+            approval_diff_scroll: 0,
+            approval_reject_reason: None,
+            last_rejection_for_bot: None,
+            board_tab: BoardTab::NeedsYou,
+            board_cursor: 0,
+            board_diff_open: false,
+            board_diff_scroll: 0,
             workspace_warden_allow_hosts: std::collections::HashMap::new(),
             synced_models: std::collections::HashMap::new(),
             model_sync_warnings: std::collections::HashMap::new(),
@@ -1629,6 +1734,15 @@ impl App {
             session_allowlist: SessionAllowlist::default(),
             pending_action_approval: None,
             pending_egress_queue: std::collections::VecDeque::new(),
+            thread_allowlists: std::collections::HashMap::new(),
+            approval_diff_open: false,
+            approval_diff_scroll: 0,
+            approval_reject_reason: None,
+            last_rejection_for_bot: None,
+            board_tab: BoardTab::NeedsYou,
+            board_cursor: 0,
+            board_diff_open: false,
+            board_diff_scroll: 0,
             workspace_warden_allow_hosts: std::collections::HashMap::new(),
             synced_models: std::collections::HashMap::new(),
             model_sync_warnings: std::collections::HashMap::new(),
@@ -2261,6 +2375,12 @@ impl App {
         if screen == Screen::DevStudio {
             self.studio_media_filter = StudioMediaFilter::FinalVideos;
         }
+        if screen == Screen::Board {
+            self.board_tab = BoardTab::NeedsYou;
+            self.board_cursor = 0;
+            self.board_diff_open = false;
+            self.board_diff_scroll = 0;
+        }
         self.active_modal = Some(screen);
         self.slash_popup_open = false;
         self.slash_explicitly_selected = false;
@@ -2729,6 +2849,367 @@ impl App {
             return Some(format!("NeedsYou · {reason}"));
         }
         None
+    }
+
+    /// Pending Warden approvals + NeedsYou/Failed mission tasks + unmerged finished worktrees.
+    pub fn needs_you_count(&self) -> usize {
+        self.board_items_for_tab(BoardTab::NeedsYou).len()
+    }
+
+    pub fn sync_needs_you_osc(&mut self) {
+        let count = self.needs_you_count();
+        if count > 0 {
+            self.emit_osc(Osc7501State::NeedsApproval { count });
+        } else if !self.is_busy() {
+            self.emit_osc(Osc7501State::Idle);
+        }
+    }
+
+    fn mission_status_eq(status: &str, expected: &str) -> bool {
+        status.eq_ignore_ascii_case(expected)
+    }
+
+    fn project_missions_and_tasks(&self) -> (Vec<Mission>, Vec<MissionTask>) {
+        let Some(store) = &self.store else {
+            return (Vec::new(), Vec::new());
+        };
+        let proj = self.active_project_dir().to_string_lossy().into_owned();
+        let missions = store.list_missions_for_project(&proj).unwrap_or_default();
+        let tasks = store
+            .list_mission_tasks_for_project(&proj)
+            .unwrap_or_default();
+        (missions, tasks)
+    }
+
+    fn thread_is_running(&self, thread_id: &str) -> bool {
+        self.thread_runs.values().any(|r| r.thread_id == thread_id)
+    }
+
+    fn task_awaiting_merge(&self, task: &MissionTask) -> bool {
+        if Self::mission_status_eq(&task.status, "review")
+            || Self::mission_status_eq(&task.status, "needs_merge")
+        {
+            return true;
+        }
+        let race = !task.race_group.trim().is_empty();
+        let finished_running = Self::mission_status_eq(&task.status, "running")
+            && !self.thread_is_running(&task.thread_id);
+        race && finished_running
+    }
+
+    pub fn board_items_for_tab(&self, tab: BoardTab) -> Vec<BoardItem> {
+        let mut items = Vec::new();
+        let (missions, tasks) = self.project_missions_and_tasks();
+        match tab {
+            BoardTab::NeedsYou => {
+                if let Some(card) = &self.pending_action_approval {
+                    items.push(self.board_item_from_approval(card, "pending"));
+                }
+                for (idx, card) in self.pending_egress_queue.iter().enumerate() {
+                    items.push(self.board_item_from_approval(card, &format!("egress-{idx}")));
+                }
+                for run in self.thread_runs.values() {
+                    if let Some((req, _)) = &run.retry_request
+                        && run.phase == LiveRunPhase::AwaitingWardenApproval
+                        && self
+                            .pending_action_approval
+                            .as_ref()
+                            .is_none_or(|c| c.thread_id != req.thread_id)
+                    {
+                        items.push(BoardItem {
+                            id: format!("exec:{}", req.thread_id),
+                            title: format!("{} · Warden exec approval", req.bot_handle),
+                            detail: req.original_text.clone(),
+                            thread_id: req.thread_id.clone(),
+                            bot_handle: req.bot_handle.clone(),
+                            kind: BoardItemKind::WardenApproval,
+                            task_id: None,
+                            diff_stat: String::new(),
+                            test_badge: String::new(),
+                        });
+                    }
+                }
+                for task in &tasks {
+                    if Self::mission_status_eq(&task.status, "needsyou")
+                        || Self::mission_status_eq(&task.status, "needs_you")
+                        || Self::mission_status_eq(&task.status, "failed")
+                    {
+                        items.push(BoardItem {
+                            id: task.id.clone(),
+                            title: format!("{} · {}", task.bot_handle, task.title),
+                            detail: format!("status {}", task.status),
+                            thread_id: task.thread_id.clone(),
+                            bot_handle: task.bot_handle.clone(),
+                            kind: BoardItemKind::MissionNeedsYou,
+                            task_id: Some(task.id.clone()),
+                            diff_stat: String::new(),
+                            test_badge: String::new(),
+                        });
+                    } else if self.task_awaiting_merge(task) {
+                        items.push(BoardItem {
+                            id: task.id.clone(),
+                            title: format!("{} · merge review", task.title),
+                            detail: task.worktree_path.clone(),
+                            thread_id: task.thread_id.clone(),
+                            bot_handle: task.bot_handle.clone(),
+                            kind: BoardItemKind::MergeReview,
+                            task_id: Some(task.id.clone()),
+                            diff_stat: self.diff_stat_for_worktree(&task.worktree_path),
+                            test_badge: String::new(),
+                        });
+                    }
+                }
+            }
+            BoardTab::Active => {
+                for run in self.thread_runs.values() {
+                    let elapsed = run.started_at.elapsed().as_secs();
+                    let phase = live_phase_board_label(run);
+                    let cap = quel_core::PerBotCgroupLimits::DEFAULT;
+                    items.push(BoardItem {
+                        id: format!("run:{}", run.turn_id),
+                        title: format!("{} · {phase}", run.bot_handle),
+                        detail: format!(
+                            "{elapsed}s · cgroup {}/{} MiB · {} tasks",
+                            cap.memory_high_mb, cap.memory_max_mb, cap.tasks_max
+                        ),
+                        thread_id: run.thread_id.clone(),
+                        bot_handle: run.bot_handle.clone(),
+                        kind: BoardItemKind::Running,
+                        task_id: None,
+                        diff_stat: String::new(),
+                        test_badge: String::new(),
+                    });
+                }
+                for task in &tasks {
+                    if Self::mission_status_eq(&task.status, "running")
+                        && self.thread_is_running(&task.thread_id)
+                    {
+                        items.push(BoardItem {
+                            id: task.id.clone(),
+                            title: format!("{} · {}", task.bot_handle, task.title),
+                            detail: "mission subtask running".into(),
+                            thread_id: task.thread_id.clone(),
+                            bot_handle: task.bot_handle.clone(),
+                            kind: BoardItemKind::Running,
+                            task_id: Some(task.id.clone()),
+                            diff_stat: String::new(),
+                            test_badge: String::new(),
+                        });
+                    }
+                }
+            }
+            BoardTab::DraftsQueue => {
+                for mission in &missions {
+                    if Self::mission_status_eq(&mission.status, "draft")
+                        || Self::mission_status_eq(&mission.status, "clarifying")
+                    {
+                        items.push(BoardItem {
+                            id: mission.id.clone(),
+                            title: format!("Draft · {}", mission.goal),
+                            detail: mission.mode.clone(),
+                            thread_id: String::new(),
+                            bot_handle: mission.owner_bot_id.clone(),
+                            kind: BoardItemKind::Draft,
+                            task_id: None,
+                            diff_stat: String::new(),
+                            test_badge: String::new(),
+                        });
+                    }
+                }
+                for task in &tasks {
+                    if Self::mission_status_eq(&task.status, "queued") {
+                        items.push(BoardItem {
+                            id: task.id.clone(),
+                            title: format!("{} · {}", task.bot_handle, task.title),
+                            detail: "queued for a concurrency slot".into(),
+                            thread_id: task.thread_id.clone(),
+                            bot_handle: task.bot_handle.clone(),
+                            kind: BoardItemKind::Queued,
+                            task_id: Some(task.id.clone()),
+                            diff_stat: String::new(),
+                            test_badge: String::new(),
+                        });
+                    }
+                }
+            }
+            BoardTab::Done => {
+                for task in &tasks {
+                    if Self::mission_status_eq(&task.status, "done") {
+                        items.push(BoardItem {
+                            id: task.id.clone(),
+                            title: format!("{} · {}", task.bot_handle, task.title),
+                            detail: self.diff_stat_for_worktree(&task.worktree_path),
+                            thread_id: task.thread_id.clone(),
+                            bot_handle: task.bot_handle.clone(),
+                            kind: BoardItemKind::Done,
+                            task_id: Some(task.id.clone()),
+                            diff_stat: self.diff_stat_for_worktree(&task.worktree_path),
+                            test_badge: "tests ?".into(),
+                        });
+                    }
+                }
+            }
+        }
+        items
+    }
+
+    fn board_item_from_approval(&self, card: &PendingActionApproval, suffix: &str) -> BoardItem {
+        let risk = risk_card_for_pending(card);
+        BoardItem {
+            id: format!("approval:{}:{suffix}", card.thread_id),
+            title: risk.action_summary.clone(),
+            detail: risk.blocked_reason.clone(),
+            thread_id: card.thread_id.clone(),
+            bot_handle: card.bot_handle.clone(),
+            kind: BoardItemKind::WardenApproval,
+            task_id: None,
+            diff_stat: String::new(),
+            test_badge: String::new(),
+        }
+    }
+
+    fn diff_stat_for_worktree(&self, worktree: &str) -> String {
+        if worktree.trim().is_empty() {
+            return "no diff".into();
+        }
+        let output = std::process::Command::new("git")
+            .args(["diff", "--stat", "--", "."])
+            .current_dir(worktree)
+            .output();
+        match output {
+            Ok(out) if out.status.success() => {
+                let text = String::from_utf8_lossy(&out.stdout);
+                text.lines()
+                    .last()
+                    .map(|l| l.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "clean".into())
+            }
+            _ => "diff unavailable".into(),
+        }
+    }
+
+    pub fn selected_board_item(&self) -> Option<BoardItem> {
+        self.board_items_for_tab(self.board_tab)
+            .into_iter()
+            .nth(self.board_cursor)
+    }
+
+    pub fn jump_to_board_item(&mut self) {
+        let Some(item) = self.selected_board_item() else {
+            return;
+        };
+        self.close_modal();
+        if !item.bot_handle.is_empty() {
+            self.open_direct_chat(&item.bot_handle);
+        }
+        if !item.thread_id.is_empty()
+            && let Some(idx) = self
+                .workspace_threads
+                .iter()
+                .position(|t| t.id == item.thread_id)
+        {
+            self.switch_workspace_thread_by_index(idx);
+        }
+        self.focus = FocusPane::Composer;
+    }
+
+    pub fn resolve_board_approval(&mut self, choice: u8) {
+        let Some(item) = self.selected_board_item() else {
+            return;
+        };
+        if item.kind != BoardItemKind::WardenApproval {
+            return;
+        }
+        if self
+            .pending_action_approval
+            .as_ref()
+            .is_some_and(|c| c.thread_id != item.thread_id)
+            && let Some(pos) = self
+                .pending_egress_queue
+                .iter()
+                .position(|c| c.thread_id == item.thread_id)
+        {
+            let selected = self.pending_egress_queue.remove(pos).unwrap();
+            if let Some(current) = self.pending_action_approval.replace(selected) {
+                self.pending_egress_queue.push_front(current);
+            }
+        }
+        if choice == 3 {
+            self.begin_reject_with_reason();
+        } else {
+            self.resolve_inline_action_approval(choice);
+        }
+        self.sync_needs_you_osc();
+        let len = self.board_items_for_tab(self.board_tab).len();
+        if self.board_cursor >= len {
+            self.board_cursor = len.saturating_sub(1);
+        }
+    }
+
+    pub fn merge_selected_board_worktree(&mut self) {
+        let Some(item) = self.selected_board_item() else {
+            return;
+        };
+        if item.kind != BoardItemKind::MergeReview {
+            self.state.status_toast = Some("Select a completed split worktree to merge".into());
+            return;
+        }
+        if !self.board_diff_open {
+            self.board_diff_open = true;
+            self.board_diff_scroll = 0;
+            self.state.status_toast = Some("Review unified diff · [m] again to merge".into());
+            return;
+        }
+        if let Some(task_id) = item.task_id.clone() {
+            if self.active_mission_id.is_none()
+                && let Some(store) = &self.store
+                && let Ok(Some(task)) = store
+                    .list_mission_tasks_for_project(&self.active_project_dir().to_string_lossy())
+                    .map(|tasks| tasks.into_iter().find(|t| t.id == task_id))
+            {
+                self.active_mission_id = Some(task.mission_id);
+            }
+            self.split_merge(&task_id);
+        }
+        self.board_diff_open = false;
+        self.sync_needs_you_osc();
+    }
+
+    pub fn abort_selected_board_worker(&mut self) {
+        let Some(item) = self.selected_board_item() else {
+            return;
+        };
+        if !item.thread_id.is_empty() {
+            self.cancel_thread_turn(&item.thread_id);
+        }
+        if let (Some(store), Some(task_id)) = (&self.store, item.task_id.as_deref()) {
+            let _ = store.update_mission_task_status(task_id, "aborted");
+        }
+        self.sync_needs_you_osc();
+        self.state.status_toast = Some(format!("Aborted {}", item.title));
+    }
+
+    pub fn mark_mission_task_for_thread(&self, thread_id: &str, status: &str) {
+        let Some(store) = &self.store else {
+            return;
+        };
+        let proj = self.active_project_dir().to_string_lossy().into_owned();
+        if let Ok(tasks) = store.list_mission_tasks_for_project(&proj) {
+            for task in tasks {
+                if task.thread_id == thread_id
+                    && !Self::mission_status_eq(&task.status, "done")
+                    && !Self::mission_status_eq(&task.status, "aborted")
+                {
+                    let next = if status == "review" && !task.race_group.is_empty() {
+                        "review"
+                    } else {
+                        status
+                    };
+                    let _ = store.update_mission_task_status(&task.id, next);
+                }
+            }
+        }
     }
 
     pub fn handle_mission_command(&mut self, arg: Option<&str>, tail: &str) {
@@ -3256,9 +3737,52 @@ impl App {
         self.list_cursor = 0;
     }
 
-    pub fn is_action_auto_allowed(&self, kind: &PendingActionKind) -> bool {
+    pub fn is_action_auto_allowed_for_thread(
+        &self,
+        thread_id: &str,
+        kind: &PendingActionKind,
+    ) -> bool {
+        if self.thread_allowlist_allows(thread_id, kind) {
+            return true;
+        }
         self.session_allowlist
             .is_allowed(self.permission_mode, kind)
+    }
+
+    fn thread_allowlist_allows(&self, thread_id: &str, kind: &PendingActionKind) -> bool {
+        let Some(list) = self.thread_allowlists.get(thread_id) else {
+            return false;
+        };
+        match kind {
+            PendingActionKind::ShellCommand { command } => list.matches_command(command),
+            PendingActionKind::WardenEgressBlocked { host, .. } => list.matches_domain(host),
+            _ => false,
+        }
+    }
+
+    pub fn thread_allowlist_mut(&mut self, thread_id: &str) -> &mut ThreadApprovalAllowlist {
+        if !self.thread_allowlists.contains_key(thread_id)
+            && let Some(store) = &self.store
+        {
+            let loaded = store.load_thread_approval_allowlist(thread_id);
+            self.thread_allowlists.insert(thread_id.to_string(), loaded);
+        }
+        self.thread_allowlists
+            .entry(thread_id.to_string())
+            .or_insert_with(|| ThreadApprovalAllowlist::new(thread_id))
+    }
+
+    pub fn persist_thread_allowlist(&self, thread_id: &str) {
+        if let (Some(store), Some(list)) = (&self.store, self.thread_allowlists.get(thread_id)) {
+            let _ = store.save_thread_approval_allowlist(list);
+        }
+    }
+
+    pub fn clear_thread_allowlist(&mut self, thread_id: &str) {
+        self.thread_allowlists.remove(thread_id);
+        if let Some(store) = &self.store {
+            let _ = store.clear_thread_approval_allowlist(thread_id);
+        }
     }
 
     /// Request per-action approval inline in the chat stream if not auto-allowed by the active
@@ -3269,7 +3793,13 @@ impl App {
         bot_handle: String,
         kind: PendingActionKind,
     ) -> bool {
-        if self.is_action_auto_allowed(&kind) {
+        if !self.thread_allowlists.contains_key(&thread_id)
+            && let Some(store) = &self.store
+        {
+            let loaded = store.load_thread_approval_allowlist(&thread_id);
+            self.thread_allowlists.insert(thread_id.clone(), loaded);
+        }
+        if self.is_action_auto_allowed_for_thread(&thread_id, &kind) {
             return true;
         }
         self.pending_action_approval = Some(PendingActionApproval {
@@ -3404,11 +3934,88 @@ impl App {
         }
     }
 
-    /// Resolve an inline per-action approval card using quick keys `1`, `2`, `3`.
+    pub fn begin_reject_with_reason(&mut self) {
+        if self.pending_action_approval.is_some() {
+            self.approval_reject_reason = Some(String::new());
+            self.state.status_toast =
+                Some("Reject reason (optional) · Enter to send · n again to skip".into());
+        }
+    }
+
+    pub fn submit_reject_reason(&mut self) {
+        let reason = self.approval_reject_reason.take().unwrap_or_default();
+        self.resolve_inline_action_approval_with_reason(3, &reason);
+    }
+
+    pub fn toggle_approval_diff(&mut self) {
+        self.approval_diff_open = !self.approval_diff_open;
+        self.approval_diff_scroll = 0;
+        self.state.status_toast = Some(if self.approval_diff_open {
+            "Unified diff open · [d] to hide".into()
+        } else {
+            "Unified diff hidden".into()
+        });
+    }
+
+    fn inject_rejection_into_bot_turn(
+        &mut self,
+        thread_id: &str,
+        bot_handle: &str,
+        reason: &str,
+        retry_request: Option<(Box<PendingExecutionApproval>, PermissionMode)>,
+    ) {
+        let reason = reason.trim();
+        let body = if reason.is_empty() {
+            "Warden rejected this action. Do not retry the blocked command; pivot to another approach."
+                .to_string()
+        } else {
+            format!(
+                "Warden rejected this action: {reason}. Do not retry the blocked command; pivot to another approach."
+            )
+        };
+        self.last_rejection_for_bot = Some((thread_id.to_string(), reason.to_string()));
+        let msg = ChatMessage {
+            sender: "You".into(),
+            handle: "@you".into(),
+            timestamp: "now".into(),
+            body: body.clone(),
+            thinking: None,
+            thinking_expanded: false,
+            tool_calls: Vec::new(),
+            duration_ms: None,
+            ask_card: None,
+            is_user: true,
+        };
+        if thread_id == "team" {
+            self.state.team_messages.push(msg.clone());
+        } else {
+            self.thread_messages_cache
+                .entry(thread_id.to_string())
+                .or_default()
+                .push(msg.clone());
+            if self.thread_matches_active_direct(thread_id) {
+                self.state.direct_messages.push(msg.clone());
+            }
+        }
+        self.persist_thread_message(thread_id, &msg);
+        if let Some((mut req, mode)) = retry_request {
+            req.user_prompt = format!("{}\n\n{body}", req.user_prompt);
+            self.dispatch_prepared_turn(*req, mode);
+        }
+        let _ = bot_handle;
+    }
+
+    /// Resolve an inline per-action approval card using quick keys `1`, `2`, `3` or `y`/`a`/`n`.
     pub fn resolve_inline_action_approval(&mut self, choice: u8) {
+        self.resolve_inline_action_approval_with_reason(choice, "");
+    }
+
+    pub fn resolve_inline_action_approval_with_reason(&mut self, choice: u8, reason: &str) {
         let Some(card) = self.pending_action_approval.take() else {
             return;
         };
+        self.approval_reject_reason = None;
+        self.approval_diff_open = false;
         if let PendingActionKind::WardenEgressBlocked {
             host,
             runtime,
@@ -3431,26 +4038,16 @@ impl App {
                         self.state.status_toast =
                             Some(format!("Allowed `{host}` once — retrying turn"));
                     } else {
-                        self.emit_osc(Osc7501State::Idle);
                         self.state.status_toast = Some(format!("Allowed `{host}` once"));
                     }
                 }
                 2 => {
-                    if let Some(store) = &self.store {
-                        let _ = persist_workspace_warden_allow_host(
-                            store,
-                            &project_key,
-                            &runtime,
-                            &host,
-                        );
-                    }
-                    let rt_key = canonical_provider_key(&runtime);
-                    let entry = self
-                        .workspace_warden_allow_hosts
-                        .entry((project_key.clone(), rt_key))
-                        .or_default();
-                    if !entry.iter().any(|h| h == &host) {
-                        entry.push(host.clone());
+                    let thread_id = card.thread_id.clone();
+                    let added = self
+                        .thread_allowlist_mut(&thread_id)
+                        .add_egress_domain(&host);
+                    if added {
+                        self.persist_thread_allowlist(&thread_id);
                     }
                     if self.has_running_turn_in_thread(&card.thread_id) {
                         self.cancel_thread_turn(&card.thread_id);
@@ -3463,18 +4060,24 @@ impl App {
                             std::slice::from_ref(&host),
                         );
                         self.state.status_toast = Some(format!(
-                            "Allowed `{host}` for `{runtime}` in this workspace — retrying turn"
+                            "Allowed `{host}` in this thread ({runtime}) — retrying turn"
                         ));
                     } else {
-                        self.emit_osc(Osc7501State::Idle);
-                        self.state.status_toast =
-                            Some(format!("Saved `{host}` for `{runtime}` in this workspace"));
+                        self.state.status_toast = Some(format!(
+                            "Allowed `{host}` in this thread only ({runtime} · {project_key})"
+                        ));
                     }
                 }
                 _ => {
-                    if !self.is_busy() {
-                        self.emit_osc(Osc7501State::Idle);
+                    if self.has_running_turn_in_thread(&card.thread_id) {
+                        self.cancel_thread_turn(&card.thread_id);
                     }
+                    self.inject_rejection_into_bot_turn(
+                        &card.thread_id,
+                        &card.bot_handle,
+                        reason,
+                        retry_request,
+                    );
                     self.state.status_toast = Some(format!("Kept `{host}` blocked by Warden"));
                 }
             }
@@ -3482,6 +4085,7 @@ impl App {
                 self.pending_action_approval = self.pending_egress_queue.pop_front();
             }
             self.refresh_live_phase_after_approval(&card.thread_id);
+            self.sync_needs_you_osc();
             return;
         }
         if let PendingActionKind::CreatePrivilegedBot {
@@ -3555,41 +4159,48 @@ impl App {
 
         match choice {
             1 => {
-                self.emit_osc(Osc7501State::Idle);
                 self.state.status_toast = Some("Allowed action once".into());
             }
-            2 => {
-                match &card.kind {
-                    PendingActionKind::FileEdit { .. } => {
-                        self.session_allowlist.allow_edits = true;
+            2 => match &card.kind {
+                PendingActionKind::FileEdit { .. } => {
+                    self.state.status_toast =
+                        Some("Allowed this file edit once (writes stay per-action)".into());
+                }
+                PendingActionKind::ShellCommand { command } => {
+                    let thread_id = card.thread_id.clone();
+                    if self
+                        .thread_allowlist_mut(&thread_id)
+                        .add_command_prefix(command)
+                    {
+                        self.persist_thread_allowlist(&thread_id);
+                        let prefix = command_prefix_for_allowlist(command).unwrap_or_default();
                         self.state.status_toast =
-                            Some("Unlocked file edits for this session".into());
-                    }
-                    PendingActionKind::ShellCommand { command } => {
-                        if let Some(prefix) = self.session_allowlist.allow_command_prefix(command) {
-                            self.state.status_toast =
-                                Some(format!("Allowlisted `{prefix}*` for this session"));
-                        } else {
-                            self.state.status_toast = Some(
+                            Some(format!("Allowlisted `{prefix}` in this thread only"));
+                    } else {
+                        self.state.status_toast = Some(
                                 "Allowed once (destructive/chained commands are not wildcard-allowlisted)".into(),
                             );
-                        }
                     }
-                    PendingActionKind::CreatePrivilegedBot { .. }
-                    | PendingActionKind::WardenEgressBlocked { .. } => {}
                 }
-                self.emit_osc(Osc7501State::Idle);
-            }
+                PendingActionKind::CreatePrivilegedBot { .. }
+                | PendingActionKind::WardenEgressBlocked { .. } => {}
+            },
             _ => {
                 if self.has_running_turn_in_thread(&card.thread_id) {
                     self.cancel_thread_turn(&card.thread_id);
                 }
-                self.emit_osc(Osc7501State::Idle);
+                self.inject_rejection_into_bot_turn(
+                    &card.thread_id,
+                    &card.bot_handle,
+                    reason,
+                    None,
+                );
                 self.focus = FocusPane::Composer;
                 self.state.status_toast =
                     Some("Action cancelled — tell the agent what to do instead".into());
             }
         }
+        self.sync_needs_you_osc();
     }
 
     pub fn pending_approvals(&self) -> usize {
@@ -4990,22 +5601,25 @@ mod tests {
         app.focus = FocusPane::Main;
         app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
         assert!(app.pending_action_approval.is_none());
-        assert!(
-            app.is_action_auto_allowed(&PendingActionKind::ShellCommand {
+        assert!(app.is_action_auto_allowed_for_thread(
+            "direct:@builder",
+            &PendingActionKind::ShellCommand {
                 command: "cargo test -p quel-tui".into(),
-            })
-        );
+            }
+        ));
         // Never blindly unlocks unrelated or chained destructive commands
-        assert!(
-            !app.is_action_auto_allowed(&PendingActionKind::ShellCommand {
+        assert!(!app.is_action_auto_allowed_for_thread(
+            "direct:@builder",
+            &PendingActionKind::ShellCommand {
                 command: "cargo test && rm -rf /".into(),
-            })
-        );
-        assert!(
-            !app.is_action_auto_allowed(&PendingActionKind::ShellCommand {
+            }
+        ));
+        assert!(!app.is_action_auto_allowed_for_thread(
+            "direct:@builder",
+            &PendingActionKind::ShellCommand {
                 command: "git push --force".into(),
-            })
-        );
+            }
+        ));
 
         // Press `3` -> cancels action and focuses composer
         app.focus = FocusPane::Main;
@@ -5057,11 +5671,12 @@ mod tests {
         assert_eq!(app.pending_action_approval.as_ref().unwrap().selected, 1);
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(app.pending_action_approval.is_none());
-        assert!(
-            app.is_action_auto_allowed(&PendingActionKind::ShellCommand {
+        assert!(app.is_action_auto_allowed_for_thread(
+            "direct:@builder",
+            &PendingActionKind::ShellCommand {
                 command: "cargo test -p quel-tui".into(),
-            })
-        );
+            }
+        ));
         assert_eq!(app.state.direct_messages.len(), msgs_before);
         assert_eq!(app.composer_text(), "");
 
@@ -6368,10 +6983,10 @@ mod tests {
         // Typing '1' in a non-empty Composer must NOT hijack the card
         app.focus = FocusPane::Composer;
         app.clear_composer();
-        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
         app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
         assert!(app.pending_action_approval.is_some());
-        assert_eq!(app.composer_text(), "a1");
+        assert_eq!(app.composer_text(), "x1");
         app.clear_composer();
 
         // Focusing Main and pressing '1' allows once & retries with host in warden_policy
@@ -6395,7 +7010,7 @@ mod tests {
             other => panic!("expected retry ChatTurn, got {other:?}"),
         };
 
-        // Pressing '2' cancels the still-running turn, persists the host in SQLite kv_settings, and retries
+        // Pressing '2' cancels the still-running turn, records the host on this thread only, and retries
         app.record_warden_egress_blocked(
             retry_turn_id,
             "direct:@bot1",
@@ -6407,7 +7022,7 @@ mod tests {
         assert!(matches!(cancel_msg, BackendDispatch::CancelTurn { .. }));
         let retry2 = rx
             .try_recv()
-            .expect("workspace-allow retry ChatTurn dispatched");
+            .expect("thread-allow retry ChatTurn dispatched");
         match retry2 {
             BackendDispatch::ChatTurn { warden_policy, .. } => {
                 assert!(
@@ -6423,15 +7038,39 @@ mod tests {
             &dir.to_string_lossy(),
             "opencode",
         );
-        assert_eq!(persisted, vec!["api.persisted-vendor.io".to_string()]);
+        assert!(
+            persisted.is_empty(),
+            "thread allow must not weaken workspace/global Warden policy"
+        );
+        assert!(
+            app.store
+                .as_ref()
+                .unwrap()
+                .load_thread_approval_allowlist("direct:@bot1")
+                .matches_domain("api.persisted-vendor.io")
+        );
 
-        // Pressing '3' dismisses card without dispatching a retry
+        // Pressing '3' dismisses card and feeds the rejection into the waiting bot turn
         let latest_id = app.latest_turn_id_for_thread("direct:@bot1").unwrap_or(0);
         app.record_warden_egress_blocked(latest_id, "direct:@bot1", "evil.example.com".into());
         app.focus = FocusPane::Main;
         app.handle_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE));
         assert!(app.pending_action_approval.is_none());
-        assert!(rx.try_recv().is_err());
+        match rx.try_recv() {
+            Ok(BackendDispatch::ChatTurn { user_prompt, .. }) => {
+                assert!(user_prompt.contains("Do not retry"));
+            }
+            Ok(BackendDispatch::CancelTurn { .. }) => {
+                let follow = rx.try_recv().expect("rejection follow-up ChatTurn");
+                match follow {
+                    BackendDispatch::ChatTurn { user_prompt, .. } => {
+                        assert!(user_prompt.contains("Do not retry"));
+                    }
+                    other => panic!("expected rejection ChatTurn, got {other:?}"),
+                }
+            }
+            other => panic!("expected rejection follow-up, got {other:?}"),
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -6939,6 +7578,260 @@ mod tests {
         let err = app.open_active_studio_output().unwrap_err();
         assert!(err.contains("no longer exists"), "unexpected error: {err}");
         assert!(err.contains(missing_path));
+    }
+
+    #[test]
+    fn board_auto_populates_tabs_with_needs_you_default() {
+        let (mut app, _rx) = live_app_two_bots();
+        let proj = app.active_project_dir().to_string_lossy().into_owned();
+        let store = app.store.clone().unwrap();
+        let now = 1;
+        store
+            .insert_mission(&Mission {
+                id: "mission:draft".into(),
+                project_path: proj.clone(),
+                owner_bot_id: "@bot1".into(),
+                mode: "plan".into(),
+                goal: "draft goal".into(),
+                status: "draft".into(),
+                brief: String::new(),
+                repo_pulse: String::new(),
+                locked: false,
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+        store
+            .insert_mission(&Mission {
+                id: "mission:live".into(),
+                project_path: proj.clone(),
+                owner_bot_id: "@bot1".into(),
+                mode: "build".into(),
+                goal: "live goal".into(),
+                status: "locked".into(),
+                brief: String::new(),
+                repo_pulse: String::new(),
+                locked: true,
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+        let task = |id: &str, title: &str, status: &str, race: &str| MissionTask {
+            id: id.into(),
+            mission_id: "mission:live".into(),
+            title: title.into(),
+            bot_handle: "@bot1".into(),
+            thread_id: format!("direct:@bot1:{id}"),
+            worktree_path: proj.clone(),
+            file_scope: String::new(),
+            status: status.into(),
+            race_group: race.into(),
+            created_at: now,
+            updated_at: now,
+        };
+        store
+            .insert_mission_task(&task("t-need", "blocked", "NeedsYou", ""))
+            .unwrap();
+        store
+            .insert_mission_task(&task("t-fail", "oom", "Failed", ""))
+            .unwrap();
+        store
+            .insert_mission_task(&task("t-queue", "later", "queued", ""))
+            .unwrap();
+        store
+            .insert_mission_task(&task("t-done", "shipped", "done", ""))
+            .unwrap();
+        store
+            .insert_mission_task(&task("t-review", "race-1", "review", "race:1"))
+            .unwrap();
+
+        app.pending_action_approval = Some(PendingActionApproval {
+            thread_id: "direct:@bot1".into(),
+            bot_handle: "@bot1".into(),
+            kind: PendingActionKind::ShellCommand {
+                command: "cargo test".into(),
+            },
+            selected: 0,
+        });
+        app.pending_egress_queue.push_back(PendingActionApproval {
+            thread_id: "direct:@bot1".into(),
+            bot_handle: "@bot1".into(),
+            kind: PendingActionKind::WardenEgressBlocked {
+                host: "crates.io".into(),
+                runtime: "claude".into(),
+                project_key: proj,
+                retry_request: None,
+            },
+            selected: 0,
+        });
+
+        app.execute_slash_command("/board");
+        assert_eq!(app.active_modal, Some(Screen::Board));
+        assert_eq!(app.board_tab, BoardTab::NeedsYou);
+
+        let needs = app.board_items_for_tab(BoardTab::NeedsYou);
+        assert!(
+            needs
+                .iter()
+                .any(|i| i.kind == BoardItemKind::WardenApproval)
+        );
+        assert!(needs.iter().any(|i| i.title.contains("blocked")));
+        assert!(needs.iter().any(|i| i.title.contains("oom")));
+        assert!(needs.iter().any(|i| i.kind == BoardItemKind::MergeReview));
+
+        let queued = app.board_items_for_tab(BoardTab::DraftsQueue);
+        assert!(queued.iter().any(|i| i.kind == BoardItemKind::Draft));
+        assert!(queued.iter().any(|i| i.kind == BoardItemKind::Queued));
+
+        let done = app.board_items_for_tab(BoardTab::Done);
+        assert!(done.iter().any(|i| i.title.contains("shipped")));
+    }
+
+    #[test]
+    fn needs_you_count_updates_when_approvals_resolve_or_worktrees_merge() {
+        let (mut app, _rx) = live_app_two_bots();
+        app.pending_action_approval = Some(PendingActionApproval {
+            thread_id: "direct:@bot1".into(),
+            bot_handle: "@bot1".into(),
+            kind: PendingActionKind::ShellCommand {
+                command: "cargo test".into(),
+            },
+            selected: 0,
+        });
+        let before = app.needs_you_count();
+        assert!(before >= 1);
+        app.focus = FocusPane::Main;
+        app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        assert!(app.needs_you_count() < before);
+
+        app.pending_action_approval = Some(PendingActionApproval {
+            thread_id: "direct:@bot1".into(),
+            bot_handle: "@bot1".into(),
+            kind: PendingActionKind::ShellCommand {
+                command: "git status".into(),
+            },
+            selected: 0,
+        });
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        assert!(app.pending_action_approval.is_none());
+        assert!(
+            app.thread_allowlists
+                .get("direct:@bot1")
+                .is_some_and(|l| l.matches_command("git status --short"))
+        );
+
+        let proj = app.active_project_dir().to_string_lossy().into_owned();
+        let store = app.store.clone().unwrap();
+        store
+            .insert_mission(&Mission {
+                id: "mission:merge".into(),
+                project_path: proj.clone(),
+                owner_bot_id: "@bot1".into(),
+                mode: "race".into(),
+                goal: "race".into(),
+                status: "running".into(),
+                brief: String::new(),
+                repo_pulse: String::new(),
+                locked: true,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+        store
+            .insert_mission_task(&MissionTask {
+                id: "t-merge".into(),
+                mission_id: "mission:merge".into(),
+                title: "race-1".into(),
+                bot_handle: "@bot1".into(),
+                thread_id: "direct:@bot1:race".into(),
+                worktree_path: proj,
+                file_scope: String::new(),
+                status: "review".into(),
+                race_group: "race:1".into(),
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+        app.active_mission_id = Some("mission:merge".into());
+        let with_merge = app.needs_you_count();
+        assert!(with_merge >= 1);
+        app.execute_slash_command("/board");
+        app.board_tab = BoardTab::NeedsYou;
+        app.board_cursor = app
+            .board_items_for_tab(BoardTab::NeedsYou)
+            .iter()
+            .position(|i| i.kind == BoardItemKind::MergeReview)
+            .unwrap();
+        app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+        assert!(app.board_diff_open);
+        app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+        assert!(app.needs_you_count() < with_merge);
+    }
+
+    #[test]
+    fn reject_with_reason_passes_reason_to_waiting_bot_turn() {
+        let (mut app, mut rx) = live_app_two_bots();
+        app.permission_mode = PermissionMode::Manual;
+        app.pending_action_approval = Some(PendingActionApproval {
+            thread_id: "direct:@bot1".into(),
+            bot_handle: "@bot1".into(),
+            kind: PendingActionKind::WardenEgressBlocked {
+                host: "evil.example".into(),
+                runtime: "claude".into(),
+                project_key: ".".into(),
+                retry_request: Some((
+                    Box::new(PendingExecutionApproval {
+                        thread_id: "direct:@bot1".into(),
+                        bot_handle: "@bot1".into(),
+                        runtime: "claude".into(),
+                        model: "default".into(),
+                        effort: "high".into(),
+                        cwd: std::path::PathBuf::from("."),
+                        system_prompt: "sys".into(),
+                        user_prompt: "please fetch".into(),
+                        original_text: "please fetch".into(),
+                        delegation_origin: None,
+                        is_kickoff: false,
+                    }),
+                    PermissionMode::Manual,
+                )),
+            },
+            selected: 0,
+        });
+        app.focus = FocusPane::Main;
+        app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+        assert!(app.approval_reject_reason.is_some());
+        for c in "use a local fixture".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(
+            app.last_rejection_for_bot.as_ref().map(|(_, r)| r.as_str()),
+            Some("use a local fixture")
+        );
+        let dispatched = rx.try_recv().expect("rejection follow-up turn");
+        match dispatched {
+            BackendDispatch::ChatTurn { user_prompt, .. } => {
+                assert!(user_prompt.contains("use a local fixture"));
+                assert!(user_prompt.contains("Do not retry"));
+            }
+            other => panic!("expected ChatTurn, got {other:?}"),
+        }
+        let cached = app
+            .thread_messages_cache
+            .get("direct:@bot1")
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            cached
+                .iter()
+                .any(|m| m.body.contains("use a local fixture"))
+                || app
+                    .state
+                    .direct_messages
+                    .iter()
+                    .any(|m| m.body.contains("use a local fixture"))
+        );
     }
 
     fn uuid_like() -> String {

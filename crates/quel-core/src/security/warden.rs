@@ -1431,6 +1431,337 @@ pub(crate) fn is_sensitive_filename(name: &str) -> bool {
         || lower.starts_with("id_ed25519")
 }
 
+/// SQLite `kv_settings` key for a thread-scoped Warden allowlist. Never a global policy key.
+pub fn thread_approval_allowlist_kv_key(thread_id: &str) -> String {
+    format!("thread_approval_allowlist:{}", thread_id.trim())
+}
+
+/// One scoped auto-approve rule for a single workspace thread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ThreadAllowRule {
+    CommandPrefix { prefix: String },
+    EgressDomain { domain: String },
+}
+
+/// In-memory per-thread Warden allowlist. Optionally persisted in `kv_settings` keyed by
+/// `thread_id`. Auto-cleared when the thread is reset or closed. Never mutates global policy.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadApprovalAllowlist {
+    pub thread_id: String,
+    pub rules: Vec<ThreadAllowRule>,
+}
+
+impl ThreadApprovalAllowlist {
+    pub fn new(thread_id: impl Into<String>) -> Self {
+        Self {
+            thread_id: thread_id.into(),
+            rules: Vec::new(),
+        }
+    }
+
+    pub fn add_command_prefix(&mut self, prefix: &str) -> bool {
+        let Some(clean) = safe_command_prefix(prefix) else {
+            return false;
+        };
+        if !self
+            .rules
+            .iter()
+            .any(|r| matches!(r, ThreadAllowRule::CommandPrefix { prefix: p } if p == &clean))
+        {
+            self.rules
+                .push(ThreadAllowRule::CommandPrefix { prefix: clean });
+        }
+        true
+    }
+
+    pub fn add_egress_domain(&mut self, domain: &str) -> bool {
+        let clean = normalize_egress_domain(domain);
+        if clean.is_empty() || !is_valid_egress_host(&clean) {
+            return false;
+        }
+        if !self
+            .rules
+            .iter()
+            .any(|r| matches!(r, ThreadAllowRule::EgressDomain { domain: d } if d == &clean))
+        {
+            self.rules
+                .push(ThreadAllowRule::EgressDomain { domain: clean });
+        }
+        true
+    }
+
+    /// Strict token-boundary match. Rejects chained/injected commands even when they start
+    /// with an allowlisted prefix (`cargo test && rm -rf /`).
+    pub fn matches_command(&self, cmd: &str) -> bool {
+        if command_has_shell_injection(cmd) {
+            return false;
+        }
+        self.rules.iter().any(|rule| match rule {
+            ThreadAllowRule::CommandPrefix { prefix } => command_matches_prefix(cmd, prefix),
+            ThreadAllowRule::EgressDomain { .. } => false,
+        })
+    }
+
+    /// Strict host-boundary match (`crates.io` matches `static.crates.io`, never `evilcrates.io`).
+    pub fn matches_domain(&self, domain: &str) -> bool {
+        let host = normalize_egress_domain(domain);
+        if host.is_empty() {
+            return false;
+        }
+        self.rules.iter().any(|rule| match rule {
+            ThreadAllowRule::EgressDomain { domain } => host_matches_domain(&host, domain),
+            ThreadAllowRule::CommandPrefix { .. } => false,
+        })
+    }
+}
+
+/// True when `cmd` contains shell chaining or substitution that can bypass a prefix allowlist.
+pub fn command_has_shell_injection(cmd: &str) -> bool {
+    let trimmed = cmd.trim();
+    trimmed.contains("&&")
+        || trimmed.contains("||")
+        || trimmed.contains(';')
+        || trimmed.contains('|')
+        || trimmed.contains("$(")
+        || trimmed.contains('`')
+        || trimmed.contains('\n')
+        || trimmed.contains('\r')
+}
+
+/// Extract a safe allowlist prefix (`cargo test --workspace` → `cargo test`). Returns `None`
+/// for injected or empty commands so they are never wildcard-unlocked.
+pub fn safe_command_prefix(cmd: &str) -> Option<String> {
+    if command_has_shell_injection(cmd) {
+        return None;
+    }
+    let mut parts = cmd.split_whitespace();
+    let first = parts.next()?;
+    if let Some(second) = parts.next()
+        && !second.starts_with('-')
+        && !second.contains('/')
+        && !second.contains("://")
+    {
+        Some(format!("{first} {second}"))
+    } else {
+        Some(first.to_string())
+    }
+}
+
+fn command_matches_prefix(cmd: &str, prefix: &str) -> bool {
+    if command_has_shell_injection(cmd) || command_has_shell_injection(prefix) {
+        return false;
+    }
+    let cmd = cmd.trim();
+    let prefix = prefix.trim();
+    if cmd.is_empty() || prefix.is_empty() {
+        return false;
+    }
+    if cmd == prefix {
+        return true;
+    }
+    cmd.starts_with(prefix) && cmd.as_bytes().get(prefix.len()) == Some(&b' ')
+}
+
+fn normalize_egress_domain(domain: &str) -> String {
+    domain
+        .trim()
+        .trim_start_matches("*.")
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+}
+
+fn host_matches_domain(host: &str, domain: &str) -> bool {
+    let host = normalize_egress_domain(host);
+    let domain = normalize_egress_domain(domain);
+    if host.is_empty() || domain.is_empty() {
+        return false;
+    }
+    host == domain || host.ends_with(&format!(".{domain}"))
+}
+
+/// How far a blocked Warden action could reach if approved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlastRadius {
+    ReadOnly,
+    WritesFiles(usize),
+    Network,
+    System,
+}
+
+impl BlastRadius {
+    pub fn label(self) -> String {
+        match self {
+            Self::ReadOnly => "Read-only — no files or network change".into(),
+            Self::WritesFiles(1) => "Writes 1 file in the worktree".into(),
+            Self::WritesFiles(n) => format!("Writes {n} files in the worktree"),
+            Self::Network => "Network — talks to an outside host".into(),
+            Self::System => "System — can change the machine or chain extra commands".into(),
+        }
+    }
+}
+
+/// Plain-English 4-field summary of a pending Warden exec/egress/write request. Never YAML.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalRiskCard {
+    pub bot_handle: String,
+    pub action_summary: String,
+    pub blocked_reason: String,
+    pub blast_radius: BlastRadius,
+}
+
+impl ApprovalRiskCard {
+    pub fn from_exec(bot_handle: &str, command: &str) -> Self {
+        let handle = display_bot_handle(bot_handle);
+        let cmd = command.trim();
+        let injected = command_has_shell_injection(cmd);
+        let blast_radius = classify_exec_blast_radius(cmd);
+        Self {
+            bot_handle: handle.clone(),
+            action_summary: format!("{handle} wants to run `{cmd}`"),
+            blocked_reason: if injected {
+                "Warden blocked a chained or injected shell command until you review it".into()
+            } else {
+                "Warden paused this command until you approve it for this thread".into()
+            },
+            blast_radius,
+        }
+    }
+
+    pub fn from_egress(bot_handle: &str, host: &str) -> Self {
+        let handle = display_bot_handle(bot_handle);
+        let host = host.trim();
+        Self {
+            bot_handle: handle.clone(),
+            action_summary: format!("{handle} wants to reach `{host}`"),
+            blocked_reason: format!(
+                "Warden blocked outbound network to `{host}` because it is not on this thread's allowlist"
+            ),
+            blast_radius: BlastRadius::Network,
+        }
+    }
+
+    pub fn from_write(bot_handle: &str, path: &str, file_count: usize) -> Self {
+        let handle = display_bot_handle(bot_handle);
+        let path = path.trim();
+        let n = file_count.max(1);
+        Self {
+            bot_handle: handle.clone(),
+            action_summary: if n == 1 {
+                format!("{handle} wants to write `{path}`")
+            } else {
+                format!("{handle} wants to write {n} files, including `{path}`")
+            },
+            blocked_reason: "Warden paused this file write until you approve it".into(),
+            blast_radius: BlastRadius::WritesFiles(n),
+        }
+    }
+
+    /// Four plain-English lines for the approval card. Never includes raw YAML.
+    pub fn lines(&self) -> [String; 4] {
+        [
+            format!("Bot: {}", self.bot_handle),
+            format!("Action: {}", self.action_summary),
+            format!("Why blocked: {}", self.blocked_reason),
+            format!("Blast radius: {}", self.blast_radius.label()),
+        ]
+    }
+}
+
+fn display_bot_handle(bot_handle: &str) -> String {
+    let trimmed = bot_handle.trim();
+    if trimmed.is_empty() {
+        "@bot".into()
+    } else if trimmed.starts_with('@') {
+        trimmed.to_string()
+    } else {
+        format!("@{trimmed}")
+    }
+}
+
+fn classify_exec_blast_radius(cmd: &str) -> BlastRadius {
+    if command_has_shell_injection(cmd) {
+        return BlastRadius::System;
+    }
+    let first = cmd.split_whitespace().next().unwrap_or("");
+    let bin = Path::new(first)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(first);
+    if matches!(
+        bin,
+        "rm" | "rmdir"
+            | "sudo"
+            | "su"
+            | "dd"
+            | "mkfs"
+            | "chmod"
+            | "chown"
+            | "shutdown"
+            | "reboot"
+            | "kill"
+            | "pkill"
+    ) {
+        return BlastRadius::System;
+    }
+    if matches!(
+        bin,
+        "curl" | "wget" | "ssh" | "scp" | "nc" | "nmap" | "ping"
+    ) {
+        return BlastRadius::Network;
+    }
+    if matches!(
+        bin,
+        "mv" | "cp" | "tee" | "touch" | "mkdir" | "install" | "patch"
+    ) || cmd.contains(" >")
+        || cmd.contains(">>")
+    {
+        return BlastRadius::WritesFiles(1);
+    }
+    BlastRadius::ReadOnly
+}
+
+/// Load a persisted thread allowlist from `kv_settings`. Missing/invalid data yields an empty list.
+pub fn load_thread_approval_allowlist(
+    store: &crate::store::QuelStore,
+    thread_id: &str,
+) -> ThreadApprovalAllowlist {
+    let key = thread_approval_allowlist_kv_key(thread_id);
+    let Ok(Some(raw)) = store.get_setting(&key) else {
+        return ThreadApprovalAllowlist::new(thread_id);
+    };
+    match serde_json::from_str::<ThreadApprovalAllowlist>(&raw) {
+        Ok(mut list) => {
+            list.thread_id = thread_id.to_string();
+            list.rules.retain(|rule| match rule {
+                ThreadAllowRule::CommandPrefix { prefix } => {
+                    safe_command_prefix(prefix).as_deref() == Some(prefix.as_str())
+                }
+                ThreadAllowRule::EgressDomain { domain } => is_valid_egress_host(domain),
+            });
+            list
+        }
+        Err(_) => ThreadApprovalAllowlist::new(thread_id),
+    }
+}
+
+/// Persist a thread allowlist in `kv_settings`. Does not touch global or workspace Warden policy.
+pub fn save_thread_approval_allowlist(
+    store: &crate::store::QuelStore,
+    list: &ThreadApprovalAllowlist,
+) -> Result<()> {
+    let key = thread_approval_allowlist_kv_key(&list.thread_id);
+    let serialized = serde_json::to_string(list)?;
+    store.set_setting(&key, &serialized)
+}
+
+/// Drop a thread allowlist from memory-facing callers and `kv_settings`.
+pub fn clear_thread_approval_allowlist(
+    store: &crate::store::QuelStore,
+    thread_id: &str,
+) -> Result<()> {
+    store.delete_setting(&thread_approval_allowlist_kv_key(thread_id))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1875,5 +2206,94 @@ mod tests {
             "adding .env must invalidate mtime cache and fail closed"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn thread_allowlist_matches_safe_prefixes_and_rejects_injection() {
+        let mut list = ThreadApprovalAllowlist::new("direct:@builder");
+        assert!(list.add_command_prefix("cargo test"));
+        assert!(list.add_command_prefix("git status"));
+        assert!(list.add_egress_domain("crates.io"));
+
+        assert!(list.matches_command("cargo test"));
+        assert!(list.matches_command("cargo test --workspace"));
+        assert!(list.matches_command("git status"));
+        assert!(!list.matches_command("cargo testing"));
+        assert!(!list.matches_command("git status --short && rm -rf /"));
+        assert!(!list.matches_command("cargo test && rm -rf /"));
+        assert!(!list.matches_command("cargo test; rm -rf /"));
+        assert!(!list.matches_command("cargo test | tee /tmp/x"));
+        assert!(!list.matches_command("cargo test $(whoami)"));
+        assert!(!list.matches_command("cargo test `id`"));
+        assert!(!list.add_command_prefix("cargo test && rm -rf /"));
+
+        assert!(list.matches_domain("crates.io"));
+        assert!(list.matches_domain("static.crates.io"));
+        assert!(!list.matches_domain("evilcrates.io"));
+        assert!(!list.matches_domain("crates.io.evil.com"));
+        assert!(!list.matches_domain("github.com"));
+    }
+
+    #[test]
+    fn thread_allowlist_is_isolated_per_thread_id_and_cleared_from_kv() {
+        let store = crate::store::QuelStore::open_in_memory().unwrap();
+        let mut a = ThreadApprovalAllowlist::new("thread-a");
+        a.add_command_prefix("cargo test");
+        a.add_egress_domain("crates.io");
+        store.save_thread_approval_allowlist(&a).unwrap();
+
+        let mut b = ThreadApprovalAllowlist::new("thread-b");
+        b.add_command_prefix("git status");
+        store.save_thread_approval_allowlist(&b).unwrap();
+
+        let loaded_a = store.load_thread_approval_allowlist("thread-a");
+        let loaded_b = store.load_thread_approval_allowlist("thread-b");
+        assert!(loaded_a.matches_command("cargo test --offline"));
+        assert!(!loaded_a.matches_command("git status"));
+        assert!(loaded_a.matches_domain("crates.io"));
+        assert!(loaded_b.matches_command("git status"));
+        assert!(!loaded_b.matches_command("cargo test"));
+        assert!(!loaded_b.matches_domain("crates.io"));
+
+        store.clear_thread_approval_allowlist("thread-a").unwrap();
+        let cleared = store.load_thread_approval_allowlist("thread-a");
+        assert!(cleared.rules.is_empty());
+        assert!(
+            store
+                .load_thread_approval_allowlist("thread-b")
+                .matches_command("git status")
+        );
+    }
+
+    #[test]
+    fn approval_risk_card_formats_exec_egress_and_write_in_plain_english() {
+        let exec = ApprovalRiskCard::from_exec("@builder", "cargo test --workspace");
+        let exec_lines = exec.lines();
+        assert_eq!(exec.blast_radius, BlastRadius::ReadOnly);
+        assert!(exec_lines[0].contains("@builder"));
+        assert!(exec_lines[1].contains("cargo test --workspace"));
+        assert!(
+            !exec_lines
+                .iter()
+                .any(|l| l.contains("version:") || l.contains("allow:"))
+        );
+
+        let chained = ApprovalRiskCard::from_exec("builder", "cargo test && rm -rf /");
+        assert_eq!(chained.blast_radius, BlastRadius::System);
+        assert!(chained.blocked_reason.to_lowercase().contains("chained"));
+
+        let egress = ApprovalRiskCard::from_egress("@builder", "crates.io");
+        assert_eq!(egress.blast_radius, BlastRadius::Network);
+        let egress_lines = egress.lines();
+        assert!(egress_lines[1].contains("crates.io"));
+        assert!(egress_lines[3].to_lowercase().contains("network"));
+
+        let write = ApprovalRiskCard::from_write("@builder", "src/lib.rs", 2);
+        assert_eq!(write.blast_radius, BlastRadius::WritesFiles(2));
+        let write_lines = write.lines();
+        assert_eq!(write_lines.len(), 4);
+        assert!(write_lines[1].contains("src/lib.rs"));
+        assert!(write_lines[3].contains('2'));
+        assert!(!write_lines.iter().any(|l| l.contains("filesystem:")));
     }
 }

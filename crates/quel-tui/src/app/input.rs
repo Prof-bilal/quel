@@ -933,6 +933,10 @@ impl App {
         // Utility screens are floating modals over the chat canvas.
         // Esc closes the modal instantly and returns focus to the composer.
         if self.active_modal.is_some() {
+            if matches!(self.active_modal, Some(Screen::Board)) {
+                self.handle_board_key(key);
+                return;
+            }
             if key.code == KeyCode::Esc {
                 self.close_modal();
                 return;
@@ -1022,6 +1026,11 @@ impl App {
             return;
         }
 
+        if self.approval_reject_reason.is_some() {
+            self.handle_approval_reject_reason_key(key);
+            return;
+        }
+
         // Inline per-action approval card: keyboard-first selector from Main OR Composer.
         let card_on_focused_thread = self.pending_action_approval.as_ref().is_some_and(|card| {
             self.focused_thread_id().as_deref() == Some(card.thread_id.as_str())
@@ -1055,6 +1064,22 @@ impl App {
                 }
                 KeyCode::Char(c @ '1'..='3') if composer_empty && plain_char => {
                     self.resolve_inline_action_approval((c as u8) - b'0');
+                    return;
+                }
+                KeyCode::Char('y') if composer_empty && plain_char => {
+                    self.resolve_inline_action_approval(1);
+                    return;
+                }
+                KeyCode::Char('a') if composer_empty && plain_char => {
+                    self.resolve_inline_action_approval(2);
+                    return;
+                }
+                KeyCode::Char('n') if composer_empty && plain_char => {
+                    self.begin_reject_with_reason();
+                    return;
+                }
+                KeyCode::Char('d') if composer_empty && plain_char => {
+                    self.toggle_approval_diff();
                     return;
                 }
                 KeyCode::Esc => {
@@ -1654,15 +1679,24 @@ impl App {
                     }
                 }
                 KeyCode::Char('y') => {
-                    let has_pending = self
-                        .state
-                        .approvals
-                        .get(self.state.selected_approval)
-                        .is_some_and(|a| a.status == ApprovalStatus::Pending);
-                    if matches!(self.state.screen, Screen::Approve) || has_pending {
-                        self.resolve_selected_approval(ApprovalStatus::Approved);
+                    if self.pending_action_approval.is_some() {
+                        self.resolve_inline_action_approval(1);
                     } else {
-                        self.copy_focused_item();
+                        let has_pending = self
+                            .state
+                            .approvals
+                            .get(self.state.selected_approval)
+                            .is_some_and(|a| a.status == ApprovalStatus::Pending);
+                        if matches!(self.state.screen, Screen::Approve) || has_pending {
+                            self.resolve_selected_approval(ApprovalStatus::Approved);
+                        } else {
+                            self.copy_focused_item();
+                        }
+                    }
+                }
+                KeyCode::Char('a') if matches!(self.state.screen, Screen::Approve) => {
+                    if self.pending_action_approval.is_some() {
+                        self.resolve_inline_action_approval(2);
                     }
                 }
                 KeyCode::Char('c') => {
@@ -1671,10 +1705,17 @@ impl App {
                 KeyCode::Char('Y') => {
                     self.copy_full_thread_markdown();
                 }
-                KeyCode::Char('n') => self.resolve_selected_approval(ApprovalStatus::Rejected),
+                KeyCode::Char('n') => {
+                    if self.pending_action_approval.is_some() {
+                        self.begin_reject_with_reason();
+                    } else {
+                        self.resolve_selected_approval(ApprovalStatus::Rejected);
+                    }
+                }
                 KeyCode::Char('d') => {
+                    self.toggle_approval_diff();
                     self.state.screen = Screen::Approve;
-                    self.state.status_toast = Some("Opened full diff & Warden inspector".into());
+                    self.state.status_toast = Some("Toggled unified diff inspector".into());
                 }
                 KeyCode::Right | KeyCode::Char('l') => {
                     if !self.state.approvals.is_empty() {
@@ -2428,6 +2469,82 @@ impl App {
             _ => {
                 self.pending_destructive_command = Some(raw);
             }
+        }
+    }
+
+    pub(super) fn handle_approval_reject_reason_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                self.approval_reject_reason = None;
+                self.resolve_inline_action_approval_with_reason(3, "");
+            }
+            KeyCode::Enter => self.submit_reject_reason(),
+            KeyCode::Char('n')
+                if self
+                    .approval_reject_reason
+                    .as_ref()
+                    .is_some_and(|s| s.is_empty()) =>
+            {
+                self.submit_reject_reason();
+            }
+            KeyCode::Backspace => {
+                if let Some(reason) = &mut self.approval_reject_reason {
+                    reason.pop();
+                }
+            }
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                if let Some(reason) = &mut self.approval_reject_reason
+                    && reason.len() < 160
+                {
+                    reason.push(c);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn handle_board_key(&mut self, key: KeyEvent) {
+        if self.approval_reject_reason.is_some() {
+            self.handle_approval_reject_reason_key(key);
+            return;
+        }
+        match key.code {
+            KeyCode::Esc => self.close_modal(),
+            KeyCode::Tab | KeyCode::Right => {
+                self.board_tab = self.board_tab.next();
+                self.board_cursor = 0;
+                self.board_diff_open = false;
+            }
+            KeyCode::Left => {
+                self.board_tab = self.board_tab.prev();
+                self.board_cursor = 0;
+                self.board_diff_open = false;
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.board_cursor = self.board_cursor.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                let max_i = self
+                    .board_items_for_tab(self.board_tab)
+                    .len()
+                    .saturating_sub(1);
+                self.board_cursor = (self.board_cursor + 1).min(max_i);
+            }
+            KeyCode::Enter => self.jump_to_board_item(),
+            KeyCode::Char('y') => self.resolve_board_approval(1),
+            KeyCode::Char('a') => self.resolve_board_approval(2),
+            KeyCode::Char('n') => self.resolve_board_approval(3),
+            KeyCode::Char('m') => self.merge_selected_board_worktree(),
+            KeyCode::Char('x') => self.abort_selected_board_worker(),
+            KeyCode::Char('d') => {
+                self.board_diff_open = !self.board_diff_open;
+                self.board_diff_scroll = 0;
+            }
+            _ => {}
         }
     }
 

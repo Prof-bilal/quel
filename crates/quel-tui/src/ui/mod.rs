@@ -275,7 +275,14 @@ fn render_top_bar(frame: &mut Frame, app: &App, area: Rect) {
     );
 
     let mut right_spans = Vec::new();
-    if pending > 0 {
+    let needs_you = app.needs_you_count();
+    let board_open = matches!(app.active_modal, Some(Screen::Board));
+    if needs_you > 0 && !board_open {
+        right_spans.push(Span::styled(
+            format!("[!] Needs You ({needs_you}) · /board  "),
+            theme::amber_bold(),
+        ));
+    } else if pending > 0 {
         right_spans.push(Span::styled(
             format!("● {pending} approve  "),
             theme::amber_bold(),

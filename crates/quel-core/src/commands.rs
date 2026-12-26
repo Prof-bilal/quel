@@ -73,7 +73,7 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         name: "/board",
         aliases: &["/kanban"],
         args_hint: "",
-        description: "Kanban org board with WIP leases",
+        description: "Needs You, Active, Queue, and Done from live mission state",
         group: CommandGroup::Work,
         destructive: false,
         opens_modal: true,
