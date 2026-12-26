@@ -1,6 +1,7 @@
 pub mod auth;
 pub mod commands;
 pub mod companion;
+pub mod daemon_client;
 pub mod context;
 pub mod exec;
 pub mod http;

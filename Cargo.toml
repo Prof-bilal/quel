@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/quel-mux",
     "crates/quel-core",
+    "crates/quel-daemon",
     "crates/quel-rea",
     "crates/quel-tui",
 ]

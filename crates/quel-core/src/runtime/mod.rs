@@ -1,5 +1,6 @@
 pub mod custom_registry;
 pub mod memory_governor;
+pub mod exec_gate;
 pub mod model_sync;
 pub mod opencode_pool;
 pub mod pool;
