@@ -777,6 +777,7 @@ impl App {
             || self.pending_destructive_command.is_some()
             || self.pending_quick_spawn.is_some()
             || self.thread_switcher_open
+            || self.mission_picker_open
             || self.folder_picker.is_some()
             || self.mcp_connect_modal.is_some()
             || self.provider_auth_prompt.is_some()
@@ -884,6 +885,11 @@ impl App {
         // Quick Thread Switcher overlay (/thread list)
         if self.thread_switcher_open {
             self.handle_thread_switcher_key(key);
+            return;
+        }
+
+        if self.mission_picker_open {
+            self.handle_mission_picker_key(key);
             return;
         }
 
@@ -2348,6 +2354,33 @@ impl App {
             _ => {
                 self.pending_quick_spawn = Some(pending);
             }
+        }
+    }
+
+    pub(super) fn handle_mission_picker_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.mission_picker_open = false;
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.mission_picker_cursor = self.mission_picker_cursor.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if self.mission_picker_cursor + 1 < quel_core::MissionMode::ALL.len() {
+                    self.mission_picker_cursor += 1;
+                }
+            }
+            KeyCode::Enter => {
+                let mode = quel_core::MissionMode::ALL[self.mission_picker_cursor];
+                self.start_mission_mode(mode, "");
+            }
+            KeyCode::Char(c @ '1'..='6') => {
+                let idx = (c as u8 - b'1') as usize;
+                if let Some(mode) = quel_core::MissionMode::ALL.get(idx).copied() {
+                    self.start_mission_mode(mode, "");
+                }
+            }
+            _ => {}
         }
     }
 

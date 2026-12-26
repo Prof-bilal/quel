@@ -1,4 +1,5 @@
 pub mod migrator;
+pub mod mission;
 pub mod thread_engine;
 
 use crate::models::{
@@ -330,6 +331,48 @@ impl QuelStore {
             let now = Utc::now().timestamp();
             tx.execute(
                 "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (5, ?1)",
+                params![now],
+            )?;
+            tx.commit()?;
+        }
+
+        if current_version < 6 {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS missions (
+                    id            TEXT PRIMARY KEY,
+                    project_path  TEXT NOT NULL,
+                    owner_bot_id  TEXT NOT NULL,
+                    mode          TEXT NOT NULL,
+                    goal          TEXT NOT NULL DEFAULT '',
+                    status        TEXT NOT NULL,
+                    brief         TEXT NOT NULL DEFAULT '',
+                    repo_pulse    TEXT NOT NULL DEFAULT '',
+                    locked        INTEGER NOT NULL DEFAULT 0,
+                    created_at    INTEGER NOT NULL,
+                    updated_at    INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS mission_tasks (
+                    id             TEXT PRIMARY KEY,
+                    mission_id     TEXT NOT NULL REFERENCES missions(id) ON DELETE CASCADE,
+                    title          TEXT NOT NULL,
+                    bot_handle     TEXT NOT NULL,
+                    thread_id      TEXT NOT NULL DEFAULT '',
+                    worktree_path  TEXT NOT NULL DEFAULT '',
+                    file_scope     TEXT NOT NULL DEFAULT '',
+                    status         TEXT NOT NULL,
+                    race_group     TEXT NOT NULL DEFAULT '',
+                    created_at     INTEGER NOT NULL,
+                    updated_at     INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_missions_project
+                    ON missions(project_path, owner_bot_id, updated_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_mission_tasks_mission
+                    ON mission_tasks(mission_id, created_at ASC);",
+            )?;
+            let now = Utc::now().timestamp();
+            tx.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (6, ?1)",
                 params![now],
             )?;
             tx.commit()?;
@@ -1291,7 +1334,7 @@ mod tests {
                 )
             })
             .unwrap();
-        assert_eq!(version, 5);
+        assert_eq!(version, 6);
 
         // Index on threads(project_path) exists
         let has_idx: bool = store
@@ -1359,7 +1402,7 @@ mod tests {
                 )
             })
             .unwrap();
-        assert_eq!(v2, 5);
+        assert_eq!(v2, 6);
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 

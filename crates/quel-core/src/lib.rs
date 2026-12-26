@@ -70,6 +70,9 @@ pub use mcp_mux::{
     filter_mcp_catalog, find_mcp_catalog_entry,
 };
 pub use models::*;
+pub use orchestrator::mission::{
+    MissionMode, MissionRunner, build_repo_pulse, detect_file_scope_overlap, max_parallel_bots,
+};
 pub use orchestrator::{
     DelegationError, DelegationHandoff, MAX_DELEGATION_DEPTH, ProjectScanSummary,
     build_charter_status_context, build_delegation_handoff, build_kickoff_prompt,

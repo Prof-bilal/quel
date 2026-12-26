@@ -1595,7 +1595,7 @@ async fn async_main(args: Vec<String>) -> Result<()> {
                                     }
                                     TurnEvent::OomKilled { pid } => {
                                         let _ = tx_stream.send(CoreEvent::StatusToast(format!(
-                                            "OOM killed pid {pid}"
+                                            "NeedsYou · OOM killed pid {pid}"
                                         )));
                                     }
                                 }
@@ -2079,6 +2079,9 @@ async fn async_main(args: Vec<String>) -> Result<()> {
                             app.apply_pool_rss_samples(&samples);
                         }
                         CoreEvent::StatusToast(msg) => {
+                            if msg.contains("OOM") {
+                                app.needs_you_reason = Some("OOM".into());
+                            }
                             app.state.status_toast = Some(msg);
                         }
                         CoreEvent::AgentLoginUpdate { agent, url, code, status } => {

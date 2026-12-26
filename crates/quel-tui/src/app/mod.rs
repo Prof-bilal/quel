@@ -1295,6 +1295,11 @@ pub struct App {
     pub active_thread_idx: usize,
     pub thread_switcher_open: bool,
     pub thread_switcher_cursor: usize,
+    pub mission_picker_open: bool,
+    pub mission_picker_cursor: usize,
+    pub active_mission_id: Option<String>,
+    pub mission_clarify_id: Option<String>,
+    pub needs_you_reason: Option<String>,
     pub last_delegation_target: Option<String>,
     pub sequential_bot_queue: std::collections::VecDeque<(String, String, String)>,
 
@@ -1433,6 +1438,11 @@ impl App {
             active_thread_idx: 0,
             thread_switcher_open: false,
             thread_switcher_cursor: 0,
+            mission_picker_open: false,
+            mission_picker_cursor: 0,
+            active_mission_id: None,
+            mission_clarify_id: None,
+            needs_you_reason: None,
             last_delegation_target: None,
             sequential_bot_queue: std::collections::VecDeque::new(),
             mouse_capture_enabled: true,
@@ -1697,6 +1707,11 @@ impl App {
             active_thread_idx: 0,
             thread_switcher_open: false,
             thread_switcher_cursor: 0,
+            mission_picker_open: false,
+            mission_picker_cursor: 0,
+            active_mission_id: None,
+            mission_clarify_id: None,
+            needs_you_reason: None,
             last_delegation_target: None,
             sequential_bot_queue: std::collections::VecDeque::new(),
             mouse_capture_enabled: true,
@@ -2694,6 +2709,334 @@ impl App {
         }
     }
 
+    fn mission_runner(&self) -> Option<quel_core::MissionRunner> {
+        let store = self.store.clone()?;
+        let bot = self
+            .resolved_active_bot()
+            .unwrap_or_else(|| "@builder".to_string());
+        Some(quel_core::MissionRunner::new(
+            store,
+            self.active_project_dir().to_string_lossy().into_owned(),
+            &bot,
+        ))
+    }
+
+    pub fn needs_you_label(&self) -> Option<String> {
+        if self.pending_action_approval.is_some() {
+            return Some("NeedsYou · approval".into());
+        }
+        if let Some(reason) = &self.needs_you_reason {
+            return Some(format!("NeedsYou · {reason}"));
+        }
+        None
+    }
+
+    pub fn handle_mission_command(&mut self, arg: Option<&str>, tail: &str) {
+        match arg.map(|s| s.to_ascii_lowercase()).as_deref() {
+            None => {
+                self.mission_picker_open = true;
+                self.mission_picker_cursor = 0;
+                self.state.status_toast =
+                    Some("Mission modes · 1-6 or ↑↓ Enter · Esc close".into());
+            }
+            Some("lock") => self.lock_active_mission(),
+            Some("run") => self.run_locked_mission_split(None),
+            Some("brief") => self.show_mission_brief(),
+            Some("pin") => self.pin_active_thread_message(tail, true),
+            Some(mode) if quel_core::MissionMode::parse(mode).is_some() => {
+                let parsed = quel_core::MissionMode::parse(mode).unwrap();
+                self.start_mission_mode(parsed, tail);
+            }
+            Some(other) => {
+                self.state.status_toast = Some(format!(
+                    "Unknown mission mode '{other}' · plan|build|review|fix|race|unsure"
+                ));
+            }
+        }
+    }
+
+    pub fn start_mission_mode(&mut self, mode: quel_core::MissionMode, goal: &str) {
+        self.mission_picker_open = false;
+        let Some(runner) = self.mission_runner() else {
+            self.state.status_toast = Some("Mission requires the live store".into());
+            return;
+        };
+        match runner.start(mode, goal) {
+            Ok(mission) => {
+                self.active_mission_id = Some(mission.id.clone());
+                if mission.status == "clarifying" {
+                    self.mission_clarify_id = Some(mission.id.clone());
+                    self.state.status_toast =
+                        Some("Unsure · brainstorm: what should this mission achieve?".into());
+                } else {
+                    self.mission_clarify_id = None;
+                    self.state.status_toast = Some(format!(
+                        "Mission {} · {} · /mission lock then /split",
+                        mode.as_str(),
+                        mission.goal
+                    ));
+                }
+            }
+            Err(err) => {
+                self.state.status_toast = Some(format!("Mission failed: {err}"));
+            }
+        }
+    }
+
+    pub fn clarify_active_mission(&mut self, answer: &str) -> bool {
+        let Some(id) = self.mission_clarify_id.clone() else {
+            return false;
+        };
+        let Some(runner) = self.mission_runner() else {
+            return false;
+        };
+        match runner.clarify(&id, answer) {
+            Ok(mission) => {
+                self.mission_clarify_id = None;
+                self.active_mission_id = Some(mission.id);
+                self.state.status_toast =
+                    Some(format!("Clarified · {} · /mission lock", mission.goal));
+                true
+            }
+            Err(err) => {
+                self.state.status_toast = Some(format!("Clarify failed: {err}"));
+                true
+            }
+        }
+    }
+
+    fn lock_active_mission(&mut self) {
+        let Some(id) = self.active_mission_id.clone() else {
+            self.state.status_toast = Some("No active mission · /mission first".into());
+            return;
+        };
+        let Some(runner) = self.mission_runner() else {
+            return;
+        };
+        match runner.lock(&id) {
+            Ok(mission) => {
+                self.state.status_toast = Some(format!("Mission locked · {}", mission.goal));
+            }
+            Err(err) => {
+                self.state.status_toast = Some(format!("Lock failed: {err}"));
+            }
+        }
+    }
+
+    fn show_mission_brief(&mut self) {
+        let Some(id) = self.active_mission_id.clone() else {
+            self.state.status_toast = Some("No active mission".into());
+            return;
+        };
+        if let Some(store) = &self.store
+            && let Ok(Some(mission)) = store.get_mission(&id)
+        {
+            let tasks = store.list_mission_tasks(&id).unwrap_or_default();
+            let brief = quel_core::orchestrator::mission::format_mission_brief(&mission, &tasks);
+            self.state.status_toast = Some(brief.lines().take(3).collect::<Vec<_>>().join(" · "));
+        }
+    }
+
+    pub fn handle_split_command(&mut self, arg: Option<&str>, tail: &str) {
+        match arg.map(|s| s.to_ascii_lowercase()).as_deref() {
+            None => self.run_locked_mission_split(None),
+            Some("status") => self.split_status(),
+            Some("race") => self.split_race(),
+            Some("merge") => self.split_merge(tail),
+            Some("abort") => self.split_abort(),
+            Some(spec) if spec.contains('|') || tail.contains('|') => {
+                let raw = if spec.contains('|') {
+                    format!("{spec} {tail}")
+                } else {
+                    format!("{spec}|{tail}")
+                };
+                self.run_locked_mission_split(Some(raw.trim()));
+            }
+            Some(other) => {
+                self.state.status_toast = Some(format!(
+                    "Unknown /split '{other}' · a|b, race, status, merge, abort"
+                ));
+            }
+        }
+    }
+
+    fn run_locked_mission_split(&mut self, tracks: Option<&str>) {
+        let Some(id) = self.active_mission_id.clone() else {
+            self.state.status_toast = Some("Lock a mission before /split".into());
+            return;
+        };
+        let Some(runner) = self.mission_runner() else {
+            return;
+        };
+        let src = self
+            .active_engine_thread_id()
+            .unwrap_or_else(|| "direct:@builder".into());
+        if let Some(store) = &self.store
+            && store.get_workspace_thread(&src).ok().flatten().is_none()
+        {
+            let bot = self
+                .resolved_active_bot()
+                .unwrap_or_else(|| "@builder".into());
+            let _ = store.ensure_default_workspace_thread(
+                &self.active_project_dir().to_string_lossy(),
+                &bot,
+            );
+            // Fork needs a concrete source row; seed the focused direct thread if missing.
+            let seed = quel_core::ChatMessage {
+                sender: "Quel".into(),
+                handle: "@quel".into(),
+                timestamp: "now".into(),
+                body: "mission split source".into(),
+                thinking: None,
+                thinking_expanded: false,
+                tool_calls: Vec::new(),
+                duration_ms: None,
+                ask_card: None,
+                is_user: false,
+            };
+            let _ = store.append_message(&src, "direct", &seed, None);
+        }
+        let bot = self
+            .resolved_active_bot()
+            .unwrap_or_else(|| "@builder".into());
+        let pairs: Vec<(String, String, String)> = if let Some(raw) = tracks {
+            raw.split('|')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .enumerate()
+                .map(|(i, title)| (title.to_string(), bot.clone(), format!("scope-{}", i + 1)))
+                .collect()
+        } else {
+            vec![
+                ("track-a".into(), bot.clone(), "scope-a".into()),
+                ("track-b".into(), bot.clone(), "scope-b".into()),
+            ]
+        };
+        match runner.split_with_forks(&id, &src, &pairs) {
+            Ok(tasks) => {
+                self.reload_workspace_threads_for_active_project();
+                self.state.status_toast = Some(format!(
+                    "Split into {} forked threads · max {} workers",
+                    tasks.len(),
+                    quel_core::max_parallel_bots()
+                ));
+            }
+            Err(err) => {
+                self.state.status_toast = Some(format!("Split failed: {err}"));
+            }
+        }
+    }
+
+    fn split_race(&mut self) {
+        let Some(id) = self.active_mission_id.clone() else {
+            self.state.status_toast = Some("Lock a mission before /split race".into());
+            return;
+        };
+        let Some(runner) = self.mission_runner() else {
+            return;
+        };
+        let src = self
+            .active_engine_thread_id()
+            .unwrap_or_else(|| "direct:@builder".into());
+        if let Some(store) = &self.store
+            && store.get_workspace_thread(&src).ok().flatten().is_none()
+        {
+            let seed = quel_core::ChatMessage {
+                sender: "Quel".into(),
+                handle: "@quel".into(),
+                timestamp: "now".into(),
+                body: "mission race source".into(),
+                thinking: None,
+                thinking_expanded: false,
+                tool_calls: Vec::new(),
+                duration_ms: None,
+                ask_card: None,
+                is_user: false,
+            };
+            let _ = store.append_message(&src, "direct", &seed, None);
+        }
+        let bots: Vec<String> = self
+            .state
+            .bots
+            .iter()
+            .map(|b| b.handle.clone())
+            .take(quel_core::max_parallel_bots())
+            .collect();
+        match runner.start_race(&id, &src, &bots) {
+            Ok(tasks) => {
+                self.reload_workspace_threads_for_active_project();
+                self.needs_you_reason = Some("test".into());
+                self.state.status_toast = Some(format!(
+                    "Race started · {} worktrees · /split merge <task>",
+                    tasks.len()
+                ));
+            }
+            Err(err) => {
+                self.state.status_toast = Some(format!("Race failed: {err}"));
+            }
+        }
+    }
+
+    fn split_status(&mut self) {
+        let Some(id) = self.active_mission_id.clone() else {
+            self.state.status_toast = Some("No active mission".into());
+            return;
+        };
+        if let Some(store) = &self.store {
+            let tasks = store.list_mission_tasks(&id).unwrap_or_default();
+            let summary = if tasks.is_empty() {
+                "No split tasks".into()
+            } else {
+                tasks
+                    .iter()
+                    .map(|t| format!("{}:{}", t.title, t.status))
+                    .collect::<Vec<_>>()
+                    .join(" · ")
+            };
+            self.state.status_toast = Some(summary);
+        }
+    }
+
+    fn split_merge(&mut self, winner: &str) {
+        let Some(id) = self.active_mission_id.clone() else {
+            self.state.status_toast = Some("No active mission".into());
+            return;
+        };
+        let Some(runner) = self.mission_runner() else {
+            return;
+        };
+        let pick = if winner.trim().is_empty() {
+            self.store
+                .as_ref()
+                .and_then(|s| s.list_mission_tasks(&id).ok())
+                .and_then(|t| t.first().map(|x| x.id.clone()))
+                .unwrap_or_default()
+        } else {
+            winner.trim().to_string()
+        };
+        match runner.merge_race(&id, &pick) {
+            Ok(task) => {
+                self.needs_you_reason = None;
+                self.state.status_toast = Some(format!("Merged winner {}", task.title));
+            }
+            Err(err) => {
+                self.state.status_toast = Some(format!("Merge failed: {err}"));
+            }
+        }
+    }
+
+    fn split_abort(&mut self) {
+        let Some(id) = self.active_mission_id.clone() else {
+            self.state.status_toast = Some("No active mission".into());
+            return;
+        };
+        if let Some(runner) = self.mission_runner() {
+            let _ = runner.abort(&id);
+            self.needs_you_reason = None;
+            self.state.status_toast = Some("Mission aborted".into());
+        }
+    }
+
     pub fn set_timed_toast(&mut self, msg: impl Into<String>, dur: std::time::Duration) {
         self.state.status_toast = Some(msg.into());
         self.toast_expires_at = Some(std::time::Instant::now() + dur);
@@ -3480,7 +3823,7 @@ mod tests {
     #[test]
     fn visible_palette_stubs_toast_and_agent_dispatches() {
         let mut app = App::new();
-        for cmd in ["/mission", "/split", "/scan", "/learn", "/bench", "/scout"] {
+        for cmd in ["/scan", "/learn", "/bench", "/scout"] {
             app.execute_slash_command(cmd);
             assert!(
                 app.state
@@ -5045,6 +5388,50 @@ mod tests {
                 .iter()
                 .all(|t| t.title != "cloned work")
         );
+    }
+
+    #[test]
+    fn mission_split_picker_brainstorm_lock_and_needs_you() {
+        let (mut app, _rx) = live_app_two_bots();
+        app.open_direct_chat("@bot1");
+        app.execute_slash_command("/mission");
+        assert!(app.mission_picker_open);
+        app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
+        assert!(!app.mission_picker_open);
+        assert!(app.active_mission_id.is_some());
+
+        app.execute_slash_command("/brainstorm");
+        assert!(app.mission_clarify_id.is_some());
+        app.send_chat_message("add a mission picker".into());
+        assert!(app.mission_clarify_id.is_none());
+
+        app.execute_slash_command("/mission lock");
+        app.execute_slash_command("/split a|b");
+        assert!(
+            app.workspace_threads
+                .iter()
+                .any(|t| t.title.contains("split"))
+        );
+        app.execute_slash_command("/split status");
+        app.pending_action_approval = Some(PendingActionApproval {
+            thread_id: "direct:@bot1".into(),
+            bot_handle: "@bot1".into(),
+            kind: PendingActionKind::ShellCommand {
+                command: "cargo test".into(),
+            },
+            selected: 0,
+        });
+        assert!(
+            app.needs_you_label()
+                .is_some_and(|s| s.contains("NeedsYou"))
+        );
+        app.pending_action_approval = None;
+        app.needs_you_reason = Some("OOM".into());
+        assert!(app.needs_you_label().unwrap().contains("OOM"));
+        app.execute_slash_command("/split abort");
+        assert!(app.pending_destructive_command.is_some());
+        app.execute_confirmed_slash_command("/split abort");
+        app.pending_destructive_command = None;
     }
 
     #[test]
