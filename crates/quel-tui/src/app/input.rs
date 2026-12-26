@@ -1047,7 +1047,7 @@ impl App {
                     self.resolve_inline_action_approval(choice);
                     return;
                 }
-                KeyCode::Char(c @ ('1' | '2' | '3')) if composer_empty && plain_char => {
+                KeyCode::Char(c @ '1'..='3') if composer_empty && plain_char => {
                     self.resolve_inline_action_approval((c as u8) - b'0');
                     return;
                 }
