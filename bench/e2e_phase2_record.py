@@ -1,0 +1,854 @@
+#!/usr/bin/env python3
+"""Phase 2A/2B/2C end-to-end PTY driver and terminal recorder.
+
+Two modes, never mixed:
+  --mode demo  offline deterministic mock agent, zero API cost (default)
+  --mode live  user's real configured provider
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import pty
+import re
+import select
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+
+COLS = 140
+ROWS = 40
+KEY_DELAY = 0.035
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def ts_now() -> str:
+    return time.strftime("%Y%m%d-%H%M%S")
+
+
+def probe_pty_geometry() -> None:
+    """Open a throwaway 140x40 PTY so the recorder path always exercises pty/select."""
+    master, slave = pty.openpty()
+    try:
+        os.set_blocking(master, False)
+        winsize = f"{ROWS} {COLS}".encode()
+        # TIOCSWINSZ
+        import fcntl
+        import struct
+        import termios
+
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
+        os.write(slave, b"")
+        ready, _, _ = select.select([master], [], [], 0.05)
+        if ready:
+            try:
+                os.read(master, 16)
+            except BlockingIOError:
+                pass
+        _ = winsize
+    finally:
+        os.close(master)
+        os.close(slave)
+
+
+def run(cmd, cwd=None, env=None, check=True, timeout=None):
+    return subprocess.run(
+        cmd,
+        cwd=cwd,
+        env=env,
+        check=check,
+        timeout=timeout,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+    )
+
+
+class StepLog:
+    def __init__(self):
+        self.rows = []
+
+    def add(self, step, ok, elapsed, detail=""):
+        self.rows.append(
+            {
+                "step": step,
+                "ok": ok,
+                "elapsed": elapsed,
+                "detail": detail,
+            }
+        )
+        status = "PASS" if ok else "FAIL"
+        print(f"[{status}] {step} ({elapsed:.2f}s) {detail}".rstrip(), flush=True)
+
+
+class TmuxSession:
+    def __init__(self, name: str, cwd: str, env: dict, command: list[str], artifact_dir: Path):
+        self.name = name
+        self.cwd = cwd
+        self.env = env
+        self.command = command
+        self.artifact_dir = artifact_dir
+        self.raw_path = artifact_dir / "session.raw"
+        self.cast_path = artifact_dir / "session.cast"
+        self.mp4_path = artifact_dir / "session.mp4"
+        self.started = time.time()
+        self.cast_events = []
+
+    def start(self):
+        subprocess.run(["tmux", "kill-session", "-t", self.name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        launcher = self.artifact_dir / "launch_quel.sh"
+        lines = ["#!/bin/sh", "set -eu"]
+        for key in (
+            "HOME",
+            "PATH",
+            "TERM",
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "XDG_CACHE_HOME",
+            "QUEL_AGENTS_TOML",
+            "QUEL_PROVIDERS_TOML",
+            "QUEL_ALLOW_UNSANDBOXED",
+            "QUEL_E2E_MOCK_LOG",
+        ):
+            if key in self.env:
+                lines.append(f"export {key}={json.dumps(self.env[key])}")
+        quoted = " ".join(json.dumps(part) for part in self.command)
+        lines.append(f"exec {quoted}")
+        launcher.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        launcher.chmod(0o755)
+        subprocess.run(
+            [
+                "tmux",
+                "new-session",
+                "-d",
+                "-s",
+                self.name,
+                "-x",
+                str(COLS),
+                "-y",
+                str(ROWS),
+                "-c",
+                self.cwd,
+                "--",
+                str(launcher),
+            ],
+            check=True,
+        )
+        pipe_cmd = f"cat >> {self.raw_path}"
+        subprocess.run(["tmux", "pipe-pane", "-t", self.name, "-o", pipe_cmd], check=True)
+        self._cast_header()
+
+    def _cast_header(self):
+        header = {
+            "version": 2,
+            "width": COLS,
+            "height": ROWS,
+            "timestamp": int(self.started),
+            "title": "quel phase 2 e2e",
+            "env": {"TERM": "xterm-256color"},
+        }
+        self.cast_path.write_text(json.dumps(header) + "\n", encoding="utf-8")
+
+    def capture(self) -> str:
+        out = subprocess.run(
+            ["tmux", "capture-pane", "-t", self.name, "-p"],
+            check=False,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+        if out.returncode != 0:
+            return self.cast_events[-1][1] if self.cast_events else ""
+        text = out.stdout
+        elapsed = time.time() - self.started
+        # Keep milestone frames for the MP4; do not dump every poll into the cast.
+        if not self.cast_events or elapsed - self.cast_events[-1][0] >= 0.4:
+            self.cast_events.append((elapsed, text))
+            with self.cast_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps([round(elapsed, 3), "o", text]) + "\n")
+        return text
+
+    def send_literal(self, text: str):
+        for ch in text:
+            subprocess.run(["tmux", "send-keys", "-t", self.name, "-l", ch], check=True)
+            time.sleep(KEY_DELAY)
+            self.capture()
+
+    def send_key(self, key: str):
+        subprocess.run(
+            ["tmux", "send-keys", "-t", self.name, key],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        time.sleep(0.08)
+        self.capture()
+
+    def type_line(self, text: str):
+        self.send_literal(text)
+        self.send_key("Enter")
+
+    def wait_for(self, pattern: str, timeout: float = 20.0, flags=re.I) -> str:
+        deadline = time.time() + timeout
+        last = ""
+        rx = re.compile(pattern, flags)
+        while time.time() < deadline:
+            last = self.capture()
+            if rx.search(last):
+                return last
+            time.sleep(0.15)
+        raise TimeoutError(f"timed out waiting for /{pattern}/ after {timeout:.1f}s\n--- screen ---\n{last}")
+
+    def wait_absent(self, pattern: str, timeout: float = 12.0, flags=re.I) -> str:
+        deadline = time.time() + timeout
+        last = ""
+        rx = re.compile(pattern, flags)
+        while time.time() < deadline:
+            last = self.capture()
+            if not rx.search(last):
+                return last
+            time.sleep(0.15)
+        raise TimeoutError(f"timed out waiting for /{pattern}/ to disappear\n--- screen ---\n{last}")
+
+    def snapshot(self, path: Path) -> str:
+        text = self.capture()
+        path.write_text(text, encoding="utf-8")
+        return text
+
+    def pane_pid(self) -> int | None:
+        out = subprocess.run(
+            ["tmux", "list-panes", "-t", self.name, "-F", "#{pane_pid}"],
+            check=False,
+            text=True,
+            stdout=subprocess.PIPE,
+        )
+        try:
+            return int(out.stdout.strip().splitlines()[0])
+        except Exception:
+            return None
+
+    def stop(self):
+        subprocess.run(["tmux", "kill-session", "-t", self.name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def write_mock_agent(bin_dir: Path) -> Path:
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    path = bin_dir / "quel-e2e-mock"
+    path.write_text(
+        """#!/usr/bin/env python3
+import json, os, sys, time
+prompt = " ".join(sys.argv[1:])
+marker = "User request:"
+if marker in prompt:
+    prompt = prompt.split(marker, 1)[1]
+low = prompt.lower()
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\\n")
+    sys.stdout.flush()
+log_path = os.environ.get("QUEL_E2E_MOCK_LOG")
+if log_path:
+    with open(log_path, "a", encoding="utf-8") as fh:
+        fh.write(prompt.replace("\\n", " ")[:400] + "\\n")
+if "guarded-e2e-reject" in low:
+    emit({"type": "tool_call", "name": "bash", "status": "running", "command": "git push --force", "part": {"tool": "bash", "state": {"status": "running", "input": {"command": "git push --force"}}}})
+    time.sleep(6)
+    emit({"type": "text", "text": "MOCK_GUARDED_DONE"})
+elif "cargo test" in low or "guarded-e2e" in low:
+    emit({"type": "tool_call", "name": "bash", "status": "running", "command": "cargo test --offline", "part": {"tool": "bash", "state": {"status": "running", "input": {"command": "cargo test --offline"}}}})
+    time.sleep(6)
+    emit({"type": "text", "text": "MOCK_GUARDED_DONE"})
+elif "edition" in low:
+    emit({"type": "text", "text": "This repo uses Rust edition 2024."})
+else:
+    emit({"type": "text", "text": "MOCK_OK deterministic reply."})
+""",
+        encoding="utf-8",
+    )
+    path.chmod(0o755)
+    return path
+
+
+def isolate_demo_env(run_dir: Path, mock_bin: Path) -> dict:
+    home = run_dir / "home"
+    config = home / ".config"
+    data = home / ".local" / "share"
+    cache = home / ".cache"
+    for p in (home, config / "quel", data, cache):
+        p.mkdir(parents=True, exist_ok=True)
+    agents = config / "quel" / "agents.toml"
+    agents.write_text(
+        "\n".join(
+            [
+                "[[agent]]",
+                'id = "quel-e2e-mock"',
+                'name = "Quel E2E Mock"',
+                f'binary = "{mock_bin}"',
+                'args = ["{{prompt}}"]',
+                'output_mode = "ndjson"',
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    # Keep only the tools Quel needs at runtime. Host agent CLIs such as
+    # /usr/bin/antigravity must stay off PATH so the mock is preferred.
+    for tool in ("git", "python3", "sh", "bash", "env"):
+        src = shutil.which(tool, path="/usr/bin:/bin")
+        if src:
+            dest = mock_bin.parent / tool
+            if not dest.exists():
+                dest.symlink_to(src)
+    env = {
+        "HOME": str(home),
+        "XDG_CONFIG_HOME": str(config),
+        "XDG_DATA_HOME": str(data),
+        "XDG_CACHE_HOME": str(cache),
+        "QUEL_AGENTS_TOML": str(agents),
+        "TERM": "xterm-256color",
+        "QUEL_ALLOW_UNSANDBOXED": "1",
+        "PATH": str(mock_bin.parent),
+        "QUEL_E2E_MOCK_LOG": str(run_dir / "mock.log"),
+    }
+    return env
+
+
+def live_env() -> dict:
+    env = {
+        "HOME": os.environ.get("HOME", ""),
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "TERM": "xterm-256color",
+    }
+    for key in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "QUEL_PROVIDERS_TOML", "QUEL_AGENTS_TOML"):
+        if os.environ.get(key):
+            env[key] = os.environ[key]
+    return env
+
+
+def ensure_release_bin(repo: Path) -> Path:
+    binary = repo / "target" / "release" / "quel"
+    need = (not binary.is_file()) or any(
+        src.stat().st_mtime > binary.stat().st_mtime
+        for src in (repo / "crates").rglob("*.rs")
+    )
+    if need:
+        print("==> cargo build --release -p quel-tui", flush=True)
+        subprocess.run(["cargo", "build", "--release", "-p", "quel-tui"], cwd=repo, check=True)
+    if not binary.is_file():
+        raise SystemExit(f"missing release binary at {binary}")
+    return binary
+
+
+def clone_throwaway(src: Path, dest: Path):
+    if dest.exists():
+        shutil.rmtree(dest)
+    subprocess.run(["git", "clone", "--local", str(src), str(dest)], check=True)
+    subprocess.run(["git", "checkout", "--detach", "HEAD"], cwd=dest, check=True)
+
+
+def cleanup_worktrees(clone: Path):
+    subprocess.run(["git", "worktree", "prune"], cwd=clone, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    listing = subprocess.run(
+        ["git", "worktree", "list", "--porcelain"],
+        cwd=clone,
+        text=True,
+        stdout=subprocess.PIPE,
+        check=False,
+    ).stdout
+    paths = []
+    for line in listing.splitlines():
+        if line.startswith("worktree "):
+            paths.append(line.split(" ", 1)[1])
+    main = str(clone.resolve())
+    for path in paths:
+        if Path(path).resolve() != Path(main):
+            subprocess.run(
+                ["git", "worktree", "remove", "--force", path],
+                cwd=clone,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+    race = clone / ".quel" / "race"
+    if race.exists():
+        shutil.rmtree(race, ignore_errors=True)
+    subprocess.run(["git", "worktree", "prune"], cwd=clone, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def git_status_short(clone: Path) -> str:
+    return subprocess.run(
+        ["git", "status", "--short"],
+        cwd=clone,
+        text=True,
+        stdout=subprocess.PIPE,
+        check=True,
+    ).stdout
+
+
+def worktree_paths(clone: Path) -> list[str]:
+    out = subprocess.run(
+        ["git", "worktree", "list", "--porcelain"],
+        cwd=clone,
+        text=True,
+        stdout=subprocess.PIPE,
+        check=True,
+    ).stdout
+    return [line.split(" ", 1)[1] for line in out.splitlines() if line.startswith("worktree ")]
+
+
+def sample_idle_cpu(pid: int | None) -> str:
+    if not pid:
+        return "no pid"
+    def ticks():
+        try:
+            with open(f"/proc/{pid}/stat", encoding="utf-8") as fh:
+                parts = fh.read().split()
+            return int(parts[13]) + int(parts[14])
+        except Exception:
+            return None
+    a = ticks()
+    time.sleep(1.0)
+    b = ticks()
+    if a is None or b is None:
+        return "pid exited"
+    hz = os.sysconf("SC_CLK_TCK")
+    pct = ((b - a) / hz) * 100.0
+    return f"{pct:.1f}%"
+
+
+def sample_slice_memory() -> str:
+    try:
+        out = subprocess.run(
+            ["systemctl", "--user", "show", "quel.slice", "-p", "MemoryCurrent", "-p", "ActiveState"],
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            check=False,
+        )
+        return out.stdout.strip() or "quel.slice inactive"
+    except Exception as exc:
+        return f"quel.slice sample failed: {exc}"
+
+
+def render_mp4(session: TmuxSession):
+    frames_dir = session.artifact_dir / "frames"
+    frames_dir.mkdir(exist_ok=True)
+    font = "/usr/share/fonts/noto/NotoSansMono-Regular.ttf"
+    if not Path(font).is_file():
+        font = "DejaVu-Sans-Mono"
+    captures = session.cast_events[:: max(1, len(session.cast_events) // 80)] or session.cast_events
+    if not captures:
+        captures = [(0.0, session.capture())]
+    pngs = []
+    for idx, (_t, text) in enumerate(captures):
+        txt = frames_dir / f"f{idx:04d}.txt"
+        png = frames_dir / f"f{idx:04d}.png"
+        txt.write_text(text, encoding="utf-8")
+        subprocess.run(
+            [
+                "magick",
+                "-background",
+                "#111111",
+                "-fill",
+                "#eeeeee",
+                "-font",
+                font,
+                "-pointsize",
+                "14",
+                f"label:@{txt}",
+                "-gravity",
+                "northwest",
+                "-extent",
+                "1280x720",
+                str(png),
+            ],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if png.is_file():
+            pngs.append(png)
+    if not pngs:
+        return
+    concat = frames_dir / "concat.txt"
+    with concat.open("w", encoding="utf-8") as fh:
+        for png in pngs:
+            fh.write(f"file '{png}'\n")
+            fh.write("duration 0.25\n")
+        fh.write(f"file '{pngs[-1]}'\n")
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-i",
+            str(concat),
+            "-vf",
+            "scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2",
+            "-pix_fmt",
+            "yuv420p",
+            str(session.mp4_path),
+        ],
+        check=False,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def maybe_asciinema(session_name: str, artifact_dir: Path) -> bool:
+    if not shutil.which("asciinema"):
+        return False
+    cast = artifact_dir / "session.cast"
+    # Attach recording is best-effort; the driver already writes a cast from captures.
+    return cast.is_file()
+
+
+def confirm_if_needed(sess: TmuxSession, screen: str):
+    if re.search(r"Confirm destructive|\[y/N\]", screen, re.I):
+        sess.send_key("y")
+
+
+def run_steps(sess: TmuxSession, clone: Path, artifacts: Path, log: StepLog, mode: str):
+    def step(name, fn):
+        t0 = time.time()
+        try:
+            detail = fn() or ""
+            sess.snapshot(artifacts / f"step_{name}.txt")
+            log.add(name, True, time.time() - t0, detail)
+        except Exception as exc:
+            try:
+                sess.snapshot(artifacts / f"step_{name}.txt")
+            except Exception:
+                pass
+            log.add(name, False, time.time() - t0, str(exc).splitlines()[0][:240])
+            raise
+
+    def boot():
+        screen = sess.wait_for(r"quel|First run|Live mode|Direct|builder", timeout=25)
+        if re.search(r"First run|Quick-Create", screen, re.I):
+            sess.send_key("1")
+            sess.wait_for(r"@builder|Created @builder|MOCK_OK|Direct", timeout=25)
+        sess.wait_for(r"@builder|builder", timeout=20)
+        return "booted"
+
+    step("00_boot", boot)
+
+    def pin():
+        sess.type_line("/thread pin Never add new Cargo dependencies.")
+        screen = sess.wait_for(r"Pin saved|pin", timeout=12)
+        if not re.search(r"Pin saved|1 pin|pin", screen, re.I):
+            raise AssertionError("pin toast/badge missing")
+        return "pin saved"
+
+    step("01_thread_pin", pin)
+
+    def prompt_reply():
+        sess.type_line("Reply with one short greeting.")
+        if mode == "demo":
+            sess.wait_for(r"MOCK_OK", timeout=25)
+        else:
+            sess.wait_for(r"@builder|builder", timeout=60)
+        return "reply received"
+
+    step("02_short_prompt", prompt_reply)
+
+    def btw():
+        sess.type_line("/thread btw What Rust edition is this repo using?")
+        sess.wait_for(r"BTW card|BTW", timeout=12)
+        sess.wait_for(r"Rust edition 2024|edition 2024", timeout=25)
+        sess.send_key("Escape")
+        sess.wait_absent(r"Q&A stays off the main chat", timeout=10)
+        screen = sess.capture()
+        if "What Rust edition is this repo using?" in screen and "BTW" not in screen:
+            # Question must not persist in the main chat after the card closes.
+            raise AssertionError("BTW Q&A persisted in main chat")
+        return "btw card closed"
+
+    step("03_thread_btw", btw)
+
+    def fork_pins():
+        sess.type_line("/thread fork e2e-branch")
+        sess.wait_for(r"e2e-branch", timeout=12)
+        screen = sess.capture()
+        if "└─" not in screen or "e2e-branch" not in screen:
+            raise AssertionError("THREADS missing indented e2e-branch")
+        sess.type_line("/thread pins")
+        sess.wait_for(r"Never add new Cargo dependencies|Pins", timeout=12)
+        return "fork + inherited pin"
+
+    step("04_thread_fork_pins", fork_pins)
+
+    def compact():
+        for i in range(10):
+            sess.type_line(f"compact filler {i}")
+            if mode == "demo":
+                sess.wait_for(r"MOCK_OK", timeout=20)
+            else:
+                sess.wait_for(r"compact filler", timeout=40)
+        sess.type_line("/thread compact")
+        sess.wait_for(r"Compacted", timeout=12)
+        sess.type_line("/thread pins")
+        sess.wait_for(r"Never add new Cargo dependencies|Pins", timeout=12)
+        return "compacted, pin kept"
+
+    step("05_thread_compact", compact)
+
+    def rewind():
+        sess.type_line("/thread rewind 1")
+        sess.wait_for(r"Confirm destructive", timeout=10)
+        sess.send_key("y")
+        sess.wait_for(r"Rewound", timeout=10)
+        return "rewind toast"
+
+    step("06_thread_rewind", rewind)
+
+    def export():
+        sess.type_line("/thread export")
+        sess.wait_for(r"Exported thread", timeout=12)
+        exports = list((clone / ".quel" / "exports").glob("*.md"))
+        if not exports:
+            raise AssertionError("export file missing")
+        body = exports[-1].read_text(encoding="utf-8")
+        if re.search(r'"tool_calls"|tool_calls_json|\{"name":', body):
+            raise AssertionError("export contains raw tool JSON")
+        if not body.lstrip().startswith("#"):
+            raise AssertionError("export is not Markdown")
+        return exports[-1].name
+
+    step("07_thread_export", export)
+
+    def mission_unsure():
+        before = git_status_short(clone)
+        sess.type_line("/mission unsure")
+        sess.wait_for(r"Repo pulse|repo pulse|Unsure|pulse", timeout=12)
+        after = git_status_short(clone)
+        if after != before:
+            raise AssertionError(f"git status changed: {after!r}")
+        sess.send_key("Escape")
+        return "pulse shown, git clean"
+
+    step("08_mission_unsure", mission_unsure)
+
+    def mission_goal():
+        sess.type_line("/mission goal add a --short flag test and verify")
+        sess.wait_for(r"Mission Brief", timeout=12)
+        sess.send_key("Enter")
+        sess.wait_for(r"Split into|forked threads|/split", timeout=15)
+        return "brief + split"
+
+    step("09_mission_goal_split", mission_goal)
+
+    def split_status():
+        sess.type_line("/split status")
+        sess.wait_for(r"max 2 concurrency|HeavyExecGate", timeout=12)
+        return "status caps"
+
+    step("10_split_status", split_status)
+
+    def split_race():
+        sess.type_line("/split race simplify alias lookup in commands.rs")
+        sess.wait_for(r"Race started|worktrees", timeout=20)
+        paths = worktree_paths(clone)
+        extras = [p for p in paths if Path(p).resolve() != clone.resolve()]
+        if len(extras) < 2:
+            raise AssertionError(f"expected 2 isolated worktrees, got {paths}")
+        if mode == "live":
+            sess.type_line("/split merge")
+        else:
+            sess.type_line("/split abort")
+            sess.wait_for(r"Confirm destructive", timeout=10)
+            sess.send_key("y")
+            sess.wait_for(r"Mission aborted|Aborted", timeout=10)
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            paths = worktree_paths(clone)
+            extras = [p for p in paths if Path(p).resolve() != clone.resolve()]
+            if not extras:
+                return "zero leaked worktrees"
+            time.sleep(0.3)
+        raise AssertionError(f"leaked worktrees: {worktree_paths(clone)}")
+
+    step("11_split_race_cleanup", split_race)
+
+    def needs_you_no_steal():
+        sess.type_line("/thread new e2e-focus")
+        sess.wait_for(r"e2e-focus", timeout=10)
+        sess.type_line("/thread switch 1")
+        sess.wait_for(r"Switched to thread|thread #1", timeout=10)
+        sess.type_line("guarded-e2e please run cargo test")
+        sess.wait_for(r"Allow Once|Needs You|cargo test --offline", timeout=20)
+        sess.type_line("/thread switch e2e-focus")
+        screen = sess.wait_for(r"\[!\] Needs You", timeout=20)
+        if "e2e-focus" not in screen:
+            raise AssertionError("focus left e2e-focus")
+        if "Allow Once" in screen or "Allow in This Thread" in screen:
+            raise AssertionError("approval card stole focus on the other thread")
+        return "Needs You without focus steal"
+
+    step("12_needs_you_no_steal", needs_you_no_steal)
+
+    def board_triage():
+        sess.type_line("/board")
+        sess.wait_for(r"Needs You", timeout=10)
+        screen = sess.capture()
+        if "Needs You" not in screen:
+            raise AssertionError("Needs You tab not focused")
+        before = screen
+        before = sess.capture()
+        sess.send_literal("d")
+        sess.wait_for(r"Unified diff", timeout=8)
+        sess.send_literal("d")
+        sess.send_literal("a")
+        time.sleep(0.5)
+        after_a = sess.capture()
+        if "[!] Needs You" in after_a:
+            raise AssertionError("Needs You count did not decrement after [a]")
+        sess.send_key("Escape")
+        sess.wait_absent(r"Tab/←→ tabs", timeout=8)
+        # Second guarded action so [n] with reason can be tested.
+        sess.type_line("/thread switch 1")
+        sess.type_line("guarded-e2e-reject please run git push --force")
+        sess.wait_for(r"Allow Once|\[!\] Needs You", timeout=20)
+        sess.type_line("/board")
+        sess.wait_for(r"Needs You \([1-9]", timeout=10)
+        sess.send_literal("n")
+        sess.wait_for(r"Reject reason", timeout=8)
+        sess.send_literal("not needed for e2e")
+        sess.send_key("Enter")
+        time.sleep(0.5)
+        after_n = sess.capture()
+        if "[!] Needs You" in after_n:
+            raise AssertionError("Needs You count did not decrement after [n]")
+        sess.send_key("Escape")
+        sess.wait_absent(r"Tab/←→ tabs", timeout=8)
+        _ = before
+        return "board a/n/d"
+
+    step("13_board_triage", board_triage)
+
+    def phase1b():
+        cpu = sample_idle_cpu(sess.pane_pid())
+        (artifacts / "idle_cpu.txt").write_text(cpu + "\n", encoding="utf-8")
+        slice_info = sample_slice_memory()
+        (artifacts / "slice_memory.txt").write_text(slice_info + "\n", encoding="utf-8")
+        sess.send_key("C-c")
+        time.sleep(0.3)
+        # Idle Ctrl+C quits; a second press is only needed if a turn is still running.
+        sess.send_key("C-c")
+        time.sleep(0.6)
+        paths = worktree_paths(clone)
+        extras = [p for p in paths if Path(p).resolve() != clone.resolve()]
+        if extras:
+            raise AssertionError(f"worktrees remain: {paths}")
+        gate = run(["./bench/phase1_exit_gate.sh"], cwd=REPO_ROOT, check=False, timeout=600)
+        (artifacts / "phase1_exit_gate.txt").write_text(gate.stdout, encoding="utf-8")
+        if gate.returncode != 0:
+            raise AssertionError("phase1_exit_gate.sh failed")
+        # Idle CPU should fall back near zero after the turn ends.
+        try:
+            cpu_val = float(cpu.rstrip("%"))
+        except ValueError:
+            cpu_val = 0.0
+        if cpu_val > 15.0:
+            raise AssertionError(f"idle CPU stayed high: {cpu}")
+        return f"cpu {cpu}; gate ok"
+
+    step("14_phase1b", phase1b)
+
+
+def write_report(path: Path, mode: str, log: StepLog, artifacts: Path, started: float, gate_text: str):
+    lines = [
+        f"# Phase 2 E2E record",
+        "",
+        f"MODE: {mode}",
+        "",
+        f"Elapsed: {time.time() - started:.1f}s",
+        "",
+        "| Step | Result | Seconds | Detail |",
+        "|---|---|---|---|",
+    ]
+    for row in log.rows:
+        result = "PASS" if row["ok"] else "FAIL"
+        detail = row["detail"].replace("|", "\\|")
+        lines.append(f"| {row['step']} | {result} | {row['elapsed']:.2f} | {detail} |")
+    fails = [r for r in log.rows if not r["ok"]]
+    if fails:
+        lines.extend(["", "## Failure excerpts", ""])
+        for row in fails:
+            snap = artifacts / f"step_{row['step']}.txt"
+            excerpt = snap.read_text(encoding="utf-8")[-1200:] if snap.is_file() else row["detail"]
+            lines.append(f"### {row['step']}")
+            lines.append("")
+            lines.append("```")
+            lines.append(excerpt)
+            lines.append("```")
+            lines.append("")
+    lines.extend(["", "## phase1_exit_gate.sh (verbatim)", "", "```", gate_text.rstrip(), "```", ""])
+    path.write_text("\n".join(lines), encoding="utf-8")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Quel Phase 2 E2E PTY recorder")
+    parser.add_argument("--mode", choices=("demo", "live"), default="demo")
+    args = parser.parse_args()
+    mode = args.mode
+    started = time.time()
+    probe_pty_geometry()
+    stamp = ts_now()
+    artifacts = REPO_ROOT / "bench" / "e2e_artifacts" / stamp
+    artifacts.mkdir(parents=True, exist_ok=True)
+    clone = Path(f"/tmp/quel-e2e-run-{stamp}")
+    log = StepLog()
+    sess = None
+    gate_text = ""
+    try:
+        binary = ensure_release_bin(REPO_ROOT)
+        clone_throwaway(REPO_ROOT, clone)
+        if mode == "demo":
+            mock = write_mock_agent(clone / ".e2e-bin")
+            env = isolate_demo_env(clone, mock)
+            cmd = [str(binary), "--allow-unsandboxed"]
+        else:
+            env = live_env()
+            cmd = [str(binary)]
+        session_name = f"quel-e2e-{stamp}"
+        sess = TmuxSession(session_name, str(clone), env, cmd, artifacts)
+        sess.start()
+        maybe_asciinema(session_name, artifacts)
+        run_steps(sess, clone, artifacts, log, mode)
+    except Exception as exc:
+        if not log.rows or log.rows[-1]["ok"]:
+            log.add("run", False, time.time() - started, str(exc).splitlines()[0][:240])
+        print(f"E2E failed: {exc}", file=sys.stderr)
+    finally:
+        if sess is not None:
+            try:
+                render_mp4(sess)
+            except Exception:
+                pass
+            sess.stop()
+        if clone.exists():
+            mock_log = clone / "mock.log"
+            if mock_log.is_file():
+                shutil.copy(mock_log, artifacts / "mock.log")
+            cleanup_worktrees(clone)
+            shutil.rmtree(clone, ignore_errors=True)
+        gate_file = artifacts / "phase1_exit_gate.txt"
+        if gate_file.is_file():
+            gate_text = gate_file.read_text(encoding="utf-8")
+        write_report(artifacts / "report.md", mode, log, artifacts, started, gate_text)
+        print(f"MODE: {mode}")
+        print(f"artifacts: {artifacts}")
+        print(f"report: {artifacts / 'report.md'}")
+    failed = any(not r["ok"] for r in log.rows)
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

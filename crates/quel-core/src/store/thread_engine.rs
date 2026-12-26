@@ -212,6 +212,38 @@ impl QuelStore {
         Ok(seq)
     }
 
+    /// Pin a free-text constraint onto the thread (creates a pinned user message).
+    pub fn pin_thread_text(&self, thread_id: &str, text: &str) -> Result<i64> {
+        let clean = text.trim();
+        if clean.is_empty() {
+            bail!("pin text is empty");
+        }
+        let msg = ChatMessage {
+            sender: "You".into(),
+            handle: "@you".into(),
+            timestamp: "now".into(),
+            body: clean.to_string(),
+            thinking: None,
+            thinking_expanded: false,
+            tool_calls: Vec::new(),
+            duration_ms: None,
+            ask_card: None,
+            is_user: true,
+        };
+        self.append_message(thread_id, "direct", &msg, None)?;
+        let rows = self.load_message_rows(thread_id, false)?;
+        let seq = rows
+            .iter()
+            .rev()
+            .find(|r| !r.hidden)
+            .map(|r| r.seq)
+            .ok_or_else(|| anyhow!("pinned message missing after insert"))?;
+        if !self.pin_thread_message(thread_id, seq, true)? {
+            bail!("failed to pin constraint text");
+        }
+        Ok(seq)
+    }
+
     pub fn list_pinned_messages(&self, thread_id: &str) -> Result<Vec<ChatMessage>> {
         Ok(self
             .load_message_rows(thread_id, false)?
@@ -595,6 +627,21 @@ mod tests {
                 )
                 .unwrap();
         }
+    }
+
+    #[test]
+    fn pin_thread_text_saves_constraint_and_lists_it() {
+        let store = QuelStore::open_in_memory().unwrap();
+        let src = store
+            .create_workspace_thread("/tmp/p2a", "@botA", Some("pins"))
+            .unwrap();
+        let seq = store
+            .pin_thread_text(&src.id, "Never add new Cargo dependencies.")
+            .unwrap();
+        assert!(seq >= 1);
+        let pins = store.list_pinned_messages(&src.id).unwrap();
+        assert_eq!(pins.len(), 1);
+        assert!(pins[0].body.contains("Never add new Cargo dependencies."));
     }
 
     #[test]

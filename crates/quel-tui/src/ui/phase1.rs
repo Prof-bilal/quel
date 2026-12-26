@@ -1149,6 +1149,15 @@ pub fn render_direct_chat(
     }
     let mut dm_header_hits: Vec<(usize, String, usize)> = Vec::new();
     let dm_thread_id = app.active_thread_key_for_bot(bot_handle);
+    if let Some((_, thread)) = app.active_workspace_thread()
+        && !thread.compacted_summary.is_empty()
+    {
+        lines.push(Line::from(Span::styled(
+            "  Compacted · lossless summary kept · pins stay in context",
+            theme::amber_bold(),
+        )));
+        lines.push(Line::from(""));
+    }
     let dm_msgs = app.direct_messages_for_thread(&dm_thread_id);
     if dm_msgs.is_empty() {
         lines.push(Line::from(Span::styled(

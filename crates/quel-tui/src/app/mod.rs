@@ -692,6 +692,15 @@ pub struct PendingQuickSpawn {
     pub thread_id: String,
 }
 
+/// Isolated `/thread btw` overlay. Q&A stays off the parent chat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BtwCard {
+    pub question: String,
+    pub answer: String,
+    pub parent_thread_id: String,
+    pub btw_thread_id: String,
+}
+
 #[derive(Debug, Clone)]
 pub enum PendingActionKind {
     FileEdit {
@@ -1395,6 +1404,8 @@ pub struct App {
     pub mission_picker_cursor: usize,
     pub active_mission_id: Option<String>,
     pub mission_clarify_id: Option<String>,
+    pub mission_brief_open: bool,
+    pub btw_card: Option<BtwCard>,
     pub needs_you_reason: Option<String>,
     pub last_delegation_target: Option<String>,
     pub sequential_bot_queue: std::collections::VecDeque<(String, String, String)>,
@@ -1547,6 +1558,8 @@ impl App {
             mission_picker_cursor: 0,
             active_mission_id: None,
             mission_clarify_id: None,
+            mission_brief_open: false,
+            btw_card: None,
             needs_you_reason: None,
             last_delegation_target: None,
             sequential_bot_queue: std::collections::VecDeque::new(),
@@ -1825,6 +1838,8 @@ impl App {
             mission_picker_cursor: 0,
             active_mission_id: None,
             mission_clarify_id: None,
+            mission_brief_open: false,
+            btw_card: None,
             needs_you_reason: None,
             last_delegation_target: None,
             sequential_bot_queue: std::collections::VecDeque::new(),
@@ -2550,7 +2565,9 @@ impl App {
         self.thread_switcher_cursor = idx;
         self.main_scroll = 0;
         self.auto_follow = true;
-        self.pending_action_approval = None;
+        // Keep a pending Warden approval when focus moves to another thread.
+        // The inline card stays hidden unless the owning thread is focused, and
+        // the top bar shows `[!] Needs You` instead of stealing composer focus.
 
         let bot_handle = self
             .resolved_active_bot()
@@ -2661,8 +2678,13 @@ impl App {
         let bot = self
             .resolved_active_bot()
             .unwrap_or_else(|| "@builder".to_string());
+        let question = title
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("btw")
+            .to_string();
         if let Some(store) = self.store.clone() {
-            match store.create_btw_thread(&src, &bot, title) {
+            match store.create_btw_thread(&src, &bot, Some(&question)) {
                 Ok(created) => {
                     self.reload_workspace_threads_for_bot(&bot);
                     if let Some(idx) = self
@@ -2672,16 +2694,48 @@ impl App {
                     {
                         self.switch_workspace_thread_by_index(idx);
                     }
-                    self.state.status_toast =
-                        Some(format!("Opened btw thread · {}", created.title));
+                    self.btw_card = Some(BtwCard {
+                        question: question.clone(),
+                        answer: String::new(),
+                        parent_thread_id: src,
+                        btw_thread_id: created.id.clone(),
+                    });
+                    self.state.status_toast = Some(format!("BTW card · {}", created.title));
+                    if question != "btw" {
+                        self.send_chat_message(question);
+                    }
                 }
                 Err(err) => {
                     self.state.status_toast = Some(format!("btw failed: {err}"));
                 }
             }
         } else {
-            self.create_workspace_thread(title.or(Some("btw")));
+            self.create_workspace_thread(Some("btw"));
+            self.btw_card = Some(BtwCard {
+                question,
+                answer: String::new(),
+                parent_thread_id: src,
+                btw_thread_id: self
+                    .active_engine_thread_id()
+                    .unwrap_or_else(|| "btw".into()),
+            });
         }
+    }
+
+    pub fn close_btw_card(&mut self) {
+        let Some(card) = self.btw_card.take() else {
+            return;
+        };
+        if let Some(idx) = self
+            .workspace_threads
+            .iter()
+            .position(|t| t.id == card.parent_thread_id)
+        {
+            self.switch_workspace_thread_by_index(idx);
+        } else {
+            self.switch_workspace_thread("1");
+        }
+        self.state.status_toast = Some("Closed BTW card".into());
     }
 
     pub fn pin_active_thread_message(&mut self, arg: &str, pinned: bool) {
@@ -2689,13 +2743,25 @@ impl App {
             self.state.status_toast = Some("Open a thread to pin a message".into());
             return;
         };
-        let idx = arg.trim().parse::<usize>().unwrap_or(0);
+        let trimmed = arg.trim();
         if let Some(store) = self.store.clone() {
-            match store.pin_visible_index(&tid, idx, pinned) {
+            let result = if trimmed.is_empty() || trimmed.parse::<usize>().is_ok() {
+                let idx = trimmed.parse::<usize>().unwrap_or(0);
+                store.pin_visible_index(&tid, idx, pinned)
+            } else if pinned {
+                store.pin_thread_text(&tid, trimmed)
+            } else {
+                store.pin_visible_index(&tid, 0, false)
+            };
+            match result {
                 Ok(seq) => {
                     self.reload_workspace_threads_for_active_project();
-                    let verb = if pinned { "Pinned" } else { "Unpinned" };
-                    self.state.status_toast = Some(format!("{verb} message seq {seq}"));
+                    self.reload_focused_thread_history();
+                    if pinned {
+                        self.state.status_toast = Some(format!("Pin saved · seq {seq}"));
+                    } else {
+                        self.state.status_toast = Some(format!("Unpinned message seq {seq}"));
+                    }
                 }
                 Err(err) => {
                     self.state.status_toast = Some(format!("Pin failed: {err}"));
@@ -2703,6 +2769,33 @@ impl App {
             }
         } else {
             self.state.status_toast = Some("Pin requires the live store".into());
+        }
+    }
+
+    pub fn list_active_thread_pins(&mut self) {
+        let Some(tid) = self.active_engine_thread_id() else {
+            self.state.status_toast = Some("Open a thread to list pins".into());
+            return;
+        };
+        let Some(store) = self.store.clone() else {
+            self.state.status_toast = Some("Pins require the live store".into());
+            return;
+        };
+        match store.list_pinned_messages(&tid) {
+            Ok(pins) if pins.is_empty() => {
+                self.state.status_toast = Some("No pins on this thread".into());
+            }
+            Ok(pins) => {
+                let preview = pins
+                    .iter()
+                    .map(|m| m.body.chars().take(48).collect::<String>())
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                self.state.status_toast = Some(format!("Pins ({}) · {preview}", pins.len()));
+            }
+            Err(err) => {
+                self.state.status_toast = Some(format!("Pins failed: {err}"));
+            }
         }
     }
 
@@ -3223,6 +3316,10 @@ impl App {
             Some("lock") => self.lock_active_mission(),
             Some("run") => self.run_locked_mission_split(None),
             Some("brief") => self.show_mission_brief(),
+            Some("goal") => {
+                self.start_mission_mode(quel_core::MissionMode::Build, tail);
+                self.show_mission_brief();
+            }
             Some("pin") => self.pin_active_thread_message(tail, true),
             Some(mode) if quel_core::MissionMode::parse(mode).is_some() => {
                 let parsed = quel_core::MissionMode::parse(mode).unwrap();
@@ -3247,12 +3344,16 @@ impl App {
                 self.active_mission_id = Some(mission.id.clone());
                 if mission.status == "clarifying" {
                     self.mission_clarify_id = Some(mission.id.clone());
-                    self.state.status_toast =
-                        Some("Unsure · brainstorm: what should this mission achieve?".into());
+                    self.mission_brief_open = true;
+                    self.state.status_toast = Some(format!(
+                        "Unsure · repo pulse · {}",
+                        mission.repo_pulse.chars().take(80).collect::<String>()
+                    ));
                 } else {
                     self.mission_clarify_id = None;
+                    self.mission_brief_open = true;
                     self.state.status_toast = Some(format!(
-                        "Mission {} · {} · /mission lock then /split",
+                        "Mission Brief · {} · {} · Enter to /split",
                         mode.as_str(),
                         mission.goal
                     ));
@@ -3314,15 +3415,31 @@ impl App {
         {
             let tasks = store.list_mission_tasks(&id).unwrap_or_default();
             let brief = quel_core::orchestrator::mission::format_mission_brief(&mission, &tasks);
-            self.state.status_toast = Some(brief.lines().take(3).collect::<Vec<_>>().join(" · "));
+            self.mission_brief_open = true;
+            self.state.status_toast = Some(format!(
+                "Mission Brief · {}",
+                brief.lines().take(3).collect::<Vec<_>>().join(" · ")
+            ));
         }
+    }
+
+    pub fn confirm_mission_brief_split(&mut self) {
+        if !self.mission_brief_open {
+            return;
+        }
+        self.mission_brief_open = false;
+        if self.mission_clarify_id.is_some() {
+            return;
+        }
+        self.lock_active_mission();
+        self.run_locked_mission_split(None);
     }
 
     pub fn handle_split_command(&mut self, arg: Option<&str>, tail: &str) {
         match arg.map(|s| s.to_ascii_lowercase()).as_deref() {
             None => self.run_locked_mission_split(None),
             Some("status") => self.split_status(),
-            Some("race") => self.split_race(),
+            Some("race") => self.split_race(tail),
             Some("merge") => self.split_merge(tail),
             Some("abort") => self.split_abort(),
             Some(spec) if spec.contains('|') || tail.contains('|') => {
@@ -3408,11 +3525,18 @@ impl App {
         }
     }
 
-    fn split_race(&mut self) {
+    fn split_race(&mut self, goal: &str) {
         let Some(id) = self.active_mission_id.clone() else {
             self.state.status_toast = Some("Lock a mission before /split race".into());
             return;
         };
+        if !goal.trim().is_empty()
+            && let Some(store) = &self.store
+            && let Ok(Some(mut mission)) = store.get_mission(&id)
+        {
+            mission.goal = goal.trim().to_string();
+            let _ = store.update_mission(&mission);
+        }
         let Some(runner) = self.mission_runner() else {
             return;
         };
@@ -3474,7 +3598,11 @@ impl App {
                     .collect::<Vec<_>>()
                     .join(" · ")
             };
-            self.state.status_toast = Some(summary);
+            let heavy = quel_core::configured_heavy_exec_slots();
+            self.state.status_toast = Some(format!(
+                "{summary} · max {} concurrency · HeavyExecGate slots {heavy}",
+                quel_core::max_parallel_bots()
+            ));
         }
     }
 
@@ -5970,10 +6098,13 @@ mod tests {
             "@bot1"
         );
         app.execute_slash_command("/thread btw side note");
+        assert!(app.btw_card.is_some());
         assert!(app.workspace_threads.iter().any(|t| {
             t.thread_kind == "btw"
                 && (t.parent_thread_id == src_id || t.title.contains("side note"))
         }));
+        app.close_btw_card();
+        assert!(app.btw_card.is_none());
         app.execute_slash_command("/thread switch 1");
         for i in 0..10 {
             app.send_chat_message(format!("compact filler {i}"));

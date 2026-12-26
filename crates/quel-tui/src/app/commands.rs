@@ -770,6 +770,9 @@ impl App {
                     Some("pin") => {
                         self.pin_active_thread_message(&tail, true);
                     }
+                    Some("pins") => {
+                        self.list_active_thread_pins();
+                    }
                     Some("unpin") => {
                         self.pin_active_thread_message(&tail, false);
                     }

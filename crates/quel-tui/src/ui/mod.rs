@@ -167,6 +167,12 @@ pub fn render(frame: &mut Frame, app: &App) {
     if app.mission_picker_open {
         render_mission_picker_modal(frame, app, area);
     }
+    if let Some(card) = &app.btw_card {
+        render_btw_card(frame, card, area);
+    }
+    if app.mission_brief_open {
+        render_mission_brief_modal(frame, app, area);
+    }
     if let Some(fp) = &app.folder_picker {
         folder_picker::render_folder_picker_modal(
             frame,
@@ -764,8 +770,13 @@ fn render_threads_sidebar(frame: &mut Frame, app: &App, area: Rect) {
         } else {
             "main"
         };
+        let indent = if thread.parent_thread_id.is_empty() {
+            String::new()
+        } else {
+            "└─ ".into()
+        };
         let title = ellipsize_chars(
-            &format!("{group} · {}", thread.title),
+            &format!("{indent}{group} · {}", thread.title),
             list_area.width.saturating_sub(4) as usize,
         );
         frame.render_widget(
@@ -1844,6 +1855,90 @@ fn render_mission_picker_modal(frame: &mut Frame, app: &App, area: Rect) {
     let p = Paragraph::new(lines)
         .wrap(Wrap { trim: false })
         .block(theme::modal_block(" Mission modes (/mission) "));
+    frame.render_widget(p, modal);
+}
+
+fn render_btw_card(frame: &mut Frame, card: &crate::app::BtwCard, area: Rect) {
+    let modal_h = 12u16;
+    let modal_w = area.width.saturating_sub(8).clamp(52, 76).min(area.width);
+    let x = area.x + area.width.saturating_sub(modal_w) / 2;
+    let y = area.y + area.height.saturating_sub(modal_h) / 2;
+    let modal = Rect::new(x, y, modal_w, modal_h.min(area.height));
+    frame.render_widget(Clear, modal);
+    let answer = if card.answer.trim().is_empty() {
+        "Waiting for reply…"
+    } else {
+        card.answer.as_str()
+    };
+    let lines = vec![
+        Line::from(""),
+        Line::from(Span::styled("  BTW card", theme::amber_bold())),
+        Line::from(Span::styled(
+            format!("  Q: {}", card.question),
+            Style::default().fg(theme::PRIMARY),
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            format!("  A: {answer}"),
+            theme::emerald_style(),
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            "  Esc: close · Q&A stays off the main chat",
+            theme::muted_style(),
+        )),
+    ];
+    let p = Paragraph::new(lines)
+        .wrap(Wrap { trim: false })
+        .block(theme::modal_block(" BTW "));
+    frame.render_widget(p, modal);
+}
+
+fn render_mission_brief_modal(frame: &mut Frame, app: &App, area: Rect) {
+    let modal_h = 14u16;
+    let modal_w = area.width.saturating_sub(8).clamp(56, 80).min(area.width);
+    let x = area.x + area.width.saturating_sub(modal_w) / 2;
+    let y = area.y + area.height.saturating_sub(modal_h) / 2;
+    let modal = Rect::new(x, y, modal_w, modal_h.min(area.height));
+    frame.render_widget(Clear, modal);
+    let mut lines = vec![Line::from("")];
+    lines.push(Line::from(Span::styled(
+        "  Mission Brief",
+        theme::amber_bold(),
+    )));
+    if let (Some(store), Some(id)) = (&app.store, app.active_mission_id.as_deref())
+        && let Ok(Some(mission)) = store.get_mission(id)
+    {
+        lines.push(Line::from(format!(
+            "  mode: {} · status: {}",
+            mission.mode, mission.status
+        )));
+        if !mission.goal.is_empty() {
+            lines.push(Line::from(format!("  goal: {}", mission.goal)));
+        }
+        lines.push(Line::from(Span::styled(
+            "  Repo pulse / options",
+            theme::amber_bold(),
+        )));
+        for chunk in mission.repo_pulse.chars().collect::<Vec<_>>().chunks(70) {
+            let s: String = chunk.iter().collect();
+            lines.push(Line::from(format!("  {s}")));
+        }
+        if mission.status == "clarifying" {
+            lines.push(Line::from(Span::styled(
+                "  Options: type a goal, or /mission plan|build|review|fix|race",
+                theme::muted_style(),
+            )));
+        }
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "  Enter: /split · Esc: close",
+        theme::muted_style(),
+    )));
+    let p = Paragraph::new(lines)
+        .wrap(Wrap { trim: false })
+        .block(theme::modal_block(" Mission Brief "));
     frame.render_widget(p, modal);
 }
 

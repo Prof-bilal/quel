@@ -1779,6 +1779,11 @@ impl App {
         let captured_ask_card = finished_run
             .as_ref()
             .and_then(|r| r.captured_ask_card.clone());
+        if let Some(card) = &mut self.btw_card
+            && card.btw_thread_id == thread_id
+        {
+            card.answer = full_text.clone();
+        }
 
         let is_visible_thread = self.thread_matches_active_direct(thread_id);
         let handle_fallback = thread_id
