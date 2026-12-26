@@ -808,7 +808,7 @@ impl App {
                 self.state.screen = Screen::Approve;
                 self.focus = FocusPane::Main;
                 self.state.status_toast =
-                    Some("Approval & Diff Inspector · y=Approve n=Reject".into());
+                    Some("Approval · [y] once  [a] this thread  [n] reject  [d] diff".into());
             }
             "/pty" => {
                 if let Some(a) = arg {
@@ -839,7 +839,8 @@ impl App {
             }
             "/board" => {
                 self.open_modal(Screen::Board);
-                self.state.status_toast = Some("Kanban Org Board · WIP leases active".into());
+                self.state.status_toast =
+                    Some("Board · Needs You · Tab tabs · y/a/n approve · m merge · x abort".into());
             }
             "/vault" => {
                 self.open_modal(Screen::Vault);
@@ -1339,10 +1340,12 @@ impl App {
                 let tid = self.active_thread_key_for_bot(bot_handle);
                 self.state.direct_messages.clear();
                 self.thread_messages_cache.remove(&tid);
+                self.clear_thread_allowlist(&tid);
             }
             Screen::TeamChat => {
                 self.state.team_messages.clear();
                 self.thread_messages_cache.remove("team");
+                self.clear_thread_allowlist("team");
             }
             _ => {
                 self.state.direct_messages.clear();

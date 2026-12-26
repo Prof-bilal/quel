@@ -136,12 +136,14 @@ pub use runtime::{
 };
 pub use scheduler::SystemdUserScheduler;
 pub use security::{
-    DEV_NETWORK_ALLOW_HOSTS, GitHookSnapshot, KeychainSecretStore, SANDBOX_NETWORK_MODE_KV_KEY,
-    SandboxNetworkMode, WardenError, WardenExecResult, WardenPolicySpec, WardenRunner,
-    clear_workspace_warden_allow_hosts, is_valid_egress_host, list_workspace_warden_allow_hosts,
-    load_sandbox_network_mode, load_workspace_warden_allow_hosts,
-    persist_workspace_warden_allow_host, remove_workspace_warden_allow_host,
-    save_sandbox_network_mode, warden_allow_hosts_kv_key,
+    ApprovalRiskCard, BlastRadius, DEV_NETWORK_ALLOW_HOSTS, GitHookSnapshot, KeychainSecretStore,
+    SANDBOX_NETWORK_MODE_KV_KEY, SandboxNetworkMode, ThreadAllowRule, ThreadApprovalAllowlist,
+    WardenError, WardenExecResult, WardenPolicySpec, WardenRunner, clear_thread_approval_allowlist,
+    clear_workspace_warden_allow_hosts, command_has_shell_injection, is_valid_egress_host,
+    list_workspace_warden_allow_hosts, load_sandbox_network_mode, load_thread_approval_allowlist,
+    load_workspace_warden_allow_hosts, persist_workspace_warden_allow_host,
+    remove_workspace_warden_allow_host, safe_command_prefix, save_sandbox_network_mode,
+    save_thread_approval_allowlist, thread_approval_allowlist_kv_key, warden_allow_hosts_kv_key,
 };
 pub use skills::{
     CreatedSkill, SkillDraft, create_skill_on_disk, render_skill_markdown, slugify_skill_name,

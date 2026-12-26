@@ -456,6 +456,32 @@ impl QuelStore {
         Ok(())
     }
 
+    pub fn delete_setting(&self, key: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute("DELETE FROM kv_settings WHERE key = ?1", params![key])?;
+        Ok(())
+    }
+
+    /// Persist a thread-scoped Warden allowlist in `kv_settings` keyed by `thread_id`.
+    pub fn save_thread_approval_allowlist(
+        &self,
+        list: &crate::security::ThreadApprovalAllowlist,
+    ) -> Result<()> {
+        crate::security::save_thread_approval_allowlist(self, list)
+    }
+
+    pub fn load_thread_approval_allowlist(
+        &self,
+        thread_id: &str,
+    ) -> crate::security::ThreadApprovalAllowlist {
+        crate::security::load_thread_approval_allowlist(self, thread_id)
+    }
+
+    /// Drop the persisted allowlist when a thread is reset or closed.
+    pub fn clear_thread_approval_allowlist(&self, thread_id: &str) -> Result<()> {
+        crate::security::clear_thread_approval_allowlist(self, thread_id)
+    }
+
     pub fn db_path(&self) -> &Path {
         &self.db_path
     }

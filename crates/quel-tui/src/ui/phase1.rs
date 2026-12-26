@@ -1284,7 +1284,7 @@ fn push_inline_action_approval_card<'a>(
     card: &crate::app::PendingActionApproval,
     width: u16,
 ) {
-    use crate::app::{PendingActionKind, command_prefix_for_allowlist};
+    use crate::app::PendingActionKind;
     use quel_core::PermissionMode;
 
     let rule_w = width.max(1) as usize;
@@ -1353,49 +1353,54 @@ fn push_inline_action_approval_card<'a>(
         }
     }
 
-    let labels: Vec<String> =
-        if let PendingActionKind::WardenEgressBlocked { host, runtime, .. } = &card.kind {
-            vec![
-                "Allow once & retry turn".to_string(),
-                format!("Allow `{host}` for `{runtime}` in this workspace & retry"),
-                "Keep blocked".to_string(),
-            ]
-        } else if matches!(card.kind, PendingActionKind::CreatePrivilegedBot { .. }) {
-            vec![
-                "Approve & create bot with requested powers".to_string(),
-                "Create as read-only instead (safe downgrade)".to_string(),
-                "Reject bot creation".to_string(),
-            ]
-        } else if effective_mode == PermissionMode::Plan {
-            vec![
-                "Switch to Auto-Accept Edits & run".to_string(),
-                "Switch to Manual".to_string(),
-                "Keep planning".to_string(),
-            ]
-        } else {
-            let opt2 = match &card.kind {
-                PendingActionKind::FileEdit { .. } => {
-                    "Yes, don't ask again in this session (unlock file edits)".to_string()
-                }
-                PendingActionKind::ShellCommand { command } => {
-                    if let Some(prefix) = command_prefix_for_allowlist(command) {
-                        format!("Yes, don't ask again in this session ({prefix}*)")
-                    } else {
-                        "Yes, allow once (destructive/chained command not wildcard-allowlisted)"
-                            .to_string()
-                    }
-                }
-                PendingActionKind::CreatePrivilegedBot { .. }
-                | PendingActionKind::WardenEgressBlocked { .. } => {
-                    "Create as read-only instead".to_string()
-                }
-            };
-            vec![
-                "Yes (allow this action once)".to_string(),
-                opt2,
-                "No, tell the agent what to do instead".to_string(),
-            ]
-        };
+    let risk = crate::app::risk_card_for_pending(card);
+    for line in risk.lines() {
+        lines.push(Line::from(Span::styled(
+            format!("  {line}"),
+            Style::default().fg(theme::PRIMARY),
+        )));
+    }
+    if app.approval_diff_open {
+        lines.push(Line::from(Span::styled(
+            "  Unified diff",
+            theme::amber_bold(),
+        )));
+        if let PendingActionKind::FileEdit { diff_preview, .. } = &card.kind {
+            for dl in diff_preview.lines().take(12) {
+                lines.push(Line::from(Span::styled(
+                    format!("  {dl}"),
+                    theme::muted_style(),
+                )));
+            }
+        }
+    }
+    if let Some(reason) = &app.approval_reject_reason {
+        lines.push(Line::from(Span::styled(
+            format!("  Reject reason: {reason}_"),
+            theme::amber_bold(),
+        )));
+    }
+
+    let labels: Vec<String> = if matches!(card.kind, PendingActionKind::CreatePrivilegedBot { .. })
+    {
+        vec![
+            "Approve & create bot with requested powers".to_string(),
+            "Create as read-only instead (safe downgrade)".to_string(),
+            "Reject bot creation".to_string(),
+        ]
+    } else if effective_mode == PermissionMode::Plan {
+        vec![
+            "Switch to Auto-Accept Edits & run".to_string(),
+            "Switch to Manual".to_string(),
+            "Keep planning".to_string(),
+        ]
+    } else {
+        vec![
+            "[y] Allow Once".to_string(),
+            "[a] Allow in This Thread".to_string(),
+            "[n] Reject with optional reason".to_string(),
+        ]
+    };
 
     lines.push(Line::from(""));
     for (idx, label) in labels.into_iter().enumerate() {
@@ -1418,7 +1423,7 @@ fn push_inline_action_approval_card<'a>(
         }
     }
     lines.push(Line::from(Span::styled(
-        "  ↑/↓ select · Enter confirm · 1-3 quick pick · Esc cancel",
+        "  [y] once · [a] this thread · [n] reject · [d] diff · 1-3 still work · Esc cancel",
         theme::muted_style(),
     )));
     lines.push(Line::from(""));
@@ -1658,9 +1663,9 @@ mod tests {
         assert!(
             rendered
                 .iter()
-                .any(|l| l.contains("❯ 2. Yes, don't ask again"))
+                .any(|l| l.contains("❯ 2. [a] Allow in This Thread"))
         );
-        assert!(rendered.iter().any(|l| l.contains("↑/↓ select")));
+        assert!(rendered.iter().any(|l| l.contains("[y] once")));
         assert!(!rendered.iter().any(|l| l.contains('│')));
     }
 

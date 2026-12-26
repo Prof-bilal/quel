@@ -390,7 +390,14 @@ impl App {
         if thread_id != "team" && !self.thread_matches_active_direct(thread_id) {
             self.unread_threads.insert(thread_id.to_string());
         }
-        if !self.is_busy() {
+        let fail_status = if error.to_ascii_lowercase().contains("oom") || error.contains("137") {
+            "failed"
+        } else {
+            "needs_you"
+        };
+        self.mark_mission_task_for_thread(thread_id, fail_status);
+        self.sync_needs_you_osc();
+        if !self.is_busy() && self.needs_you_count() == 0 {
             self.emit_osc(Osc7501State::Idle);
         }
         self.set_timed_toast(
@@ -2085,8 +2092,10 @@ impl App {
             return;
         }
 
+        self.mark_mission_task_for_thread(thread_id, "review");
         self.state.status_toast = Some(format!("Completed turn ({model})"));
-        if !self.is_busy() {
+        self.sync_needs_you_osc();
+        if !self.is_busy() && self.needs_you_count() == 0 {
             self.emit_osc(Osc7501State::Idle);
         }
     }

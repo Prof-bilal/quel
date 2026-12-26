@@ -1,6 +1,6 @@
 use crate::app::{App, CustomAddKind, CustomAddStep};
 use crate::theme;
-use quel_core::{ApprovalStatus, KanbanLane};
+use quel_core::ApprovalStatus;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -75,21 +75,173 @@ pub fn render_approve(frame: &mut Frame, app: &App, area: Rect, focused: bool) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(5), // Approval selector header
-            Constraint::Min(10),   // Diff + Warden split
-            Constraint::Length(3), // Action bar
+            Constraint::Length(6),
+            Constraint::Min(10),
+            Constraint::Length(3),
         ])
         .split(area);
 
-    // Queue list
     let mut queue_lines = Vec::new();
-    for (idx, item) in app.state.approvals.iter().enumerate() {
-        let sel = idx == app.state.selected_approval;
-        let status_txt = match item.status {
-            ApprovalStatus::Pending => "[PENDING]",
-            ApprovalStatus::Approved => "[APPROVED]",
-            ApprovalStatus::Rejected => "[REJECTED]",
+    if let Some(card) = &app.pending_action_approval {
+        let risk = crate::app::risk_card_for_pending(card);
+        for line in risk.lines() {
+            queue_lines.push(Line::from(Span::styled(
+                format!(" {line}"),
+                Style::default().fg(theme::PRIMARY),
+            )));
+        }
+        if let Some(reason) = &app.approval_reject_reason {
+            queue_lines.push(Line::from(Span::styled(
+                format!(" Reject reason: {reason}_"),
+                theme::amber_bold(),
+            )));
+        }
+    } else {
+        for (idx, item) in app.state.approvals.iter().enumerate() {
+            let sel = idx == app.state.selected_approval;
+            let status_txt = match item.status {
+                ApprovalStatus::Pending => "[PENDING]",
+                ApprovalStatus::Approved => "[APPROVED]",
+                ApprovalStatus::Rejected => "[REJECTED]",
+            };
+            let st = if sel {
+                Style::default()
+                    .fg(theme::AMBER)
+                    .bg(theme::BORDER)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(theme::PRIMARY)
+            };
+            queue_lines.push(Line::from(vec![
+                Span::styled(if sel { " ▸ " } else { "   " }, st),
+                Span::styled(format!("{:<10} ", status_txt), st),
+                Span::styled(format!("{:<8} ", item.id), theme::amber_bold()),
+                Span::styled(format!("{:<10} ", item.bot_handle), theme::emerald_style()),
+                Span::styled(&item.title, st),
+            ]));
+        }
+    }
+    frame.render_widget(
+        Paragraph::new(queue_lines).block(theme::panel_block(
+            "Warden approval · plain English",
+            focused,
+        )),
+        chunks[0],
+    );
+
+    let mut diff_lines = Vec::new();
+    if app.approval_diff_open {
+        if let Some(card) = &app.pending_action_approval {
+            match &card.kind {
+                crate::app::PendingActionKind::FileEdit { diff_preview, .. } => {
+                    for l in diff_preview.lines() {
+                        diff_lines.push(styled_diff_line(l));
+                    }
+                }
+                crate::app::PendingActionKind::ShellCommand { command } => {
+                    diff_lines.push(Line::from(Span::styled(
+                        format!(" command: {command}"),
+                        theme::amber_bold(),
+                    )));
+                }
+                crate::app::PendingActionKind::WardenEgressBlocked { host, .. } => {
+                    diff_lines.push(Line::from(Span::styled(
+                        format!(" egress host: {host}"),
+                        theme::amber_bold(),
+                    )));
+                }
+                _ => {}
+            }
+        } else if let Some(item) = app.state.approvals.get(app.state.selected_approval) {
+            for l in item
+                .diff_lines
+                .iter()
+                .skip(app.approval_diff_scroll as usize)
+            {
+                diff_lines.push(styled_diff_line(l));
+            }
+        }
+    } else {
+        diff_lines.push(Line::from(Span::styled(
+            " Press [d] to inspect the compact unified diff before approving",
+            theme::muted_style(),
+        )));
+    }
+    frame.render_widget(
+        Paragraph::new(diff_lines)
+            .block(theme::panel_block("Unified Diff", false))
+            .wrap(Wrap { trim: false })
+            .scroll((app.approval_diff_scroll, 0)),
+        chunks[1],
+    );
+
+    let actions = Line::from(vec![
+        Span::styled(
+            "  [y] Allow Once   ",
+            theme::emerald_style().add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("  [a] Allow in This Thread   ", theme::amber_bold()),
+        Span::styled(
+            "  [n] Reject   ",
+            theme::coral_style().add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("  [d] Diff", theme::muted_style()),
+    ]);
+    frame.render_widget(
+        Paragraph::new(actions).block(theme::panel_block("Decision", focused)),
+        chunks[2],
+    );
+}
+
+fn styled_diff_line(l: &str) -> Line<'static> {
+    let st = if l.starts_with('+') {
+        theme::emerald_style()
+    } else if l.starts_with('-') {
+        theme::coral_style()
+    } else if l.starts_with("@@") {
+        Style::default().fg(theme::AMBER)
+    } else {
+        theme::muted_style()
+    };
+    Line::from(Span::styled(format!(" {l}"), st))
+}
+
+/// Phase 2C: auto-populated 4-tab Needs You board from live state + SQLite.
+pub fn render_board(frame: &mut Frame, app: &App, area: Rect, focused: bool) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(2),
+            Constraint::Min(6),
+            Constraint::Length(2),
+        ])
+        .split(area);
+
+    let mut tab_spans = Vec::new();
+    for tab in crate::app::BoardTab::ALL {
+        let selected = tab == app.board_tab;
+        let count = app.board_items_for_tab(tab).len();
+        let label = format!(" {} ({count}) ", tab.label());
+        let st = if selected {
+            theme::amber_bold().bg(theme::SURFACE)
+        } else {
+            theme::muted_style()
         };
+        tab_spans.push(Span::styled(label, st));
+        tab_spans.push(Span::raw(" "));
+    }
+    frame.render_widget(Paragraph::new(Line::from(tab_spans)), chunks[0]);
+
+    let items = app.board_items_for_tab(app.board_tab);
+    let mut lines = Vec::new();
+    if items.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  Nothing in this tab",
+            theme::muted_style(),
+        )));
+    }
+    for (idx, item) in items.iter().enumerate() {
+        let sel = idx == app.board_cursor;
         let st = if sel {
             Style::default()
                 .fg(theme::AMBER)
@@ -98,146 +250,69 @@ pub fn render_approve(frame: &mut Frame, app: &App, area: Rect, focused: bool) {
         } else {
             Style::default().fg(theme::PRIMARY)
         };
-        queue_lines.push(Line::from(vec![
+        lines.push(Line::from(vec![
             Span::styled(if sel { " ▸ " } else { "   " }, st),
-            Span::styled(format!("{:<10} ", status_txt), st),
-            Span::styled(format!("{:<8} ", item.id), theme::amber_bold()),
-            Span::styled(format!("{:<10} ", item.bot_handle), theme::emerald_style()),
-            Span::styled(&item.title, st),
+            Span::styled(format!("{}  {}", item.id, item.title), st),
         ]));
+        let mut meta = item.detail.clone();
+        if !item.diff_stat.is_empty() {
+            meta.push_str(" · ");
+            meta.push_str(&item.diff_stat);
+        }
+        if !item.test_badge.is_empty() {
+            meta.push_str(" · ");
+            meta.push_str(&item.test_badge);
+        }
+        lines.push(Line::from(Span::styled(
+            format!("    {meta}"),
+            theme::muted_style(),
+        )));
+    }
+    if app.board_diff_open
+        && let Some(item) = items.get(app.board_cursor)
+    {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            " Unified diff",
+            theme::amber_bold(),
+        )));
+        let diff = git_diff_preview(&item.detail);
+        for l in diff.lines().skip(app.board_diff_scroll as usize).take(12) {
+            lines.push(styled_diff_line(l));
+        }
+    }
+    if let Some(reason) = &app.approval_reject_reason {
+        lines.push(Line::from(Span::styled(
+            format!(" Reject reason: {reason}_"),
+            theme::amber_bold(),
+        )));
     }
     frame.render_widget(
-        Paragraph::new(queue_lines)
-            .block(theme::panel_block("Approval Queue [←/→ switch]", focused)),
-        chunks[0],
+        Paragraph::new(lines)
+            .block(theme::panel_block(app.board_tab.label(), focused))
+            .wrap(Wrap { trim: false }),
+        chunks[1],
     );
-
-    if let Some(item) = app.state.approvals.get(app.state.selected_approval) {
-        let mid = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(64), Constraint::Percentage(36)])
-            .split(chunks[1]);
-
-        let mut diff_lines = vec![
-            Line::from(vec![
-                Span::styled(" Target: ", theme::muted_style()),
-                Span::styled(&item.command_or_path, theme::amber_bold()),
-            ]),
-            Line::from(vec![
-                Span::styled(" Note:   ", theme::muted_style()),
-                Span::styled(&item.summary, Style::default().fg(theme::PRIMARY)),
-            ]),
-            Line::from(""),
-        ];
-        for l in &item.diff_lines {
-            let st = if l.starts_with('+') {
-                theme::emerald_style()
-            } else if l.starts_with('-') {
-                theme::coral_style()
-            } else if l.starts_with("@@") {
-                Style::default().fg(theme::AMBER)
-            } else {
-                theme::muted_style()
-            };
-            diff_lines.push(Line::from(Span::styled(format!(" {l}"), st)));
-        }
-        frame.render_widget(
-            Paragraph::new(diff_lines)
-                .block(theme::panel_block(
-                    "Unified Diff & Command Inspector",
-                    false,
-                ))
-                .wrap(Wrap { trim: false }),
-            mid[0],
-        );
-
-        let warden_lines: Vec<Line> = item
-            .warden_policy
-            .iter()
-            .map(|p| {
-                let st = if p.starts_with("DENY") {
-                    theme::coral_style()
-                } else if p.starts_with("ALLOW") {
-                    theme::emerald_style()
-                } else {
-                    Style::default().fg(theme::AMBER)
-                };
-                Line::from(Span::styled(format!(" {p}"), st))
-            })
-            .collect();
-        frame.render_widget(
-            Paragraph::new(warden_lines)
-                .block(theme::panel_block("Warden Sandbox Policy", false))
-                .wrap(Wrap { trim: false }),
-            mid[1],
-        );
-
-        let actions = Line::from(vec![
-            Span::styled(
-                "  [y] Approve & Apply   ",
-                theme::emerald_style().add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                "  [n] Reject   ",
-                theme::coral_style().add_modifier(Modifier::BOLD),
-            ),
-            Span::styled("  [←/→] Next/Prev Item", theme::muted_style()),
-        ]);
-        frame.render_widget(
-            Paragraph::new(actions).block(theme::panel_block("Decision", focused)),
-            chunks[2],
-        );
-    }
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            " Tab/←→ tabs · ↑↓ select · Enter jump · y/a/n approve · m merge · x abort · Esc close",
+            theme::muted_style(),
+        ))),
+        chunks[2],
+    );
 }
 
-/// Phase 3.5a: Kanban Org Board with WIP Leases
-pub fn render_board(frame: &mut Frame, app: &App, area: Rect, focused: bool) {
-    let lanes = [
-        ("Backlog", KanbanLane::Backlog, theme::MUTED),
-        ("In Progress (WIP)", KanbanLane::InProgress, theme::AMBER),
-        ("Review", KanbanLane::Review, theme::PRIMARY),
-        ("Done", KanbanLane::Done, theme::EMERALD),
-    ];
-
-    let cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Percentage(25),
-            Constraint::Percentage(25),
-            Constraint::Percentage(25),
-            Constraint::Percentage(25),
-        ])
-        .split(area);
-
-    for (idx, (title, lane, color)) in lanes.iter().enumerate() {
-        let mut lines = Vec::new();
-        for task in app.state.kanban_tasks.iter().filter(|t| t.lane == *lane) {
-            lines.push(Line::from(vec![
-                Span::styled(
-                    format!(" {} ", task.id),
-                    Style::default().fg(*color).add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(&task.owner, theme::muted_style()),
-            ]));
-            lines.push(Line::from(Span::styled(
-                format!(" {}", task.title),
-                Style::default().fg(theme::PRIMARY),
-            )));
-            if let Some(lease) = &task.wip_lease {
-                lines.push(Line::from(Span::styled(
-                    format!(" ⏱ {lease}"),
-                    Style::default().fg(theme::AMBER),
-                )));
-            }
-            lines.push(Line::from(""));
-        }
-        frame.render_widget(
-            Paragraph::new(lines)
-                .block(theme::panel_block(*title, focused && idx == 1))
-                .wrap(Wrap { trim: false }),
-            cols[idx],
-        );
+fn git_diff_preview(worktree: &str) -> String {
+    if worktree.trim().is_empty() {
+        return String::new();
     }
+    std::process::Command::new("git")
+        .args(["diff", "--", "."])
+        .current_dir(worktree)
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default()
 }
 
 /// Phase 3.5b: Docs Vault & RepoSpine Index Status

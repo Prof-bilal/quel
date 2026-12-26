@@ -127,6 +127,31 @@ impl QuelStore {
         })
     }
 
+    pub fn list_missions_for_project(&self, project_path: &str) -> Result<Vec<Mission>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, project_path, owner_bot_id, mode, goal, status, brief, repo_pulse, locked, created_at, updated_at
+                 FROM missions WHERE project_path = ?1 ORDER BY updated_at DESC, rowid DESC",
+            )?;
+            let rows = stmt.query_map(params![project_path], map_mission)?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+    }
+
+    pub fn list_mission_tasks_for_project(&self, project_path: &str) -> Result<Vec<MissionTask>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT t.id, t.mission_id, t.title, t.bot_handle, t.thread_id, t.worktree_path, t.file_scope, t.status, t.race_group, t.created_at, t.updated_at
+                 FROM mission_tasks t
+                 INNER JOIN missions m ON m.id = t.mission_id
+                 WHERE m.project_path = ?1
+                 ORDER BY t.updated_at DESC, t.rowid DESC",
+            )?;
+            let rows = stmt.query_map(params![project_path], map_task)?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+    }
+
     pub fn new_mission_id() -> String {
         format!("mission:{}", Uuid::now_v7())
     }
