@@ -1792,11 +1792,12 @@ impl App {
             .unwrap_or("@bot")
             .to_string();
 
-        // Clear any stale tool-approval card belonging to this finished turn before checking new bot actions.
-        if self.pending_action_approval.as_ref().is_some_and(|c| {
-            c.thread_id == thread_id
-                && !matches!(c.kind, PendingActionKind::WardenEgressBlocked { .. })
-        }) {
+        // Drop auto-approved tool cards when the turn ends; keep manual approvals until [y]/[a]/[n].
+        if let Some(card) = self.pending_action_approval.as_ref()
+            && card.thread_id == thread_id
+            && !matches!(card.kind, PendingActionKind::WardenEgressBlocked { .. })
+            && self.is_action_auto_allowed_for_thread(thread_id, &card.kind)
+        {
             self.pending_action_approval = None;
         }
 

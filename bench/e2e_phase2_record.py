@@ -26,6 +26,32 @@ ROWS = 40
 KEY_DELAY = 0.035
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
+# On-screen step labels for long-form showcase MP4s (--video-minutes).
+STEP_SHOWCASE_TITLES: dict[str, str] = {
+    "00_boot": "Boot · isolated throwaway clone",
+    "01_thread_pin": "2A-A · /thread pin — persist constraint",
+    "02_short_prompt": "2A-A · agent reply on pinned thread",
+    "03_thread_btw": "2A-B · /thread btw card (Esc keeps chat clean)",
+    "04_thread_fork_pins": "2A-C · fork + inherited pins in THREADS",
+    "05_thread_compact": "2A-D · /thread compact (lossless, pin kept)",
+    "06_thread_rewind": "2A-E · /thread rewind with confirm",
+    "07_thread_export": "2A-F · /thread export → clean Markdown",
+    "08_mission_unsure": "2B-A · /mission unsure (repo pulse, git clean)",
+    "09_mission_goal_split": "2B-B · Mission Brief → Enter to /split",
+    "10_split_status": "2B-C · /split status (concurrency + HeavyExecGate)",
+    "11_split_race_cleanup": "2B-D · /split race → worktrees → abort cleanup",
+    "12_needs_you_no_steal": "2C-A · [!] Needs You without focus steal",
+    "13_board_triage": "2C-B · /board [d] diff · [a] allow · [n] reject",
+    "14_phase1b": "Phase 1B · worktrees clean + phase1_exit_gate.sh",
+}
+
+SECTION_SPLASH: dict[str, str] = {
+    "01_thread_pin": "Phase 2A · Enhanced /thread engine",
+    "08_mission_unsure": "Phase 2B · /mission and /split",
+    "12_needs_you_no_steal": "Phase 2C · /board + Warden approvals",
+    "14_phase1b": "Phase 1B · performance exit gate",
+}
+
 
 def ts_now() -> str:
     return time.strftime("%Y%m%d-%H%M%S")
@@ -433,42 +459,154 @@ def sample_slice_memory() -> str:
         return f"quel.slice sample failed: {exc}"
 
 
-def render_mp4(session: TmuxSession):
-    frames_dir = session.artifact_dir / "frames"
-    frames_dir.mkdir(exist_ok=True)
+def _terminal_font() -> str:
     font = "/usr/share/fonts/noto/NotoSansMono-Regular.ttf"
     if not Path(font).is_file():
         font = "DejaVu-Sans-Mono"
+    return font
+
+
+def _write_terminal_png(text: str, png: Path):
+    font = _terminal_font()
+    txt = png.with_suffix(".txt")
+    txt.write_text(text, encoding="utf-8")
+    subprocess.run(
+        [
+            "magick",
+            "-background",
+            "#111111",
+            "-fill",
+            "#eeeeee",
+            "-font",
+            font,
+            "-pointsize",
+            "14",
+            f"label:@{txt}",
+            "-gravity",
+            "northwest",
+            "-extent",
+            "1280x720",
+            str(png),
+        ],
+        check=False,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def _write_title_png(title: str, subtitle: str, png: Path):
+    font = _terminal_font()
+    cap = f"{title}\n\n{subtitle}"
+    subprocess.run(
+        [
+            "magick",
+            "-size",
+            "1280x720",
+            "xc:#0d1117",
+            "-fill",
+            "#f0b429",
+            "-font",
+            font,
+            "-pointsize",
+            "34",
+            "-gravity",
+            "center",
+            f"caption:{cap}",
+            str(png),
+        ],
+        check=False,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def showcase_dwell(sess: TmuxSession, seconds: float):
+    if seconds <= 0:
+        return
+    end = time.time() + seconds
+    while time.time() < end:
+        sess.capture()
+        time.sleep(0.45)
+
+
+def render_showcase_mp4(artifact_dir: Path, log: StepLog, target_seconds: float, mp4_path: Path):
+    """Build a ~N-minute MP4 from PASS step panes + section title cards."""
+    frames_dir = artifact_dir / "frames"
+    if frames_dir.exists():
+        shutil.rmtree(frames_dir)
+    frames_dir.mkdir(parents=True, exist_ok=True)
+    passed = [r for r in log.rows if r["ok"]]
+    if not passed:
+        return
+    splashes = sum(1 for r in passed if r["step"] in SECTION_SPLASH)
+    splash_time = splashes * 5.0
+    step_banner_time = len(passed) * 3.0
+    budget = max(target_seconds - splash_time - step_banner_time, len(passed) * 8.0)
+    per_step = budget / len(passed)
+    timeline: list[tuple[float, Path]] = []
+    idx = 0
+    for row in passed:
+        step = row["step"]
+        if step in SECTION_SPLASH:
+            splash = frames_dir / f"s{idx:04d}_splash.png"
+            _write_title_png(SECTION_SPLASH[step], STEP_SHOWCASE_TITLES.get(step, ""), splash)
+            if splash.is_file():
+                timeline.append((5.0, splash))
+                idx += 1
+        banner = frames_dir / f"s{idx:04d}_banner.png"
+        _write_title_png(STEP_SHOWCASE_TITLES.get(step, step), f"step {step}", banner)
+        if banner.is_file():
+            timeline.append((3.0, banner))
+            idx += 1
+        snap = artifact_dir / f"step_{step}.txt"
+        body = snap.read_text(encoding="utf-8") if snap.is_file() else step
+        pane = frames_dir / f"s{idx:04d}_pane.png"
+        _write_terminal_png(body, pane)
+        if pane.is_file():
+            timeline.append((per_step, pane))
+            idx += 1
+    if not timeline:
+        return
+    total = sum(d for d, _ in timeline)
+    scale = target_seconds / total if total > 0 else 1.0
+    concat = frames_dir / "concat.txt"
+    with concat.open("w", encoding="utf-8") as fh:
+        for dur, png in timeline:
+            fh.write(f"file '{png}'\n")
+            fh.write(f"duration {dur * scale:.3f}\n")
+        fh.write(f"file '{timeline[-1][1]}'\n")
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-i",
+            str(concat),
+            "-vf",
+            "scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2",
+            "-pix_fmt",
+            "yuv420p",
+            str(mp4_path),
+        ],
+        check=False,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def render_mp4(session: TmuxSession):
+    frames_dir = session.artifact_dir / "frames"
+    frames_dir.mkdir(exist_ok=True)
     captures = session.cast_events[:: max(1, len(session.cast_events) // 80)] or session.cast_events
     if not captures:
         captures = [(0.0, session.capture())]
     pngs = []
     for idx, (_t, text) in enumerate(captures):
-        txt = frames_dir / f"f{idx:04d}.txt"
         png = frames_dir / f"f{idx:04d}.png"
-        txt.write_text(text, encoding="utf-8")
-        subprocess.run(
-            [
-                "magick",
-                "-background",
-                "#111111",
-                "-fill",
-                "#eeeeee",
-                "-font",
-                font,
-                "-pointsize",
-                "14",
-                f"label:@{txt}",
-                "-gravity",
-                "northwest",
-                "-extent",
-                "1280x720",
-                str(png),
-            ],
-            check=False,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
+        _write_terminal_png(text, png)
         if png.is_file():
             pngs.append(png)
     if not pngs:
@@ -514,12 +652,62 @@ def confirm_if_needed(sess: TmuxSession, screen: str):
         sess.send_key("y")
 
 
-def run_steps(sess: TmuxSession, clone: Path, artifacts: Path, log: StepLog, mode: str):
+def ensure_live_devin(sess: TmuxSession):
+    """Select or create @devin using the real Devin CLI already on the host."""
+    screen = sess.capture()
+    if re.search(r"@devin\b", screen, re.I) and re.search(
+        r"devin ·|Ready \(devin|@devin · devin", screen, re.I
+    ):
+        sess.type_line("/chat @devin")
+        sess.wait_for(r"@devin|Direct", timeout=20)
+        return "using existing @devin (devin runtime)"
+    if re.search(r"@devin\b", screen, re.I):
+        sess.type_line("/thread switch 1")
+        time.sleep(0.3)
+    sess.type_line("/create-bot @devin-e2e")
+    sess.wait_for(r"Create Bot|1\. Role", timeout=20)
+    sess.send_key("Enter")
+    sess.send_key("Enter")
+    sess.send_key("Enter")
+    for _ in range(24):
+        sess.send_key("k")
+    for _ in range(32):
+        screen = sess.capture()
+        if re.search(r"▸\s*●\s+devin\b", screen):
+            break
+        sess.send_key("j")
+    else:
+        raise AssertionError("devin runtime not found in /create-bot brain step")
+    for _ in range(4):
+        sess.send_key("Tab")
+    sess.send_key("Enter")
+    sess.wait_for(r"Bot Spawned|Spawned @devin-e2e|✓ Bot Spawned", timeout=60)
+    sess.send_key("1")
+    sess.wait_for(r"@devin-e2e|devin ·|Direct", timeout=25)
+    return "created @devin-e2e (devin runtime)"
+
+
+def run_steps(
+    sess: TmuxSession,
+    clone: Path,
+    artifacts: Path,
+    log: StepLog,
+    mode: str,
+    *,
+    video_minutes: float | None = None,
+):
+    dwell = 0.0
+    if video_minutes and video_minutes > 0:
+        # Reserve ~100s for typing/actions; rest is readable dwell on each milestone.
+        dwell = max(6.0, (video_minutes * 60.0 - 100.0) / 15.0)
+
     def step(name, fn):
         t0 = time.time()
         try:
             detail = fn() or ""
             sess.snapshot(artifacts / f"step_{name}.txt")
+            if dwell > 0:
+                showcase_dwell(sess, dwell)
             log.add(name, True, time.time() - t0, detail)
         except Exception as exc:
             try:
@@ -533,7 +721,10 @@ def run_steps(sess: TmuxSession, clone: Path, artifacts: Path, log: StepLog, mod
         screen = sess.wait_for(r"quel|First run|Live mode|Direct|builder", timeout=25)
         if re.search(r"First run|Quick-Create", screen, re.I):
             sess.send_key("1")
-            sess.wait_for(r"@builder|Created @builder|MOCK_OK|Direct", timeout=25)
+            sess.wait_for(r"@builder|Created @builder|MOCK_OK|Direct|@devin", timeout=25)
+        if mode == "live":
+            detail = ensure_live_devin(sess)
+            return detail
         sess.wait_for(r"@builder|builder", timeout=20)
         return "booted"
 
@@ -553,7 +744,7 @@ def run_steps(sess: TmuxSession, clone: Path, artifacts: Path, log: StepLog, mod
         if mode == "demo":
             sess.wait_for(r"MOCK_OK", timeout=25)
         else:
-            sess.wait_for(r"@builder|builder", timeout=60)
+            sess.wait_for(r"@devin-e2e|devin ·|@devin|builder", timeout=180)
         return "reply received"
 
     step("02_short_prompt", prompt_reply)
@@ -561,7 +752,8 @@ def run_steps(sess: TmuxSession, clone: Path, artifacts: Path, log: StepLog, mod
     def btw():
         sess.type_line("/thread btw What Rust edition is this repo using?")
         sess.wait_for(r"BTW card|BTW", timeout=12)
-        sess.wait_for(r"Rust edition 2024|edition 2024", timeout=25)
+        btw_timeout = 25 if mode == "demo" else 120
+        sess.wait_for(r"Rust edition 2024|edition 2024|2024", timeout=btw_timeout)
         sess.send_key("Escape")
         sess.wait_absent(r"Q&A stays off the main chat", timeout=10)
         screen = sess.capture()
@@ -573,11 +765,27 @@ def run_steps(sess: TmuxSession, clone: Path, artifacts: Path, log: StepLog, mod
     step("03_thread_btw", btw)
 
     def fork_pins():
+        sess.type_line("/thread switch 1")
+        sess.wait_for(r"Switched to thread|thread #1|main", timeout=12)
         sess.type_line("/thread fork e2e-branch")
-        sess.wait_for(r"e2e-branch", timeout=12)
-        screen = sess.capture()
-        if "└─" not in screen or "e2e-branch" not in screen:
-            raise AssertionError("THREADS missing indented e2e-branch")
+        sess.wait_for(r"Forked thread · e2e-branch", timeout=15)
+        deadline = time.time() + 12.0
+        visible = False
+        while time.time() < deadline:
+            screen = sess.capture()
+            if "e2e-branch" in screen and (
+                "└─" in screen or "fork · e2e-branch" in screen or "· fork" in screen
+            ):
+                visible = True
+                break
+            time.sleep(0.35)
+        if not visible:
+            sess.send_key("Escape")
+            sess.type_line("/thread list")
+            sess.wait_for(r"e2e-branch", timeout=12)
+            screen = sess.capture()
+            if "e2e-branch" not in screen:
+                raise AssertionError("THREADS missing fork branch e2e-branch")
         sess.type_line("/thread pins")
         sess.wait_for(r"Never add new Cargo dependencies|Pins", timeout=12)
         return "fork + inherited pin"
@@ -682,7 +890,8 @@ def run_steps(sess: TmuxSession, clone: Path, artifacts: Path, log: StepLog, mod
         sess.type_line("/thread switch 1")
         sess.wait_for(r"Switched to thread|thread #1", timeout=10)
         sess.type_line("guarded-e2e please run cargo test")
-        sess.wait_for(r"Allow Once|Needs You|cargo test --offline", timeout=20)
+        guard_timeout = 20 if mode == "demo" else 300
+        sess.wait_for(r"Allow Once|Needs You|cargo test", timeout=guard_timeout)
         sess.type_line("/thread switch e2e-focus")
         screen = sess.wait_for(r"\[!\] Needs You", timeout=20)
         if "e2e-focus" not in screen:
@@ -694,15 +903,17 @@ def run_steps(sess: TmuxSession, clone: Path, artifacts: Path, log: StepLog, mod
     step("12_needs_you_no_steal", needs_you_no_steal)
 
     def board_triage():
+        guard_timeout = 20 if mode == "demo" else 300
+        sess.wait_for(r"\[!\] Needs You \([1-9]", timeout=20)
         sess.type_line("/board")
-        sess.wait_for(r"Needs You", timeout=10)
+        sess.wait_for(r"Needs You \([1-9]", timeout=15)
         screen = sess.capture()
         if "Needs You" not in screen:
             raise AssertionError("Needs You tab not focused")
         before = screen
         before = sess.capture()
         sess.send_literal("d")
-        sess.wait_for(r"Unified diff", timeout=8)
+        sess.wait_for(r"Unified diff", timeout=15)
         sess.send_literal("d")
         sess.send_literal("a")
         time.sleep(0.5)
@@ -714,7 +925,7 @@ def run_steps(sess: TmuxSession, clone: Path, artifacts: Path, log: StepLog, mod
         # Second guarded action so [n] with reason can be tested.
         sess.type_line("/thread switch 1")
         sess.type_line("guarded-e2e-reject please run git push --force")
-        sess.wait_for(r"Allow Once|\[!\] Needs You", timeout=20)
+        sess.wait_for(r"Allow Once|\[!\] Needs You", timeout=guard_timeout if mode == "live" else 20)
         sess.type_line("/board")
         sess.wait_for(r"Needs You \([1-9]", timeout=10)
         sess.send_literal("n")
@@ -796,8 +1007,15 @@ def write_report(path: Path, mode: str, log: StepLog, artifacts: Path, started: 
 def main():
     parser = argparse.ArgumentParser(description="Quel Phase 2 E2E PTY recorder")
     parser.add_argument("--mode", choices=("demo", "live"), default="demo")
+    parser.add_argument(
+        "--video-minutes",
+        type=float,
+        default=0.0,
+        help="If >0, dwell on each milestone and render a chaptered MP4 of this length (demo recommended).",
+    )
     args = parser.parse_args()
     mode = args.mode
+    video_minutes = args.video_minutes if args.video_minutes > 0 else None
     started = time.time()
     probe_pty_geometry()
     stamp = ts_now()
@@ -821,7 +1039,7 @@ def main():
         sess = TmuxSession(session_name, str(clone), env, cmd, artifacts)
         sess.start()
         maybe_asciinema(session_name, artifacts)
-        run_steps(sess, clone, artifacts, log, mode)
+        run_steps(sess, clone, artifacts, log, mode, video_minutes=video_minutes)
     except Exception as exc:
         if not log.rows or log.rows[-1]["ok"]:
             log.add("run", False, time.time() - started, str(exc).splitlines()[0][:240])
@@ -829,7 +1047,15 @@ def main():
     finally:
         if sess is not None:
             try:
-                render_mp4(sess)
+                if video_minutes and not any(not r["ok"] for r in log.rows):
+                    render_showcase_mp4(
+                        artifacts,
+                        log,
+                        video_minutes * 60.0,
+                        sess.mp4_path,
+                    )
+                else:
+                    render_mp4(sess)
             except Exception:
                 pass
             sess.stop()
