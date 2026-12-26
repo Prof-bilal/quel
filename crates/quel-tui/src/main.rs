@@ -18,7 +18,7 @@ use crossterm::terminal::{
 use quel_core::{
     CliSandbox, NativeHttpProvider, QuelStore, SecretStore, TailscalePeer, Tier1OllamaClient,
     TurnEvent, WardenRunner, discover_tailscale_linux_peers,
-    dispatch_cli_turn_with_mode_and_session, native_http_provider_from_runtime,
+    dispatch_cli_turn_with_mode_and_session, install_quel_slice, native_http_provider_from_runtime,
     stream_native_http_cancellable_with_key, sync_models_for_provider_report_with_secrets,
 };
 use quel_mux::{CgroupCaps, MemoryPressure, OmarchyStatus, Osc7501State, WorkerPool};
@@ -691,14 +691,9 @@ Video (headless, lazy quel-studio MCP):\n  \
     );
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    // Hidden mode: in-sandbox Unix-socket bridge for the shared `opencode serve` daemon pool.
-    if let Some(code) = quel_core::maybe_run_pool_bridge().await {
-        std::process::exit(code);
-    }
+fn main() -> Result<()> {
+    // Cold-start diet: --version / --help must not construct a Tokio runtime.
     let args: Vec<String> = std::env::args().collect();
-
     if args.iter().any(|a| a == "--help" || a == "-h") {
         print_cli_help();
         return Ok(());
@@ -706,6 +701,19 @@ async fn main() -> Result<()> {
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("quel {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
+    }
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .context("tokio runtime")?
+        .block_on(async_main(args))
+}
+
+async fn async_main(args: Vec<String>) -> Result<()> {
+    // Hidden mode: in-sandbox Unix-socket bridge for the shared `opencode serve` daemon pool.
+    if let Some(code) = quel_core::maybe_run_pool_bridge().await {
+        std::process::exit(code);
     }
 
     // Headless video CLI (`quel video modes|render|capture`) via lazy quel-studio MCP.
@@ -839,6 +847,19 @@ async fn main() -> Result<()> {
     }
 
     app.allow_unsandboxed = allow_unsandboxed;
+    match install_quel_slice() {
+        Ok(report) => {
+            if report.degraded {
+                let reason = report
+                    .reason
+                    .unwrap_or_else(|| "quel.slice limits not active".into());
+                let _ = core_tx.send(CoreEvent::StatusToast(format!("cgroup degraded: {reason}")));
+            }
+        }
+        Err(err) => {
+            let _ = core_tx.send(CoreEvent::StatusToast(format!("cgroup degraded: {err}")));
+        }
+    }
     if !demo_mode {
         // One-shot Warden probe so the top bar never claims a sandbox it does not have.
         let tx = core_tx.clone();
@@ -1566,6 +1587,16 @@ async fn main() -> Result<()> {
                                             thread_id: tid_stream.clone(),
                                             session_id,
                                         });
+                                    }
+                                    TurnEvent::CgroupDegraded { reason } => {
+                                        let _ = tx_stream.send(CoreEvent::StatusToast(format!(
+                                            "cgroup degraded: {reason}"
+                                        )));
+                                    }
+                                    TurnEvent::OomKilled { pid } => {
+                                        let _ = tx_stream.send(CoreEvent::StatusToast(format!(
+                                            "OOM killed pid {pid}"
+                                        )));
                                     }
                                 }
                             }

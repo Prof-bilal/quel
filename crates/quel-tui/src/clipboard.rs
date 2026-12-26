@@ -226,24 +226,6 @@ fn read_clipboard_png_bytes() -> Option<Vec<u8>> {
         return Some(out.stdout);
     }
 
-    if let Ok(mut cb) = arboard::Clipboard::new()
-        && let Ok(img) = cb.get_image()
-        && img.width > 0
-        && img.height > 0
-        && let Some(rgba) =
-            image::RgbaImage::from_raw(img.width as u32, img.height as u32, img.bytes.into_owned())
-    {
-        let mut buf = std::io::Cursor::new(Vec::new());
-        if image::DynamicImage::ImageRgba8(rgba)
-            .write_to(&mut buf, image::ImageFormat::Png)
-            .is_ok()
-        {
-            let bytes = buf.into_inner();
-            if !bytes.is_empty() {
-                return Some(bytes);
-            }
-        }
-    }
     None
 }
 

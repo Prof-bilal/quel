@@ -14,7 +14,7 @@ anyhow = { workspace = true }
 arboard = { workspace = true }
 base64 = { workspace = true }
 crossterm = { workspace = true }
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
 portable-pty = "0.9"
 quel-core = { path = "../quel-core" }
 quel-mux = { path = "../quel-mux" }

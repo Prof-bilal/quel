@@ -1,0 +1,6 @@
+[Slice]
+Description=Quel aggregate memory and task cap
+MemoryAccounting=yes
+TasksAccounting=yes
+MemoryMax=1536M
+TasksMax=128

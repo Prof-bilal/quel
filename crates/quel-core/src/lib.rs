@@ -73,6 +73,11 @@ pub use orchestrator::{
     build_proactive_first_message, extract_completion_summary, extract_mentioned_bots,
     parse_ask_card_from_reply, scan_project_readonly, scan_project_readonly_light,
 };
+pub use runtime::cgroup_limits::{
+    PerBotCgroupLimits, QUEL_SLICE_MEMORY_MAX_MIB, QUEL_SLICE_TASKS_MAX, QUEL_SLICE_UNIT,
+    SliceInstallReport, exit_status_looks_like_oom, install_quel_slice, install_quel_slice_into,
+    quel_slice_unit_path, systemd_user_unit_dir,
+};
 pub use runtime::custom_registry::{
     CustomAgentConfig, CustomApiFormat, CustomOutputMode, CustomProviderConfig, CustomRegistry,
     agents_path, custom_agent_allow_hosts, custom_agent_config, custom_provider_config,
@@ -80,6 +85,10 @@ pub use runtime::custom_registry::{
     load_custom_registry_from_dir, load_custom_registry_from_paths, providers_path,
     refresh_custom_registry_cache, render_agent_block, render_provider_block, upsert_custom_agent,
     upsert_custom_provider, validate_http_url,
+};
+pub use runtime::exec_gate::{
+    HeavyExecAcquired, HeavyExecCancelled, HeavyExecGate, HeavyExecPermit, HeavyExecWaiting,
+    configured_heavy_exec_slots, global_heavy_exec_gate,
 };
 pub use runtime::memory_governor::{
     AgentKind, AgentMemoryGuard, MemoryGovernor, ReclaimEvent, global_memory_governor,
