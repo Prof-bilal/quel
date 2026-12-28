@@ -1,0 +1,7 @@
+name = "review"
+summary = "Context-first, read-only black-box reviewer that tests real user journeys and enforces anti-cheat verification"
+scope = "on_demand"
+triggers = ["/review", "review", "audit", "verify", "check my pr", "test end to end", "qa"]
+file_globs = []
+max_lessons = 15
+heal_mode = "auto_lessons"

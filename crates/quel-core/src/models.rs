@@ -466,6 +466,10 @@ pub struct Mission {
     pub status: String,
     pub brief: String,
     pub repo_pulse: String,
+    #[serde(default)]
+    pub done_checks: Vec<String>,
+    #[serde(default)]
+    pub non_goals: Vec<String>,
     pub locked: bool,
     pub created_at: i64,
     pub updated_at: i64,

@@ -34,7 +34,7 @@ impl MissionMode {
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "plan" | "planning" => Some(Self::Plan),
-            "build" | "implement" | "ship" => Some(Self::Build),
+            "build" | "implement" | "ship" | "goal" | "refactor" => Some(Self::Build),
             "review" | "audit" => Some(Self::Review),
             "fix" | "debug" | "repair" => Some(Self::Fix),
             "race" => Some(Self::Race),
@@ -63,6 +63,14 @@ impl MissionMode {
             Self::Race => "Race — two workers, pick a winner",
             Self::Unsure => "Unsure — brainstorm, then clarify",
         }
+    }
+
+    pub fn ability(self) -> crate::abilities::AbilityKind {
+        crate::abilities::AbilityKind::from_mode(self)
+    }
+
+    pub fn is_read_only(self) -> bool {
+        self.ability().is_read_only()
     }
 }
 
@@ -120,11 +128,106 @@ pub fn detect_file_scope_overlap(a: &str, b: &str) -> bool {
         .any(|l| right.iter().any(|r| paths_overlap(l, r)))
 }
 
+pub fn default_done_checks(mode: MissionMode, goal: &str) -> Vec<String> {
+    let g = goal.to_ascii_lowercase();
+    match mode {
+        MissionMode::Fix => vec![
+            "Reproduce the bug with a focused regression test".into(),
+            "Fix passes all existing and new tests with zero warnings".into(),
+        ],
+        MissionMode::Review => vec![
+            "Inspect target files for panics, edge cases, and unsafe assumptions".into(),
+            "Report concrete findings with file:line citations (read-only)".into(),
+        ],
+        MissionMode::Plan => vec![
+            "Produce a step-by-step plan with affected files and risks".into(),
+            "Confirm scope before editing code".into(),
+        ],
+        MissionMode::Race => vec![
+            "Two isolated worktrees complete the same goal independently".into(),
+            "Compare diffs and merge the winning implementation cleanly".into(),
+        ],
+        MissionMode::Unsure => vec![
+            "Answer clarifying questions to lock a concrete goal".into(),
+            "Confirm measurable acceptance criteria before /split".into(),
+        ],
+        MissionMode::Build => {
+            if g.contains("refactor") || g.contains("clean up") {
+                vec![
+                    "CLI output and public behavior remain identical".into(),
+                    "All tests pass with zero compiler warnings".into(),
+                ]
+            } else if g.contains("release") || g.contains("ship") {
+                vec![
+                    "cargo test passes cleanly".into(),
+                    "Zero compiler or clippy warnings".into(),
+                ]
+            } else {
+                vec![
+                    "Requested behavior implemented and covered by unit tests".into(),
+                    "Build and test suite pass with zero warnings".into(),
+                ]
+            }
+        }
+    }
+}
+
+pub fn default_non_goals(mode: MissionMode, goal: &str) -> Vec<String> {
+    let g = goal.to_ascii_lowercase();
+    match mode {
+        MissionMode::Fix => vec![
+            "Do not refactor unrelated modules outside the bug scope".into(),
+            "Do not add unnecessary external dependencies".into(),
+        ],
+        MissionMode::Review => vec!["Do not modify production files during audit/review".into()],
+        MissionMode::Plan => vec!["Do not apply code edits until the plan is locked".into()],
+        MissionMode::Unsure => vec!["Do not start coding before clarifying requirements".into()],
+        MissionMode::Race | MissionMode::Build => {
+            if g.contains("refactor") || g.contains("without changing") {
+                vec![
+                    "Do not change CLI output format or external behavior".into(),
+                    "Do not add new dependencies".into(),
+                ]
+            } else {
+                vec![
+                    "Do not break existing CLI flags or tests".into(),
+                    "Do not touch unrelated files outside mission scope".into(),
+                ]
+            }
+        }
+    }
+}
+
+pub fn clarifying_questions_for_mission(mission: &Mission) -> Vec<String> {
+    let target = if mission.goal.trim().is_empty() {
+        "this project".to_string()
+    } else {
+        mission.goal.trim().to_string()
+    };
+    vec![
+        format!("Which concrete metric or behavior defines success for '{target}'?"),
+        "Which files or modules are in scope, and which must stay untouched?".into(),
+        "Should this preserve exact CLI/output compatibility and zero new dependencies?".into(),
+    ]
+}
+
 pub fn format_mission_brief(mission: &Mission, tasks: &[MissionTask]) -> String {
     let mut out = format!(
         "[MISSION_BRIEF]\nmode: {}\ngoal: {}\nstatus: {}\nlocked: {}\n",
         mission.mode, mission.goal, mission.status, mission.locked
     );
+    if !mission.done_checks.is_empty() {
+        out.push_str("[DONE_CHECKS]\n");
+        for c in &mission.done_checks {
+            out.push_str(&format!("- {c}\n"));
+        }
+    }
+    if !mission.non_goals.is_empty() {
+        out.push_str("[NON_GOALS]\n");
+        for ng in &mission.non_goals {
+            out.push_str(&format!("- {ng}\n"));
+        }
+    }
     if !mission.repo_pulse.is_empty() {
         out.push_str("[REPO_PULSE]\n");
         out.push_str(&mission.repo_pulse);
@@ -160,11 +263,13 @@ impl MissionRunner {
     pub fn start(&self, mode: MissionMode, goal: &str) -> Result<Mission> {
         let now = Utc::now().timestamp();
         let pulse = build_repo_pulse(&self.project_path);
-        let status = if mode == MissionMode::Unsure && goal.trim().is_empty() {
+        let status = if mode == MissionMode::Unsure {
             "clarifying"
         } else {
             "draft"
         };
+        let done_checks = default_done_checks(mode, goal);
+        let non_goals = default_non_goals(mode, goal);
         let mut mission = Mission {
             id: QuelStore::new_mission_id(),
             project_path: self.project_path.clone(),
@@ -174,6 +279,8 @@ impl MissionRunner {
             status: status.into(),
             brief: String::new(),
             repo_pulse: pulse,
+            done_checks,
+            non_goals,
             locked: false,
             created_at: now,
             updated_at: now,
@@ -247,14 +354,16 @@ impl MissionRunner {
         }
         let mut created = Vec::new();
         for (title, bot, scope) in tracks {
-            let forked = self.store.fork_workspace_thread(
+            let forked = self.store.fork_workspace_thread_pins_only_in_project(
                 source_thread_id,
                 &self.owner_bot,
                 Some(&format!("split · {title}")),
+                Some(self.project_path.as_str()),
             )?;
             let task_id = QuelStore::new_mission_task_id();
             self.store
                 .set_thread_mission_task_id(&forked.id, &task_id)?;
+            let worktree = prepare_race_worktree(&self.project_path, &task_id)?;
             let now = Utc::now().timestamp();
             let task = MissionTask {
                 id: task_id,
@@ -262,7 +371,7 @@ impl MissionRunner {
                 title: title.clone(),
                 bot_handle: normalize_bot_handle(bot),
                 thread_id: forked.id,
-                worktree_path: self.project_path.clone(),
+                worktree_path: worktree,
                 file_scope: scope.clone(),
                 status: "queued".into(),
                 race_group: String::new(),
@@ -289,23 +398,31 @@ impl MissionRunner {
         if !mission.locked {
             bail!("lock the mission before /split race");
         }
-        let workers: Vec<String> = bots
+        let mut workers: Vec<String> = bots
             .iter()
             .map(|b| normalize_bot_handle(b))
             .filter(|b| !b.is_empty())
             .take(max_parallel_bots())
             .collect();
+        if workers.is_empty() {
+            bail!("race needs at least one worker bot");
+        }
+        // One bot can still race two isolated worktrees on an 8 GB laptop.
+        while workers.len() < 2 && workers.len() < max_parallel_bots() {
+            workers.push(workers[0].clone());
+        }
         if workers.len() < 2 {
-            bail!("race needs two worker bots");
+            bail!("race needs two worker slots");
         }
         let race_group = format!("race:{}", mission_id);
         let mut created = Vec::new();
         for (idx, bot) in workers.iter().enumerate() {
             let title = format!("race-{}", idx + 1);
-            let forked = self.store.fork_workspace_thread(
+            let forked = self.store.fork_workspace_thread_pins_only_in_project(
                 source_thread_id,
                 &self.owner_bot,
                 Some(&format!("race · {bot}")),
+                Some(self.project_path.as_str()),
             )?;
             let task_id = QuelStore::new_mission_task_id();
             self.store
@@ -342,6 +459,7 @@ impl MissionRunner {
             .ok_or_else(|| anyhow!("mission not found"))?;
         for task in self.store.list_mission_tasks(mission_id)? {
             self.store.update_mission_task_status(&task.id, "aborted")?;
+            cleanup_race_worktree(&self.project_path, &task.worktree_path);
         }
         mission.status = "aborted".into();
         mission.updated_at = Utc::now().timestamp();
@@ -356,6 +474,34 @@ impl MissionRunner {
             .find(|t| t.id == winner_task_id || t.title == winner_task_id)
             .cloned()
             .ok_or_else(|| anyhow!("winner task not found"))?;
+        if winner.status != "review" && winner.status != "done" {
+            bail!(
+                "cannot merge '{}': track has not finished (status: {})",
+                winner.title,
+                winner.status
+            );
+        }
+        let root = Path::new(&self.project_path);
+        let wt = Path::new(&winner.worktree_path);
+        if root.join(".git").exists()
+            && !winner.worktree_path.trim().is_empty()
+            && wt != root
+            && wt.exists()
+        {
+            let patch = extract_worktree_patch(root, wt)?;
+            if patch.trim().is_empty() {
+                bail!(
+                    "cannot merge '{}': no commit or diff produced in worktree",
+                    winner.title
+                );
+            }
+            apply_worktree_patch(root, &patch)?;
+        } else if root.join(".git").exists() {
+            bail!(
+                "cannot merge '{}': no isolated worktree diff available",
+                winner.title
+            );
+        }
         for task in &tasks {
             let status = if task.id == winner.id {
                 "done"
@@ -363,13 +509,89 @@ impl MissionRunner {
                 "aborted"
             };
             self.store.update_mission_task_status(&task.id, status)?;
+            if task.id != winner.id {
+                cleanup_race_worktree(&self.project_path, &task.worktree_path);
+            }
         }
         if let Some(mut mission) = self.store.get_mission(mission_id)? {
             mission.status = "done".into();
             mission.updated_at = Utc::now().timestamp();
             self.store.update_mission(&mission)?;
         }
+        cleanup_race_worktree(&self.project_path, &winner.worktree_path);
         Ok(winner)
+    }
+}
+
+fn extract_worktree_patch(project_root: &Path, worktree: &Path) -> Result<String> {
+    let base_head = Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(project_root)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_else(|| "HEAD".into());
+    // Stage untracked files intent-to-add in the throwaway worktree so `git diff` captures them too.
+    let _ = Command::new("git")
+        .args(["add", "-N", "."])
+        .current_dir(worktree)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    let diff = Command::new("git")
+        .args(["diff", &base_head])
+        .current_dir(worktree)
+        .output()?;
+    Ok(String::from_utf8_lossy(&diff.stdout).into_owned())
+}
+
+fn apply_worktree_patch(project_root: &Path, patch: &str) -> Result<()> {
+    use std::io::Write;
+    let mut child = Command::new("git")
+        .args(["apply", "--3way", "-"])
+        .current_dir(project_root)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(patch.as_bytes())?;
+    }
+    let out = child.wait_with_output()?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        bail!("git apply failed: {}", stderr.trim());
+    }
+    Ok(())
+}
+
+fn cleanup_race_worktree(project_path: &str, worktree_path: &str) {
+    let root = Path::new(project_path);
+    let dest = Path::new(worktree_path);
+    if worktree_path.trim().is_empty() || dest == root {
+        return;
+    }
+    let race_root = root.join(".quel").join("race");
+    if !dest.starts_with(&race_root) {
+        return;
+    }
+    if root.join(".git").exists() {
+        let _ = Command::new("git")
+            .args(["worktree", "remove", "--force", worktree_path])
+            .current_dir(root)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        let _ = Command::new("git")
+            .args(["worktree", "prune"])
+            .current_dir(root)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    if dest.exists() {
+        let _ = std::fs::remove_dir_all(dest);
     }
 }
 
@@ -392,6 +614,8 @@ fn prepare_race_worktree(project_path: &str, task_id: &str) -> Result<String> {
                 "HEAD",
             ])
             .current_dir(root)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .status();
         if status.map(|s| s.success()).unwrap_or(false) {
             return Ok(dest.to_string_lossy().into_owned());
@@ -430,7 +654,11 @@ mod tests {
     fn mission_mode_parse_covers_six_modes_and_brainstorm() {
         assert_eq!(MissionMode::parse("plan"), Some(MissionMode::Plan));
         assert_eq!(MissionMode::parse("BUILD"), Some(MissionMode::Build));
+        assert_eq!(MissionMode::parse("goal"), Some(MissionMode::Build));
+        assert_eq!(MissionMode::parse("refactor"), Some(MissionMode::Build));
+        assert_eq!(MissionMode::parse("ship"), Some(MissionMode::Build));
         assert_eq!(MissionMode::parse("review"), Some(MissionMode::Review));
+        assert_eq!(MissionMode::parse("audit"), Some(MissionMode::Review));
         assert_eq!(MissionMode::parse("fix"), Some(MissionMode::Fix));
         assert_eq!(MissionMode::parse("race"), Some(MissionMode::Race));
         assert_eq!(MissionMode::parse("unsure"), Some(MissionMode::Unsure));
@@ -464,13 +692,16 @@ mod tests {
     }
 
     #[test]
-    fn split_forks_inherit_history_and_race_caps_workers() {
+    fn split_forks_inherit_pins_only_and_race_caps_workers() {
         let store = QuelStore::open_in_memory().unwrap();
         let src = store
             .create_workspace_thread("/tmp/p2b", "@botA", Some("main"))
             .unwrap();
         store
-            .append_message(&src.id, "direct", &msg("inherit me"), None)
+            .append_message(&src.id, "direct", &msg("unrelated main chat"), None)
+            .unwrap();
+        store
+            .pin_thread_text(&src.id, "Never add external crates")
             .unwrap();
         let runner = MissionRunner::new(store.clone(), "/tmp/p2b", "@botA");
         let mission = runner.start(MissionMode::Build, "ship split").unwrap();
@@ -487,7 +718,20 @@ mod tests {
             .unwrap();
         assert_eq!(tasks.len(), 2);
         let inherited = store.list_messages(&tasks[0].thread_id, 10).unwrap();
-        assert!(inherited.iter().any(|m| m.body == "inherit me"));
+        assert!(
+            inherited
+                .iter()
+                .any(|m| m.body.contains("Never add external crates")),
+            "worker thread must inherit pinned constraints"
+        );
+        assert!(
+            inherited.iter().all(|m| m.body != "unrelated main chat"),
+            "worker thread must not copy unrelated main chat"
+        );
+        assert!(
+            runner.merge_race(&mission.id, &tasks[0].id).is_err(),
+            "merge must refuse queued/unfinished tracks"
+        );
         let overlap = runner.split_with_forks(
             &mission.id,
             &src.id,

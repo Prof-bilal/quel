@@ -1268,11 +1268,29 @@ fn launch_generic_protocol_daemon_with_args(
 type AcpResult = std::result::Result<Value, String>;
 type PendingAcpRequests = Arc<StdMutex<HashMap<u64, oneshot::Sender<AcpResult>>>>;
 
+#[derive(Debug, Clone)]
+struct AcpClientPolicy {
+    worktree: PathBuf,
+    allow_write: bool,
+    allow_shell: bool,
+}
+
+impl Default for AcpClientPolicy {
+    fn default() -> Self {
+        Self {
+            worktree: PathBuf::new(),
+            allow_write: false,
+            allow_shell: false,
+        }
+    }
+}
+
 pub struct AcpBridge {
     stdin_tx: mpsc::UnboundedSender<String>,
     pending: PendingAcpRequests,
     next_id: AtomicU64,
     init_lock: AsyncMutex<Option<quel_mux::AcpCapabilities>>,
+    client_policy: Arc<StdMutex<AcpClientPolicy>>,
 }
 
 impl AcpBridge {
@@ -1298,6 +1316,8 @@ impl AcpBridge {
         let pending: PendingAcpRequests = Arc::new(StdMutex::new(HashMap::new()));
         let pending_reader = pending.clone();
         let reply_tx = stdin_tx.clone();
+        let client_policy = Arc::new(StdMutex::new(AcpClientPolicy::default()));
+        let policy_reader = client_policy.clone();
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
@@ -1312,19 +1332,9 @@ impl AcpBridge {
                 let id = val.get("id").cloned();
                 if let Some(method) = has_method {
                     if let Some(req_id) = id {
-                        // Agent-to-client request (for example session/request_permission).
-                        let body = match method {
-                            "session/request_permission" => json!({
-                                "jsonrpc": "2.0",
-                                "id": req_id,
-                                "result": { "outcome": { "outcome": "cancelled" } }
-                            }),
-                            _ => json!({
-                                "jsonrpc": "2.0",
-                                "id": req_id,
-                                "error": { "code": -32601, "message": format!("client method `{method}` is not supported") }
-                            }),
-                        };
+                        let policy = policy_reader.lock().map(|g| g.clone()).unwrap_or_default();
+                        let params = val.get("params").cloned().unwrap_or(Value::Null);
+                        let body = handle_acp_client_request(req_id, method, &params, &policy);
                         let _ = reply_tx.send(format!("{body}\n"));
                     } else {
                         let _ = events_tx.send(val);
@@ -1356,9 +1366,195 @@ impl AcpBridge {
             pending,
             next_id: AtomicU64::new(1),
             init_lock: AsyncMutex::new(None),
+            client_policy,
         }
     }
 
+    pub(crate) fn set_client_policy(
+        &self,
+        worktree: PathBuf,
+        allow_write: bool,
+        allow_shell: bool,
+    ) {
+        if let Ok(mut guard) = self.client_policy.lock() {
+            *guard = AcpClientPolicy {
+                worktree,
+                allow_write,
+                allow_shell,
+            };
+        }
+    }
+}
+
+fn resolve_acp_worktree_path(
+    worktree: &Path,
+    raw: &str,
+    for_write: bool,
+) -> Result<PathBuf, String> {
+    if worktree.as_os_str().is_empty() {
+        return Err("no active worktree configured".into());
+    }
+    let root = std::fs::canonicalize(worktree).map_err(|e| format!("invalid worktree: {e}"))?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("empty path".into());
+    }
+    let candidate = {
+        let p = Path::new(trimmed);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            root.join(p)
+        }
+    };
+    if for_write {
+        let mut ancestor = candidate.as_path();
+        let mut suffix = Vec::new();
+        while !ancestor.exists() {
+            if let Some(name) = ancestor.file_name() {
+                suffix.push(name.to_os_string());
+            } else {
+                return Err("cannot resolve write path".into());
+            }
+            ancestor = ancestor
+                .parent()
+                .ok_or_else(|| "cannot resolve write path".to_string())?;
+        }
+        let mut resolved = std::fs::canonicalize(ancestor)
+            .map_err(|e| format!("cannot canonicalize parent: {e}"))?;
+        for part in suffix.into_iter().rev() {
+            resolved.push(part);
+        }
+        if !resolved.starts_with(&root) {
+            return Err("path escapes worktree".into());
+        }
+        Ok(resolved)
+    } else {
+        let resolved =
+            std::fs::canonicalize(&candidate).map_err(|e| format!("cannot read path: {e}"))?;
+        if !resolved.starts_with(&root) {
+            return Err("path escapes worktree".into());
+        }
+        Ok(resolved)
+    }
+}
+
+fn handle_acp_client_request(
+    req_id: Value,
+    method: &str,
+    params: &Value,
+    policy: &AcpClientPolicy,
+) -> Value {
+    match method {
+        "fs/read_text_file" => {
+            let path = params.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            match resolve_acp_worktree_path(&policy.worktree, path, false)
+                .and_then(|p| std::fs::read_to_string(&p).map_err(|e| format!("read failed: {e}")))
+            {
+                Ok(mut content) => {
+                    let line = params.get("line").and_then(|v| v.as_u64());
+                    let limit = params.get("limit").and_then(|v| v.as_u64());
+                    if line.is_some() || limit.is_some() {
+                        let start = line.unwrap_or(1).saturating_sub(1) as usize;
+                        let lines: Vec<&str> = content.lines().collect();
+                        let sliced = if let Some(lim) = limit {
+                            lines
+                                .into_iter()
+                                .skip(start)
+                                .take(lim as usize)
+                                .collect::<Vec<_>>()
+                        } else {
+                            lines.into_iter().skip(start).collect::<Vec<_>>()
+                        };
+                        content = sliced.join("\n");
+                    }
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": { "content": content }
+                    })
+                }
+                Err(msg) => json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": { "code": -32000, "message": msg }
+                }),
+            }
+        }
+        "fs/write_text_file" => {
+            if !policy.allow_write {
+                return json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": { "code": -32000, "message": "write access denied by permission mode" }
+                });
+            }
+            let path = params.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let content = params.get("content").and_then(|v| v.as_str()).unwrap_or("");
+            match resolve_acp_worktree_path(&policy.worktree, path, true).and_then(|p| {
+                if let Some(parent) = p.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {e}"))?;
+                }
+                std::fs::write(&p, content).map_err(|e| format!("write failed: {e}"))
+            }) {
+                Ok(()) => json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {}
+                }),
+                Err(msg) => json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": { "code": -32000, "message": msg }
+                }),
+            }
+        }
+        "session/request_permission" => {
+            let kind = params
+                .get("toolCall")
+                .and_then(|tc| tc.get("kind"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let allowed = match kind.as_str() {
+                "read" | "search" | "think" | "fetch" => true,
+                "edit" | "write" | "delete" | "move" => policy.allow_write,
+                _ => policy.allow_shell,
+            };
+            if allowed
+                && let Some(options) = params.get("options").and_then(|v| v.as_array())
+                && let Some(opt_id) = options
+                    .iter()
+                    .find(|o| {
+                        matches!(
+                            o.get("kind").and_then(|v| v.as_str()),
+                            Some("allow_once" | "allow_always")
+                        )
+                    })
+                    .or_else(|| options.first())
+                    .and_then(|o| o.get("optionId").and_then(|v| v.as_str()))
+            {
+                return json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": { "outcome": { "outcome": "selected", "optionId": opt_id } }
+                });
+            }
+            json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": { "outcome": { "outcome": "cancelled" } }
+            })
+        }
+        _ => json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": { "code": -32601, "message": format!("client method `{method}` is not supported") }
+        }),
+    }
+}
+
+impl AcpBridge {
     fn send_value(&self, value: Value) -> anyhow::Result<()> {
         let mut line = serde_json::to_string(&value)?;
         line.push('\n');
@@ -1580,6 +1776,39 @@ pub async fn dispatch_acp_pooled_with_pool(
     tx: mpsc::Sender<TurnEvent>,
     cancel: CancellationToken,
 ) -> anyhow::Result<PoolDispatchOutcome> {
+    dispatch_acp_pooled_with_permission(
+        pool,
+        runner,
+        runtime,
+        model,
+        effort,
+        system_prompt,
+        user_prompt,
+        sandbox,
+        crate::models::PermissionMode::AutoAcceptEdits,
+        resume_session,
+        tx,
+        cancel,
+    )
+    .await
+}
+
+/// Dispatch a turn through the shared workspace daemon pool for an ACP runtime with explicit PermissionMode.
+#[allow(clippy::too_many_arguments)]
+pub async fn dispatch_acp_pooled_with_permission(
+    pool: &WorkspaceDaemonPool,
+    runner: &WardenRunner,
+    runtime: &str,
+    model: &str,
+    effort: &str,
+    system_prompt: &str,
+    user_prompt: &str,
+    sandbox: &CliSandbox,
+    permission_mode: crate::models::PermissionMode,
+    resume_session: Option<&str>,
+    tx: mpsc::Sender<TurnEvent>,
+    cancel: CancellationToken,
+) -> anyhow::Result<PoolDispatchOutcome> {
     let canonical_cwd =
         std::fs::canonicalize(&sandbox.worktree).unwrap_or_else(|_| sandbox.worktree.clone());
     if cancel.is_cancelled() {
@@ -1605,6 +1834,13 @@ pub async fn dispatch_acp_pooled_with_pool(
             "pooled ACP daemon has no protocol bridge".into(),
         ));
     };
+    let allow_write = !matches!(
+        permission_mode,
+        crate::models::PermissionMode::Plan | crate::models::PermissionMode::Manual
+    ) && !sandbox.policy.write_paths.is_empty();
+    let allow_shell = matches!(permission_mode, crate::models::PermissionMode::FullAccess)
+        && sandbox.policy.run_shell;
+    bridge.set_client_policy(canonical_cwd.clone(), allow_write, allow_shell);
     let _ = tx.send(TurnEvent::Spawned { pid: daemon.pid }).await;
     let _turn_guard = daemon.begin_turn();
 
@@ -2299,6 +2535,9 @@ done
             "busy daemons may temporarily exceed the limit"
         );
         drop(guard_a);
+        // Ensure `b` is strictly at least as recently active as `a` even if `drop(guard_a)`
+        // crossed a millisecond boundary; `created_seq` then deterministically evicts `a`.
+        b.touch_activity();
         pool2.trim_to_limit(None);
         assert!(!a.is_alive(), "idle excess daemon must be trimmed");
         assert!(b.is_alive());
@@ -2842,6 +3081,86 @@ ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
             "bridge socket must be removed on shutdown"
         );
         assert_eq!(pool.active_daemon_count(), 0);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn acp_client_request_enforces_worktree_scope_and_permission_mode() {
+        let ws = tmp_ws("acp-fs");
+        let file = ws.join("src").join("parser.rs");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "line1\nline2\nline3\n").unwrap();
+
+        let ro = AcpClientPolicy {
+            worktree: ws.clone(),
+            allow_write: false,
+            allow_shell: false,
+        };
+        let rw = AcpClientPolicy {
+            worktree: ws.clone(),
+            allow_write: true,
+            allow_shell: false,
+        };
+        let full = AcpClientPolicy {
+            worktree: ws.clone(),
+            allow_write: true,
+            allow_shell: true,
+        };
+
+        // Read inside worktree works with line/limit slicing.
+        let r = handle_acp_client_request(
+            json!(1),
+            "fs/read_text_file",
+            &json!({ "path": "src/parser.rs", "line": 2, "limit": 1 }),
+            &ro,
+        );
+        assert_eq!(r["result"]["content"], "line2");
+
+        // Write denied in read-only / Plan / Manual policy.
+        let denied = handle_acp_client_request(
+            json!(2),
+            "fs/write_text_file",
+            &json!({ "path": "src/parser.rs", "content": "hacked" }),
+            &ro,
+        );
+        assert!(denied.get("error").is_some());
+
+        // Write succeeds inside worktree when allow_write = true.
+        let ok = handle_acp_client_request(
+            json!(3),
+            "fs/write_text_file",
+            &json!({ "path": "src/parser.rs", "content": "fixed\n" }),
+            &rw,
+        );
+        assert!(ok.get("result").is_some());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "fixed\n");
+
+        // Path traversal outside worktree is rejected.
+        let escape = handle_acp_client_request(
+            json!(4),
+            "fs/write_text_file",
+            &json!({ "path": "../escape.txt", "content": "nope" }),
+            &full,
+        );
+        assert!(escape.get("error").is_some());
+
+        // session/request_permission honors allow_write vs allow_shell.
+        let shell_req = json!({
+            "toolCall": { "kind": "execute", "title": "cargo test" },
+            "options": [
+                { "optionId": "allow_once", "kind": "allow_once", "name": "Allow once" },
+                { "optionId": "reject_once", "kind": "reject_once", "name": "Reject" }
+            ]
+        });
+        let p_rw =
+            handle_acp_client_request(json!(5), "session/request_permission", &shell_req, &rw);
+        assert_eq!(p_rw["result"]["outcome"]["outcome"], "cancelled");
+
+        let p_full =
+            handle_acp_client_request(json!(6), "session/request_permission", &shell_req, &full);
+        assert_eq!(p_full["result"]["outcome"]["outcome"], "selected");
+        assert_eq!(p_full["result"]["outcome"]["optionId"], "allow_once");
+
         let _ = std::fs::remove_dir_all(&ws);
     }
 }

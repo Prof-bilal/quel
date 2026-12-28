@@ -3,6 +3,28 @@
 /// failing test names/assertions, and the tail summary.
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 6_144; // 6 KiB (within 4-8 KiB target)
 
+/// Hard ceiling (64 KiB) for captured tool/command output stored in memory per message.
+pub const MAX_CAPTURED_OUTPUT_BYTES: usize = 64 * 1024;
+
+/// Truncate `input` to at most `max_bytes` bytes on a valid UTF-8 char boundary.
+/// When truncated and space permits, appends `\n...[truncated]` while keeping the
+/// returned string's byte length `<= max_bytes`.
+pub fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> String {
+    if input.len() <= max_bytes {
+        return input.to_string();
+    }
+    const MARKER: &str = "\n...[truncated]";
+    if max_bytes <= MARKER.len() {
+        let end = floor_char_boundary(input, max_bytes);
+        return input[..end].to_string();
+    }
+    let keep = floor_char_boundary(input, max_bytes - MARKER.len());
+    let mut out = String::with_capacity(keep + MARKER.len());
+    out.push_str(&input[..keep]);
+    out.push_str(MARKER);
+    out
+}
+
 pub fn compress_tool_output(raw: &str, max_bytes: usize, full_log_path: Option<&str>) -> String {
     let cap = max_bytes.clamp(1024, 8192);
     let cleaned = redact_secrets(&strip_ansi(raw));
@@ -290,5 +312,23 @@ mod tests {
         assert!(out.contains("test result: FAILED"));
         assert!(!out.contains("supersecret12345"));
         assert!(out.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn truncate_utf8_bytes_respects_char_boundaries_and_64k_cap() {
+        // Multi-byte UTF-8 characters (4-byte emoji + 3-byte CJK) must never panic or exceed max_bytes.
+        let emoji_str = "🦀日本語".repeat(6_000); // > 64 KiB
+        assert!(emoji_str.len() > MAX_CAPTURED_OUTPUT_BYTES);
+        let capped = truncate_utf8_bytes(&emoji_str, MAX_CAPTURED_OUTPUT_BYTES);
+        assert!(capped.len() <= MAX_CAPTURED_OUTPUT_BYTES);
+        assert!(capped.ends_with("\n...[truncated]"));
+
+        // Cutting right in the middle of a 4-byte emoji with a tiny cap never panics.
+        let tiny = truncate_utf8_bytes("🦀🦀🦀", 5);
+        assert!(tiny.len() <= 5);
+        assert_eq!(tiny, "🦀");
+
+        // Short strings pass through untouched.
+        assert_eq!(truncate_utf8_bytes("hello 🦀", 64), "hello 🦀");
     }
 }

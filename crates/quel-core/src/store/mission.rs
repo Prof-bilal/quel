@@ -10,9 +10,13 @@ use uuid::Uuid;
 impl QuelStore {
     pub fn insert_mission(&self, mission: &Mission) -> Result<()> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let done_checks_json =
+            serde_json::to_string(&mission.done_checks).unwrap_or_else(|_| "[]".into());
+        let non_goals_json =
+            serde_json::to_string(&mission.non_goals).unwrap_or_else(|_| "[]".into());
         conn.execute(
-            "INSERT INTO missions (id, project_path, owner_bot_id, mode, goal, status, brief, repo_pulse, locked, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            "INSERT INTO missions (id, project_path, owner_bot_id, mode, goal, status, brief, repo_pulse, done_checks_json, non_goals_json, locked, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 mission.id,
                 mission.project_path,
@@ -22,6 +26,8 @@ impl QuelStore {
                 mission.status,
                 mission.brief,
                 mission.repo_pulse,
+                done_checks_json,
+                non_goals_json,
                 if mission.locked { 1 } else { 0 },
                 mission.created_at,
                 mission.updated_at,
@@ -32,15 +38,21 @@ impl QuelStore {
 
     pub fn update_mission(&self, mission: &Mission) -> Result<()> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let done_checks_json =
+            serde_json::to_string(&mission.done_checks).unwrap_or_else(|_| "[]".into());
+        let non_goals_json =
+            serde_json::to_string(&mission.non_goals).unwrap_or_else(|_| "[]".into());
         conn.execute(
             "UPDATE missions SET mode = ?1, goal = ?2, status = ?3, brief = ?4, repo_pulse = ?5,
-                locked = ?6, updated_at = ?7 WHERE id = ?8",
+                done_checks_json = ?6, non_goals_json = ?7, locked = ?8, updated_at = ?9 WHERE id = ?10",
             params![
                 mission.mode,
                 mission.goal,
                 mission.status,
                 mission.brief,
                 mission.repo_pulse,
+                done_checks_json,
+                non_goals_json,
                 if mission.locked { 1 } else { 0 },
                 mission.updated_at,
                 mission.id,
@@ -52,7 +64,7 @@ impl QuelStore {
     pub fn get_mission(&self, id: &str) -> Result<Option<Mission>> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT id, project_path, owner_bot_id, mode, goal, status, brief, repo_pulse, locked, created_at, updated_at
+                "SELECT id, project_path, owner_bot_id, mode, goal, status, brief, repo_pulse, done_checks_json, non_goals_json, locked, created_at, updated_at
                  FROM missions WHERE id = ?1",
             )?;
             let mut rows = stmt.query(params![id])?;
@@ -71,7 +83,7 @@ impl QuelStore {
     ) -> Result<Option<Mission>> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT id, project_path, owner_bot_id, mode, goal, status, brief, repo_pulse, locked, created_at, updated_at
+                "SELECT id, project_path, owner_bot_id, mode, goal, status, brief, repo_pulse, done_checks_json, non_goals_json, locked, created_at, updated_at
                  FROM missions
                  WHERE project_path = ?1 AND owner_bot_id = ?2
                  ORDER BY updated_at DESC, rowid DESC LIMIT 1",
@@ -127,6 +139,31 @@ impl QuelStore {
         })
     }
 
+    pub fn list_missions_for_project(&self, project_path: &str) -> Result<Vec<Mission>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, project_path, owner_bot_id, mode, goal, status, brief, repo_pulse, done_checks_json, non_goals_json, locked, created_at, updated_at
+                 FROM missions WHERE project_path = ?1 ORDER BY updated_at DESC, rowid DESC",
+            )?;
+            let rows = stmt.query_map(params![project_path], map_mission)?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+    }
+
+    pub fn list_mission_tasks_for_project(&self, project_path: &str) -> Result<Vec<MissionTask>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT t.id, t.mission_id, t.title, t.bot_handle, t.thread_id, t.worktree_path, t.file_scope, t.status, t.race_group, t.created_at, t.updated_at
+                 FROM mission_tasks t
+                 INNER JOIN missions m ON m.id = t.mission_id
+                 WHERE m.project_path = ?1
+                 ORDER BY t.updated_at DESC, t.rowid DESC",
+            )?;
+            let rows = stmt.query_map(params![project_path], map_task)?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+    }
+
     pub fn new_mission_id() -> String {
         format!("mission:{}", Uuid::now_v7())
     }
@@ -137,6 +174,8 @@ impl QuelStore {
 }
 
 fn map_mission(row: &rusqlite::Row<'_>) -> rusqlite::Result<Mission> {
+    let done_raw: String = row.get(8)?;
+    let non_raw: String = row.get(9)?;
     Ok(Mission {
         id: row.get(0)?,
         project_path: row.get(1)?,
@@ -146,9 +185,11 @@ fn map_mission(row: &rusqlite::Row<'_>) -> rusqlite::Result<Mission> {
         status: row.get(5)?,
         brief: row.get(6)?,
         repo_pulse: row.get(7)?,
-        locked: row.get::<_, i64>(8)? != 0,
-        created_at: row.get(9)?,
-        updated_at: row.get(10)?,
+        done_checks: serde_json::from_str(&done_raw).unwrap_or_default(),
+        non_goals: serde_json::from_str(&non_raw).unwrap_or_default(),
+        locked: row.get::<_, i64>(10)? != 0,
+        created_at: row.get(11)?,
+        updated_at: row.get(12)?,
     })
 }
 

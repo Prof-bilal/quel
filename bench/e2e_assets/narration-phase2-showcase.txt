@@ -1,0 +1,9 @@
+Welcome to the Quel Phase two showcase. We start with a clean thread and the chat bar always visible.
+
+Section two A: enhanced threads. Pin constraints, side conversations, fork with inherited pins, compact, rewind, and export.
+
+Section two B: mission and split. Unsure pulse, plan, build with worktrees, review, fix, and race with abort cleanup.
+
+Section two C: the board and Warden. Needs you triage, diff preview, allow and reject approvals.
+
+Finally, Phase one B performance gate and a calm finish.

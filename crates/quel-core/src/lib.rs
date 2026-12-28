@@ -1,3 +1,4 @@
+pub mod abilities;
 pub mod auth;
 pub mod commands;
 pub mod companion;
@@ -41,11 +42,12 @@ pub use context::prompt_compiler::{
 };
 pub use context::{
     AisSkillsLoader, CacheProvider, CompiledPrompt, CreateBotActionSpec, CreateBotPowersSpec,
-    ExtractedCreateBots, ExtractedImageGen, QuelImageGenRequest, RepoSpineReader, SkillLoadOutcome,
-    ToolObservation, build_attenuated_bot_from_spec, build_creative_director_system_rule,
-    build_role_boundary_prompt, build_role_boundary_prompt_for_turn, build_validated_bot_from_spec,
-    compile_cache_safe_prompt, compress_tool_output, extract_quel_create_bot_actions,
-    extract_quel_image_gen_blocks, redact_secrets,
+    ExtractedCreateBots, ExtractedImageGen, MAX_CAPTURED_OUTPUT_BYTES, QuelImageGenRequest,
+    RepoSpineReader, SkillLoadOutcome, ToolObservation, build_attenuated_bot_from_spec,
+    build_creative_director_system_rule, build_role_boundary_prompt,
+    build_role_boundary_prompt_for_turn, build_validated_bot_from_spec, compile_cache_safe_prompt,
+    compress_tool_output, extract_quel_create_bot_actions, extract_quel_image_gen_blocks,
+    redact_secrets, truncate_utf8_bytes,
 };
 pub use exec::box_init::{
     TailscalePeer, discover_tailscale_linux_peers, parse_tailscale_status_json,
@@ -136,12 +138,14 @@ pub use runtime::{
 };
 pub use scheduler::SystemdUserScheduler;
 pub use security::{
-    DEV_NETWORK_ALLOW_HOSTS, GitHookSnapshot, KeychainSecretStore, SANDBOX_NETWORK_MODE_KV_KEY,
-    SandboxNetworkMode, WardenError, WardenExecResult, WardenPolicySpec, WardenRunner,
-    clear_workspace_warden_allow_hosts, is_valid_egress_host, list_workspace_warden_allow_hosts,
-    load_sandbox_network_mode, load_workspace_warden_allow_hosts,
-    persist_workspace_warden_allow_host, remove_workspace_warden_allow_host,
-    save_sandbox_network_mode, warden_allow_hosts_kv_key,
+    ApprovalRiskCard, BlastRadius, DEV_NETWORK_ALLOW_HOSTS, GitHookSnapshot, KeychainSecretStore,
+    SANDBOX_NETWORK_MODE_KV_KEY, SandboxNetworkMode, ThreadAllowRule, ThreadApprovalAllowlist,
+    WardenError, WardenExecResult, WardenPolicySpec, WardenRunner, clear_thread_approval_allowlist,
+    clear_workspace_warden_allow_hosts, command_has_shell_injection, is_valid_egress_host,
+    list_workspace_warden_allow_hosts, load_sandbox_network_mode, load_thread_approval_allowlist,
+    load_workspace_warden_allow_hosts, persist_workspace_warden_allow_host,
+    remove_workspace_warden_allow_host, safe_command_prefix, save_sandbox_network_mode,
+    save_thread_approval_allowlist, thread_approval_allowlist_kv_key, warden_allow_hosts_kv_key,
 };
 pub use skills::{
     CreatedSkill, SkillDraft, create_skill_on_disk, render_skill_markdown, slugify_skill_name,

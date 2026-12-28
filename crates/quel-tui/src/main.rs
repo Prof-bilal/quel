@@ -1,3 +1,6 @@
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 mod app;
 mod clipboard;
 mod pool_tracker;
@@ -190,7 +193,7 @@ impl ActiveJobs {
 }
 
 struct AgentLoginJob {
-    input_tx: mpsc::UnboundedSender<String>,
+    input_tx: mpsc::Sender<String>,
     cancel: CancellationToken,
 }
 
@@ -216,7 +219,7 @@ fn clean_login_tail(raw: &str) -> String {
 fn spawn_agent_login_reader<R: AsyncRead + Unpin + Send + 'static>(
     mut reader: R,
     agent: String,
-    tx: mpsc::UnboundedSender<CoreEvent>,
+    tx: mpsc::Sender<CoreEvent>,
     tail: Arc<Mutex<String>>,
 ) {
     tokio::spawn(async move {
@@ -259,12 +262,14 @@ fn spawn_agent_login_reader<R: AsyncRead + Unpin + Send + 'static>(
                             (None, Some(_)) => "Waiting for browser sign-in...",
                             (None, None) => "Starting login...",
                         };
-                        let _ = tx.send(CoreEvent::AgentLoginUpdate {
-                            agent: agent.clone(),
-                            url: parsed.url,
-                            code: parsed.code,
-                            status: status.to_string(),
-                        });
+                        let _ = tx
+                            .send(CoreEvent::AgentLoginUpdate {
+                                agent: agent.clone(),
+                                url: parsed.url,
+                                code: parsed.code,
+                                status: status.to_string(),
+                            })
+                            .await;
                     }
                 }
             }
@@ -275,10 +280,10 @@ fn spawn_agent_login_reader<R: AsyncRead + Unpin + Send + 'static>(
 fn spawn_agent_login(
     agent: String,
     cancel: CancellationToken,
-    tx_out: mpsc::UnboundedSender<CoreEvent>,
-) -> Option<mpsc::UnboundedSender<String>> {
+    tx_out: mpsc::Sender<CoreEvent>,
+) -> Option<mpsc::Sender<String>> {
     let Some(spec) = quel_core::agent_login_spec(&agent) else {
-        let _ = tx_out.send(CoreEvent::AgentLoginFinished {
+        let _ = tx_out.try_send(CoreEvent::AgentLoginFinished {
             agent,
             ok: false,
             status: "In-app login is not available for this agent.".into(),
@@ -295,10 +300,12 @@ fn spawn_agent_login(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(err) => {
-            let _ = tx_out.send(CoreEvent::AgentLoginFinished {
+            let _ = tx_out.try_send(CoreEvent::AgentLoginFinished {
                 agent: spec.agent.to_string(),
                 ok: false,
                 status: format!("Could not start {} login: {err}", spec.label),
@@ -306,10 +313,11 @@ fn spawn_agent_login(
             return None;
         }
     };
+    let child_pid = child.id();
     let stdin = child.stdin.take();
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
-    let (input_tx, mut input_rx) = mpsc::unbounded_channel::<String>();
+    let (input_tx, mut input_rx) = mpsc::channel::<String>(64);
     let cancel_writer = cancel.clone();
     if let Some(mut stdin) = stdin {
         tokio::spawn(async move {
@@ -343,7 +351,11 @@ fn spawn_agent_login(
     tokio::spawn(async move {
         let status = tokio::select! {
             _ = cancel_wait.cancelled() => {
-                let _ = child.start_kill();
+                if let Some(pid) = child_pid {
+                    quel_mux::kill_process_group(pid);
+                } else {
+                    let _ = child.start_kill();
+                }
                 let _ = child.wait().await;
                 None
             }
@@ -352,14 +364,14 @@ fn spawn_agent_login(
         cancel.cancel();
         match status {
             None => {
-                let _ = tx_out.send(CoreEvent::AgentLoginFinished {
+                let _ = tx_out.try_send(CoreEvent::AgentLoginFinished {
                     agent: spec.agent.to_string(),
                     ok: false,
                     status: "Login cancelled.".into(),
                 });
             }
             Some(Ok(st)) if st.success() => {
-                let _ = tx_out.send(CoreEvent::AgentLoginFinished {
+                let _ = tx_out.try_send(CoreEvent::AgentLoginFinished {
                     agent: spec.agent.to_string(),
                     ok: true,
                     status: format!("✓ {label} is logged in. You can close this window and retry."),
@@ -372,14 +384,14 @@ fn spawn_agent_login(
                 } else {
                     format!("{label} login failed: {detail}")
                 };
-                let _ = tx_out.send(CoreEvent::AgentLoginFinished {
+                let _ = tx_out.try_send(CoreEvent::AgentLoginFinished {
                     agent: spec.agent.to_string(),
                     ok: false,
                     status,
                 });
             }
             Some(Err(err)) => {
-                let _ = tx_out.send(CoreEvent::AgentLoginFinished {
+                let _ = tx_out.try_send(CoreEvent::AgentLoginFinished {
                     agent: spec.agent.to_string(),
                     ok: false,
                     status: format!("{label} login failed: {err}"),
@@ -391,22 +403,18 @@ fn spawn_agent_login(
 }
 
 /// `BackendDispatch::CancelTurn`: abort the thread's job and confirm with `CoreEvent::TurnCancelled`.
-fn handle_cancel_turn(
-    jobs: &mut ActiveJobs,
-    thread_id: String,
-    tx: &mpsc::UnboundedSender<CoreEvent>,
-) {
+fn handle_cancel_turn(jobs: &mut ActiveJobs, thread_id: String, tx: &mpsc::Sender<CoreEvent>) {
     jobs.cancel(&thread_id);
-    let _ = tx.send(CoreEvent::TurnCancelled { thread_id });
+    let _ = tx.try_send(CoreEvent::TurnCancelled { thread_id });
 }
 
 fn send_models_report(
-    tx: &mpsc::UnboundedSender<CoreEvent>,
+    tx: &mpsc::Sender<CoreEvent>,
     provider: String,
     request_id: u64,
     report: quel_core::ModelSyncReport,
 ) {
-    let _ = tx.send(CoreEvent::ModelsSynced {
+    let _ = tx.try_send(CoreEvent::ModelsSynced {
         provider,
         request_id,
         models: report.models,
@@ -443,7 +451,7 @@ fn all_syncable_provider_ids(extra: Option<&str>) -> Vec<String> {
 }
 
 fn spawn_provider_syncs(
-    tx_out: &mpsc::UnboundedSender<CoreEvent>,
+    tx_out: &mpsc::Sender<CoreEvent>,
     ks: &std::sync::Arc<quel_core::KeychainSecretStore>,
     requests: Vec<(String, u64)>,
 ) {
@@ -467,14 +475,14 @@ fn all_syncable_sync_requests(extra: Option<&str>) -> Vec<(String, u64)> {
 
 /// Run the idle sweep; for workers that just went Cold fire the (Linux cgroup/zram) reclaim hook
 /// off-thread and surface its status (or a clear no-op reason) as a toast.
-fn run_pool_sweep(app: &mut App, core_tx: &mpsc::UnboundedSender<CoreEvent>) {
+fn run_pool_sweep(app: &mut App, core_tx: &mpsc::Sender<CoreEvent>) {
     if let Some((cold, caps)) = app.sweep_pool()
         && !cold.is_empty()
     {
         let tx = core_tx.clone();
         tokio::spawn(async move {
             let status = pool_tracker::reclaim_status(caps, cold).await;
-            let _ = tx.send(CoreEvent::StatusToast(status));
+            let _ = tx.send(CoreEvent::StatusToast(status)).await;
         });
     }
 }
@@ -702,8 +710,12 @@ fn main() -> Result<()> {
         println!("quel {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
+    let worker_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .min(4);
     tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
+        .worker_threads(worker_threads)
         .enable_all()
         .build()
         .context("tokio runtime")?
@@ -724,6 +736,16 @@ async fn async_main(args: Vec<String>) -> Result<()> {
     // Fast headless smoke verification
     if args.iter().any(|a| a == "--render-check") {
         return run_headless_render_check();
+    }
+
+    // Idle RSS diagnostic (`quel --mem-check`)
+    if args.iter().any(|a| a == "--mem-check") {
+        run_headless_render_check()?;
+        match quel_mux::read_self_and_children_rss() {
+            Some(snap) => println!("{}", snap.format_compact()),
+            None => println!("Memory: /proc/self/statm unavailable"),
+        }
+        return Ok(());
     }
 
     // Omarchy / Waybar JSON status (`quel status --json`)
@@ -778,9 +800,9 @@ async fn async_main(args: Vec<String>) -> Result<()> {
     let mut terminal = Terminal::new(backend)?;
     terminal.clear()?;
 
-    // Core orchestration channels
-    let (core_tx, mut core_rx) = mpsc::unbounded_channel::<CoreEvent>();
-    let (dispatch_tx, mut dispatch_rx) = mpsc::unbounded_channel::<BackendDispatch>();
+    // Core orchestration channels (bounded for backpressure & low-RAM stability)
+    let (core_tx, mut core_rx) = mpsc::channel::<CoreEvent>(256);
+    let (dispatch_tx, mut dispatch_rx) = mpsc::channel::<BackendDispatch>(128);
 
     // Shared Unix-socket MCP multiplexer for catalog servers.
     // quel-studio is never registered here; QuelStudioClient spawns it only
@@ -839,7 +861,7 @@ async fn async_main(args: Vec<String>) -> Result<()> {
                         }
                     }
                     if !imported.is_empty() {
-                        let _ = tx_inbox.send(CoreEvent::MediaInboxImported(imported));
+                        let _ = tx_inbox.send(CoreEvent::MediaInboxImported(imported)).await;
                     }
                 }
             });
@@ -853,11 +875,12 @@ async fn async_main(args: Vec<String>) -> Result<()> {
                 let reason = report
                     .reason
                     .unwrap_or_else(|| "quel.slice limits not active".into());
-                let _ = core_tx.send(CoreEvent::StatusToast(format!("cgroup degraded: {reason}")));
+                let _ =
+                    core_tx.try_send(CoreEvent::StatusToast(format!("cgroup degraded: {reason}")));
             }
         }
         Err(err) => {
-            let _ = core_tx.send(CoreEvent::StatusToast(format!("cgroup degraded: {err}")));
+            let _ = core_tx.try_send(CoreEvent::StatusToast(format!("cgroup degraded: {err}")));
         }
     }
     if !demo_mode {
@@ -865,19 +888,19 @@ async fn async_main(args: Vec<String>) -> Result<()> {
         let tx = core_tx.clone();
         tokio::spawn(async move {
             let ready = WardenRunner::default_runner().preflight().await.is_ok();
-            let _ = tx.send(CoreEvent::SandboxStatus { ready });
+            let _ = tx.send(CoreEvent::SandboxStatus { ready }).await;
         });
         app.reconcile_pool();
     }
 
-    let (pty_tx, mut pty_rx) = mpsc::unbounded_channel::<String>();
+    let (pty_tx, mut pty_rx) = mpsc::channel::<String>(64);
     app.pty_manager.set_redraw_tx(pty_tx);
 
     // Kick off initial async live model sync + OS Keychain cloud key status probe!
     if !demo_mode {
         app.sync_all_detected_providers();
         if let Some(tx) = &app.dispatch_tx {
-            let _ = tx.send(BackendDispatch::ProbeCloudKeyStatuses);
+            let _ = tx.try_send(BackendDispatch::ProbeCloudKeyStatuses);
         }
     }
 
@@ -902,11 +925,11 @@ async fn async_main(args: Vec<String>) -> Result<()> {
                         if try_image
                             && let Some(path) = clipboard::save_clipboard_image_to(&attach_dir)
                         {
-                            let _ = tx_out.send(CoreEvent::ClipboardImage(path));
+                            let _ = tx_out.try_send(CoreEvent::ClipboardImage(path));
                             return;
                         }
                         if let Some(text) = clipboard::read_clipboard_text() {
-                            let _ = tx_out.send(CoreEvent::ClipboardText(text));
+                            let _ = tx_out.try_send(CoreEvent::ClipboardText(text));
                         }
                     });
                 }
@@ -934,7 +957,7 @@ async fn async_main(args: Vec<String>) -> Result<()> {
                     let tx_out = worker_core_tx.clone();
                     tokio::spawn(async move {
                         let peers = discover_tailscale_linux_peers().await;
-                        let _ = tx_out.send(CoreEvent::TailscaleDiscovered(peers));
+                        let _ = tx_out.try_send(CoreEvent::TailscaleDiscovered(peers));
                     });
                 }
                 BackendDispatch::SaveSecret { alias, value } => {
@@ -944,12 +967,12 @@ async fn async_main(args: Vec<String>) -> Result<()> {
                         use quel_core::SecretStore;
                         match ks.set(&alias, value.into()).await {
                             Ok(()) => {
-                                let _ = tx_out.send(CoreEvent::StatusToast(format!(
+                                let _ = tx_out.try_send(CoreEvent::StatusToast(format!(
                                     "Saved secret `{alias}` ({:?})",
                                     ks.backend_kind()
                                 )));
                                 let native_keys = probe_native_keychain_keys(ks.as_ref()).await;
-                                let _ = tx_out.send(CoreEvent::NativeKeysDetected(native_keys));
+                                let _ = tx_out.try_send(CoreEvent::NativeKeysDetected(native_keys));
                                 if let Some(sync_key) = provider_key_for_secret_alias(&alias) {
                                     // Immediately refresh ALL configured/installed providers in parallel.
                                     let requests = all_syncable_sync_requests(Some(&sync_key));
@@ -957,7 +980,7 @@ async fn async_main(args: Vec<String>) -> Result<()> {
                                 }
                             }
                             Err(e) => {
-                                let _ = tx_out.send(CoreEvent::StatusToast(format!(
+                                let _ = tx_out.try_send(CoreEvent::StatusToast(format!(
                                     "Failed saving secret `{alias}`: {e}"
                                 )));
                             }
@@ -971,8 +994,8 @@ async fn async_main(args: Vec<String>) -> Result<()> {
                         match quel_core::run_openrouter_pkce_flow(ks.as_ref(), cancel).await {
                             Ok(quel_core::OpenRouterAuthOutcome::Connected { key_prefix }) => {
                                 let connected = probe_connected_cloud_providers(ks.as_ref()).await;
-                                let _ = tx_out.send(CoreEvent::CloudKeyStatuses(connected));
-                                let _ = tx_out.send(CoreEvent::StatusToast(format!(
+                                let _ = tx_out.try_send(CoreEvent::CloudKeyStatuses(connected));
+                                let _ = tx_out.try_send(CoreEvent::StatusToast(format!(
                                     "✓ OpenRouter connected ({key_prefix}...) & saved to OS keychain"
                                 )));
                                 let requests = all_syncable_sync_requests(Some("openrouter"));
@@ -983,18 +1006,18 @@ async fn async_main(args: Vec<String>) -> Result<()> {
                                 verifier,
                                 ..
                             }) => {
-                                let _ = tx_out.send(CoreEvent::OpenRouterHeadlessRequired {
+                                let _ = tx_out.try_send(CoreEvent::OpenRouterHeadlessRequired {
                                     auth_url,
                                     verifier,
                                 });
                             }
                             Ok(quel_core::OpenRouterAuthOutcome::Cancelled) => {
-                                let _ = tx_out.send(CoreEvent::StatusToast(
+                                let _ = tx_out.try_send(CoreEvent::StatusToast(
                                     "OpenRouter OAuth cancelled".into(),
                                 ));
                             }
                             Err(e) => {
-                                let _ = tx_out.send(CoreEvent::StatusToast(format!(
+                                let _ = tx_out.try_send(CoreEvent::StatusToast(format!(
                                     "OpenRouter OAuth error: {e}"
                                 )));
                             }
@@ -1014,15 +1037,15 @@ async fn async_main(args: Vec<String>) -> Result<()> {
                         {
                             Ok(prefix) => {
                                 let connected = probe_connected_cloud_providers(ks.as_ref()).await;
-                                let _ = tx_out.send(CoreEvent::CloudKeyStatuses(connected));
-                                let _ = tx_out.send(CoreEvent::StatusToast(format!(
+                                let _ = tx_out.try_send(CoreEvent::CloudKeyStatuses(connected));
+                                let _ = tx_out.try_send(CoreEvent::StatusToast(format!(
                                     "✓ OpenRouter connected ({prefix}...) & saved to OS keychain"
                                 )));
                                 let requests = all_syncable_sync_requests(Some("openrouter"));
                                 spawn_provider_syncs(&tx_out, &ks, requests);
                             }
                             Err(e) => {
-                                let _ = tx_out.send(CoreEvent::StatusToast(format!(
+                                let _ = tx_out.try_send(CoreEvent::StatusToast(format!(
                                     "OpenRouter code exchange failed: {e}"
                                 )));
                             }
@@ -1049,8 +1072,8 @@ async fn async_main(args: Vec<String>) -> Result<()> {
                         {
                             Ok(msg) => {
                                 let connected = probe_connected_cloud_providers(ks.as_ref()).await;
-                                let _ = tx_out.send(CoreEvent::CloudKeyStatuses(connected));
-                                let _ = tx_out.send(CoreEvent::StatusToast(format!("✓ {msg}")));
+                                let _ = tx_out.try_send(CoreEvent::CloudKeyStatuses(connected));
+                                let _ = tx_out.try_send(CoreEvent::StatusToast(format!("✓ {msg}")));
                                 if let Some(sync_key) = provider_key_for_cloud_provider(provider) {
                                     let requests = all_syncable_sync_requests(Some(sync_key));
                                     spawn_provider_syncs(&tx_out, &ks, requests);
@@ -1060,7 +1083,7 @@ async fn async_main(args: Vec<String>) -> Result<()> {
                                 }
                             }
                             Err(e) => {
-                                let _ = tx_out.send(CoreEvent::StatusToast(format!(
+                                let _ = tx_out.try_send(CoreEvent::StatusToast(format!(
                                     "Provider validation failed: {e}"
                                 )));
                             }
@@ -1079,7 +1102,7 @@ async fn async_main(args: Vec<String>) -> Result<()> {
                 }
                 BackendDispatch::SubmitAgentLogin { agent, input } => {
                     if let Some(job) = agent_login_jobs.get(&agent) {
-                        let _ = job.input_tx.send(input);
+                        let _ = job.input_tx.try_send(input);
                     }
                 }
                 BackendDispatch::CancelAgentLogin { agent } => {
@@ -1099,7 +1122,7 @@ async fn async_main(args: Vec<String>) -> Result<()> {
                         ctrlc.abort();
                         match result {
                             Ok(entries) => {
-                                let _ = tx_out.send(CoreEvent::CaptureFinished {
+                                let _ = tx_out.try_send(CoreEvent::CaptureFinished {
                                     ok: true,
                                     message: format!(
                                         "✓ Capture complete: {} shot(s) written to {}",
@@ -1109,7 +1132,7 @@ async fn async_main(args: Vec<String>) -> Result<()> {
                                 });
                             }
                             Err(e) => {
-                                let _ = tx_out.send(CoreEvent::CaptureFinished {
+                                let _ = tx_out.try_send(CoreEvent::CaptureFinished {
                                     ok: false,
                                     message: format!("Capture failed or aborted: {e:#}"),
                                 });
@@ -1144,13 +1167,13 @@ async fn async_main(args: Vec<String>) -> Result<()> {
                                         }
                                     }
                                 }
-                                let _ = tx_out.send(CoreEvent::StudioModesListed {
+                                let _ = tx_out.try_send(CoreEvent::StudioModesListed {
                                     thread_id,
                                     text: lines.join("\n"),
                                 });
                             }
                             Err(err) => {
-                                let _ = tx_out.send(CoreEvent::StatusToast(format!(
+                                let _ = tx_out.try_send(CoreEvent::StatusToast(format!(
                                     "list_video_modes failed: {err:#}"
                                 )));
                             }
@@ -1166,7 +1189,7 @@ async fn async_main(args: Vec<String>) -> Result<()> {
                 } => {
                     let tx_out = worker_core_tx.clone();
                     tokio::spawn(async move {
-                        let _ = tx_out.send(CoreEvent::StudioEvent(
+                        let _ = tx_out.try_send(CoreEvent::StudioEvent(
                             quel_core::RenderEvent::ToolStarted {
                                 name: "generate_video".into(),
                                 detail: format!("{mode} · quel-studio"),
@@ -1194,7 +1217,7 @@ async fn async_main(args: Vec<String>) -> Result<()> {
                                 let output =
                                     value.get("output").and_then(|v| v.as_str()).unwrap_or("ok");
                                 let elapsed_ms = t0.elapsed().as_millis() as u64;
-                                let _ = tx_out.send(CoreEvent::StudioEvent(
+                                let _ = tx_out.try_send(CoreEvent::StudioEvent(
                                     quel_core::RenderEvent::ToolFinished {
                                         name: "generate_video".into(),
                                         detail: output.to_string(),
@@ -1202,14 +1225,14 @@ async fn async_main(args: Vec<String>) -> Result<()> {
                                         elapsed_ms,
                                     },
                                 ));
-                                let _ = tx_out.send(CoreEvent::VideoRenderFinished {
+                                let _ = tx_out.try_send(CoreEvent::VideoRenderFinished {
                                     ok: true,
                                     message: format!("✓ {mode} video saved to {output}"),
                                 });
                             }
                             Err(e) => {
                                 let elapsed_ms = t0.elapsed().as_millis() as u64;
-                                let _ = tx_out.send(CoreEvent::StudioEvent(
+                                let _ = tx_out.try_send(CoreEvent::StudioEvent(
                                     quel_core::RenderEvent::ToolFinished {
                                         name: "generate_video".into(),
                                         detail: format!("{e:#}"),
@@ -1217,7 +1240,7 @@ async fn async_main(args: Vec<String>) -> Result<()> {
                                         elapsed_ms,
                                     },
                                 ));
-                                let _ = tx_out.send(CoreEvent::VideoRenderFinished {
+                                let _ = tx_out.try_send(CoreEvent::VideoRenderFinished {
                                     ok: false,
                                     message: format!("Video render failed: {e:#}"),
                                 });
@@ -1230,9 +1253,9 @@ async fn async_main(args: Vec<String>) -> Result<()> {
                     let tx_out = worker_core_tx.clone();
                     tokio::spawn(async move {
                         let connected = probe_connected_cloud_providers(ks.as_ref()).await;
-                        let _ = tx_out.send(CoreEvent::CloudKeyStatuses(connected));
+                        let _ = tx_out.try_send(CoreEvent::CloudKeyStatuses(connected));
                         let native_keys = probe_native_keychain_keys(ks.as_ref()).await;
-                        let _ = tx_out.send(CoreEvent::NativeKeysDetected(native_keys));
+                        let _ = tx_out.try_send(CoreEvent::NativeKeysDetected(native_keys));
                     });
                 }
                 BackendDispatch::DetectWranglerAccountId => {
@@ -1241,7 +1264,7 @@ async fn async_main(args: Vec<String>) -> Result<()> {
                         if let Some(acct_id) =
                             quel_core::detect_cloudflare_account_id_via_wrangler().await
                         {
-                            let _ = tx_out.send(CoreEvent::WranglerAccountDetected(acct_id));
+                            let _ = tx_out.try_send(CoreEvent::WranglerAccountDetected(acct_id));
                         }
                     });
                 }
@@ -1265,14 +1288,14 @@ async fn async_main(args: Vec<String>) -> Result<()> {
                         }
                         // Step 1: Load brand kit
                         let t1 = std::time::Instant::now();
-                        let _ = tx_out.send(CoreEvent::StudioEvent(
+                        let _ = tx_out.try_send(CoreEvent::StudioEvent(
                             quel_core::RenderEvent::StageStarted {
                                 stage: 1,
                                 total: 4,
                                 label: "Load brand kit".into(),
                             },
                         ));
-                        let _ = tx_out.send(CoreEvent::StudioEvent(
+                        let _ = tx_out.try_send(CoreEvent::StudioEvent(
                             quel_core::RenderEvent::ToolStarted {
                                 name: "brand_kit".into(),
                                 detail: "read .quel/media/brand_kit.json".into(),
@@ -1280,7 +1303,7 @@ async fn async_main(args: Vec<String>) -> Result<()> {
                         ));
                         let brand_kit_path = project_dir.join(".quel/media/brand_kit.json");
                         let brand_ok = brand_kit_path.is_file();
-                        let _ = tx_out.send(CoreEvent::StudioEvent(
+                        let _ = tx_out.try_send(CoreEvent::StudioEvent(
                             quel_core::RenderEvent::ToolFinished {
                                 name: "brand_kit".into(),
                                 detail: if brand_ok {
@@ -1292,7 +1315,7 @@ async fn async_main(args: Vec<String>) -> Result<()> {
                                 elapsed_ms: t1.elapsed().as_millis() as u64,
                             },
                         ));
-                        let _ = tx_out.send(CoreEvent::StudioEvent(
+                        let _ = tx_out.try_send(CoreEvent::StudioEvent(
                             quel_core::RenderEvent::StageCompleted {
                                 stage: 1,
                                 summary: if brand_ok {
@@ -1306,7 +1329,7 @@ async fn async_main(args: Vec<String>) -> Result<()> {
 
                         // Step 2: Validate prompt & cliché guard
                         let t2 = std::time::Instant::now();
-                        let _ = tx_out.send(CoreEvent::StudioEvent(
+                        let _ = tx_out.try_send(CoreEvent::StudioEvent(
                             quel_core::RenderEvent::StageStarted {
                                 stage: 2,
                                 total: 4,
@@ -1314,7 +1337,7 @@ async fn async_main(args: Vec<String>) -> Result<()> {
                             },
                         ));
                         let cliche = quel_core::editorial_prompt_violation(&prompt);
-                        let _ = tx_out.send(CoreEvent::StudioEvent(
+                        let _ = tx_out.try_send(CoreEvent::StudioEvent(
                             quel_core::RenderEvent::StageCompleted {
                                 stage: 2,
                                 summary: cliche
@@ -1342,14 +1365,14 @@ async fn async_main(args: Vec<String>) -> Result<()> {
 
                         // Step 3: Generate via <provider>
                         let t3 = std::time::Instant::now();
-                        let _ = tx_out.send(CoreEvent::StudioEvent(
+                        let _ = tx_out.try_send(CoreEvent::StudioEvent(
                             quel_core::RenderEvent::StageStarted {
                                 stage: 3,
                                 total: 4,
                                 label: format!("Generate via {}", effective.label()),
                             },
                         ));
-                        let _ = tx_out.send(CoreEvent::StudioEvent(
+                        let _ = tx_out.try_send(CoreEvent::StudioEvent(
                             quel_core::RenderEvent::ToolStarted {
                                 name: "imagegen".into(),
                                 detail: format!(
@@ -1379,7 +1402,7 @@ async fn async_main(args: Vec<String>) -> Result<()> {
                         let gen_ms = t3.elapsed().as_millis() as u64;
                         match result {
                             Ok(res) => {
-                                let _ = tx_out.send(CoreEvent::StudioEvent(
+                                let _ = tx_out.try_send(CoreEvent::StudioEvent(
                                     quel_core::RenderEvent::ToolFinished {
                                         name: "imagegen".into(),
                                         detail: format!(
@@ -1391,7 +1414,7 @@ async fn async_main(args: Vec<String>) -> Result<()> {
                                         elapsed_ms: gen_ms,
                                     },
                                 ));
-                                let _ = tx_out.send(CoreEvent::StudioEvent(
+                                let _ = tx_out.try_send(CoreEvent::StudioEvent(
                                     quel_core::RenderEvent::StageCompleted {
                                         stage: 3,
                                         summary: format!(
@@ -1403,14 +1426,14 @@ async fn async_main(args: Vec<String>) -> Result<()> {
                                 ));
                                 // Step 4: Save & inspect dimensions
                                 let t4 = std::time::Instant::now();
-                                let _ = tx_out.send(CoreEvent::StudioEvent(
+                                let _ = tx_out.try_send(CoreEvent::StudioEvent(
                                     quel_core::RenderEvent::StageStarted {
                                         stage: 4,
                                         total: 4,
                                         label: "Save & inspect dimensions".into(),
                                     },
                                 ));
-                                let _ = tx_out.send(CoreEvent::StudioEvent(
+                                let _ = tx_out.try_send(CoreEvent::StudioEvent(
                                     quel_core::RenderEvent::StageCompleted {
                                         stage: 4,
                                         summary: res
@@ -1447,7 +1470,7 @@ async fn async_main(args: Vec<String>) -> Result<()> {
                                         _ => notes.join("\n"),
                                     });
                                 }
-                                let _ = tx_out.send(CoreEvent::ImageGenerated {
+                                let _ = tx_out.try_send(CoreEvent::ImageGenerated {
                                     turn_id,
                                     thread_id,
                                     path: res.path.to_string_lossy().to_string(),
@@ -1457,7 +1480,7 @@ async fn async_main(args: Vec<String>) -> Result<()> {
                                 });
                             }
                             Err(err) => {
-                                let _ = tx_out.send(CoreEvent::StudioEvent(
+                                let _ = tx_out.try_send(CoreEvent::StudioEvent(
                                     quel_core::RenderEvent::ToolFinished {
                                         name: "imagegen".into(),
                                         detail: format!("{err:#}"),
@@ -1465,13 +1488,13 @@ async fn async_main(args: Vec<String>) -> Result<()> {
                                         elapsed_ms: gen_ms,
                                     },
                                 ));
-                                let _ = tx_out.send(CoreEvent::StudioEvent(
+                                let _ = tx_out.try_send(CoreEvent::StudioEvent(
                                     quel_core::RenderEvent::StageFailed {
                                         stage: 3,
                                         error: format!("{err:#}"),
                                     },
                                 ));
-                                let _ = tx_out.send(CoreEvent::ImageError {
+                                let _ = tx_out.try_send(CoreEvent::ImageError {
                                     turn_id,
                                     thread_id,
                                     message: format!("{} error: {err:#}", provider.label()),
@@ -1508,97 +1531,80 @@ async fn async_main(args: Vec<String>) -> Result<()> {
                         let tx_stream = tx_out.clone();
                         let forwarder = tokio::spawn(async move {
                             while let Some(ev) = turn_rx.recv().await {
-                                match ev {
-                                    TurnEvent::Delta(d) => {
-                                        let _ = tx_stream.send(CoreEvent::TurnDelta {
-                                            turn_id,
-                                            thread_id: tid_stream.clone(),
-                                            delta: d,
-                                        });
-                                    }
+                                let core_ev = match ev {
+                                    TurnEvent::Delta(d) => CoreEvent::TurnDelta {
+                                        turn_id,
+                                        thread_id: tid_stream.clone(),
+                                        delta: d,
+                                    },
                                     TurnEvent::Finished { full_text, model } => {
-                                        let _ = tx_stream.send(CoreEvent::TurnFinished {
+                                        CoreEvent::TurnFinished {
                                             turn_id,
                                             thread_id: tid_stream.clone(),
                                             full_text,
                                             model,
-                                        });
+                                        }
                                     }
-                                    TurnEvent::Cancelled { .. } => {
-                                        let _ = tx_stream.send(CoreEvent::TurnCancelled {
-                                            thread_id: tid_stream.clone(),
-                                        });
-                                    }
-                                    TurnEvent::Error(e) => {
-                                        let _ = tx_stream.send(CoreEvent::TurnFailed {
-                                            turn_id,
-                                            thread_id: tid_stream.clone(),
-                                            error: e,
-                                        });
-                                    }
-                                    TurnEvent::Spawned { pid } => {
-                                        let _ = tx_stream.send(CoreEvent::TurnSpawned {
-                                            turn_id,
-                                            thread_id: tid_stream.clone(),
-                                            pid,
-                                        });
-                                    }
-                                    TurnEvent::Thinking(t) => {
-                                        let _ = tx_stream.send(CoreEvent::ThinkingDelta {
-                                            turn_id,
-                                            thread_id: tid_stream.clone(),
-                                            text: t,
-                                        });
-                                    }
+                                    TurnEvent::Cancelled { .. } => CoreEvent::TurnCancelled {
+                                        thread_id: tid_stream.clone(),
+                                    },
+                                    TurnEvent::Error(e) => CoreEvent::TurnFailed {
+                                        turn_id,
+                                        thread_id: tid_stream.clone(),
+                                        error: e,
+                                    },
+                                    TurnEvent::Spawned { pid } => CoreEvent::TurnSpawned {
+                                        turn_id,
+                                        thread_id: tid_stream.clone(),
+                                        pid,
+                                    },
+                                    TurnEvent::Thinking(t) => CoreEvent::ThinkingDelta {
+                                        turn_id,
+                                        thread_id: tid_stream.clone(),
+                                        text: t,
+                                    },
                                     TurnEvent::ToolStarted { name, summary } => {
-                                        let _ = tx_stream.send(CoreEvent::ToolStarted {
+                                        CoreEvent::ToolStarted {
                                             turn_id,
                                             thread_id: tid_stream.clone(),
                                             name,
                                             summary,
-                                        });
+                                        }
                                     }
                                     TurnEvent::ToolFinished { name, ok, summary } => {
-                                        let _ = tx_stream.send(CoreEvent::ToolFinished {
+                                        CoreEvent::ToolFinished {
                                             turn_id,
                                             thread_id: tid_stream.clone(),
                                             name,
                                             ok,
                                             summary,
-                                        });
+                                        }
                                     }
                                     TurnEvent::WardenEgressBlocked { host } => {
-                                        let _ = tx_stream.send(CoreEvent::WardenEgressBlocked {
+                                        CoreEvent::WardenEgressBlocked {
                                             turn_id,
                                             thread_id: tid_stream.clone(),
                                             host,
-                                        });
+                                        }
                                     }
-                                    TurnEvent::AskQuestion(card) => {
-                                        let _ = tx_stream.send(CoreEvent::AskQuestion {
-                                            turn_id,
-                                            thread_id: tid_stream.clone(),
-                                            card,
-                                        });
-                                    }
-                                    TurnEvent::SessionId(session_id) => {
-                                        let _ = tx_stream.send(CoreEvent::SessionId {
-                                            turn_id,
-                                            thread_id: tid_stream.clone(),
-                                            session_id,
-                                        });
-                                    }
+                                    TurnEvent::AskQuestion(card) => CoreEvent::AskQuestion {
+                                        turn_id,
+                                        thread_id: tid_stream.clone(),
+                                        card,
+                                    },
+                                    TurnEvent::SessionId(session_id) => CoreEvent::SessionId {
+                                        turn_id,
+                                        thread_id: tid_stream.clone(),
+                                        session_id,
+                                    },
                                     TurnEvent::CgroupDegraded { reason } => {
-                                        let _ = tx_stream.send(CoreEvent::StatusToast(format!(
-                                            "cgroup degraded: {reason}"
-                                        )));
+                                        CoreEvent::StatusToast(format!("cgroup degraded: {reason}"))
                                     }
-                                    TurnEvent::OomKilled { pid } => {
-                                        let _ = tx_stream.send(CoreEvent::StatusToast(format!(
-                                            "NeedsYou · OOM killed pid {pid}"
-                                        )));
-                                    }
-                                }
+                                    TurnEvent::OomKilled { pid } => CoreEvent::StatusToast(
+                                        format!("NeedsYou · OOM killed pid {pid}"),
+                                    ),
+                                };
+                                let _ = tx_stream.send(core_ev).await;
                             }
                         });
 
@@ -1726,7 +1732,7 @@ async fn async_main(args: Vec<String>) -> Result<()> {
                         if !cancel.is_cancelled()
                             && let Some(error) = failure
                         {
-                            let _ = tx_out.send(CoreEvent::TurnFailed {
+                            let _ = tx_out.try_send(CoreEvent::TurnFailed {
                                 turn_id,
                                 thread_id,
                                 error,
@@ -1740,10 +1746,10 @@ async fn async_main(args: Vec<String>) -> Result<()> {
     });
 
     // Dedicated OS-blocking crossterm reader thread -> zero idle CPU (no 60 FPS spin loop)
-    let (term_tx, mut term_rx) = mpsc::unbounded_channel::<Event>();
+    let (term_tx, mut term_rx) = mpsc::channel::<Event>(256);
     std::thread::spawn(move || {
         while let Ok(ev) = event::read() {
-            if term_tx.send(ev).is_err() {
+            if term_tx.blocking_send(ev).is_err() {
                 break;
             }
         }
@@ -2169,7 +2175,7 @@ async fn async_main(args: Vec<String>) -> Result<()> {
                                 })
                                 .collect();
                             if !samples.is_empty() {
-                                let _ = tx_rss.send(CoreEvent::PoolRssSampled(samples));
+                                let _ = tx_rss.try_send(CoreEvent::PoolRssSampled(samples));
                             }
                         });
                     }
@@ -2364,7 +2370,7 @@ mod tests {
             let _held = flag; // stands in for the `kill_on_drop` Child
             tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
         });
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::channel(64);
         let mut jobs = ActiveJobs::default();
         jobs.track(1, "direct:@a".into(), job.abort_handle());
 
