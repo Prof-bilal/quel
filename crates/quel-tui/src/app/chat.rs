@@ -265,7 +265,7 @@ impl App {
         });
         self.promote_next_action_approval();
         if let Some(tx) = &self.dispatch_tx {
-            let _ = tx.send(BackendDispatch::CancelTurn {
+            let _ = tx.try_send(BackendDispatch::CancelTurn {
                 thread_id: thread_id.to_string(),
             });
         }
@@ -670,7 +670,8 @@ impl App {
         self.rotate_tip();
         self.update_active_abilities_for_turn(&text, None);
         if !text.trim_start().starts_with('/')
-            && let Some(intent) = quel_core::orchestrator::detect_natural_language_split_intent(&text)
+            && let Some(intent) =
+                quel_core::orchestrator::detect_natural_language_split_intent(&text)
         {
             self.open_split_preflight_roster(&intent);
             return;
@@ -1416,9 +1417,9 @@ impl App {
     pub fn dispatch_mission_ability_turn(
         &mut self,
         mission: &quel_core::Mission,
-        dossier: &quel_core::orchestrator::PreflightDossier,
+        dossier: &quel_core::abilities::PreflightDossier,
     ) {
-        let ability = quel_core::orchestrator::AbilityKind::from_mode_str(&mission.mode);
+        let ability = quel_core::abilities::AbilityKind::from_mode_str(&mission.mode);
         let Some(thread_id) = self.active_engine_thread_id() else {
             self.state.status_toast = Some("Open a thread to run a mission".into());
             return;
@@ -1512,8 +1513,7 @@ impl App {
             system_prompt.push_str("\n\n");
             system_prompt.push_str(&prelude);
         }
-        let compiled_ability =
-            quel_core::orchestrator::compile_ability_prompt(mission, dossier);
+        let compiled_ability = quel_core::abilities::compile_ability_prompt(mission, dossier);
         system_prompt.push_str("\n\n");
         system_prompt.push_str(&compiled_ability);
 
@@ -1908,7 +1908,7 @@ impl App {
             .get(&(req.thread_id.clone(), req.bot_handle.clone()))
             .cloned();
         let sent = self.dispatch_tx.as_ref().is_some_and(|tx| {
-            tx.send(BackendDispatch::ChatTurn {
+            tx.try_send(BackendDispatch::ChatTurn {
                 turn_id,
                 cancel: cancel.clone(),
                 thread_id: req.thread_id.clone(),
@@ -2098,6 +2098,8 @@ impl App {
             let _ = self.request_action_approval(thread_id.to_string(), bot_handle, action);
         }
 
+        let summary =
+            quel_core::truncate_utf8_bytes(&summary, quel_core::MAX_CAPTURED_OUTPUT_BYTES);
         let run = self.thread_runs.entry(turn_id).or_insert_with(|| {
             ThreadRunState::new("agent".into(), None, false).with_target(thread_id, "", None)
         });
@@ -2135,6 +2137,8 @@ impl App {
         ok: bool,
         summary: String,
     ) {
+        let summary =
+            quel_core::truncate_utf8_bytes(&summary, quel_core::MAX_CAPTURED_OUTPUT_BYTES);
         let run = self.thread_runs.entry(turn_id).or_insert_with(|| {
             ThreadRunState::new("agent".into(), None, false).with_target(thread_id, "", None)
         });
@@ -2535,7 +2539,7 @@ impl App {
                 let (image_turn_id, cancel) = self.allocate_turn_token();
                 let cancel_for_run = cancel.clone();
                 let sent = tx
-                    .send(BackendDispatch::GenerateImage {
+                    .try_send(BackendDispatch::GenerateImage {
                         turn_id: image_turn_id,
                         cancel,
                         thread_id: thread_id.to_string(),

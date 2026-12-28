@@ -111,7 +111,10 @@ pub fn validate_lesson_bullet(raw: &str) -> Result<String, &'static str> {
         return Err("lesson bullet exceeds 180 character cap");
     }
     let lower = cleaned.to_lowercase();
-    if VAGUE_PLATITUDES.iter().any(|p| lower == *p || lower == format!("{p}.")) {
+    if VAGUE_PLATITUDES
+        .iter()
+        .any(|p| lower == *p || lower == format!("{p}."))
+    {
         return Err("lesson bullet is a non-actionable platitude");
     }
     Ok(cleaned.to_string())
@@ -191,23 +194,28 @@ pub fn apply_lesson_patch(
     });
 
     let updated = match patch.target {
-        PatchTarget::Lessons => {
-            match merge_lesson_bullet(&existing, &bullet, manifest.max_lessons.max(1)) {
+        PatchTarget::Lessons => match merge_lesson_bullet(
+            &existing,
+            &bullet,
+            manifest.max_lessons.max(1),
+            patch.replaces_line,
+        ) {
+            Some(text) => text,
+            None => {
+                return Ok(HealOutcome::Skipped {
+                    reason: "duplicate lesson (token overlap >= 0.75)".into(),
+                });
+            }
+        },
+        PatchTarget::Guardrails => {
+            match merge_guardrail_bullet(&existing, &bullet, patch.replaces_line) {
                 Some(text) => text,
                 None => {
                     return Ok(HealOutcome::Skipped {
-                        reason: "duplicate lesson (token overlap >= 0.75)".into(),
+                        reason: "duplicate guardrail".into(),
                     });
                 }
             }
-        }
-        PatchTarget::Guardrails => {
-            let mut out = existing;
-            if !out.is_empty() && !out.ends_with('\n') {
-                out.push('\n');
-            }
-            out.push_str(&format!("- {bullet}\n"));
-            out
         }
     };
 
@@ -225,28 +233,44 @@ pub fn apply_lesson_patch(
 }
 
 /// Merge `bullet` into `lessons_md`, returning `None` if duplicate (`>= 0.75` token overlap).
+/// Honors `replaces_line` (1-indexed line number) when updating an existing bullet in place.
 /// FIFO-prunes oldest bullets when exceeding `max_lessons`.
-fn merge_lesson_bullet(existing: &str, bullet: &str, max_lessons: usize) -> Option<String> {
+fn merge_lesson_bullet(
+    existing: &str,
+    bullet: &str,
+    max_lessons: usize,
+    replaces_line: Option<usize>,
+) -> Option<String> {
     let mut header_lines: Vec<String> = Vec::new();
-    let mut bullets: Vec<String> = Vec::new();
+    let mut bullets: Vec<(usize, String)> = Vec::new();
 
-    for line in existing.lines() {
+    for (idx, line) in existing.lines().enumerate() {
+        let line_no = idx + 1;
         let trimmed = line.trim_start();
-        if let Some(body) = trimmed.strip_prefix("- ") {
-            bullets.push(body.trim().to_string());
+        if let Some(body) = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+        {
+            bullets.push((line_no, body.trim().to_string()));
         } else if bullets.is_empty() {
             header_lines.push(line.to_string());
         }
     }
 
-    if bullets
-        .iter()
-        .any(|b| token_overlap(b, bullet) >= DEDUP_OVERLAP_THRESHOLD)
-    {
+    let replace_idx =
+        replaces_line.and_then(|target_line| bullets.iter().position(|(ln, _)| *ln == target_line));
+
+    if bullets.iter().enumerate().any(|(i, (_, b))| {
+        Some(i) != replace_idx && token_overlap(b, bullet) >= DEDUP_OVERLAP_THRESHOLD
+    }) {
         return None;
     }
 
-    bullets.push(bullet.to_string());
+    if let Some(idx) = replace_idx {
+        bullets[idx].1 = bullet.to_string();
+    } else {
+        bullets.push((0, bullet.to_string()));
+    }
     while bullets.len() > max_lessons {
         bullets.remove(0);
     }
@@ -256,9 +280,61 @@ fn merge_lesson_bullet(existing: &str, bullet: &str, max_lessons: usize) -> Opti
     } else {
         format!("{}\n", header_lines.join("\n"))
     };
-    for b in bullets {
+    for (_, b) in bullets {
         out.push_str(&format!("- {b}\n"));
     }
+    Some(out)
+}
+
+fn normalize_guardrail(raw: &str) -> String {
+    raw.trim()
+        .trim_start_matches("- ")
+        .trim_start_matches("* ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// Merge `bullet` into `guardrails_md`, deduplicating via case-insensitive normalized comparison
+/// and honoring `replaces_line` (1-indexed line number) when replacing an existing rule in place.
+fn merge_guardrail_bullet(
+    existing: &str,
+    bullet: &str,
+    replaces_line: Option<usize>,
+) -> Option<String> {
+    let mut lines: Vec<String> = existing.lines().map(String::from).collect();
+    let replace_idx = replaces_line.and_then(|ln| {
+        if ln >= 1 && ln <= lines.len() {
+            let trimmed = lines[ln - 1].trim_start();
+            if trimmed.starts_with("- ") || trimmed.starts_with("* ") {
+                return Some(ln - 1);
+            }
+        }
+        None
+    });
+
+    let candidate_norm = normalize_guardrail(bullet);
+    for (idx, line) in lines.iter().enumerate() {
+        if Some(idx) == replace_idx {
+            continue;
+        }
+        let trimmed = line.trim_start();
+        if (trimmed.starts_with("- ") || trimmed.starts_with("* "))
+            && normalize_guardrail(trimmed) == candidate_norm
+        {
+            return None;
+        }
+    }
+
+    if let Some(idx) = replace_idx {
+        lines[idx] = format!("- {bullet}");
+    } else {
+        lines.push(format!("- {bullet}"));
+    }
+
+    let mut out = lines.join("\n");
+    out.push('\n');
     Some(out)
 }
 
@@ -311,10 +387,10 @@ mod tests {
 
         let existing = "# Lessons\n- Always verify auth cookie expiry before booking writes\n";
         let dup = "Always verify auth cookie expiry before booking writes";
-        assert!(merge_lesson_bullet(existing, dup, 15).is_none());
+        assert!(merge_lesson_bullet(existing, dup, 15, None).is_none());
 
         let unique = "Run cargo clippy with --all-targets after refactoring modules";
-        let merged = merge_lesson_bullet(existing, unique, 15).unwrap();
+        let merged = merge_lesson_bullet(existing, unique, 15, None).unwrap();
         assert!(merged.contains(unique));
     }
 
@@ -326,14 +402,20 @@ mod tests {
             "juliet", "kilo", "lima", "mike", "november", "oscar",
         ];
         for (i, word) in topics.iter().enumerate() {
-            md = merge_lesson_bullet(&md, &format!("Lesson {word} constraint check #{i}"), 15)
-                .unwrap();
+            md = merge_lesson_bullet(
+                &md,
+                &format!("Lesson {word} constraint check #{i}"),
+                15,
+                None,
+            )
+            .unwrap();
         }
         assert_eq!(md.lines().filter(|l| l.starts_with("- ")).count(), 15);
         let after = merge_lesson_bullet(
             &md,
             "Verify papa eviction replaces oldest alpha entry cleanly",
             15,
+            None,
         )
         .unwrap();
         let bullets: Vec<&str> = after.lines().filter(|l| l.starts_with("- ")).collect();
@@ -387,7 +469,11 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(outcome, HealOutcome::Applied { .. }));
-        assert!(fs::read_to_string(&lessons_path).unwrap().contains("returns 401"));
+        assert!(
+            fs::read_to_string(&lessons_path)
+                .unwrap()
+                .contains("returns 401")
+        );
 
         // Undo restores exact prior lessons.md.
         history.undo_last("review").unwrap();
@@ -440,5 +526,43 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(o2, HealOutcome::NeedsConfirmation { .. }));
+    }
+
+    #[test]
+    fn honors_replaces_line_and_deduplicates_guardrails() {
+        let lessons =
+            "# Learned Lessons\n- Old rule about auth tokens\n- Keep diffs small and focused\n";
+        let replaced = merge_lesson_bullet(
+            lessons,
+            "Updated rule about auth tokens with expiry check",
+            15,
+            Some(2),
+        )
+        .unwrap();
+        assert!(replaced.contains("- Updated rule about auth tokens with expiry check"));
+        assert!(!replaced.contains("- Old rule about auth tokens"));
+        assert_eq!(replaced.lines().filter(|l| l.starts_with("- ")).count(), 2);
+
+        let guardrails = "# Guardrails\n- Never mock   /api/ routes in Playwright\n";
+        // Case-insensitive + whitespace-normalized duplicate must be rejected.
+        assert!(
+            merge_guardrail_bullet(guardrails, "never mock /api/ routes in playwright", None)
+                .is_none()
+        );
+        // Replacing line 2 in guardrails updates it in place instead of appending.
+        let updated_guard = merge_guardrail_bullet(
+            guardrails,
+            "Never mock /api/ or wildcard routes in Playwright",
+            Some(2),
+        )
+        .unwrap();
+        assert!(updated_guard.contains("- Never mock /api/ or wildcard routes in Playwright"));
+        assert_eq!(
+            updated_guard
+                .lines()
+                .filter(|l| l.starts_with("- "))
+                .count(),
+            1
+        );
     }
 }

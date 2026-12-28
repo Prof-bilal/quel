@@ -1546,7 +1546,7 @@ pub struct App {
 
     // Phase 1 real backend wiring (None in --demo mode)
     pub store: Option<QuelStore>,
-    pub dispatch_tx: Option<mpsc::UnboundedSender<BackendDispatch>>,
+    pub dispatch_tx: Option<mpsc::Sender<BackendDispatch>>,
     pub first_run_setup: bool,
 
     // Running / Thinking animation state (derived strictly from `thread_runs` -> 0.0% idle CPU, zero drift)
@@ -1758,7 +1758,7 @@ impl App {
         }
     }
 
-    pub fn new_live(store: QuelStore, dispatch_tx: mpsc::UnboundedSender<BackendDispatch>) -> Self {
+    pub fn new_live(store: QuelStore, dispatch_tx: mpsc::Sender<BackendDispatch>) -> Self {
         let mut state = QuelState::empty_live();
         state.runtimes = probe_local_runtimes();
         state.providers = build_live_providers(&state.runtimes);
@@ -1888,13 +1888,18 @@ impl App {
                 (None, prov, mdl, eff)
             };
 
-        let default_bot_for_thread = initial_bot.clone().unwrap_or_else(|| "@builder".into());
-        let mut workspace_threads = store
-            .list_workspace_threads_for_bot(&active_proj_path, &default_bot_for_thread)
-            .unwrap_or_default();
-        if workspace_threads.is_empty()
-            && let Ok(t) =
-                store.ensure_direct_bot_thread(&active_proj_path, &default_bot_for_thread)
+        let _ = store.delete_orphan_bot_threads();
+        let mut workspace_threads = if let Some(bot) = initial_bot.clone() {
+            store
+                .list_workspace_threads_for_bot(&active_proj_path, &bot)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if initial_bot.is_some()
+            && workspace_threads.is_empty()
+            && let Some(bot) = initial_bot.as_deref()
+            && let Ok(t) = store.ensure_direct_bot_thread(&active_proj_path, bot)
         {
             workspace_threads.push(t);
         }
@@ -2054,7 +2059,7 @@ impl App {
             ProviderAuthKind::OAuthPkce => {
                 if let Some(tx) = self.dispatch_tx.clone() {
                     let (_tid, cancel) = self.allocate_turn_token();
-                    let _ = tx.send(BackendDispatch::StartOpenRouterPkce { cancel });
+                    let _ = tx.try_send(BackendDispatch::StartOpenRouterPkce { cancel });
                     self.state.status_toast = Some(
                         "Opening OpenRouter 1-Click OAuth PKCE in browser (Esc to cancel)..."
                             .into(),
@@ -2077,7 +2082,7 @@ impl App {
                 if provider == CloudProviderId::CloudflareWorkersAi
                     && let Some(tx) = &self.dispatch_tx
                 {
-                    let _ = tx.send(BackendDispatch::DetectWranglerAccountId);
+                    let _ = tx.try_send(BackendDispatch::DetectWranglerAccountId);
                 }
                 self.provider_auth_prompt = Some(ProviderAuthPrompt {
                     provider,
@@ -3706,7 +3711,7 @@ impl App {
         if mission.status == "done" || mission.status == "aborted" {
             return None;
         }
-        let ability = quel_core::orchestrator::AbilityKind::from_mode_str(&mission.mode);
+        let ability = quel_core::abilities::AbilityKind::from_mode_str(&mission.mode);
         Some(ability.badge().to_string())
     }
 
@@ -3733,9 +3738,8 @@ impl App {
                 if mode == quel_core::MissionMode::Unsure && mission.goal.trim().is_empty() {
                     self.mission_clarify_id = Some(mission.id.clone());
                     self.focus = FocusPane::Composer;
-                    self.state.status_toast = Some(
-                        "Brainstorm · type your idea in the composer and press Enter".into(),
-                    );
+                    self.state.status_toast =
+                        Some("Brainstorm · type your idea in the composer and press Enter".into());
                 } else {
                     self.mission_clarify_id = None;
                     self.sync_mission_non_goal_pins(&mission);
@@ -3780,9 +3784,9 @@ impl App {
             self.state.status_toast = Some("Active mission not found".into());
             return;
         };
-        let ability = quel_core::orchestrator::AbilityKind::from_mode_str(&mission.mode);
+        let ability = quel_core::abilities::AbilityKind::from_mode_str(&mission.mode);
         let proj = self.active_project_dir().to_string_lossy().into_owned();
-        let dossier = quel_core::orchestrator::run_ability_preflight(&proj, ability);
+        let dossier = quel_core::abilities::run_ability_preflight(&proj, ability);
         self.dispatch_mission_ability_turn(&mission, &dossier);
         self.state.status_toast = Some(format!(
             "{} · running on active thread ({} preflight findings)",
@@ -3825,9 +3829,9 @@ impl App {
                 if idx == 2 || chosen_text.to_ascii_lowercase().starts_with("done") {
                     mission.status = "done".into();
                     mission.updated_at = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs() as i64)
-                    .unwrap_or(0);
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs() as i64)
+                        .unwrap_or(0);
                     let _ = store.update_mission(&mission);
                     self.active_mission_id = None;
                     self.state.status_toast = Some("Review complete".into());
@@ -3935,9 +3939,8 @@ impl App {
                 .is_some_and(|m| !m.goal.trim().is_empty());
             if !has_goal {
                 self.focus = FocusPane::Composer;
-                self.state.status_toast = Some(
-                    "Type your goal in the composer and press Enter to start working".into(),
-                );
+                self.state.status_toast =
+                    Some("Type your goal in the composer and press Enter to start working".into());
                 return;
             }
             self.mission_clarify_id = None;
@@ -4227,7 +4230,6 @@ fn infer_file_scope_from_track(title: &str) -> Option<String> {
 }
 
 impl App {
-
     pub fn set_timed_toast(&mut self, msg: impl Into<String>, dur: std::time::Duration) {
         self.state.status_toast = Some(msg.into());
         self.toast_expires_at = Some(std::time::Instant::now() + dur);
@@ -4281,6 +4283,33 @@ impl App {
         if let Some(store) = &self.store {
             let _ = store.delete_bot(&handle);
         }
+        let removed_ids: Vec<String> = self
+            .workspace_threads
+            .iter()
+            .filter(|t| {
+                quel_core::store::thread_belongs_to_bot(
+                    &t.id,
+                    &t.owner_bot_id,
+                    &t.default_bot_handle,
+                    &handle,
+                )
+            })
+            .map(|t| t.id.clone())
+            .collect();
+        self.workspace_threads.retain(|t| {
+            !quel_core::store::thread_belongs_to_bot(
+                &t.id,
+                &t.owner_bot_id,
+                &t.default_bot_handle,
+                &handle,
+            )
+        });
+        for tid in &removed_ids {
+            self.thread_messages_cache.remove(tid);
+            self.thread_artifacts_cache.remove(tid);
+            self.unread_threads.remove(tid);
+            self.thread_allowlists.remove(tid);
+        }
         if let Some(proj) = self.state.projects.get_mut(self.active_project_idx) {
             proj.active_bots = self.state.bots.len();
         }
@@ -4306,6 +4335,20 @@ impl App {
                 .retain(|(_, bot, _)| bot != &handle);
             if self.active_bot.as_deref() == Some(handle.as_str()) {
                 self.active_bot = self.state.bots.first().map(|b| b.handle.clone());
+                if let Some(store) = &self.store {
+                    if let Some(next) = &self.active_bot {
+                        let _ = store.set_setting("last_active_bot", next);
+                    } else {
+                        let _ = store.delete_setting("last_active_bot");
+                    }
+                }
+            }
+            if let Some(next) = self.active_bot.clone() {
+                self.reload_workspace_threads_for_bot(&next);
+            } else {
+                self.workspace_threads.clear();
+                self.active_thread_idx = 0;
+                self.thread_switcher_cursor = 0;
             }
             if matches!(&self.state.screen, Screen::DirectChat { bot_handle } if bot_handle == &handle)
             {
@@ -4315,7 +4358,13 @@ impl App {
             if self.store.is_some() && self.state.bots.is_empty() {
                 self.first_run_setup = true;
             }
-            self.state.status_toast = Some(format!("Deleted bot {handle} from quel.db"));
+            self.state.status_toast = Some(format!("Deleted {handle} and its threads"));
+        } else if !removed_ids.is_empty() {
+            self.active_thread_idx = self
+                .active_thread_idx
+                .min(self.workspace_threads.len().saturating_sub(1));
+            self.thread_switcher_cursor = self.active_thread_idx;
+            self.state.status_toast = Some(format!("Deleted leftover threads for {handle}"));
         } else {
             self.state.status_toast = Some(format!("Bot {handle} not found"));
         }
@@ -5478,7 +5527,7 @@ mod tests {
         let _ = std::fs::create_dir_all(&tmp);
         let _ = std::fs::write(tmp.join("README.md"), "# Axiom\nAutonomous browser engine");
 
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::channel(128);
         let mut app = App::new();
         app.dispatch_tx = Some(tx);
         app.state.projects.push(Project {
@@ -5559,7 +5608,7 @@ mod tests {
     #[test]
     fn bot_brain_persists_across_switch_and_update_synced_models_never_overwrites() {
         let store = QuelStore::open_in_memory().unwrap();
-        let (tx, _rx) = mpsc::unbounded_channel();
+        let (tx, _rx) = mpsc::channel(128);
         let mut app = App::new_live(store.clone(), tx);
 
         let b1 = Bot {
@@ -5617,7 +5666,7 @@ mod tests {
         assert_eq!(app.active_effort, "medium");
 
         // Restarting App::new_live restores last_active_bot (@marketing) and its brain
-        let (tx2, _rx2) = mpsc::unbounded_channel();
+        let (tx2, _rx2) = mpsc::channel(128);
         let restarted = App::new_live(store, tx2);
         assert_eq!(restarted.active_bot.as_deref(), Some("@marketing"));
         assert_eq!(restarted.active_provider, "gemini");
@@ -5628,7 +5677,7 @@ mod tests {
     #[test]
     fn thinking_and_tool_calls_persist_after_finish_stream_turn() {
         let store = QuelStore::open_in_memory().unwrap();
-        let (tx, _rx) = mpsc::unbounded_channel();
+        let (tx, _rx) = mpsc::channel(128);
         let mut app = App::new_live(store.clone(), tx);
         app.open_direct_chat("@builder");
         let tid = "direct:@builder";
@@ -5685,7 +5734,7 @@ mod tests {
     #[test]
     fn split_thread_delegation_isolates_threads_and_handles_parallel_runs() {
         let store = QuelStore::open_in_memory().unwrap();
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::channel(128);
         let mut app = App::new_live(store, tx);
         app.permission_mode = PermissionMode::AutoAcceptEdits;
         app.state.bots = vec![
@@ -5859,8 +5908,8 @@ mod tests {
     }
 
     /// Live app with two bots; `@bot1` focused and `@bot2` running in the background.
-    fn live_app_two_bots() -> (App, mpsc::UnboundedReceiver<BackendDispatch>) {
-        let (tx, rx) = mpsc::unbounded_channel();
+    fn live_app_two_bots() -> (App, mpsc::Receiver<BackendDispatch>) {
+        let (tx, rx) = mpsc::channel(128);
         let mut app = App::new_live(QuelStore::open_in_memory().unwrap(), tx);
         app.state.bots = vec![
             test_bot("@bot1", BotRole::CodingBuilder),
@@ -6278,7 +6327,7 @@ mod tests {
         let mut app = App::new_demo();
         app.open_direct_chat("@builder");
         app.permission_mode = PermissionMode::FullAccess;
-        let (tx, mut rx) = mpsc::unbounded_channel::<BackendDispatch>();
+        let (tx, mut rx) = mpsc::channel::<BackendDispatch>(128);
         app.dispatch_tx = Some(tx);
 
         let p1 = std::path::PathBuf::from(".quel/attachments/img-1.png");
@@ -6855,7 +6904,7 @@ mod tests {
     #[test]
     fn imggen_and_rawimage_dispatch_selected_provider_and_launch_pack_hint() {
         let mut app = App::new_demo();
-        let (tx, mut rx) = mpsc::unbounded_channel::<BackendDispatch>();
+        let (tx, mut rx) = mpsc::channel::<BackendDispatch>(128);
         app.dispatch_tx = Some(tx);
         app.open_direct_chat("@builder");
 
@@ -6894,7 +6943,7 @@ mod tests {
     #[test]
     fn videogen_prompt_dispatches_generate_video_without_local_planner() {
         let mut app = App::new_demo();
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(128);
         app.dispatch_tx = Some(tx);
         app.active_provider = "unconfigured-test-provider".into();
         app.native_keychain_providers.clear();
@@ -6921,7 +6970,7 @@ mod tests {
         }
 
         let mut app_launch = App::new_demo();
-        let (tx3, mut rx3) = tokio::sync::mpsc::unbounded_channel();
+        let (tx3, mut rx3) = tokio::sync::mpsc::channel(128);
         app_launch.dispatch_tx = Some(tx3);
         app_launch.state.screen = Screen::TeamChat;
         app_launch.execute_slash_command("/videogen:x-launch launch reel for quel");
@@ -7002,7 +7051,7 @@ mod tests {
     #[test]
     fn videogen_slash_commands_dispatch_all_modes() {
         let mut app = App::new_demo();
-        let (tx, mut rx) = mpsc::unbounded_channel::<BackendDispatch>();
+        let (tx, mut rx) = mpsc::channel::<BackendDispatch>(128);
         app.dispatch_tx = Some(tx);
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -7112,7 +7161,7 @@ mod tests {
     #[test]
     fn bot_create_action_in_finish_stream_turn_persists_to_sqlite_and_renders_inline_card() {
         let store = QuelStore::open_in_memory().unwrap();
-        let (tx, _rx) = mpsc::unbounded_channel();
+        let (tx, _rx) = mpsc::channel(128);
         let mut app = App::new_live(store.clone(), tx);
         app.open_direct_chat("@lead");
 
@@ -7607,7 +7656,7 @@ mod tests {
     #[test]
     fn privileged_bot_create_requires_inline_confirmation_and_blocks_readonly_creator() {
         let store = QuelStore::open_in_memory().unwrap();
-        let (tx, _rx) = mpsc::unbounded_channel();
+        let (tx, _rx) = mpsc::channel(128);
         let mut app = App::new_live(store.clone(), tx);
         app.state.bots = vec![
             test_bot("@builder", BotRole::CodingBuilder),
@@ -8120,7 +8169,7 @@ mod tests {
 
     #[test]
     fn stale_model_sync_result_does_not_overwrite_newer_result() {
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::channel(128);
         let mut app = App::new_demo();
         app.dispatch_tx = Some(tx);
         app.request_model_sync("openai");
@@ -8799,9 +8848,9 @@ mod tests {
             "stale audit Non-Goal must be replaced when locking a new fix mission"
         );
         assert!(
-            pins_after_fix
-                .iter()
-                .any(|m| m.body.contains("Non-Goal: Do not refactor unrelated modules")),
+            pins_after_fix.iter().any(|m| m
+                .body
+                .contains("Non-Goal: Do not refactor unrelated modules")),
             "new fix mission Non-Goal must be pinned"
         );
     }
@@ -8863,7 +8912,10 @@ mod tests {
             }
             other => panic!("expected Brainstorm ChatTurn, got {other:?}"),
         }
-        assert!(rx.try_recv().is_err(), "must dispatch only 1 turn, not 2 split workers");
+        assert!(
+            rx.try_recv().is_err(),
+            "must dispatch only 1 turn, not 2 split workers"
+        );
 
         // /mission review launches Deep Review directly on #1 main (read-only, 0 extra threads).
         app.thread_runs.clear();
@@ -8900,7 +8952,12 @@ mod tests {
             Some("Build & Gate")
         );
         let tid = app.active_thread_key_for_bot("@bot1");
-        let pins = app.store.as_ref().unwrap().list_pinned_messages(&tid).unwrap();
+        let pins = app
+            .store
+            .as_ref()
+            .unwrap()
+            .list_pinned_messages(&tid)
+            .unwrap();
         assert!(
             pins.iter()
                 .all(|p| !p.body.contains("Do not start coding before clarifying")),
@@ -8928,7 +8985,10 @@ mod tests {
 
         app.execute_slash_command("/thread pin Keep strict zero-copy parsing");
         app.reload_workspace_threads_for_bot("@bot1");
-        assert_eq!(app.active_engine_thread_id().as_deref(), Some(main_id.as_str()));
+        assert_eq!(
+            app.active_engine_thread_id().as_deref(),
+            Some(main_id.as_str())
+        );
 
         app.execute_slash_command("/thread pins");
         let toast = app.state.status_toast.clone().unwrap_or_default();
@@ -8939,13 +8999,19 @@ mod tests {
 
         app.execute_slash_command("/thread fork test-branch");
         assert_eq!(app.workspace_threads.len(), 2);
-        assert_eq!(app.active_workspace_thread().unwrap().1.title, "test-branch");
+        assert_eq!(
+            app.active_workspace_thread().unwrap().1.title,
+            "test-branch"
+        );
         let fork_id = app.active_engine_thread_id().unwrap();
         assert_ne!(fork_id, main_id);
 
         // Reloading while focused on the fork must keep active_thread_idx anchored on the fork.
         app.reload_workspace_threads_for_bot("@bot1");
-        assert_eq!(app.active_engine_thread_id().as_deref(), Some(fork_id.as_str()));
+        assert_eq!(
+            app.active_engine_thread_id().as_deref(),
+            Some(fork_id.as_str())
+        );
 
         app.execute_slash_command("/thread pins");
         let fork_toast = app.state.status_toast.clone().unwrap_or_default();
@@ -8987,12 +9053,18 @@ mod tests {
         app.execute_slash_command("/thread fork branch-b");
         let branch_b_id = app.active_engine_thread_id().unwrap();
         assert_eq!(app.workspace_threads.len(), 3);
-        assert_eq!(app.active_engine_thread_id().as_deref(), Some(branch_b_id.as_str()));
+        assert_eq!(
+            app.active_engine_thread_id().as_deref(),
+            Some(branch_b_id.as_str())
+        );
 
         // Deleting non-active branch-a by 1-based index (2) keeps branch-b active.
         app.execute_confirmed_slash_command("/thread delete 2");
         assert_eq!(app.workspace_threads.len(), 2);
-        assert_eq!(app.active_engine_thread_id().as_deref(), Some(branch_b_id.as_str()));
+        assert_eq!(
+            app.active_engine_thread_id().as_deref(),
+            Some(branch_b_id.as_str())
+        );
         let store = app.store.clone().unwrap();
         assert!(store.get_workspace_thread(&branch_a_id).unwrap().is_none());
         assert!(store.list_pinned_messages(&branch_a_id).unwrap().is_empty());
@@ -9001,7 +9073,10 @@ mod tests {
         app.execute_confirmed_slash_command("/thread rm branch-b");
         assert_eq!(app.workspace_threads.len(), 1);
         assert_eq!(app.active_thread_idx, 0);
-        assert_eq!(app.active_engine_thread_id().as_deref(), Some(main_id.as_str()));
+        assert_eq!(
+            app.active_engine_thread_id().as_deref(),
+            Some(main_id.as_str())
+        );
         assert!(store.get_workspace_thread(&branch_b_id).unwrap().is_none());
     }
 
@@ -9084,7 +9159,10 @@ mod tests {
         assert!(app.sidebar_rect.get().is_some());
         assert!(app.threads_sidebar_rect.get().is_some());
         let txt140 = buffer_text(&t140);
-        assert!(txt140.contains("╭") && txt140.contains("╯"), "rounded card borders");
+        assert!(
+            txt140.contains("╭") && txt140.contains("╯"),
+            "rounded card borders"
+        );
         assert!(txt140.contains("ABILITIES"));
         assert!(txt140.contains("Auto-load ready"));
         assert!(txt140.contains("Ctrl+S subagents"));
@@ -9282,7 +9360,10 @@ mod tests {
         app.send_chat_message("use agents to deep research Rust DBs".into());
         assert_eq!(app.workspace_threads.len(), thread_count_before);
         let dock = app.subagent_dock.as_ref().expect("PreFlightRoster dock");
-        assert_eq!(dock.phase, crate::ui::subagents::SubAgentDockPhase::PreFlightRoster);
+        assert_eq!(
+            dock.phase,
+            crate::ui::subagents::SubAgentDockPhase::PreFlightRoster
+        );
         assert_eq!(dock.rows.len(), 3);
 
         // /unsure switches to read-only Plan mode and /unsure off restores Manual.
@@ -9302,7 +9383,12 @@ mod tests {
             .expect(".quel/mission.md");
         assert!(mission_md.contains("build a tiny todo CLI"));
         let tid = app.active_engine_thread_id().unwrap();
-        let pins = app.store.as_ref().unwrap().list_pinned_messages(&tid).unwrap();
+        let pins = app
+            .store
+            .as_ref()
+            .unwrap()
+            .list_pinned_messages(&tid)
+            .unwrap();
         assert!(!pins.is_empty());
 
         // [Enter] in PreFlightRoster launches steps, writes .quel/progress.md, transitions to Receipts.

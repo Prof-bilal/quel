@@ -1,4 +1,3 @@
-pub mod abilities;
 pub mod delegation;
 pub mod merge;
 pub mod mission;
@@ -6,9 +5,6 @@ pub mod onboarding;
 pub mod review;
 pub mod split;
 
-pub use abilities::{
-    AbilityKind, PreflightDossier, compile_ability_prompt, run_ability_preflight,
-};
 pub use merge::{MergePreview, execute_merge, preview_merge};
 pub use review::{
     JourneyVerdict, ReviewReport, check_prereq_verdict, check_verifier_write_path,

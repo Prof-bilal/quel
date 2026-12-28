@@ -10,7 +10,7 @@ impl App {
                 if !prompt.done
                     && let Some(tx) = &self.dispatch_tx
                 {
-                    let _ = tx.send(BackendDispatch::CancelAgentLogin {
+                    let _ = tx.try_send(BackendDispatch::CancelAgentLogin {
                         agent: prompt.agent.clone(),
                     });
                 }
@@ -46,7 +46,7 @@ impl App {
                     return;
                 }
                 if let Some(tx) = &self.dispatch_tx {
-                    let _ = tx.send(BackendDispatch::SubmitAgentLogin {
+                    let _ = tx.try_send(BackendDispatch::SubmitAgentLogin {
                         agent: prompt.agent.clone(),
                         input,
                     });
@@ -98,8 +98,10 @@ impl App {
                 if let Some(verifier) = prompt.headless_pkce_verifier.take() {
                     let code = prompt.masked_input.trim().to_string();
                     if let Some(tx) = &self.dispatch_tx {
-                        let _ =
-                            tx.send(BackendDispatch::CompleteHeadlessOpenRouter { code, verifier });
+                        let _ = tx.try_send(BackendDispatch::CompleteHeadlessOpenRouter {
+                            code,
+                            verifier,
+                        });
                         self.state.status_toast =
                             Some("Exchanging OpenRouter PKCE code for sk-or-... key...".into());
                     }
@@ -118,7 +120,7 @@ impl App {
                 }
                 if let Some(tx) = self.dispatch_tx.clone() {
                     let cancel = CancellationToken::new();
-                    let _ = tx.send(BackendDispatch::ValidateAndSaveProviderKey {
+                    let _ = tx.try_send(BackendDispatch::ValidateAndSaveProviderKey {
                         provider: prompt.provider,
                         secret,
                         secondary,
@@ -842,7 +844,7 @@ impl App {
             let try_image = !modal_open && self.focus == FocusPane::Composer;
             let attach_dir = self.active_project_dir().join(".quel/attachments");
             if let Some(tx) = &self.dispatch_tx {
-                let _ = tx.send(BackendDispatch::ReadClipboard {
+                let _ = tx.try_send(BackendDispatch::ReadClipboard {
                     attach_dir,
                     try_image,
                 });
@@ -1284,12 +1286,8 @@ impl App {
                 d.mode == crate::ui::subagents::SubAgentDockMode::Expanded && !d.rows.is_empty()
             })
         {
-            let bot_handles: Vec<String> = self
-                .state
-                .bots
-                .iter()
-                .map(|b| b.handle.clone())
-                .collect();
+            let bot_handles: Vec<String> =
+                self.state.bots.iter().map(|b| b.handle.clone()).collect();
             let phase = self.subagent_dock.as_ref().map(|d| d.phase);
             match key.code {
                 KeyCode::Up => {
@@ -1645,7 +1643,7 @@ impl App {
                     && form.kind == CustomAddKind::ApiProvider
                     && let Some(tx) = &self.dispatch_tx
                 {
-                    let _ = tx.send(BackendDispatch::SaveSecret {
+                    let _ = tx.try_send(BackendDispatch::SaveSecret {
                         alias: format!("custom_provider:{id}"),
                         value: form.key.trim().to_string(),
                     });
@@ -2282,7 +2280,7 @@ impl App {
                             if let Some(tx) = &self.dispatch_tx {
                                 let approval = quel_core::CaptureApproval::grant(&plan);
                                 let abort = quel_core::AbortFlag::new();
-                                let _ = tx.send(BackendDispatch::RunCapture {
+                                let _ = tx.try_send(BackendDispatch::RunCapture {
                                     plan: plan.clone(),
                                     approval,
                                     abort: abort.clone(),
@@ -2902,7 +2900,7 @@ impl App {
                 let secret_ref = if !m.secret_input.trim().is_empty() {
                     let alias = format!("quel:mcp:{}", m.id);
                     if let Some(tx) = &self.dispatch_tx {
-                        let _ = tx.send(BackendDispatch::SaveSecret {
+                        let _ = tx.try_send(BackendDispatch::SaveSecret {
                             alias: alias.clone(),
                             value: m.secret_input.trim().to_string(),
                         });
@@ -3096,7 +3094,7 @@ impl App {
                     }
                     KeyCode::Char('r') => {
                         if let Some(tx) = &self.dispatch_tx {
-                            let _ = tx.send(BackendDispatch::DiscoverTailscale);
+                            let _ = tx.try_send(BackendDispatch::DiscoverTailscale);
                             self.state.status_toast =
                                 Some("Scanning Tailscale Linux peers...".into());
                         } else {

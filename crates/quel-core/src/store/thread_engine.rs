@@ -339,7 +339,10 @@ impl QuelStore {
         let deleted = {
             let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            tx.execute("DELETE FROM messages WHERE thread_id = ?1", params![trimmed])?;
+            tx.execute(
+                "DELETE FROM messages WHERE thread_id = ?1",
+                params![trimmed],
+            )?;
             tx.execute(
                 "DELETE FROM thread_artifacts WHERE thread_id = ?1",
                 params![trimmed],
@@ -952,7 +955,12 @@ mod tests {
         assert!(store.get_workspace_thread(&main.id).unwrap().is_some());
 
         let fork = store
-            .fork_workspace_thread_in_project(&main.id, "@botA", Some("temp-branch"), Some("/tmp/p1-del"))
+            .fork_workspace_thread_in_project(
+                &main.id,
+                "@botA",
+                Some("temp-branch"),
+                Some("/tmp/p1-del"),
+            )
             .unwrap();
         seed(&store, &fork.id, 2);
         store.pin_thread_text(&fork.id, "must keep").unwrap();

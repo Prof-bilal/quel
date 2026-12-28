@@ -429,11 +429,7 @@ pub fn render_subagent_dock(frame: &mut Frame, dock: &SubAgentDockState, area: R
                         };
                         let filled = (pct as usize * 8) / 100;
                         let bar = format!("{}{}", "█".repeat(filled), "░".repeat(8 - filled));
-                        let lock = row
-                            .owned_paths
-                            .first()
-                            .map(String::as_str)
-                            .unwrap_or("—");
+                        let lock = row.owned_paths.first().map(String::as_str).unwrap_or("—");
                         let text = format!(
                             "{marker}{} [{bar}] {pct:>3}% · {lock} · {} tok",
                             row.title, row.tokens_used
@@ -508,11 +504,7 @@ pub fn render_subagent_peek_modal(frame: &mut Frame, dock: &SubAgentDockState, a
     let idx = dock.selected_idx.min(dock.rows.len() - 1);
     let row = &dock.rows[idx];
     let modal_h = 14u16.min(area.height);
-    let modal_w = area
-        .width
-        .saturating_sub(8)
-        .clamp(48, 78)
-        .min(area.width);
+    let modal_w = area.width.saturating_sub(8).clamp(48, 78).min(area.width);
     let x = area.x + area.width.saturating_sub(modal_w) / 2;
     let y = area.y + area.height.saturating_sub(modal_h) / 2;
     let modal = Rect::new(x, y, modal_w, modal_h);

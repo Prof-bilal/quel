@@ -5,11 +5,13 @@
 //! cache-safe prompt compilation slots, and isolated git-backed heal history.
 
 pub mod history;
+pub mod preflight;
 pub mod reflector;
 pub mod registry;
 pub mod router;
 
 pub use history::{AbilityHistory, HealCommit};
+pub use preflight::{AbilityKind, PreflightDossier, compile_ability_prompt, run_ability_preflight};
 pub use reflector::{
     DEDUP_OVERLAP_THRESHOLD, FrictionEvent, HealOutcome, LessonPatch, MAX_BULLET_CHARS,
     MIN_BULLET_CHARS, PatchTarget, apply_lesson_patch, token_overlap, validate_lesson_bullet,
@@ -105,7 +107,11 @@ impl AbilityBundle {
     }
 
     pub fn render_prompt_section(&self) -> String {
-        let mut out = format!("# Ability: {}\n\n{}", self.manifest.name, self.ability_md.trim());
+        let mut out = format!(
+            "# Ability: {}\n\n{}",
+            self.manifest.name,
+            self.ability_md.trim()
+        );
         if !self.guardrails_md.trim().is_empty() {
             out.push_str("\n\n");
             out.push_str(self.guardrails_md.trim());
@@ -396,7 +402,10 @@ mod tests {
             "",
             "build me a SaaS dashboard",
         );
-        assert_eq!(p1.blocks[1].text, p2.blocks[1].text, "Slot 1 cached prefix must be byte-identical");
+        assert_eq!(
+            p1.blocks[1].text, p2.blocks[1].text,
+            "Slot 1 cached prefix must be byte-identical"
+        );
         assert_ne!(
             p1.blocks.last().unwrap().text,
             p2.blocks.last().unwrap().text,
@@ -425,7 +434,11 @@ mod tests {
             .commit_heal("review", "lessons.md", "seed", "initial lessons")
             .unwrap();
 
-        fs::write(&lessons_path, "# Lessons\n- v1 lesson\n- v2 healed lesson\n").unwrap();
+        fs::write(
+            &lessons_path,
+            "# Lessons\n- v1 lesson\n- v2 healed lesson\n",
+        )
+        .unwrap();
         let c2 = hist
             .commit_heal("review", "lessons.md", "friction", "add v2 lesson")
             .unwrap();

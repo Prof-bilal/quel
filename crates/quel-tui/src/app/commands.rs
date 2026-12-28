@@ -315,7 +315,7 @@ impl App {
     pub fn request_model_sync(&mut self, provider: &str) {
         let request_id = next_model_sync_request_id();
         if let Some(tx) = &self.dispatch_tx {
-            let _ = tx.send(BackendDispatch::SyncModels {
+            let _ = tx.try_send(BackendDispatch::SyncModels {
                 provider: canonical_provider_key(provider),
                 request_id,
             });
@@ -339,7 +339,7 @@ impl App {
             .map(|provider| (provider, next_model_sync_request_id()))
             .collect();
         if let Some(tx) = &self.dispatch_tx {
-            let _ = tx.send(BackendDispatch::SyncAllModels { requests });
+            let _ = tx.try_send(BackendDispatch::SyncAllModels { requests });
         }
     }
 
@@ -524,7 +524,7 @@ impl App {
             let out_dir = project_dir.join(".quel/media/images");
             let cancel_for_run = cancel.clone();
             let sent = tx
-                .send(BackendDispatch::GenerateImage {
+                .try_send(BackendDispatch::GenerateImage {
                     turn_id,
                     cancel,
                     thread_id: tid.clone(),
@@ -716,8 +716,20 @@ impl App {
         for row in &mut dock.rows {
             row.status = crate::ui::subagents::SubAgentStatus::Running(100);
             let lines = vec![
-                format!("Bot {} completed `{}` ({})", row.bot_name, row.title, row.isolation.tag()),
-                format!("Owned paths: {}", if row.owned_paths.is_empty() { "read-only".into() } else { row.owned_paths.join(", ") }),
+                format!(
+                    "Bot {} completed `{}` ({})",
+                    row.bot_name,
+                    row.title,
+                    row.isolation.tag()
+                ),
+                format!(
+                    "Owned paths: {}",
+                    if row.owned_paths.is_empty() {
+                        "read-only".into()
+                    } else {
+                        row.owned_paths.join(", ")
+                    }
+                ),
             ];
             let capped = quel_core::orchestrator::write_step_receipt(
                 &proj,
@@ -729,7 +741,8 @@ impl App {
             .map(|(_, c)| c)
             .unwrap_or_else(|_| lines.clone());
             row.receipt_lines = capped.clone();
-            row.live_log_tail.push(format!("receipt written for step {}", row.step_index));
+            row.live_log_tail
+                .push(format!("receipt written for step {}", row.step_index));
             row.status = crate::ui::subagents::SubAgentStatus::Done;
             receipts.push((row.step_index, row.title.clone(), capped));
         }
@@ -757,10 +770,15 @@ impl App {
             self.state.status_toast = Some(format!("Ability not found: {}", patch.ability));
             return;
         };
-        match engine
-            .history()
-            .and_then(|h| quel_core::abilities::apply_lesson_patch(&bundle.manifest, &h, &patch, "user-correction", true))
-        {
+        match engine.history().and_then(|h| {
+            quel_core::abilities::apply_lesson_patch(
+                &bundle.manifest,
+                &h,
+                &patch,
+                "user-correction",
+                true,
+            )
+        }) {
             Ok(quel_core::abilities::HealOutcome::Applied { toast, .. }) => {
                 self.state.status_toast = Some(toast);
             }
@@ -909,8 +927,11 @@ impl App {
                 }
                 match engine.get(name) {
                     Some(b) => {
-                        self.state.status_toast =
-                            Some(format!("Ability: {} [{}]", b.manifest.name, b.source_layer.as_str()));
+                        self.state.status_toast = Some(format!(
+                            "Ability: {} [{}]",
+                            b.manifest.name,
+                            b.source_layer.as_str()
+                        ));
                         format!(
                             "Ability: {} [{} · {}]\n\n{}",
                             b.manifest.name,
@@ -988,8 +1009,9 @@ impl App {
                 }
             }
             Some(other) => {
-                self.state.status_toast =
-                    Some(format!("Unknown /abilities subcommand: {other} (list|show|log|diff|undo)"));
+                self.state.status_toast = Some(format!(
+                    "Unknown /abilities subcommand: {other} (list|show|log|diff|undo)"
+                ));
                 return;
             }
         };
@@ -1321,7 +1343,7 @@ impl App {
                 }
                 self.open_modal(Screen::Connect);
                 if let Some(tx) = &self.dispatch_tx {
-                    let _ = tx.send(BackendDispatch::DiscoverTailscale);
+                    let _ = tx.try_send(BackendDispatch::DiscoverTailscale);
                 }
                 self.state.status_toast = Some(studio_hint.unwrap_or_else(|| {
                     "Unified /connect Wizard · [1] VPS · [2] MCP Marketplace (use `/connect mcp` for quel-studio hint)".into()
@@ -1591,6 +1613,13 @@ impl App {
                 self.state.status_toast =
                     Some("Settings · Press b to toggle ExecutionBackend".into());
             }
+            "/mem" => {
+                let msg = match quel_mux::read_self_and_children_rss() {
+                    Some(snap) => snap.format_compact(),
+                    None => "Memory: /proc/self/statm unavailable on this platform".to_string(),
+                };
+                self.state.status_toast = Some(msg);
+            }
             "/sandbox" => {
                 let sub = arg.map(|s| s.trim()).unwrap_or("");
                 let sub_lower = sub.to_ascii_lowercase();
@@ -1638,8 +1667,14 @@ impl App {
                 let tail = rest.join(" ");
                 let is_legacy_ctrl = matches!(
                     arg.map(str::to_lowercase).as_deref(),
-                    Some("lock") | Some("run") | Some("brief") | Some("pin") | Some("unsure")
-                        | Some("audit") | Some("fix") | Some("review")
+                    Some("lock")
+                        | Some("run")
+                        | Some("brief")
+                        | Some("pin")
+                        | Some("unsure")
+                        | Some("audit")
+                        | Some("fix")
+                        | Some("review")
                 );
                 let idea = match (arg, tail.trim()) {
                     (Some(a), "") => a.to_string(),
@@ -1723,10 +1758,10 @@ impl App {
             if let Some(old) = self.agent_login_prompt.take()
                 && !old.done
             {
-                let _ = tx.send(BackendDispatch::CancelAgentLogin { agent: old.agent });
+                let _ = tx.try_send(BackendDispatch::CancelAgentLogin { agent: old.agent });
             }
             let cancel = CancellationToken::new();
-            let _ = tx.send(BackendDispatch::StartAgentLogin {
+            let _ = tx.try_send(BackendDispatch::StartAgentLogin {
                 agent: spec.agent.to_string(),
                 cancel,
             });
@@ -2163,7 +2198,7 @@ impl App {
         };
         if let Some(tx) = self.dispatch_tx.clone() {
             let sent = tx
-                .send(BackendDispatch::ListVideoModes {
+                .try_send(BackendDispatch::ListVideoModes {
                     thread_id: tid.clone(),
                 })
                 .is_ok();
@@ -2225,7 +2260,7 @@ impl App {
         };
         let out_dir = project_dir.join(".quel/media/videos");
         let sent = tx
-            .send(BackendDispatch::GenerateVideo {
+            .try_send(BackendDispatch::GenerateVideo {
                 mode: mode.to_string(),
                 prompt: prompt.clone(),
                 storyboard: storyboard.clone(),

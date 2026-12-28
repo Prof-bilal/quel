@@ -345,6 +345,65 @@ fn proc_mem_kib(pid: u32) -> u64 {
         .unwrap_or(0)
 }
 
+/// Snapshot of resident memory (MiB) for the current process and its descendants.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MemorySnapshot {
+    pub self_rss_mib: f64,
+    pub children_rss_mib: f64,
+    pub total_rss_mib: f64,
+    pub child_count: usize,
+}
+
+impl MemorySnapshot {
+    pub fn format_compact(&self) -> String {
+        format!(
+            "Memory: self {:.1} MiB · children {:.1} MiB ({}) · total {:.1} MiB",
+            self.self_rss_mib, self.children_rss_mib, self.child_count, self.total_rss_mib
+        )
+    }
+}
+
+/// Read current process RSS from `/proc/self/statm` plus the sum of descendant processes'
+/// RSS from `/proc/<pid>/statm` on Linux. Returns `None` on non-Linux platforms.
+pub fn read_self_and_children_rss() -> Option<MemorySnapshot> {
+    #[cfg(target_os = "linux")]
+    {
+        let page_bytes = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        let page_size = if page_bytes > 0 {
+            page_bytes as u64
+        } else {
+            4096
+        };
+        let self_pages = parse_statm_resident_pages("/proc/self/statm")?;
+        let self_rss_mib = (self_pages * page_size) as f64 / (1024.0 * 1024.0);
+
+        let kids = descendant_pids(std::process::id());
+        let mut child_pages = 0u64;
+        for pid in &kids {
+            if let Some(p) = parse_statm_resident_pages(&format!("/proc/{pid}/statm")) {
+                child_pages = child_pages.saturating_add(p);
+            }
+        }
+        let children_rss_mib = (child_pages * page_size) as f64 / (1024.0 * 1024.0);
+        Some(MemorySnapshot {
+            self_rss_mib,
+            children_rss_mib,
+            total_rss_mib: self_rss_mib + children_rss_mib,
+            child_count: kids.len(),
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn parse_statm_resident_pages(path: &str) -> Option<u64> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    raw.split_whitespace().nth(1)?.parse::<u64>().ok()
+}
+
 /// Send `SIGINT` to the spawned child's process group (`killpg`), wait up to `grace`
 /// (e.g. 500 ms), and escalate to `SIGKILL` on the entire process group if it ignores `SIGINT`.
 pub async fn terminate_process_group(child: &mut tokio::process::Child, grace: Duration) {
@@ -603,5 +662,14 @@ mod tests {
             start.elapsed() < Duration::from_secs(2),
             "process group should be SIGKILLed promptly after grace period"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn read_self_and_children_rss_returns_positive_self_mib() {
+        let snap = read_self_and_children_rss().expect("linux /proc/self/statm should be readable");
+        assert!(snap.self_rss_mib > 0.0, "self RSS must be > 0 MiB");
+        assert!(snap.total_rss_mib >= snap.self_rss_mib);
+        assert!(snap.format_compact().contains("MiB"));
     }
 }

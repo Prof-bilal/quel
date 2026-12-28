@@ -1332,10 +1332,7 @@ impl AcpBridge {
                 let id = val.get("id").cloned();
                 if let Some(method) = has_method {
                     if let Some(req_id) = id {
-                        let policy = policy_reader
-                            .lock()
-                            .map(|g| g.clone())
-                            .unwrap_or_default();
+                        let policy = policy_reader.lock().map(|g| g.clone()).unwrap_or_default();
                         let params = val.get("params").cloned().unwrap_or(Value::Null);
                         let body = handle_acp_client_request(req_id, method, &params, &policy);
                         let _ = reply_tx.send(format!("{body}\n"));
@@ -1373,7 +1370,12 @@ impl AcpBridge {
         }
     }
 
-    pub(crate) fn set_client_policy(&self, worktree: PathBuf, allow_write: bool, allow_shell: bool) {
+    pub(crate) fn set_client_policy(
+        &self,
+        worktree: PathBuf,
+        allow_write: bool,
+        allow_shell: bool,
+    ) {
         if let Ok(mut guard) = self.client_policy.lock() {
             *guard = AcpClientPolicy {
                 worktree,
@@ -1384,7 +1386,11 @@ impl AcpBridge {
     }
 }
 
-fn resolve_acp_worktree_path(worktree: &Path, raw: &str, for_write: bool) -> Result<PathBuf, String> {
+fn resolve_acp_worktree_path(
+    worktree: &Path,
+    raw: &str,
+    for_write: bool,
+) -> Result<PathBuf, String> {
     if worktree.as_os_str().is_empty() {
         return Err("no active worktree configured".into());
     }
@@ -1414,8 +1420,8 @@ fn resolve_acp_worktree_path(worktree: &Path, raw: &str, for_write: bool) -> Res
                 .parent()
                 .ok_or_else(|| "cannot resolve write path".to_string())?;
         }
-        let mut resolved =
-            std::fs::canonicalize(ancestor).map_err(|e| format!("cannot canonicalize parent: {e}"))?;
+        let mut resolved = std::fs::canonicalize(ancestor)
+            .map_err(|e| format!("cannot canonicalize parent: {e}"))?;
         for part in suffix.into_iter().rev() {
             resolved.push(part);
         }
@@ -1487,8 +1493,7 @@ fn handle_acp_client_request(
             let content = params.get("content").and_then(|v| v.as_str()).unwrap_or("");
             match resolve_acp_worktree_path(&policy.worktree, path, true).and_then(|p| {
                 if let Some(parent) = p.parent() {
-                    std::fs::create_dir_all(parent)
-                        .map_err(|e| format!("mkdir failed: {e}"))?;
+                    std::fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {e}"))?;
                 }
                 std::fs::write(&p, content).map_err(|e| format!("write failed: {e}"))
             }) {
@@ -1550,7 +1555,6 @@ fn handle_acp_client_request(
 }
 
 impl AcpBridge {
-
     fn send_value(&self, value: Value) -> anyhow::Result<()> {
         let mut line = serde_json::to_string(&value)?;
         line.push('\n');
@@ -3148,7 +3152,8 @@ ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
                 { "optionId": "reject_once", "kind": "reject_once", "name": "Reject" }
             ]
         });
-        let p_rw = handle_acp_client_request(json!(5), "session/request_permission", &shell_req, &rw);
+        let p_rw =
+            handle_acp_client_request(json!(5), "session/request_permission", &shell_req, &rw);
         assert_eq!(p_rw["result"]["outcome"]["outcome"], "cancelled");
 
         let p_full =

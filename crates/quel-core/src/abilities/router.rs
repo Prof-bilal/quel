@@ -41,15 +41,13 @@ pub fn route_turn(
     let mut reasons: Vec<String> = Vec::new();
 
     // Tier 0a: explicit command mapping
-    let cmd = command
-        .map(|c| c.trim().to_lowercase())
-        .or_else(|| {
-            lower
-                .split_whitespace()
-                .next()
-                .filter(|t| t.starts_with('/'))
-                .map(str::to_string)
-        });
+    let cmd = command.map(|c| c.trim().to_lowercase()).or_else(|| {
+        lower
+            .split_whitespace()
+            .next()
+            .filter(|t| t.starts_with('/'))
+            .map(str::to_string)
+    });
     if let Some(c) = cmd.as_deref() {
         let mapped = match c {
             "/mission" | "/split" => Some("mission-architect"),
@@ -68,7 +66,8 @@ pub fn route_turn(
     // Tier 0b: inline `@ability:<name>` mentions
     for token in lower.split_whitespace() {
         if let Some(rest) = token.strip_prefix("@ability:") {
-            let name = rest.trim_matches(|ch: char| !ch.is_ascii_alphanumeric() && ch != '-' && ch != '_');
+            let name =
+                rest.trim_matches(|ch: char| !ch.is_ascii_alphanumeric() && ch != '-' && ch != '_');
             if !name.is_empty()
                 && bundles.iter().any(|b| b.manifest.name == name)
                 && !always_loaded.contains(&name.to_string())

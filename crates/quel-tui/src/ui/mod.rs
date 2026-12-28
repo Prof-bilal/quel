@@ -112,25 +112,24 @@ pub fn render(frame: &mut Frame, app: &App) {
     let notice_h = composer_notice_lines(app, composer_inner_w).len() as u16;
     let composer_total_h =
         (5 + input_h + chips_h + notice_h).min(right_col.height.saturating_sub(6).max(5));
-    let dock_h = app
-        .subagent_dock
-        .as_ref()
-        .map_or(0, |d| d.desired_height(right_col.height.saturating_sub(composer_total_h)));
-    let qp_h = app
-        .quick_pick
-        .as_ref()
-        .map_or(0, |qp| {
-            qp.desired_height()
-                .min(right_col.height.saturating_sub(composer_total_h + dock_h + 4))
-        });
+    let dock_h = app.subagent_dock.as_ref().map_or(0, |d| {
+        d.desired_height(right_col.height.saturating_sub(composer_total_h))
+    });
+    let qp_h = app.quick_pick.as_ref().map_or(0, |qp| {
+        qp.desired_height().min(
+            right_col
+                .height
+                .saturating_sub(composer_total_h + dock_h + 4),
+        )
+    });
 
     let right_rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Min(4),                     // Stage (or Split PTY)
-            Constraint::Length(qp_h),               // Optional inline Quick-Pick card
-            Constraint::Length(dock_h),             // Optional collapsible SUB-AGENTS dock
-            Constraint::Length(composer_total_h),   // Chips + double-hairline chat bar
+            Constraint::Min(4),                   // Stage (or Split PTY)
+            Constraint::Length(qp_h),             // Optional inline Quick-Pick card
+            Constraint::Length(dock_h),           // Optional collapsible SUB-AGENTS dock
+            Constraint::Length(composer_total_h), // Chips + double-hairline chat bar
         ])
         .split(right_col);
 
@@ -594,10 +593,7 @@ fn render_bot_card(
     };
 
     let mut line1 = vec![
-        Span::styled(
-            format!("{dot} "),
-            Style::default().fg(dot_color).bg(bg),
-        ),
+        Span::styled(format!("{dot} "), Style::default().fg(dot_color).bg(bg)),
         Span::styled(
             format!("{avatar} "),
             Style::default().fg(avatar_color).bg(bg),
@@ -765,7 +761,11 @@ fn render_threads_sidebar(frame: &mut Frame, app: &App, area: Rect) {
     let full_inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let abilities_h = if full_inner.height >= 12 { 5 } else { 3.min(full_inner.height) };
+    let abilities_h = if full_inner.height >= 12 {
+        5
+    } else {
+        3.min(full_inner.height)
+    };
     let vsplit = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Min(1), Constraint::Length(abilities_h)])
@@ -2013,11 +2013,10 @@ fn render_mission_brief_modal(frame: &mut Frame, app: &App, area: Rect) {
                 "  Clarifying questions (answer before locking):",
                 theme::amber_bold(),
             )));
-            for (idx, q) in quel_core::orchestrator::mission::clarifying_questions_for_mission(
-                &mission,
-            )
-            .iter()
-            .enumerate()
+            for (idx, q) in
+                quel_core::orchestrator::mission::clarifying_questions_for_mission(&mission)
+                    .iter()
+                    .enumerate()
             {
                 lines.push(Line::from(format!("    {}. {q}", idx + 1)));
             }

@@ -65,8 +65,8 @@ impl MissionMode {
         }
     }
 
-    pub fn ability(self) -> crate::orchestrator::abilities::AbilityKind {
-        crate::orchestrator::abilities::AbilityKind::from_mode(self)
+    pub fn ability(self) -> crate::abilities::AbilityKind {
+        crate::abilities::AbilityKind::from_mode(self)
     }
 
     pub fn is_read_only(self) -> bool {
@@ -179,15 +179,9 @@ pub fn default_non_goals(mode: MissionMode, goal: &str) -> Vec<String> {
             "Do not refactor unrelated modules outside the bug scope".into(),
             "Do not add unnecessary external dependencies".into(),
         ],
-        MissionMode::Review => vec![
-            "Do not modify production files during audit/review".into(),
-        ],
-        MissionMode::Plan => vec![
-            "Do not apply code edits until the plan is locked".into(),
-        ],
-        MissionMode::Unsure => vec![
-            "Do not start coding before clarifying requirements".into(),
-        ],
+        MissionMode::Review => vec!["Do not modify production files during audit/review".into()],
+        MissionMode::Plan => vec!["Do not apply code edits until the plan is locked".into()],
+        MissionMode::Unsure => vec!["Do not start coding before clarifying requirements".into()],
         MissionMode::Race | MissionMode::Build => {
             if g.contains("refactor") || g.contains("without changing") {
                 vec![
@@ -489,7 +483,11 @@ impl MissionRunner {
         }
         let root = Path::new(&self.project_path);
         let wt = Path::new(&winner.worktree_path);
-        if root.join(".git").exists() && !winner.worktree_path.trim().is_empty() && wt != root && wt.exists() {
+        if root.join(".git").exists()
+            && !winner.worktree_path.trim().is_empty()
+            && wt != root
+            && wt.exists()
+        {
             let patch = extract_worktree_patch(root, wt)?;
             if patch.trim().is_empty() {
                 bail!(

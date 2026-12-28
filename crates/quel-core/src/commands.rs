@@ -222,6 +222,15 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         destructive: false,
         opens_modal: true,
     },
+    SlashCommand {
+        name: "/mem",
+        aliases: &["/rss"],
+        args_hint: "",
+        description: "Show live Quel self + child process RSS in MiB",
+        group: CommandGroup::System,
+        destructive: false,
+        opens_modal: false,
+    },
 ];
 
 const VIDEOGEN_MODE_REWRITES: &[(&str, &str)] = &[
@@ -577,6 +586,7 @@ mod tests {
         "/approve",
         "/connect",
         "/settings",
+        "/mem",
     ];
 
     const SILENT_IDENTITY: &[&str] = &[
@@ -593,14 +603,14 @@ mod tests {
 
     #[test]
     fn visible_palette_is_seventeen() {
-        assert_eq!(SLASH_COMMANDS.len(), 20);
+        assert_eq!(SLASH_COMMANDS.len(), 21);
         let names: Vec<&str> = SLASH_COMMANDS.iter().map(|c| c.name).collect();
         assert_eq!(names, VISIBLE_PALETTE);
         let mut unique = names.clone();
         unique.sort_unstable();
         unique.dedup();
-        assert_eq!(unique.len(), 20);
-        assert_eq!(filter_commands("/").len(), 20);
+        assert_eq!(unique.len(), 21);
+        assert_eq!(filter_commands("/").len(), 21);
         assert_eq!(
             SLASH_COMMANDS
                 .iter()
@@ -638,7 +648,9 @@ mod tests {
                 .iter()
                 .map(|c| c.name)
                 .collect::<Vec<_>>(),
-            ["/mission", "/split", "/unsure", "/review", "/merge", "/thread", "/board"]
+            [
+                "/mission", "/split", "/unsure", "/review", "/merge", "/thread", "/board"
+            ]
         );
         assert_eq!(
             grouped
@@ -671,7 +683,7 @@ mod tests {
                 .iter()
                 .map(|c| c.name)
                 .collect::<Vec<_>>(),
-            ["/approve", "/connect", "/settings"]
+            ["/approve", "/connect", "/settings", "/mem"]
         );
     }
 
@@ -843,9 +855,18 @@ mod tests {
                 "expected {cmd} to resolve via find_command_exact"
             );
         }
-        assert_eq!(filter_commands("/un").first().map(|c| c.name), Some("/unsure"));
-        assert_eq!(filter_commands("/rev").first().map(|c| c.name), Some("/review"));
-        assert_eq!(filter_commands("/mer").first().map(|c| c.name), Some("/merge"));
+        assert_eq!(
+            filter_commands("/un").first().map(|c| c.name),
+            Some("/unsure")
+        );
+        assert_eq!(
+            filter_commands("/rev").first().map(|c| c.name),
+            Some("/review")
+        );
+        assert_eq!(
+            filter_commands("/mer").first().map(|c| c.name),
+            Some("/merge")
+        );
     }
 
     #[test]
@@ -872,7 +893,7 @@ mod tests {
     fn grouped_palette_covers_every_visible_command() {
         let grouped = grouped_commands();
         let n: usize = grouped.iter().map(|(_, cmds)| cmds.len()).sum();
-        assert_eq!(n, 20);
+        assert_eq!(n, 21);
         for group in CommandGroup::ALL {
             assert!(
                 grouped

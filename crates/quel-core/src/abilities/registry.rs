@@ -1,7 +1,9 @@
 //! Layered ability registry with mtime-based caching.
 //! Precedence: Project (`<repo>/.quel/abilities/<name>/`) > User (`~/.config/quel/abilities/<name>/`) > Built-in.
 
-use super::{AbilityBundle, AbilityManifest, AbilityScope, BUILTIN_ABILITIES, HealMode, SourceLayer};
+use super::{
+    AbilityBundle, AbilityManifest, AbilityScope, BUILTIN_ABILITIES, HealMode, SourceLayer,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -104,11 +106,7 @@ impl AbilityRegistry {
         bundles
     }
 
-    fn overlay_dir(
-        merged: &mut BTreeMap<String, AbilityBundle>,
-        base: &Path,
-        layer: SourceLayer,
-    ) {
+    fn overlay_dir(merged: &mut BTreeMap<String, AbilityBundle>, base: &Path, layer: SourceLayer) {
         let Ok(entries) = fs::read_dir(base) else {
             return;
         };

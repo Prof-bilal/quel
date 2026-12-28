@@ -974,24 +974,36 @@ impl WardenRunner {
         };
         let mut group_guard = ProcessGroupGuard(child.id());
 
+        async fn read_bounded(
+            pipe: Option<impl tokio::io::AsyncRead + Unpin>,
+            cap: usize,
+        ) -> Vec<u8> {
+            let mut buf = Vec::new();
+            let Some(mut reader) = pipe else {
+                return buf;
+            };
+            use tokio::io::AsyncReadExt;
+            let mut chunk = [0u8; 4096];
+            loop {
+                match reader.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if buf.len() < cap {
+                            let take = (cap - buf.len()).min(n);
+                            buf.extend_from_slice(&chunk[..take]);
+                        }
+                        // Keep draining excess output so the child never blocks on a full pipe.
+                    }
+                }
+            }
+            buf
+        }
+
+        let cap = crate::context::MAX_CAPTURED_OUTPUT_BYTES;
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
-        let out_task = tokio::spawn(async move {
-            let mut buf = Vec::new();
-            if let Some(mut out) = stdout_pipe {
-                use tokio::io::AsyncReadExt;
-                let _ = out.read_to_end(&mut buf).await;
-            }
-            buf
-        });
-        let err_task = tokio::spawn(async move {
-            let mut buf = Vec::new();
-            if let Some(mut err) = stderr_pipe {
-                use tokio::io::AsyncReadExt;
-                let _ = err.read_to_end(&mut buf).await;
-            }
-            buf
-        });
+        let out_task = tokio::spawn(read_bounded(stdout_pipe, cap));
+        let err_task = tokio::spawn(read_bounded(stderr_pipe, cap));
 
         let status = child
             .wait()
@@ -1002,12 +1014,18 @@ impl WardenRunner {
 
         Ok(WardenExecResult {
             exit_code: status.code().unwrap_or(-1),
-            stdout: crate::context::redact_secrets(&String::from_utf8_lossy(
-                &out_bytes.unwrap_or_default(),
-            )),
-            stderr: crate::context::redact_secrets(&String::from_utf8_lossy(
-                &err_bytes.unwrap_or_default(),
-            )),
+            stdout: crate::context::truncate_utf8_bytes(
+                &crate::context::redact_secrets(&String::from_utf8_lossy(
+                    &out_bytes.unwrap_or_default(),
+                )),
+                cap,
+            ),
+            stderr: crate::context::truncate_utf8_bytes(
+                &crate::context::redact_secrets(&String::from_utf8_lossy(
+                    &err_bytes.unwrap_or_default(),
+                )),
+                cap,
+            ),
             duration: t0.elapsed(),
         })
     }

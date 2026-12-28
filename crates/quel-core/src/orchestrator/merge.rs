@@ -31,19 +31,48 @@ fn git(repo_root: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// Preview a branch merge using real git counts, diff stat, touched files, and conflict detection.
-pub fn preview_merge(repo_root: &Path, branch: &str) -> Result<MergePreview> {
+/// Validate and verify a git ref/branch name before passing it to git commands.
+/// Rejects empty refs, leading `-` (option injection), `..` (range injection), whitespace/control chars,
+/// and refs that fail `git rev-parse --verify --end-of-options <ref>`.
+fn validate_and_verify_ref(repo_root: &Path, branch: &str) -> Result<String> {
     let target = branch.trim();
     if target.is_empty() {
         anyhow::bail!("Usage: /merge <branch|worktree>");
     }
-    let count_raw = git(repo_root, &["rev-list", "--count", &format!("HEAD..{target}")])?;
+    if target.starts_with('-')
+        || target.contains("..")
+        || target.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        anyhow::bail!("Invalid git ref `{target}`: unsafe characters or option prefix");
+    }
+    git(
+        repo_root,
+        &["rev-parse", "--verify", "--end-of-options", target],
+    )
+    .with_context(|| format!("Unknown or invalid git ref `{target}`"))?;
+    Ok(target.to_string())
+}
+
+/// Preview a branch merge using real git counts, diff stat, touched files, and conflict detection.
+pub fn preview_merge(repo_root: &Path, branch: &str) -> Result<MergePreview> {
+    let target = validate_and_verify_ref(repo_root, branch)?;
+    let range = format!("HEAD..{target}");
+    let count_raw = git(
+        repo_root,
+        &["rev-list", "--count", "--end-of-options", &range, "--"],
+    )?;
     let commit_count = count_raw.trim().parse::<usize>().unwrap_or(0);
     if commit_count == 0 {
         anyhow::bail!("Cannot merge `{target}`: 0 new commits relative to HEAD");
     }
-    let diff_stat = git(repo_root, &["diff", "--stat", &format!("HEAD..{target}")])?;
-    let files_raw = git(repo_root, &["diff", "--name-only", &format!("HEAD..{target}")])?;
+    let diff_stat = git(
+        repo_root,
+        &["diff", "--stat", "--end-of-options", &range, "--"],
+    )?;
+    let files_raw = git(
+        repo_root,
+        &["diff", "--name-only", "--end-of-options", &range, "--"],
+    )?;
     let touched_files: Vec<String> = files_raw
         .lines()
         .map(str::trim)
@@ -58,14 +87,12 @@ pub fn preview_merge(repo_root: &Path, branch: &str) -> Result<MergePreview> {
     let merge_tree = Command::new("git")
         .arg("-C")
         .arg(repo_root)
-        .args(["merge-tree", "--write-tree", "HEAD", target])
+        .args(["merge-tree", "--write-tree", "--", "HEAD", &target])
         .output();
-    let has_conflicts = merge_tree
-        .ok()
-        .is_some_and(|o| !o.status.success());
+    let has_conflicts = merge_tree.ok().is_some_and(|o| !o.status.success());
 
     Ok(MergePreview {
-        branch: target.to_string(),
+        branch: target,
         commit_count,
         diff_stat: diff_stat.trim().to_string(),
         touched_files,
@@ -88,12 +115,7 @@ pub fn execute_merge(repo_root: &Path, branch: &str) -> Result<MergePreview> {
     }
     git(
         repo_root,
-        &[
-            "merge",
-            "--no-ff",
-            "--no-edit",
-            &preview.branch,
-        ],
+        &["merge", "--no-ff", "--no-edit", "--", &preview.branch],
     )?;
     Ok(preview)
 }
@@ -143,6 +165,31 @@ mod tests {
         assert!(!preview.has_conflicts);
         assert!(repo.join("note.txt").exists());
 
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn merge_rejects_flag_injection_ranges_whitespace_and_unknown_refs() {
+        let repo = init_temp_repo();
+        for bad in [
+            "",
+            "   ",
+            "--allow-unrelated-histories",
+            "-s",
+            "main..HEAD",
+            "feat/a feat/b",
+            "feat/a\n--exec=evil",
+            "nonexistent-branch-xyz",
+        ] {
+            assert!(
+                preview_merge(&repo, bad).is_err(),
+                "expected preview_merge to reject `{bad}`"
+            );
+            assert!(
+                execute_merge(&repo, bad).is_err(),
+                "expected execute_merge to reject `{bad}`"
+            );
+        }
         let _ = fs::remove_dir_all(&repo);
     }
 }

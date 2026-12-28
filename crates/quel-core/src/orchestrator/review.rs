@@ -160,16 +160,19 @@ pub fn check_verifier_write_path(rel_path: &str) -> Result<()> {
 }
 
 /// Static anti-cheat gate for generated Playwright/E2E verification scripts.
-/// Rejects local API mocking (`page.route(` on `/api/`) and tautological/empty assertions.
+/// Rejects local API mocking (`page.route(` / `context.route(` on `/api/`, wildcards, or regex)
+/// and tautological/empty assertions.
 pub fn validate_e2e_script_anti_cheat(script: &str) -> Result<()> {
     let lower = script.to_lowercase();
-    if lower.contains("page.route(") && lower.contains("/api/") {
-        anyhow::bail!("Anti-cheat rejection: Playwright script mocks local `/api/` via page.route(");
-    }
-    if lower.contains("route.fulfill(") && lower.contains("/api/") {
+    if has_banned_route_interception(&lower) {
         anyhow::bail!(
-            "Anti-cheat rejection: Playwright script fakes `/api/` responses via route.fulfill("
+            "Anti-cheat rejection: Playwright script intercepts/mocks requests via page.route/context.route"
         );
+    }
+    if lower.contains("route.fulfill(")
+        && (lower.contains("/api/") || lower.contains("**/*") || lower.contains("/**"))
+    {
+        anyhow::bail!("Anti-cheat rejection: Playwright script fakes responses via route.fulfill(");
     }
     if lower.contains("expect(true).tobe(true)") || lower.contains("expect(1).tobe(1)") {
         anyhow::bail!("Anti-cheat rejection: tautological assertion detected");
@@ -178,6 +181,34 @@ pub fn validate_e2e_script_anti_cheat(script: &str) -> Result<()> {
         anyhow::bail!("Anti-cheat rejection: E2E script contains no assertions");
     }
     Ok(())
+}
+
+fn has_banned_route_interception(lower: &str) -> bool {
+    for needle in ["page.route(", "context.route("] {
+        let mut search = lower;
+        while let Some(idx) = search.find(needle) {
+            let after = &search[idx + needle.len()..];
+            let trimmed = after.trim_start();
+            // Reject regex literal route patterns (e.g. `page.route(/.*/, ...)` or `context.route(/api/, ...)`).
+            if trimmed.starts_with('/') {
+                return true;
+            }
+            // Inspect the first argument (up to the first comma or closing paren) for `/api/` or wildcards.
+            let first_arg_end = trimmed.find([',', ')']).unwrap_or(trimmed.len());
+            let first_arg = &trimmed[..first_arg_end];
+            if first_arg.contains("/api/")
+                || first_arg.contains("**/*")
+                || first_arg.contains("'**'")
+                || first_arg.contains("\"**\"")
+                || first_arg.contains("`**`")
+                || first_arg.contains("new regexp(")
+            {
+                return true;
+            }
+            search = after;
+        }
+    }
+    false
 }
 
 /// Return a `Blocked` verdict when a required binary or env var is absent (never fake a `Pass`).
@@ -211,16 +242,48 @@ pub fn check_prereq_verdict(
     None
 }
 
-/// Run a fresh read-only black-box review preflight using ONLY `.quel/context-pack.md`,
-/// `.quel/mission.md`, and `git diff --stat` (zero prior builder chat transcript).
-pub fn run_review_preflight(project_root: &Path, target: &str) -> ReviewReport {
-    let diff_stat = Command::new("git")
+fn git_stdout_if_ok(project_root: &Path, args: &[&str]) -> Option<String> {
+    let out = Command::new("git")
         .arg("-C")
         .arg(project_root)
-        .args(["diff", "--stat"])
+        .args(args)
         .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_default();
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if s.is_empty() { None } else { Some(s) }
+}
+
+fn capture_review_diff_stat(project_root: &Path) -> String {
+    // 1. Staged + unstaged changes against HEAD.
+    if let Some(diff) = git_stdout_if_ok(project_root, &["diff", "--stat", "HEAD"]) {
+        return diff;
+    }
+    // 2. Fallback for unborn HEAD (initial commit not yet made): staged or unstaged diff.
+    if let Some(diff) = git_stdout_if_ok(project_root, &["diff", "--stat", "--cached"]) {
+        return diff;
+    }
+    if let Some(diff) = git_stdout_if_ok(project_root, &["diff", "--stat"]) {
+        return diff;
+    }
+    // 3. Clean working tree on a feature branch: diff against base branch `<base>..HEAD`.
+    for base in ["origin/main", "main", "origin/master", "master"] {
+        if git_stdout_if_ok(project_root, &["rev-parse", "--verify", "--quiet", base]).is_some()
+            && let Some(diff) =
+                git_stdout_if_ok(project_root, &["diff", "--stat", &format!("{base}..HEAD")])
+        {
+            return diff;
+        }
+    }
+    String::new()
+}
+
+/// Run a fresh read-only black-box review preflight using ONLY `.quel/context-pack.md`,
+/// `.quel/mission.md`, and git diff stat (zero prior builder chat transcript).
+pub fn run_review_preflight(project_root: &Path, target: &str) -> ReviewReport {
+    let diff_stat = capture_review_diff_stat(project_root);
 
     let mut verdicts = Vec::new();
     let mission_path = project_root.join(".quel").join("mission.md");
@@ -309,6 +372,76 @@ mod tests {
             await expect(page.locator("h1")).toContainText("Dashboard");
         "#;
         assert!(validate_e2e_script_anti_cheat(clean).is_ok());
+
+        let context_route_api = r#"
+            await context.route("**/api/users", route => route.fulfill({ status: 200, body: "[]" }));
+            await expect(page.locator("h1")).toBeVisible();
+        "#;
+        assert!(validate_e2e_script_anti_cheat(context_route_api).is_err());
+
+        let wildcard_route = r#"
+            await page.route('**/*', route => route.continue());
+            await expect(page.locator("h1")).toBeVisible();
+        "#;
+        assert!(validate_e2e_script_anti_cheat(wildcard_route).is_err());
+
+        let regex_route = r#"
+            await page.route(/.*/, route => route.fulfill({ status: 200, body: "{}" }));
+            await expect(page.locator("h1")).toBeVisible();
+        "#;
+        assert!(validate_e2e_script_anti_cheat(regex_route).is_err());
+
+        let context_regex_route = r#"
+            await context.route( /api\/v1/, route => route.fulfill({ status: 200, body: "{}" }));
+            await expect(page.locator("h1")).toBeVisible();
+        "#;
+        assert!(validate_e2e_script_anti_cheat(context_regex_route).is_err());
+    }
+
+    #[test]
+    fn review_preflight_captures_staged_and_branch_diffs() {
+        let dir = std::env::temp_dir().join(format!("quel-review-{}", uuid::Uuid::now_v7()));
+        fs::create_dir_all(&dir).unwrap();
+        let run_git = |args: &[&str]| {
+            assert!(
+                Command::new("git")
+                    .arg("-C")
+                    .arg(&dir)
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success(),
+                "git {args:?} failed"
+            );
+        };
+        run_git(&["init", "-q", "-b", "main"]);
+        run_git(&["config", "user.name", "Quel Test"]);
+        run_git(&["config", "user.email", "test@quel.local"]);
+        fs::write(dir.join("base.txt"), "hello\n").unwrap();
+        run_git(&["add", "base.txt"]);
+        run_git(&["commit", "-q", "-m", "init"]);
+
+        // Staged-only change (unstaged `git diff --stat` is empty).
+        fs::write(dir.join("staged.txt"), "staged content\n").unwrap();
+        run_git(&["add", "staged.txt"]);
+        let staged_report = run_review_preflight(&dir, "staged");
+        assert!(
+            staged_report.diff_stat.contains("staged.txt"),
+            "expected staged diff, got: {}",
+            staged_report.diff_stat
+        );
+
+        // Committed on a feature branch (working tree completely clean).
+        run_git(&["checkout", "-q", "-b", "feat/review-test"]);
+        run_git(&["commit", "-q", "-m", "add staged"]);
+        let branch_report = run_review_preflight(&dir, "branch");
+        assert!(
+            branch_report.diff_stat.contains("staged.txt"),
+            "expected branch diff against main, got: {}",
+            branch_report.diff_stat
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

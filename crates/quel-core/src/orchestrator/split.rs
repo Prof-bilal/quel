@@ -205,20 +205,17 @@ pub fn validate_and_normalize_plan(mut plan: SplitPlan) -> SplitPlan {
 }
 
 fn paths_overlap(a: &[String], b: &[String]) -> bool {
-    for pa in a {
-        let na = normalize_rel_path(pa);
-        if na.is_empty() {
-            continue;
-        }
-        for pb in b {
-            let nb = normalize_rel_path(pb);
-            if nb.is_empty() {
-                continue;
-            }
-            if na == nb
-                || na.starts_with(&format!("{nb}/"))
-                || nb.starts_with(&format!("{na}/"))
-            {
+    if a.is_empty() || b.is_empty() {
+        return true;
+    }
+    let norm_a: Vec<String> = a.iter().map(|p| normalize_rel_path(p)).collect();
+    let norm_b: Vec<String> = b.iter().map(|p| normalize_rel_path(p)).collect();
+    if norm_a.iter().any(|p| p.is_empty()) || norm_b.iter().any(|p| p.is_empty()) {
+        return true;
+    }
+    for pa in &norm_a {
+        for pb in &norm_b {
+            if single_path_overlaps(pa, pb) {
                 return true;
             }
         }
@@ -226,11 +223,74 @@ fn paths_overlap(a: &[String], b: &[String]) -> bool {
     false
 }
 
+fn single_path_overlaps(a: &str, b: &str) -> bool {
+    let (a_prefix, a_has_glob) = split_glob_prefix(a);
+    let (b_prefix, b_has_glob) = split_glob_prefix(b);
+
+    // A root-level glob like `*`, `**`, `*.rs` overlaps with everything.
+    if (a_has_glob && a_prefix.is_empty()) || (b_has_glob && b_prefix.is_empty()) {
+        return true;
+    }
+
+    if !a_has_glob && !b_has_glob {
+        return a == b || is_dir_prefix(a, b) || is_dir_prefix(b, a);
+    }
+
+    // At least one side is a glob pattern. Compare conservatively using the
+    // static prefix before the first glob metacharacter.
+    glob_prefix_overlaps(a_prefix, a_has_glob, b_prefix, b_has_glob)
+}
+
+fn split_glob_prefix(p: &str) -> (&str, bool) {
+    match p.find(['*', '?', '[']) {
+        Some(idx) => (&p[..idx], true),
+        None => (p, false),
+    }
+}
+
+fn is_dir_prefix(parent: &str, child: &str) -> bool {
+    let parent = parent.trim_end_matches('/');
+    !parent.is_empty()
+        && child
+            .strip_prefix(parent)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn glob_prefix_overlaps(a: &str, a_glob: bool, b: &str, b_glob: bool) -> bool {
+    let a_dir = a.trim_end_matches('/');
+    let b_dir = b.trim_end_matches('/');
+
+    if a_dir == b_dir || is_dir_prefix(a_dir, b_dir) || is_dir_prefix(b_dir, a_dir) {
+        return true;
+    }
+
+    // If a glob prefix does not end on a `/` boundary (e.g. `src/db*` -> `src/db`),
+    // it can match any sibling path starting with that raw prefix (e.g. `src/db2/mod.rs`).
+    if a_glob && !a.ends_with('/') && b.starts_with(a) {
+        return true;
+    }
+    if b_glob && !b.ends_with('/') && a.starts_with(b) {
+        return true;
+    }
+
+    false
+}
+
 fn normalize_rel_path(p: &str) -> String {
-    p.trim()
-        .trim_start_matches("./")
-        .trim_end_matches('/')
-        .to_lowercase()
+    let mut s = p.trim().replace('\\', "/");
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest.to_string();
+    }
+    while let Some(rest) = s.strip_prefix('/') {
+        s = rest.to_string();
+    }
+    while let Some(rest) = s.strip_suffix('/') {
+        s = rest.to_string();
+    }
+    if s == "." {
+        return String::new();
+    }
+    s.to_lowercase()
 }
 
 /// Detect imperative natural-language sub-agent delegation while ignoring descriptive mentions
@@ -347,11 +407,10 @@ pub fn write_step_receipt(
 
     let progress_path = project_root.join(".quel").join("progress.md");
     let mut progress = fs::read_to_string(&progress_path).unwrap_or_default();
-    let summary_line = capped
-        .first()
-        .map(String::as_str)
-        .unwrap_or("completed");
-    progress.push_str(&format!("- [{run_id} #{step_index}] {title}: {summary_line}\n"));
+    let summary_line = capped.first().map(String::as_str).unwrap_or("completed");
+    progress.push_str(&format!(
+        "- [{run_id} #{step_index}] {title}: {summary_line}\n"
+    ));
     fs::write(&progress_path, progress)?;
 
     Ok((receipt_path, capped))
@@ -396,7 +455,8 @@ pub fn build_default_roster(intent: &str, bots: &[String], context_pack_path: St
         .unwrap_or_else(|| "@builder".to_string());
     let b1 = bots.get(1).cloned().unwrap_or_else(|| b0.clone());
     let lower = intent.to_lowercase();
-    let is_research = lower.contains("research") || lower.contains("compare") || lower.contains("audit");
+    let is_research =
+        lower.contains("research") || lower.contains("compare") || lower.contains("audit");
     if is_research {
         let b2 = bots.get(2).cloned().unwrap_or_else(|| b0.clone());
         validate_and_normalize_plan(SplitPlan {
@@ -633,9 +693,7 @@ mod tests {
         assert!(
             detect_natural_language_split_intent("use agents to deep research Rust DBs").is_some()
         );
-        assert!(
-            detect_natural_language_split_intent("split this across agents for QA").is_some()
-        );
+        assert!(detect_natural_language_split_intent("split this across agents for QA").is_some());
         assert!(
             detect_natural_language_split_intent("I am building an app with AI agents").is_none()
         );
@@ -664,5 +722,42 @@ mod tests {
         let progress = fs::read_to_string(dir.join(".quel").join("progress.md")).unwrap();
         assert_eq!(progress.lines().count(), 3);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn paths_overlap_handles_globs_and_empty_owned_paths_conservatively() {
+        // Empty owned_paths is treated as full-repo overlap.
+        assert!(paths_overlap(&[], &["src/a.rs".into()]));
+        assert!(paths_overlap(&["src/a.rs".into()], &[]));
+        assert!(paths_overlap(&[], &[]));
+        assert!(paths_overlap(&[".".into()], &["src/a.rs".into()]));
+
+        // Glob patterns overlap with matching concrete paths and broader globs.
+        assert!(paths_overlap(
+            &["src/db/*".into()],
+            &["src/db/mod.rs".into()]
+        ));
+        assert!(paths_overlap(&["src/**".into()], &["src/db/mod.rs".into()]));
+        assert!(paths_overlap(&["src/db/mod.rs".into()], &["src/**".into()]));
+        assert!(paths_overlap(&["*.rs".into()], &["src/lib.rs".into()]));
+        assert!(paths_overlap(
+            &["src/db*".into()],
+            &["src/db2/mod.rs".into()]
+        ));
+        assert!(paths_overlap(
+            &["./src/db/*".into()],
+            &["src\\db\\mod.rs".into()]
+        ));
+
+        // Disjoint concrete paths and disjoint globs do NOT overlap.
+        assert!(!paths_overlap(
+            &["src/db/*".into()],
+            &["src/db2/mod.rs".into()]
+        ));
+        assert!(!paths_overlap(
+            &["src/auth/*".into()],
+            &["src/billing/*".into()]
+        ));
+        assert!(!paths_overlap(&["crates/a".into()], &["crates/b".into()]));
     }
 }
