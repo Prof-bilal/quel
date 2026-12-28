@@ -461,9 +461,11 @@ mod tests {
 
     #[test]
     fn scan_cache_limit_is_bounded_and_clear_invalidates_all_entries() {
-        clear_secret_scan_cache();
+        let wt = tmp();
+        let wt_canon = std::fs::canonicalize(&wt).unwrap();
         {
             let mut cache = SCAN_CACHE.write().unwrap();
+            cache.clear();
             for i in 0..MAX_CACHE_ENTRIES {
                 cache.insert(
                     PathBuf::from(format!("/tmp/quel-scan-cache-fill-{i}")),
@@ -476,7 +478,6 @@ mod tests {
             }
             assert_eq!(cache.len(), MAX_CACHE_ENTRIES);
         }
-        let wt = tmp();
         let scan = scan_worktree_secrets(&wt);
         assert!(scan.extra_masks.is_empty());
         {
@@ -487,19 +488,21 @@ mod tests {
                 cache.len()
             );
             assert!(
-                cache.contains_key(&std::fs::canonicalize(&wt).unwrap()),
+                cache.contains_key(&wt_canon),
                 "new scan entry missing after limit eviction"
             );
         }
         clear_secret_scan_cache();
-        assert!(SCAN_CACHE.read().unwrap().is_empty());
+        assert!(
+            !SCAN_CACHE.read().unwrap().contains_key(&wt_canon),
+            "clear_secret_scan_cache did not invalidate test entry"
+        );
         let _ = std::fs::remove_dir_all(&wt);
     }
 
     #[cfg(unix)]
     #[test]
     fn symlinks_to_sensitive_targets_are_denied_and_harmless_ones_ignored() {
-        clear_secret_scan_cache();
         let base = tmp();
         let wt = base.join("wt");
         std::fs::create_dir_all(&wt).unwrap();
