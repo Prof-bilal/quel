@@ -29,8 +29,6 @@ Live agent turns use a separate [Warden](https://github.com/Prof-bilal/Warden) b
 | `quel-rea` | Reverse-engineering and analysis tooling |
 | `quel-tui` | `ratatui` terminal UI and the `quel` binary |
 
-Old design notes are in `docs/archive/`.
-
 ## Checks to run before opening a PR
 
 CI runs these commands in `.github/workflows/ci.yml`. Run them locally when your change touches them:
