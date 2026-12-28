@@ -14,12 +14,11 @@ anyhow = { workspace = true }
 arboard = { workspace = true }
 base64 = { workspace = true }
 crossterm = { workspace = true }
-image = { version = "0.25", default-features = false, features = ["png"] }
+mimalloc = { version = "0.1", default-features = false }
 portable-pty = "0.9"
 quel-core = { path = "../quel-core" }
 quel-mux = { path = "../quel-mux" }
 ratatui = { workspace = true }
-ratatui-image = { version = "13.0.0-rc.2", default-features = false, features = ["crossterm"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
@@ -27,6 +26,9 @@ tokio-util = { workspace = true }
 tui-term = "0.3"
 unicode-width = { workspace = true }
 vt100 = "0.16"
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }

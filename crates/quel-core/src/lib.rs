@@ -1,3 +1,4 @@
+pub mod abilities;
 pub mod auth;
 pub mod commands;
 pub mod companion;
@@ -41,11 +42,12 @@ pub use context::prompt_compiler::{
 };
 pub use context::{
     AisSkillsLoader, CacheProvider, CompiledPrompt, CreateBotActionSpec, CreateBotPowersSpec,
-    ExtractedCreateBots, ExtractedImageGen, QuelImageGenRequest, RepoSpineReader, SkillLoadOutcome,
-    ToolObservation, build_attenuated_bot_from_spec, build_creative_director_system_rule,
-    build_role_boundary_prompt, build_role_boundary_prompt_for_turn, build_validated_bot_from_spec,
-    compile_cache_safe_prompt, compress_tool_output, extract_quel_create_bot_actions,
-    extract_quel_image_gen_blocks, redact_secrets,
+    ExtractedCreateBots, ExtractedImageGen, MAX_CAPTURED_OUTPUT_BYTES, QuelImageGenRequest,
+    RepoSpineReader, SkillLoadOutcome, ToolObservation, build_attenuated_bot_from_spec,
+    build_creative_director_system_rule, build_role_boundary_prompt,
+    build_role_boundary_prompt_for_turn, build_validated_bot_from_spec, compile_cache_safe_prompt,
+    compress_tool_output, extract_quel_create_bot_actions, extract_quel_image_gen_blocks,
+    redact_secrets, truncate_utf8_bytes,
 };
 pub use exec::box_init::{
     TailscalePeer, discover_tailscale_linux_peers, parse_tailscale_status_json,

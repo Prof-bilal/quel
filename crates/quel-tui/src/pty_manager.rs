@@ -51,7 +51,7 @@ pub struct PtyManager {
     sessions: HashMap<String, PtySession>,
     order: Vec<String>,
     focused_id: Arc<Mutex<Option<String>>>,
-    redraw_tx: Option<mpsc::UnboundedSender<String>>,
+    redraw_tx: Option<mpsc::Sender<String>>,
     next_seq: usize,
 }
 
@@ -74,7 +74,7 @@ impl Drop for PtyManager {
 }
 
 impl PtyManager {
-    pub fn new(redraw_tx: Option<mpsc::UnboundedSender<String>>) -> Self {
+    pub fn new(redraw_tx: Option<mpsc::Sender<String>>) -> Self {
         Self {
             sessions: HashMap::new(),
             order: Vec::new(),
@@ -84,7 +84,7 @@ impl PtyManager {
         }
     }
 
-    pub fn set_redraw_tx(&mut self, tx: mpsc::UnboundedSender<String>) {
+    pub fn set_redraw_tx(&mut self, tx: mpsc::Sender<String>) {
         self.redraw_tx = Some(tx);
     }
 
@@ -196,7 +196,7 @@ impl PtyManager {
                                 .unwrap_or(false);
                             if is_focused {
                                 if let Some(tx) = &redraw_bg {
-                                    let _ = tx.send(id_bg.clone());
+                                    let _ = tx.try_send(id_bg.clone());
                                 }
                             } else {
                                 unread_bg.store(true, Ordering::Relaxed);
@@ -208,7 +208,7 @@ impl PtyManager {
                 let _ = child.wait();
                 alive_bg.store(false, Ordering::Relaxed);
                 if let Some(tx) = &redraw_bg {
-                    let _ = tx.send(id_bg);
+                    let _ = tx.try_send(id_bg);
                 }
             })
             .context("failed to spawn PTY reader thread")?;
@@ -419,7 +419,7 @@ mod tests {
 
     #[test]
     fn spawns_two_concurrent_sessions_without_blocking_and_closes_cleanly() {
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::channel(64);
         let mut mgr = PtyManager::new(Some(tx));
 
         // 1. Short-lived echo session

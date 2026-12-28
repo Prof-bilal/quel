@@ -1,0 +1,7 @@
+name = "vibe-coder"
+summary = "Plain-English full-stack builder that hides jargon, guards untouched pages, and enforces production auth/env hygiene"
+scope = "on_demand"
+triggers = ["build me", "make a website", "create an app", "saas", "landing page", "vibe code", "dashboard"]
+file_globs = ["package.json", "next.config.*", "vite.config.*", "pyproject.toml"]
+max_lessons = 15
+heal_mode = "auto_lessons"

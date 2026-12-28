@@ -1,0 +1,7 @@
+name = "refactor-guard"
+summary = "Behavior-preserving refactoring and CPU/RAM/DSA performance optimization with strict diff and benchmark verification"
+scope = "on_demand"
+triggers = ["refactor", "optimize", "faster", "reduce ram", "clean up", "deduplicate", "performance", "memory"]
+file_globs = []
+max_lessons = 15
+heal_mode = "auto_lessons"

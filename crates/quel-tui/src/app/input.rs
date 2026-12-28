@@ -10,7 +10,7 @@ impl App {
                 if !prompt.done
                     && let Some(tx) = &self.dispatch_tx
                 {
-                    let _ = tx.send(BackendDispatch::CancelAgentLogin {
+                    let _ = tx.try_send(BackendDispatch::CancelAgentLogin {
                         agent: prompt.agent.clone(),
                     });
                 }
@@ -46,7 +46,7 @@ impl App {
                     return;
                 }
                 if let Some(tx) = &self.dispatch_tx {
-                    let _ = tx.send(BackendDispatch::SubmitAgentLogin {
+                    let _ = tx.try_send(BackendDispatch::SubmitAgentLogin {
                         agent: prompt.agent.clone(),
                         input,
                     });
@@ -98,8 +98,10 @@ impl App {
                 if let Some(verifier) = prompt.headless_pkce_verifier.take() {
                     let code = prompt.masked_input.trim().to_string();
                     if let Some(tx) = &self.dispatch_tx {
-                        let _ =
-                            tx.send(BackendDispatch::CompleteHeadlessOpenRouter { code, verifier });
+                        let _ = tx.try_send(BackendDispatch::CompleteHeadlessOpenRouter {
+                            code,
+                            verifier,
+                        });
                         self.state.status_toast =
                             Some("Exchanging OpenRouter PKCE code for sk-or-... key...".into());
                     }
@@ -118,7 +120,7 @@ impl App {
                 }
                 if let Some(tx) = self.dispatch_tx.clone() {
                     let cancel = CancellationToken::new();
-                    let _ = tx.send(BackendDispatch::ValidateAndSaveProviderKey {
+                    let _ = tx.try_send(BackendDispatch::ValidateAndSaveProviderKey {
                         provider: prompt.provider,
                         secret,
                         secondary,
@@ -842,7 +844,7 @@ impl App {
             let try_image = !modal_open && self.focus == FocusPane::Composer;
             let attach_dir = self.active_project_dir().join(".quel/attachments");
             if let Some(tx) = &self.dispatch_tx {
-                let _ = tx.send(BackendDispatch::ReadClipboard {
+                let _ = tx.try_send(BackendDispatch::ReadClipboard {
                     attach_dir,
                     try_image,
                 });
@@ -891,6 +893,32 @@ impl App {
         if self.mission_picker_open {
             self.handle_mission_picker_key(key);
             return;
+        }
+
+        if self.btw_card.is_some() && key.code == KeyCode::Esc {
+            self.close_btw_card();
+            return;
+        }
+        if let Some(dock) = self.subagent_dock.as_mut()
+            && dock.peek_open
+            && matches!(key.code, KeyCode::Esc | KeyCode::Char('v'))
+        {
+            dock.peek_open = false;
+            return;
+        }
+
+        if self.mission_brief_open {
+            match key.code {
+                KeyCode::Esc => {
+                    self.mission_brief_open = false;
+                    return;
+                }
+                KeyCode::Enter if self.composer_text().trim().is_empty() => {
+                    self.confirm_mission_brief_split();
+                    return;
+                }
+                _ => {}
+            }
         }
 
         // /create-bot, /create-skill, /schedule, and [+] folder picker modals take precedence
@@ -1173,6 +1201,192 @@ impl App {
             self.toggle_threads_sidebar();
             return;
         }
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key.modifiers.contains(KeyModifiers::SHIFT)
+            && matches!(key.code, KeyCode::Char('s') | KeyCode::Char('S'))
+        {
+            self.toggle_subagent_dock();
+            return;
+        }
+        // Pending reflector.rs [Heal] confirmation ([y/n]).
+        if self.pending_heal_patch.is_some() && key.modifiers.is_empty() {
+            match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    self.resolve_pending_heal_confirmation(true);
+                    return;
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                    self.resolve_pending_heal_confirmation(false);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        // Inline 1/2/3/4 Quick-Pick card (when active and not typing a custom answer).
+        if let Some(qp) = self.quick_pick.as_mut()
+            && !qp.typing_other
+            && key.modifiers.is_empty()
+        {
+            match key.code {
+                KeyCode::Char('1') | KeyCode::Char('2') | KeyCode::Char('3') => {
+                    let idx = match key.code {
+                        KeyCode::Char('1') => 0,
+                        KeyCode::Char('2') => 1,
+                        _ => 2,
+                    };
+                    if let Some(opt) = qp.options.get(idx) {
+                        let label = opt.label.clone();
+                        let sel = crate::ui::subagents::QuickPickSelection::Option {
+                            index: idx,
+                            label: label.clone(),
+                        };
+                        self.last_quick_pick_event = Some(sel.clone());
+                        self.quick_pick = None;
+                        self.state.status_toast = Some(format!("Selected: {label}"));
+                        self.advance_mission_interview(&sel);
+                        return;
+                    }
+                }
+                KeyCode::Enter => {
+                    if let Some((idx, opt)) = qp.recommended_option() {
+                        let label = opt.label.clone();
+                        let sel = crate::ui::subagents::QuickPickSelection::Option {
+                            index: idx,
+                            label: label.clone(),
+                        };
+                        self.last_quick_pick_event = Some(sel.clone());
+                        self.quick_pick = None;
+                        self.state.status_toast = Some(format!("Selected: {label}"));
+                        self.advance_mission_interview(&sel);
+                        return;
+                    }
+                }
+                KeyCode::Char('4') if qp.allow_other => {
+                    qp.typing_other = true;
+                    self.focus = FocusPane::Composer;
+                    self.state.status_toast = Some("Type your custom answer below".into());
+                    return;
+                }
+                KeyCode::Char('s') => {
+                    let sel = crate::ui::subagents::QuickPickSelection::UseRecommendedForRest;
+                    self.last_quick_pick_event = Some(sel.clone());
+                    self.quick_pick = None;
+                    self.state.status_toast =
+                        Some("Using recommended options for remaining steps".into());
+                    self.advance_mission_interview(&sel);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        // Focused SUB-AGENTS dock navigation & PreFlightRoster controls.
+        if self.subagent_dock_focused
+            && key.modifiers.is_empty()
+            && self.subagent_dock.as_ref().is_some_and(|d| {
+                d.mode == crate::ui::subagents::SubAgentDockMode::Expanded && !d.rows.is_empty()
+            })
+        {
+            let bot_handles: Vec<String> =
+                self.state.bots.iter().map(|b| b.handle.clone()).collect();
+            let phase = self.subagent_dock.as_ref().map(|d| d.phase);
+            match key.code {
+                KeyCode::Up => {
+                    if let Some(dock) = self.subagent_dock.as_mut() {
+                        dock.move_selection(-1);
+                    }
+                    return;
+                }
+                KeyCode::Down => {
+                    if let Some(dock) = self.subagent_dock.as_mut() {
+                        dock.move_selection(1);
+                    }
+                    return;
+                }
+                KeyCode::Enter
+                    if phase == Some(crate::ui::subagents::SubAgentDockPhase::PreFlightRoster) =>
+                {
+                    self.launch_subagent_dock();
+                    return;
+                }
+                KeyCode::Char('v') => {
+                    if let Some(dock) = self.subagent_dock.as_mut() {
+                        dock.toggle_peek();
+                    }
+                    return;
+                }
+                KeyCode::Char('s')
+                    if phase == Some(crate::ui::subagents::SubAgentDockPhase::PreFlightRoster) =>
+                {
+                    if let Some(dock) = self.subagent_dock.as_mut()
+                        && let Some(next_bot) = dock.cycle_selected_bot(&bot_handles)
+                    {
+                        self.state.status_toast = Some(format!("Assigned sub-agent to {next_bot}"));
+                    }
+                    return;
+                }
+                KeyCode::Char('w')
+                    if phase == Some(crate::ui::subagents::SubAgentDockPhase::PreFlightRoster) =>
+                {
+                    if let Some(dock) = self.subagent_dock.as_mut() {
+                        match dock.toggle_selected_isolation() {
+                            Ok(iso) => {
+                                self.state.status_toast =
+                                    Some(format!("Sub-agent isolation: {}", iso.tag()));
+                            }
+                            Err(msg) => {
+                                self.state.status_toast = Some(msg.into());
+                            }
+                        }
+                    }
+                    return;
+                }
+                KeyCode::Char('d')
+                    if phase == Some(crate::ui::subagents::SubAgentDockPhase::PreFlightRoster) =>
+                {
+                    if let Some(dock) = self.subagent_dock.as_mut()
+                        && let Some(removed) = dock.drop_selected()
+                    {
+                        if dock.mode == crate::ui::subagents::SubAgentDockMode::Hidden {
+                            self.subagent_dock_focused = false;
+                        }
+                        self.state.status_toast = Some(format!("Dropped step: {}", removed.title));
+                    }
+                    return;
+                }
+                KeyCode::Char('f')
+                    if phase == Some(crate::ui::subagents::SubAgentDockPhase::Receipts) =>
+                {
+                    if let Some(dock) = self.subagent_dock.as_ref()
+                        && let Some(row) = dock.rows.get(dock.selected_idx)
+                    {
+                        let repro: String = row
+                            .receipt_lines
+                            .iter()
+                            .take(4)
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        let bot = row.bot_name.clone();
+                        let title = row.title.clone();
+                        self.state.status_toast = Some(format!(
+                            "Queued fix for {bot}: {title} (re-run /review after)"
+                        ));
+                        self.push_system_chat_note(format!(
+                            "[Fix Failed] Routing compact repro to {bot} for `{title}`:\n{repro}\nRe-run `/review` once patched."
+                        ));
+                    }
+                    return;
+                }
+                KeyCode::Esc => {
+                    if let Some(dock) = self.subagent_dock.as_mut() {
+                        dock.hide();
+                    }
+                    self.subagent_dock_focused = false;
+                    return;
+                }
+                _ => {}
+            }
+        }
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('p') {
             self.split_pty_open = !self.split_pty_open;
             self.state.status_toast = Some(if self.split_pty_open {
@@ -1429,7 +1643,7 @@ impl App {
                     && form.kind == CustomAddKind::ApiProvider
                     && let Some(tx) = &self.dispatch_tx
                 {
-                    let _ = tx.send(BackendDispatch::SaveSecret {
+                    let _ = tx.try_send(BackendDispatch::SaveSecret {
                         alias: format!("custom_provider:{id}"),
                         value: form.key.trim().to_string(),
                     });
@@ -1831,9 +2045,7 @@ impl App {
                             }
                         }
                         if let Some(task_text) = chosen_task {
-                            self.state.status_toast =
-                                Some(format!("Answered [{}]: {task_text}", idx + 1));
-                            self.send_chat_message(task_text);
+                            self.handle_ask_card_choice(idx, task_text);
                         }
                     }
                     _ => {}
@@ -2068,7 +2280,7 @@ impl App {
                             if let Some(tx) = &self.dispatch_tx {
                                 let approval = quel_core::CaptureApproval::grant(&plan);
                                 let abort = quel_core::AbortFlag::new();
-                                let _ = tx.send(BackendDispatch::RunCapture {
+                                let _ = tx.try_send(BackendDispatch::RunCapture {
                                     plan: plan.clone(),
                                     approval,
                                     abort: abort.clone(),
@@ -2688,7 +2900,7 @@ impl App {
                 let secret_ref = if !m.secret_input.trim().is_empty() {
                     let alias = format!("quel:mcp:{}", m.id);
                     if let Some(tx) = &self.dispatch_tx {
-                        let _ = tx.send(BackendDispatch::SaveSecret {
+                        let _ = tx.try_send(BackendDispatch::SaveSecret {
                             alias: alias.clone(),
                             value: m.secret_input.trim().to_string(),
                         });
@@ -2882,7 +3094,7 @@ impl App {
                     }
                     KeyCode::Char('r') => {
                         if let Some(tx) = &self.dispatch_tx {
-                            let _ = tx.send(BackendDispatch::DiscoverTailscale);
+                            let _ = tx.try_send(BackendDispatch::DiscoverTailscale);
                             self.state.status_toast =
                                 Some("Scanning Tailscale Linux peers...".into());
                         } else {

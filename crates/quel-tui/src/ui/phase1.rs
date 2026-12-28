@@ -1104,16 +1104,22 @@ pub fn render_direct_chat(
         let av_color = bot_obj
             .map(crate::ui::bot_avatar_color)
             .unwrap_or(theme::AMBER);
-        lines.push(Line::from(vec![
+        let mut header_spans = vec![
             Span::styled(format!("  #{num} {} ", thread.title), theme::amber_bold()),
             Span::styled("· default ", theme::muted_style()),
             Span::styled(format!("{av} "), Style::default().fg(av_color)),
             Span::styled(bot_handle, theme::emerald_style()),
-            Span::styled(
+        ];
+        if let Some(badge) = app.active_mission_ability_badge() {
+            header_spans.push(Span::styled(" · ", theme::muted_style()));
+            header_spans.push(Span::styled(format!("[{badge}]"), theme::amber_bold()));
+        } else {
+            header_spans.push(Span::styled(
                 "  (/thread new | fork | pin | compact)",
                 theme::muted_style(),
-            ),
-        ]));
+            ));
+        }
+        lines.push(Line::from(header_spans));
     }
     if let Some(bot) = app.state.bots.iter().find(|b| b.handle == bot_handle) {
         let av = bot.resolved_avatar();
@@ -1149,6 +1155,15 @@ pub fn render_direct_chat(
     }
     let mut dm_header_hits: Vec<(usize, String, usize)> = Vec::new();
     let dm_thread_id = app.active_thread_key_for_bot(bot_handle);
+    if let Some((_, thread)) = app.active_workspace_thread()
+        && !thread.compacted_summary.is_empty()
+    {
+        lines.push(Line::from(Span::styled(
+            "  Compacted · lossless summary kept · pins stay in context",
+            theme::amber_bold(),
+        )));
+        lines.push(Line::from(""));
+    }
     let dm_msgs = app.direct_messages_for_thread(&dm_thread_id);
     if dm_msgs.is_empty() {
         lines.push(Line::from(Span::styled(

@@ -5,6 +5,7 @@ pub mod markdown;
 pub mod phase1;
 pub mod phase3;
 pub mod phase4;
+pub mod subagents;
 pub mod wizard;
 
 use crate::app::{App, ComposerPopupKind, FocusPane, SidebarNode};
@@ -31,41 +32,52 @@ pub fn render(frame: &mut Frame, app: &App) {
     render_top_bar(frame, app, root[0]);
 
     let workspace = root[1];
+    let show_left = app.sidebar_open && workspace.width >= 80;
+    let show_threads = app.threads_sidebar_visible(workspace.width) && workspace.width >= 100;
     let left_w = App::left_sidebar_width(workspace.width);
-    let show_threads = app.threads_sidebar_visible(workspace.width);
-    let right_col = if app.sidebar_open && show_threads {
+    let center_card = if show_left && show_threads {
         let body = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([
                 Constraint::Length(left_w),
-                Constraint::Min(40),
+                Constraint::Length(1),
+                Constraint::Min(30),
+                Constraint::Length(1),
                 Constraint::Length(26),
             ])
             .split(workspace);
         app.sidebar_rect.set(Some(body[0]));
-        app.threads_sidebar_rect.set(Some(body[2]));
+        app.threads_sidebar_rect.set(Some(body[4]));
         render_sidebar(frame, app, body[0]);
-        render_threads_sidebar(frame, app, body[2]);
-        body[1]
-    } else if app.sidebar_open {
+        render_threads_sidebar(frame, app, body[4]);
+        body[2]
+    } else if show_left {
         let body = Layout::default()
             .direction(Direction::Horizontal)
-            .constraints([Constraint::Length(left_w), Constraint::Min(40)])
+            .constraints([
+                Constraint::Length(left_w),
+                Constraint::Length(1),
+                Constraint::Min(30),
+            ])
             .split(workspace);
         app.sidebar_rect.set(Some(body[0]));
         app.threads_sidebar_rect.set(None);
         clear_threads_hitboxes(app);
         render_sidebar(frame, app, body[0]);
-        body[1]
+        body[2]
     } else if show_threads {
         let body = Layout::default()
             .direction(Direction::Horizontal)
-            .constraints([Constraint::Min(40), Constraint::Length(26)])
+            .constraints([
+                Constraint::Min(30),
+                Constraint::Length(1),
+                Constraint::Length(26),
+            ])
             .split(workspace);
         app.sidebar_rect.set(None);
         clear_sidebar_hitboxes(app);
-        app.threads_sidebar_rect.set(Some(body[1]));
-        render_threads_sidebar(frame, app, body[1]);
+        app.threads_sidebar_rect.set(Some(body[2]));
+        render_threads_sidebar(frame, app, body[2]);
         body[0]
     } else {
         app.sidebar_rect.set(None);
@@ -75,7 +87,21 @@ pub fn render(frame: &mut Frame, app: &App) {
         workspace
     };
 
-    // Right column: Main Stage (top) + AGY-style Double-Hairline Chat Bar (bottom)
+    // Center Workspace Pane wrapped in a distinct Rounded Card Block.
+    let center_border_color = if app.focus == FocusPane::Main || app.focus == FocusPane::Composer {
+        theme::HAIRLINE_ACTIVE
+    } else {
+        theme::BORDER
+    };
+    let center_block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(center_border_color))
+        .style(Style::default().bg(theme::BG));
+    let right_col = center_block.inner(center_card);
+    frame.render_widget(center_block, center_card);
+
+    // Center column vertical stack: Stage + optional Quick-Pick + optional SUB-AGENTS dock + Composer
     let composer_inner_w = right_col.width.saturating_sub(4);
     let input_h = composer_input_height(&app.composer_text(), composer_inner_w.saturating_sub(2));
     let chips_h: u16 = if app.composer_attachments.is_empty() {
@@ -85,17 +111,30 @@ pub fn render(frame: &mut Frame, app: &App) {
     };
     let notice_h = composer_notice_lines(app, composer_inner_w).len() as u16;
     let composer_total_h =
-        (5 + input_h + chips_h + notice_h).min(area.height.saturating_sub(8).max(6));
+        (5 + input_h + chips_h + notice_h).min(right_col.height.saturating_sub(6).max(5));
+    let dock_h = app.subagent_dock.as_ref().map_or(0, |d| {
+        d.desired_height(right_col.height.saturating_sub(composer_total_h))
+    });
+    let qp_h = app.quick_pick.as_ref().map_or(0, |qp| {
+        qp.desired_height().min(
+            right_col
+                .height
+                .saturating_sub(composer_total_h + dock_h + 4),
+        )
+    });
+
     let right_rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Min(8),                   // Stage (or Split PTY)
-            Constraint::Length(composer_total_h), // Chips (optional) + double-hairline chat bar
+            Constraint::Min(4),                   // Stage (or Split PTY)
+            Constraint::Length(qp_h),             // Optional inline Quick-Pick card
+            Constraint::Length(dock_h),           // Optional collapsible SUB-AGENTS dock
+            Constraint::Length(composer_total_h), // Chips + double-hairline chat bar
         ])
         .split(right_col);
 
     app.main_rect.set(Some(right_rows[0]));
-    app.composer_rect.set(Some(right_rows[1]));
+    app.composer_rect.set(Some(right_rows[3]));
 
     if app.split_pty_open
         && !matches!(
@@ -124,7 +163,18 @@ pub fn render(frame: &mut Frame, app: &App) {
         capture_main_pane_and_highlight_selection(frame, app, right_rows[0]);
     }
 
-    render_composer(frame, app, right_rows[1]);
+    if let Some(qp) = &app.quick_pick
+        && qp_h > 0
+    {
+        subagents::render_quick_pick_card(frame, qp, right_rows[1]);
+    }
+    if let Some(dock) = &app.subagent_dock
+        && dock_h > 0
+    {
+        subagents::render_subagent_dock(frame, dock, right_rows[2]);
+    }
+
+    render_composer(frame, app, right_rows[3]);
 
     // Utility screens float over the chat canvas as centered modals.
     if let Some(modal_screen) = &app.active_modal {
@@ -166,6 +216,17 @@ pub fn render(frame: &mut Frame, app: &App) {
     }
     if app.mission_picker_open {
         render_mission_picker_modal(frame, app, area);
+    }
+    if let Some(card) = &app.btw_card {
+        render_btw_card(frame, card, area);
+    }
+    if let Some(dock) = &app.subagent_dock
+        && dock.peek_open
+    {
+        subagents::render_subagent_peek_modal(frame, dock, area);
+    }
+    if app.mission_brief_open {
+        render_mission_brief_modal(frame, app, area);
     }
     if let Some(fp) = &app.folder_picker {
         folder_picker::render_folder_picker_modal(
@@ -296,10 +357,18 @@ fn render_top_bar(frame: &mut Frame, app: &App, area: Rect) {
     }
     if let Some(pool) = &app.pool {
         let (hot, warm, cold, rss) = pool.summary(&app.state.bots);
+        let cache = app
+            .cache_hit_pct
+            .map(|p| format!("{p}%"))
+            .unwrap_or_else(|| "—".into());
         right_spans.push(Span::styled(
-            format!("{hot}● {warm}◐ {cold}○ · {rss:.0} MiB  "),
+            format!("{hot}● {warm}◐ {cold}○ · {rss:.0} MiB · {cache} cache  "),
             theme::muted_style(),
         ));
+    } else if let Some(p) = app.cache_hit_pct {
+        right_spans.push(Span::styled(format!("{p}% cache  "), theme::muted_style()));
+    } else {
+        right_spans.push(Span::styled("—% cache  ", theme::muted_style()));
     }
     if app.is_busy() {
         let (rt, elapsed) = app.active_run_summary();
@@ -349,17 +418,12 @@ fn render_sidebar(frame: &mut Frame, app: &App, area: Rect) {
     let focused = app.focus == FocusPane::Sidebar;
     let border_color = if focused { theme::AMBER } else { theme::BORDER };
     let block = Block::default()
-        .borders(Borders::RIGHT)
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(border_color))
         .style(Style::default().bg(theme::BG));
+    let inner = block.inner(area);
     frame.render_widget(block, area);
-
-    let inner = Rect::new(
-        area.x.saturating_add(1),
-        area.y,
-        area.width.saturating_sub(2).max(1),
-        area.height,
-    );
     let pty_budget = ((inner.height as u32 * 35) / 100) as u16;
     let pty_h = pty_budget
         .max(5)
@@ -501,11 +565,24 @@ fn render_bot_card(
     let bot_obj = app.state.bots.iter().find(|b| b.handle == handle);
     let avatar = bot_obj.map(|b| b.resolved_avatar()).unwrap_or("🤖");
     let avatar_color = bot_obj.map(bot_avatar_color).unwrap_or(theme::PRIMARY);
-    let dot = match pool {
-        PoolState::Hot => "●",
-        PoolState::Warm => "◐",
-        PoolState::Cold => "○",
-        PoolState::Tier1 => "◆",
+    let is_borrowed = app
+        .subagent_dock
+        .as_ref()
+        .is_some_and(|d| d.is_bot_borrowed(handle));
+    let dot = if is_borrowed {
+        "●"
+    } else {
+        match pool {
+            PoolState::Hot => "●",
+            PoolState::Warm => "◐",
+            PoolState::Cold => "○",
+            PoolState::Tier1 => "◆",
+        }
+    };
+    let dot_color = if is_borrowed {
+        theme::AMBER
+    } else {
+        pool_color(pool)
     };
     let shown = ellipsize_chars(handle, 17);
     let show_actions = selected || (is_active && app.focus != FocusPane::Sidebar);
@@ -516,10 +593,7 @@ fn render_bot_card(
     };
 
     let mut line1 = vec![
-        Span::styled(
-            format!("{dot} "),
-            Style::default().fg(pool_color(pool)).bg(bg),
-        ),
+        Span::styled(format!("{dot} "), Style::default().fg(dot_color).bg(bg)),
         Span::styled(
             format!("{avatar} "),
             Style::default().fg(avatar_color).bg(bg),
@@ -680,16 +754,24 @@ fn render_pty_panel(frame: &mut Frame, app: &App, area: Rect, focused: bool) {
 fn render_threads_sidebar(frame: &mut Frame, app: &App, area: Rect) {
     clear_threads_hitboxes(app);
     let block = Block::default()
-        .borders(Borders::LEFT)
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(theme::BORDER))
         .style(Style::default().bg(theme::BG));
+    let full_inner = block.inner(area);
     frame.render_widget(block, area);
-    let inner = Rect::new(
-        area.x.saturating_add(1),
-        area.y,
-        area.width.saturating_sub(1).max(1),
-        area.height,
-    );
+
+    let abilities_h = if full_inner.height >= 12 {
+        5
+    } else {
+        3.min(full_inner.height)
+    };
+    let vsplit = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(1), Constraint::Length(abilities_h)])
+        .split(full_inner);
+    let inner = vsplit[0];
+    subagents::render_abilities_strip(frame, &app.active_abilities, vsplit[1]);
 
     let header = Rect::new(inner.x, inner.y, inner.width, 1);
     frame.render_widget(
@@ -764,8 +846,13 @@ fn render_threads_sidebar(frame: &mut Frame, app: &App, area: Rect) {
         } else {
             "main"
         };
+        let indent = if thread.parent_thread_id.is_empty() {
+            String::new()
+        } else {
+            "└─ ".into()
+        };
         let title = ellipsize_chars(
-            &format!("{group} · {}", thread.title),
+            &format!("{indent}{group} · {}", thread.title),
             list_area.width.saturating_sub(4) as usize,
         );
         frame.render_widget(
@@ -777,13 +864,7 @@ fn render_threads_sidebar(frame: &mut Frame, app: &App, area: Rect) {
             Rect::new(row.x, row.y, row.width, 1),
         );
         if row.height >= 2 {
-            let key = if idx == 0 {
-                bot.as_deref()
-                    .map(|h| format!("direct:{h}"))
-                    .unwrap_or_else(|| thread.id.clone())
-            } else {
-                thread.id.clone()
-            };
+            let key = thread.id.clone();
             let n = app
                 .thread_messages_cache
                 .get(&key)
@@ -1230,6 +1311,10 @@ fn render_composer(frame: &mut Frame, app: &App, area: Rect) {
         format!("[{}]", effective_perm.badge_label()),
         perm_style,
     ));
+    if app.unsure_mode {
+        right_spans.push(Span::styled(" ", theme::muted_style()));
+        right_spans.push(Span::styled("[unsure · RO]", theme::amber_bold()));
+    }
     if app.allow_unsandboxed {
         right_spans.push(Span::styled(" ", theme::muted_style()));
         right_spans.push(Span::styled(
@@ -1242,7 +1327,7 @@ fn render_composer(frame: &mut Frame, app: &App, area: Rect) {
     }
     let right_line = Line::from(right_spans);
     let right_w = (right_line.width() as u16)
-        .min(meta_row.width.saturating_sub(18))
+        .min(meta_row.width.saturating_sub(36))
         .max(12);
     let meta = Layout::default()
         .direction(Direction::Horizontal)
@@ -1251,9 +1336,9 @@ fn render_composer(frame: &mut Frame, app: &App, area: Rect) {
 
     let default_hint =
         if app.focus == FocusPane::Main && matches!(app.state.screen, Screen::DirectChat { .. }) {
-            "y copy · c code · t thought · Ctrl+R threads · Tab composer"
+            "y · Ctrl+R · Ctrl+S subagents"
         } else {
-            "F2 select-text · Ctrl+B sidebar · Ctrl+R threads · Tab · / cmd"
+            "Ctrl+B · Ctrl+R · Ctrl+S subagents"
         };
     let max_left = meta[0].width.saturating_sub(1) as usize;
     let studio_ticker = app
@@ -1844,6 +1929,121 @@ fn render_mission_picker_modal(frame: &mut Frame, app: &App, area: Rect) {
     let p = Paragraph::new(lines)
         .wrap(Wrap { trim: false })
         .block(theme::modal_block(" Mission modes (/mission) "));
+    frame.render_widget(p, modal);
+}
+
+fn render_btw_card(frame: &mut Frame, card: &crate::app::BtwCard, area: Rect) {
+    let modal_h = 12u16;
+    let modal_w = area.width.saturating_sub(8).clamp(52, 76).min(area.width);
+    let x = area.x + area.width.saturating_sub(modal_w) / 2;
+    let y = area.y + area.height.saturating_sub(modal_h) / 2;
+    let modal = Rect::new(x, y, modal_w, modal_h.min(area.height));
+    frame.render_widget(Clear, modal);
+    let answer = if card.answer.trim().is_empty() {
+        "Waiting for reply…"
+    } else {
+        card.answer.as_str()
+    };
+    let lines = vec![
+        Line::from(""),
+        Line::from(Span::styled("  BTW card", theme::amber_bold())),
+        Line::from(Span::styled(
+            format!("  Q: {}", card.question),
+            Style::default().fg(theme::PRIMARY),
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            format!("  A: {answer}"),
+            theme::emerald_style(),
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            "  Esc: close · Q&A stays off the main chat",
+            theme::muted_style(),
+        )),
+    ];
+    let p = Paragraph::new(lines)
+        .wrap(Wrap { trim: false })
+        .block(theme::modal_block(" BTW "));
+    frame.render_widget(p, modal);
+}
+
+fn render_mission_brief_modal(frame: &mut Frame, app: &App, area: Rect) {
+    let modal_h = 22u16.min(area.height);
+    let modal_w = area.width.saturating_sub(8).clamp(58, 84).min(area.width);
+    let x = area.x + area.width.saturating_sub(modal_w) / 2;
+    let y = area.y + area.height.saturating_sub(modal_h) / 2;
+    let modal = Rect::new(x, y, modal_w, modal_h);
+    frame.render_widget(Clear, modal);
+    let mut lines = vec![Line::from("")];
+    lines.push(Line::from(Span::styled(
+        "  Mission Brief",
+        theme::amber_bold(),
+    )));
+    if let (Some(store), Some(id)) = (&app.store, app.active_mission_id.as_deref())
+        && let Ok(Some(mission)) = store.get_mission(id)
+    {
+        lines.push(Line::from(format!(
+            "  mode: {} · status: {}",
+            mission.mode, mission.status
+        )));
+        if !mission.goal.is_empty() {
+            lines.push(Line::from(format!("  Goal: {}", mission.goal)));
+        }
+        if !mission.done_checks.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "  Done checks:",
+                theme::amber_bold(),
+            )));
+            for check in &mission.done_checks {
+                lines.push(Line::from(format!("    • {check}")));
+            }
+        }
+        if !mission.non_goals.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "  Non-Goals (auto-pinned on lock):",
+                theme::amber_bold(),
+            )));
+            for ng in &mission.non_goals {
+                lines.push(Line::from(format!("    • {ng}")));
+            }
+        }
+        if mission.status == "clarifying" || mission.mode == "unsure" {
+            lines.push(Line::from(Span::styled(
+                "  Clarifying questions (answer before locking):",
+                theme::amber_bold(),
+            )));
+            for (idx, q) in
+                quel_core::orchestrator::mission::clarifying_questions_for_mission(&mission)
+                    .iter()
+                    .enumerate()
+            {
+                lines.push(Line::from(format!("    {}. {q}", idx + 1)));
+            }
+        }
+        lines.push(Line::from(Span::styled(
+            "  Repo pulse:",
+            theme::amber_bold(),
+        )));
+        for chunk in mission.repo_pulse.chars().collect::<Vec<_>>().chunks(72) {
+            let s: String = chunk.iter().collect();
+            lines.push(Line::from(format!("  {s}")));
+        }
+    }
+    let footer = if let (Some(store), Some(id)) = (&app.store, app.active_mission_id.as_deref())
+        && let Ok(Some(mission)) = store.get_mission(id)
+        && mission.status == "clarifying"
+        && mission.goal.trim().is_empty()
+    {
+        "  Type a goal in the composer & press Enter · Esc: close"
+    } else {
+        "  Enter: run Ability here · /split a | b for worktrees · Esc: close"
+    };
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(footer, theme::muted_style())));
+    let p = Paragraph::new(lines)
+        .wrap(Wrap { trim: false })
+        .block(theme::modal_block(" Mission Brief "));
     frame.render_widget(p, modal);
 }
 

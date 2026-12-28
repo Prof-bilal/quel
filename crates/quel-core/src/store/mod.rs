@@ -49,6 +49,41 @@ pub(crate) fn map_workspace_thread(row: &rusqlite::Row<'_>) -> rusqlite::Result<
     })
 }
 
+fn thread_ids_owned_by(tx: &rusqlite::Transaction<'_>, bot: &str) -> Result<Vec<String>> {
+    let direct = format!("direct:{bot}");
+    let dm = format!("dm:{bot}");
+    let direct_child = format!("{direct}:%");
+    let dm_child = format!("{dm}:%");
+    let mut stmt = tx.prepare(
+        "SELECT id FROM threads
+         WHERE owner_bot_id = ?1 OR default_bot_handle = ?1
+            OR id = ?2 OR id = ?3 OR id LIKE ?4 OR id LIKE ?5",
+    )?;
+    let rows = stmt.query_map(params![bot, direct, dm, direct_child, dm_child], |row| {
+        row.get(0)
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+fn purge_thread_rows(tx: &rusqlite::Transaction<'_>, thread_id: &str) -> Result<()> {
+    tx.execute(
+        "DELETE FROM messages WHERE thread_id = ?1",
+        params![thread_id],
+    )?;
+    tx.execute(
+        "DELETE FROM thread_artifacts WHERE thread_id = ?1",
+        params![thread_id],
+    )?;
+    tx.execute(
+        "DELETE FROM cli_session_ids WHERE thread_id = ?1",
+        params![thread_id],
+    )?;
+    let allow = crate::security::thread_approval_allowlist_kv_key(thread_id);
+    tx.execute("DELETE FROM kv_settings WHERE key = ?1", params![allow])?;
+    tx.execute("DELETE FROM threads WHERE id = ?1", params![thread_id])?;
+    Ok(())
+}
+
 pub fn normalize_bot_handle(handle: &str) -> String {
     let trimmed = handle.trim();
     if trimmed.is_empty() {
@@ -377,6 +412,24 @@ impl QuelStore {
             )?;
             tx.commit()?;
         }
+
+        if current_version < 7 {
+            let tx = conn.transaction()?;
+            let _ = tx.execute(
+                "ALTER TABLE missions ADD COLUMN done_checks_json TEXT NOT NULL DEFAULT '[]'",
+                [],
+            );
+            let _ = tx.execute(
+                "ALTER TABLE missions ADD COLUMN non_goals_json TEXT NOT NULL DEFAULT '[]'",
+                [],
+            );
+            let now = Utc::now().timestamp();
+            tx.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (7, ?1)",
+                params![now],
+            )?;
+            tx.commit()?;
+        }
         Ok(())
     }
 
@@ -622,20 +675,60 @@ impl QuelStore {
     }
 
     pub fn delete_bot(&self, handle: &str) -> Result<bool> {
+        let normalized = normalize_bot_handle(handle);
+        if normalized.is_empty() {
+            return Ok(false);
+        }
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let normalized = if handle.starts_with('@') {
-            handle.to_string()
-        } else {
-            format!("@{handle}")
-        };
         let tx = conn.transaction()?;
+        let ids = thread_ids_owned_by(&tx, &normalized)?;
+        for id in &ids {
+            purge_thread_rows(&tx, id)?;
+        }
         let rows = tx.execute("DELETE FROM bots WHERE handle = ?1", params![&normalized])?;
-        let direct_thread = format!("direct:{normalized}");
-        let dm_thread = format!("dm:{normalized}");
-        tx.execute("DELETE FROM threads WHERE id = ?1", params![direct_thread])?;
-        tx.execute("DELETE FROM threads WHERE id = ?1", params![dm_thread])?;
         tx.commit()?;
         Ok(rows > 0)
+    }
+
+    /// Drop threads whose owner bot is no longer in `bots`. Used after a bot was
+    /// deleted by an older build that left the sidebar rows behind.
+    pub fn delete_orphan_bot_threads(&self) -> Result<usize> {
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        let bots: std::collections::HashSet<String> = {
+            let mut stmt = tx.prepare("SELECT handle FROM bots")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        let mut stmt = tx.prepare(
+            "SELECT id, owner_bot_id, default_bot_handle FROM threads
+             WHERE owner_bot_id != '' OR default_bot_handle != ''
+                OR id LIKE 'direct:%' OR id LIKE 'dm:%'",
+        )?;
+        let candidates: Vec<(String, String, String)> = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        drop(stmt);
+        let mut n = 0usize;
+        for (id, owner, default_bot) in candidates {
+            let owner = if owner.trim().is_empty() {
+                default_bot
+            } else {
+                owner
+            };
+            let owner = if owner.trim().is_empty() {
+                owner_bot_id_from_thread_id(&id).unwrap_or_default()
+            } else {
+                normalize_bot_handle(&owner)
+            };
+            if owner.is_empty() || bots.contains(&owner) {
+                continue;
+            }
+            purge_thread_rows(&tx, &id)?;
+            n += 1;
+        }
+        tx.commit()?;
+        Ok(n)
     }
 
     pub fn append_message(
@@ -793,6 +886,7 @@ impl QuelStore {
                 OR id = ?3
                 OR id LIKE ?4
              )
+             AND COALESCE(NULLIF(thread_kind, ''), 'main') != 'btw'
              ORDER BY CASE WHEN id = ?3 THEN 0 ELSE 1 END, created_at ASC, rowid ASC"
         ))?;
         let rows = stmt.query_map(
@@ -811,6 +905,42 @@ impl QuelStore {
             params![new_title.trim(), now, thread_id],
         )?;
         Ok(rows > 0)
+    }
+
+    /// Ensure `direct:@bot` exists and is attached to `project_path` when empty.
+    pub fn ensure_direct_bot_thread(
+        &self,
+        project_path: &str,
+        bot_handle: &str,
+    ) -> Result<WorkspaceThread> {
+        let bot = normalize_bot_handle(bot_handle);
+        let id = format!("direct:{bot}");
+        let now = Utc::now().timestamp();
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO threads (id, kind, project_path, default_bot_handle, owner_bot_id, title,
+                    created_at, updated_at, thread_kind)
+                 VALUES (?1, 'direct', ?2, ?3, ?3, 'main', ?4, ?4, 'main')
+                 ON CONFLICT(id) DO UPDATE SET
+                    project_path = CASE
+                        WHEN threads.project_path = '' THEN excluded.project_path
+                        ELSE threads.project_path
+                    END,
+                    owner_bot_id = CASE
+                        WHEN threads.owner_bot_id = '' THEN excluded.owner_bot_id
+                        ELSE threads.owner_bot_id
+                    END,
+                    default_bot_handle = CASE
+                        WHEN threads.default_bot_handle = '' THEN excluded.default_bot_handle
+                        ELSE threads.default_bot_handle
+                    END,
+                    updated_at = excluded.updated_at",
+                params![id, project_path, bot, now],
+            )?;
+            Ok(())
+        })?;
+        self.get_workspace_thread(&id)?
+            .ok_or_else(|| anyhow::anyhow!("direct thread missing after ensure"))
     }
 
     pub fn ensure_default_workspace_thread(
@@ -1131,6 +1261,75 @@ mod tests {
     }
 
     #[test]
+    fn delete_bot_removes_its_threads_and_leaves_other_bots() {
+        let store = QuelStore::open_in_memory().unwrap();
+        let mut gone = Bot {
+            name: "Builder".into(),
+            handle: "@builder-2".into(),
+            role: BotRole::CodingBuilder,
+            pool: PoolState::Hot,
+            runtime: "claude".into(),
+            provider: "claude".into(),
+            model: "claude-sonnet".into(),
+            effort: "high".into(),
+            worktree: "/tmp/proj".into(),
+            rss_mib: 0.0,
+            status_text: "Ready".into(),
+            instructions: String::new(),
+            powers: BotRole::CodingBuilder.default_powers(),
+            avatar: "⚡".into(),
+        };
+        store.save_bot(&gone, "").unwrap();
+        gone.handle = "@keep".into();
+        gone.name = "Keep".into();
+        store.save_bot(&gone, "").unwrap();
+        let main = store
+            .ensure_direct_bot_thread("/tmp/p", "@builder-2")
+            .unwrap();
+        let extra = store
+            .create_workspace_thread("/tmp/p", "@builder-2", Some("image"))
+            .unwrap();
+        let msg = ChatMessage {
+            sender: "Builder".into(),
+            handle: "@builder-2".into(),
+            timestamp: "now".into(),
+            body: "hello".into(),
+            thinking: None,
+            thinking_expanded: false,
+            tool_calls: Vec::new(),
+            duration_ms: None,
+            ask_card: None,
+            is_user: true,
+        };
+        store
+            .append_message(&extra.id, "direct", &msg, None)
+            .unwrap();
+        let kept = store
+            .create_workspace_thread("/tmp/p", "@keep", Some("stay"))
+            .unwrap();
+
+        assert!(store.delete_bot("builder-2").unwrap());
+        assert!(
+            store
+                .list_bots()
+                .unwrap()
+                .iter()
+                .all(|b| b.handle != "@builder-2")
+        );
+        assert!(store.get_workspace_thread(&main.id).unwrap().is_none());
+        assert!(store.get_workspace_thread(&extra.id).unwrap().is_none());
+        assert!(store.list_messages(&extra.id, 10).unwrap().is_empty());
+        assert!(store.get_workspace_thread(&kept.id).unwrap().is_some());
+
+        let ghost = store
+            .create_workspace_thread("/tmp/p", "@ghost", Some("old"))
+            .unwrap();
+        assert!(store.delete_orphan_bot_threads().unwrap() >= 1);
+        assert!(store.get_workspace_thread(&ghost.id).unwrap().is_none());
+        assert!(store.get_workspace_thread(&kept.id).unwrap().is_some());
+    }
+
+    #[test]
     fn chat_message_thinking_and_tool_calls_persist_in_sqlite() {
         let store = QuelStore::open_in_memory().unwrap();
         let msg = ChatMessage {
@@ -1360,7 +1559,7 @@ mod tests {
                 )
             })
             .unwrap();
-        assert_eq!(version, 6);
+        assert_eq!(version, 7);
 
         // Index on threads(project_path) exists
         let has_idx: bool = store
@@ -1428,7 +1627,7 @@ mod tests {
                 )
             })
             .unwrap();
-        assert_eq!(v2, 6);
+        assert_eq!(v2, 7);
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 

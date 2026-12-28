@@ -4,7 +4,10 @@ pub mod prompt_compiler;
 pub mod repospine;
 
 pub use aisskills::{AisSkillsLoader, SkillIndexEntry, SkillLoadOutcome};
-pub use output_compressor::{DEFAULT_MAX_OUTPUT_BYTES, compress_tool_output, redact_secrets};
+pub use output_compressor::{
+    DEFAULT_MAX_OUTPUT_BYTES, MAX_CAPTURED_OUTPUT_BYTES, compress_tool_output, redact_secrets,
+    truncate_utf8_bytes,
+};
 pub use prompt_compiler::{
     CacheProvider, CompiledPrompt, CreateBotActionSpec, CreateBotPowersSpec, ExtractedCreateBots,
     ExtractedImageGen, PromptBlock, QuelImageGenRequest, ThreadPreludeInput, ToolObservation,

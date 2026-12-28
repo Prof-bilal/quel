@@ -134,6 +134,57 @@ pub fn compile_thread_prelude(input: &ThreadPreludeInput) -> String {
 /// `-> [3. Stable Turn History with Observation Masking (W=4)] -> [4. Volatile Tail (deltas + user query)]`
 ///
 /// Enforces Anthropic's hard cap of <= 4 cache breakpoints and minimum token thresholds.
+/// Compile a cache-safe prompt with two explicit Ability slots:
+/// - **Slot 1 (Immutable Cached Prefix):** Base system prompt + `always_loaded` abilities + `.quel/context-pack.md`.
+/// - **Slot 2 (Dynamic Turn Suffix, after cache breakpoint):** `turn_loaded` abilities (max 2).
+///
+/// Guarantees Slot 1 remains byte-for-byte identical across turns when `turn_loaded` abilities change.
+#[allow(clippy::too_many_arguments)]
+pub fn compile_cache_safe_prompt_with_abilities(
+    provider: CacheProvider,
+    tool_defs: Vec<String>,
+    system_prompt: &str,
+    cached_prefix_abilities: &str,
+    turn_suffix_abilities: &str,
+    taste_rules: Vec<String>,
+    repo_skeleton: &str,
+    observations: &[ToolObservation],
+    volatile_delta: &str,
+    user_query: &str,
+) -> CompiledPrompt {
+    let static_sys = if cached_prefix_abilities.trim().is_empty() {
+        system_prompt.to_string()
+    } else {
+        format!(
+            "{system_prompt}\n\n[ABILITIES_ALWAYS]\n{}",
+            cached_prefix_abilities.trim()
+        )
+    };
+    let dynamic_delta = match (
+        volatile_delta.trim().is_empty(),
+        turn_suffix_abilities.trim().is_empty(),
+    ) {
+        (true, true) => String::new(),
+        (false, true) => volatile_delta.to_string(),
+        (true, false) => format!("[ABILITIES_TURN]\n{}", turn_suffix_abilities.trim()),
+        (false, false) => format!(
+            "[ABILITIES_TURN]\n{}\n\n{}",
+            turn_suffix_abilities.trim(),
+            volatile_delta.trim()
+        ),
+    };
+    compile_cache_safe_prompt(
+        provider,
+        tool_defs,
+        &static_sys,
+        taste_rules,
+        repo_skeleton,
+        observations,
+        &dynamic_delta,
+        user_query,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn compile_cache_safe_prompt(
     provider: CacheProvider,

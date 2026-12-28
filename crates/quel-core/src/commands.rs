@@ -45,8 +45,8 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
     SlashCommand {
         name: "/mission",
         aliases: &[],
-        args_hint: "<plan|build|review|fix|race|unsure|lock|run|brief|pin> [goal]",
-        description: "Set a 6-mode workspace mission, brief, lock, or run",
+        args_hint: "[goal]",
+        description: "In-thread mission planner (3-option quick-pick -> .quel/mission.md)",
         group: CommandGroup::Work,
         destructive: false,
         opens_modal: false,
@@ -54,8 +54,35 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
     SlashCommand {
         name: "/split",
         aliases: &[],
-        args_hint: "[a|b|race|status|merge|abort]",
-        description: "Split, race, merge, or abort a locked mission",
+        args_hint: "<big task>",
+        description: "Dynamic sub-agent planner (context-pack + editable SUB-AGENTS dock)",
+        group: CommandGroup::Work,
+        destructive: false,
+        opens_modal: false,
+    },
+    SlashCommand {
+        name: "/unsure",
+        aliases: &[],
+        args_hint: "[topic|off]",
+        description: "Human thinking partner — read-only chat, zero file edits or rigid forms",
+        group: CommandGroup::Work,
+        destructive: false,
+        opens_modal: false,
+    },
+    SlashCommand {
+        name: "/review",
+        aliases: &[],
+        args_hint: "[target]",
+        description: "Fresh read-only black-box user-journey review (PASS/FAIL/BLOCKED)",
+        group: CommandGroup::Work,
+        destructive: false,
+        opens_modal: false,
+    },
+    SlashCommand {
+        name: "/merge",
+        aliases: &[],
+        args_hint: "[branch|worktree]",
+        description: "Diff-verified safe merge for completed branches or /split worktrees",
         group: CommandGroup::Work,
         destructive: false,
         opens_modal: false,
@@ -63,8 +90,8 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
     SlashCommand {
         name: "/thread",
         aliases: &["/threads"],
-        args_hint: "<new|list|switch|rename|fork|btw|pin|compact|rewind|export|mission|clear|reset> [arg]",
-        description: "Branch, fork, pin, compact, rewind, export, or reset workspace threads",
+        args_hint: "<new|list|switch|rename|fork|btw|pin|compact|rewind|export|mission|delete|rm|clear|reset> [arg]",
+        description: "Branch, fork, pin, compact, rewind, export, delete, or reset workspace threads",
         group: CommandGroup::Work,
         destructive: false,
         opens_modal: false,
@@ -97,13 +124,13 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         opens_modal: true,
     },
     SlashCommand {
-        name: "/skills",
-        aliases: &[],
-        args_hint: "[list --lessons]",
-        description: "Browse aisskills packs or AgentTube lessons",
+        name: "/abilities",
+        aliases: &["/ability", "/skills"],
+        args_hint: "<list|show|log|diff|undo> [name]",
+        description: "Inspect, auto-load, or rollback self-healing Abilities",
         group: CommandGroup::Knowledge,
         destructive: false,
-        opens_modal: true,
+        opens_modal: false,
     },
     SlashCommand {
         name: "/learn",
@@ -194,6 +221,15 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         group: CommandGroup::System,
         destructive: false,
         opens_modal: true,
+    },
+    SlashCommand {
+        name: "/mem",
+        aliases: &["/rss"],
+        args_hint: "",
+        description: "Show live Quel self + child process RSS in MiB",
+        group: CommandGroup::System,
+        destructive: false,
+        opens_modal: false,
     },
 ];
 
@@ -377,7 +413,12 @@ pub fn command_is_destructive(raw: &str) -> bool {
     let mut parts = rewritten.split_whitespace();
     let canon = parts.next().unwrap_or("");
     let sub = parts.next();
-    if canon == "/thread" && matches!(sub, Some("clear") | Some("reset") | Some("rewind")) {
+    if canon == "/thread"
+        && matches!(
+            sub,
+            Some("clear") | Some("reset") | Some("rewind") | Some("delete") | Some("rm")
+        )
+    {
         return true;
     }
     if canon == "/split" && matches!(sub, Some("abort")) {
@@ -527,11 +568,14 @@ mod tests {
     const VISIBLE_PALETTE: &[&str] = &[
         "/mission",
         "/split",
+        "/unsure",
+        "/review",
+        "/merge",
         "/thread",
         "/board",
         "/scan",
         "/vault",
-        "/skills",
+        "/abilities",
         "/learn",
         "/bench",
         "/agent",
@@ -542,6 +586,7 @@ mod tests {
         "/approve",
         "/connect",
         "/settings",
+        "/mem",
     ];
 
     const SILENT_IDENTITY: &[&str] = &[
@@ -558,14 +603,14 @@ mod tests {
 
     #[test]
     fn visible_palette_is_seventeen() {
-        assert_eq!(SLASH_COMMANDS.len(), 17);
+        assert_eq!(SLASH_COMMANDS.len(), 21);
         let names: Vec<&str> = SLASH_COMMANDS.iter().map(|c| c.name).collect();
         assert_eq!(names, VISIBLE_PALETTE);
         let mut unique = names.clone();
         unique.sort_unstable();
         unique.dedup();
-        assert_eq!(unique.len(), 17);
-        assert_eq!(filter_commands("/").len(), 17);
+        assert_eq!(unique.len(), 21);
+        assert_eq!(filter_commands("/").len(), 21);
         assert_eq!(
             SLASH_COMMANDS
                 .iter()
@@ -603,7 +648,9 @@ mod tests {
                 .iter()
                 .map(|c| c.name)
                 .collect::<Vec<_>>(),
-            ["/mission", "/split", "/thread", "/board"]
+            [
+                "/mission", "/split", "/unsure", "/review", "/merge", "/thread", "/board"
+            ]
         );
         assert_eq!(
             grouped
@@ -614,7 +661,7 @@ mod tests {
                 .iter()
                 .map(|c| c.name)
                 .collect::<Vec<_>>(),
-            ["/scan", "/vault", "/skills", "/learn", "/bench"]
+            ["/scan", "/vault", "/abilities", "/learn", "/bench"]
         );
         assert_eq!(
             grouped
@@ -636,7 +683,7 @@ mod tests {
                 .iter()
                 .map(|c| c.name)
                 .collect::<Vec<_>>(),
-            ["/approve", "/connect", "/settings"]
+            ["/approve", "/connect", "/settings", "/mem"]
         );
     }
 
@@ -801,6 +848,28 @@ mod tests {
     }
 
     #[test]
+    fn phase5_6_top_level_commands_resolve_and_filter() {
+        for cmd in ["/unsure", "/review", "/merge", "/abilities", "/skills"] {
+            assert!(
+                find_command_exact(cmd).is_some(),
+                "expected {cmd} to resolve via find_command_exact"
+            );
+        }
+        assert_eq!(
+            filter_commands("/un").first().map(|c| c.name),
+            Some("/unsure")
+        );
+        assert_eq!(
+            filter_commands("/rev").first().map(|c| c.name),
+            Some("/review")
+        );
+        assert_eq!(
+            filter_commands("/mer").first().map(|c| c.name),
+            Some("/merge")
+        );
+    }
+
+    #[test]
     fn destructive_commands_are_marked() {
         assert!(command_is_destructive("/delete-bot"));
         assert!(command_is_destructive("/delete"));
@@ -810,6 +879,8 @@ mod tests {
         assert!(command_is_destructive("/thread clear"));
         assert!(command_is_destructive("/thread reset"));
         assert!(command_is_destructive("/thread rewind"));
+        assert!(command_is_destructive("/thread delete"));
+        assert!(command_is_destructive("/thread rm"));
         assert!(!command_is_destructive("/thread list"));
         assert!(!command_is_destructive("/thread compact"));
         assert!(!command_is_destructive("/thread fork"));
@@ -822,7 +893,7 @@ mod tests {
     fn grouped_palette_covers_every_visible_command() {
         let grouped = grouped_commands();
         let n: usize = grouped.iter().map(|(_, cmds)| cmds.len()).sum();
-        assert_eq!(n, 17);
+        assert_eq!(n, 21);
         for group in CommandGroup::ALL {
             assert!(
                 grouped

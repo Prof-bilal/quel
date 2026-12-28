@@ -1,0 +1,7 @@
+name = "deep-research"
+summary = "Multi-angle web research across official docs, contrarian failure modes, and practitioner reality"
+scope = "on_demand"
+triggers = ["deep research", "research deeply", "compare tools", "best way to", "investigate", "tradeoffs"]
+file_globs = []
+max_lessons = 15
+heal_mode = "auto_lessons"

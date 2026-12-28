@@ -95,8 +95,14 @@ impl WardenLocal {
 
         Ok(ExecOutput {
             exit_code: res.exit_code,
-            stdout: crate::context::redact_secrets(&res.stdout),
-            stderr: crate::context::redact_secrets(&res.stderr),
+            stdout: crate::context::truncate_utf8_bytes(
+                &crate::context::redact_secrets(&res.stdout),
+                crate::context::MAX_CAPTURED_OUTPUT_BYTES,
+            ),
+            stderr: crate::context::truncate_utf8_bytes(
+                &crate::context::redact_secrets(&res.stderr),
+                crate::context::MAX_CAPTURED_OUTPUT_BYTES,
+            ),
             duration: res.duration,
             backend_id: self.id(),
         })
@@ -159,8 +165,14 @@ impl ExecutionBackend for WardenLocal {
 
         Ok(ExecOutput {
             exit_code: res.exit_code,
-            stdout: crate::context::redact_secrets(&res.stdout),
-            stderr: crate::context::redact_secrets(&res.stderr),
+            stdout: crate::context::truncate_utf8_bytes(
+                &crate::context::redact_secrets(&res.stdout),
+                crate::context::MAX_CAPTURED_OUTPUT_BYTES,
+            ),
+            stderr: crate::context::truncate_utf8_bytes(
+                &crate::context::redact_secrets(&res.stderr),
+                crate::context::MAX_CAPTURED_OUTPUT_BYTES,
+            ),
             duration: res.duration,
             backend_id: self.id(),
         })

@@ -67,7 +67,42 @@ impl QuelStore {
         bot_handle: &str,
         title: Option<&str>,
     ) -> Result<WorkspaceThread> {
-        self.spawn_child_thread(source_id, bot_handle, title, "fork", true)
+        self.fork_workspace_thread_in_project(source_id, bot_handle, title, None)
+    }
+
+    pub fn fork_workspace_thread_in_project(
+        &self,
+        source_id: &str,
+        bot_handle: &str,
+        title: Option<&str>,
+        project_path_override: Option<&str>,
+    ) -> Result<WorkspaceThread> {
+        self.spawn_child_thread(
+            source_id,
+            bot_handle,
+            title,
+            "fork",
+            CopyMode::All,
+            project_path_override,
+        )
+    }
+
+    /// Fork a thread for a worker/mission track, inheriting ONLY pinned messages (never unrelated chat).
+    pub fn fork_workspace_thread_pins_only_in_project(
+        &self,
+        source_id: &str,
+        bot_handle: &str,
+        title: Option<&str>,
+        project_path_override: Option<&str>,
+    ) -> Result<WorkspaceThread> {
+        self.spawn_child_thread(
+            source_id,
+            bot_handle,
+            title,
+            "fork",
+            CopyMode::PinsOnly,
+            project_path_override,
+        )
     }
 
     /// Side thread that keeps parent context in the prelude and starts with an empty buffer.
@@ -77,7 +112,24 @@ impl QuelStore {
         bot_handle: &str,
         title: Option<&str>,
     ) -> Result<WorkspaceThread> {
-        self.spawn_child_thread(source_id, bot_handle, title, "btw", false)
+        self.create_btw_thread_in_project(source_id, bot_handle, title, None)
+    }
+
+    pub fn create_btw_thread_in_project(
+        &self,
+        source_id: &str,
+        bot_handle: &str,
+        title: Option<&str>,
+        project_path_override: Option<&str>,
+    ) -> Result<WorkspaceThread> {
+        self.spawn_child_thread(
+            source_id,
+            bot_handle,
+            title,
+            "btw",
+            CopyMode::None,
+            project_path_override,
+        )
     }
 
     fn spawn_child_thread(
@@ -86,7 +138,8 @@ impl QuelStore {
         bot_handle: &str,
         title: Option<&str>,
         thread_kind: &str,
-        copy_messages: bool,
+        copy_mode: CopyMode,
+        project_path_override: Option<&str>,
     ) -> Result<WorkspaceThread> {
         let source = self
             .get_workspace_thread(source_id)?
@@ -105,7 +158,13 @@ impl QuelStore {
         } else {
             normalize_bot_handle(&source.owner_bot_id)
         };
-        let project_path = if !source.project_path.trim().is_empty() {
+        let override_path = project_path_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let project_path = if let Some(path) = override_path {
+            path
+        } else if !source.project_path.trim().is_empty() {
             source.project_path.clone()
         } else {
             self.with_conn(|conn| {
@@ -158,12 +217,12 @@ impl QuelStore {
                 now,
                 source.id,
                 source.mission_task_id,
-                if copy_messages {
+                if copy_mode == CopyMode::All {
                     source.compacted_summary.clone()
                 } else {
                     String::new()
                 },
-                if copy_messages {
+                if copy_mode == CopyMode::All {
                     source.compacted_through_seq
                 } else {
                     0
@@ -171,8 +230,10 @@ impl QuelStore {
                 thread_kind,
             ],
         )?;
-        if copy_messages {
-            copy_visible_messages(&tx, source_id, &id)?;
+        match copy_mode {
+            CopyMode::All => copy_visible_messages(&tx, source_id, &id, false)?,
+            CopyMode::PinsOnly => copy_visible_messages(&tx, source_id, &id, true)?,
+            CopyMode::None => {}
         }
         tx.commit()?;
         drop(conn);
@@ -212,6 +273,38 @@ impl QuelStore {
         Ok(seq)
     }
 
+    /// Pin a free-text constraint onto the thread (creates a pinned user message).
+    pub fn pin_thread_text(&self, thread_id: &str, text: &str) -> Result<i64> {
+        let clean = text.trim();
+        if clean.is_empty() {
+            bail!("pin text is empty");
+        }
+        let msg = ChatMessage {
+            sender: "You".into(),
+            handle: "@you".into(),
+            timestamp: "now".into(),
+            body: clean.to_string(),
+            thinking: None,
+            thinking_expanded: false,
+            tool_calls: Vec::new(),
+            duration_ms: None,
+            ask_card: None,
+            is_user: true,
+        };
+        self.append_message(thread_id, "direct", &msg, None)?;
+        let rows = self.load_message_rows(thread_id, false)?;
+        let seq = rows
+            .iter()
+            .rev()
+            .find(|r| !r.hidden)
+            .map(|r| r.seq)
+            .ok_or_else(|| anyhow!("pinned message missing after insert"))?;
+        if !self.pin_thread_message(thread_id, seq, true)? {
+            bail!("failed to pin constraint text");
+        }
+        Ok(seq)
+    }
+
     pub fn list_pinned_messages(&self, thread_id: &str) -> Result<Vec<ChatMessage>> {
         Ok(self
             .load_message_rows(thread_id, false)?
@@ -219,6 +312,53 @@ impl QuelStore {
             .filter(|r| r.pinned && !r.hidden)
             .map(|r| r.message)
             .collect())
+    }
+
+    /// Clear previously auto-pinned mission `Non-Goal: ...` entries on `thread_id`
+    /// while preserving all user-authored pins.
+    pub fn unpin_mission_non_goals(&self, thread_id: &str) -> Result<usize> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let rows = conn.execute(
+            "UPDATE messages SET pinned = 0, hidden = 1
+             WHERE thread_id = ?1 AND pinned = 1 AND body LIKE 'Non-Goal: %'",
+            params![thread_id],
+        )?;
+        Ok(rows)
+    }
+
+    /// Transactionally delete a non-main thread plus its messages, pins, artifacts,
+    /// and cached CLI session IDs. Refuses to delete root `direct:<bot>` threads.
+    pub fn delete_workspace_thread(&self, thread_id: &str) -> Result<bool> {
+        let trimmed = thread_id.trim();
+        if let Some(rest) = trimmed.strip_prefix("direct:")
+            && !rest.is_empty()
+            && !rest.contains(':')
+        {
+            anyhow::bail!("Cannot delete #1 main — use /thread reset to clear it");
+        }
+        let deleted = {
+            let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            tx.execute(
+                "DELETE FROM messages WHERE thread_id = ?1",
+                params![trimmed],
+            )?;
+            tx.execute(
+                "DELETE FROM thread_artifacts WHERE thread_id = ?1",
+                params![trimmed],
+            )?;
+            tx.execute(
+                "DELETE FROM cli_session_ids WHERE thread_id = ?1",
+                params![trimmed],
+            )?;
+            let rows = tx.execute("DELETE FROM threads WHERE id = ?1", params![trimmed])?;
+            tx.commit()?;
+            rows > 0
+        };
+        if deleted {
+            let _ = self.clear_thread_approval_allowlist(trimmed);
+        }
+        Ok(deleted)
     }
 
     /// Mark older unpinned messages compacted. Bodies stay in SQLite.
@@ -523,13 +663,24 @@ fn load_message_rows_on(
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CopyMode {
+    All,
+    PinsOnly,
+    None,
+}
+
 fn copy_visible_messages(
     tx: &rusqlite::Transaction<'_>,
     source_id: &str,
     dest_id: &str,
+    pins_only: bool,
 ) -> Result<()> {
     let rows = load_message_rows_on(tx, source_id, false)?;
     for row in rows {
+        if pins_only && !row.pinned {
+            continue;
+        }
         let new_id = Uuid::now_v7().to_string();
         let tool_calls_json =
             serde_json::to_string(&row.message.tool_calls).unwrap_or_else(|_| "[]".into());
@@ -598,6 +749,21 @@ mod tests {
     }
 
     #[test]
+    fn pin_thread_text_saves_constraint_and_lists_it() {
+        let store = QuelStore::open_in_memory().unwrap();
+        let src = store
+            .create_workspace_thread("/tmp/p2a", "@botA", Some("pins"))
+            .unwrap();
+        let seq = store
+            .pin_thread_text(&src.id, "Never add new Cargo dependencies.")
+            .unwrap();
+        assert!(seq >= 1);
+        let pins = store.list_pinned_messages(&src.id).unwrap();
+        assert_eq!(pins.len(), 1);
+        assert!(pins[0].body.contains("Never add new Cargo dependencies."));
+    }
+
+    #[test]
     fn fork_copies_history_and_stays_on_owner_bot() {
         let store = QuelStore::open_in_memory().unwrap();
         let src = store
@@ -624,6 +790,57 @@ mod tests {
     }
 
     #[test]
+    fn fork_from_direct_thread_uses_active_project_path() {
+        let store = QuelStore::open_in_memory().unwrap();
+        let msg = ChatMessage {
+            sender: "You".into(),
+            handle: "@you".into(),
+            timestamp: "now".into(),
+            body: "seed direct".into(),
+            thinking: None,
+            thinking_expanded: false,
+            tool_calls: Vec::new(),
+            duration_ms: None,
+            ask_card: None,
+            is_user: true,
+        };
+        store
+            .append_message("direct:@botA", "direct", &msg, None)
+            .unwrap();
+        store
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE threads SET project_path = ?1, owner_bot_id = ?2, default_bot_handle = ?2
+                     WHERE id = ?3",
+                    params!["/tmp/stale-project", "@botA", "direct:@botA"],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let forked = store
+            .fork_workspace_thread_in_project(
+                "direct:@botA",
+                "@botA",
+                Some("e2e-branch"),
+                Some("/tmp/active-project"),
+            )
+            .unwrap();
+        assert_eq!(forked.parent_thread_id, "direct:@botA");
+        assert_eq!(forked.project_path, "/tmp/active-project");
+        let listed = store
+            .list_workspace_threads_for_bot("/tmp/active-project", "@botA")
+            .unwrap();
+        assert!(
+            listed
+                .iter()
+                .any(|t| t.id == forked.id && t.parent_thread_id == "direct:@botA"),
+            "forked thread must appear in the active project sidebar list"
+        );
+        let source = store.get_workspace_thread("direct:@botA").unwrap().unwrap();
+        assert_eq!(source.project_path, "/tmp/stale-project");
+    }
+
+    #[test]
     fn btw_thread_starts_empty_and_keeps_parent() {
         let store = QuelStore::open_in_memory().unwrap();
         let src = store
@@ -640,6 +857,15 @@ mod tests {
         let prelude = store.compile_thread_prelude_text(&btw.id).unwrap();
         assert!(prelude.contains("[THREAD_PRELUDE]"));
         assert!(prelude.contains("side question") || prelude.contains("btw"));
+        let listed = store
+            .list_workspace_threads_for_bot("/tmp/p2a", "@botA")
+            .unwrap();
+        assert!(
+            listed
+                .iter()
+                .all(|t| t.thread_kind != "btw" && t.id != btw.id),
+            "BTW threads stay off the THREADS sidebar list"
+        );
     }
 
     #[test]
@@ -713,5 +939,39 @@ mod tests {
             .list_workspace_threads_for_bot("/tmp/p2a", "@botA")
             .unwrap();
         assert!(listed.iter().any(|t| t.mission_task_id == "task-42"));
+    }
+
+    #[test]
+    fn delete_workspace_thread_removes_messages_pins_and_protects_main() {
+        let store = QuelStore::open_in_memory().unwrap();
+        let main = store
+            .ensure_direct_bot_thread("/tmp/p1-del", "@botA")
+            .unwrap();
+        let err = store.delete_workspace_thread(&main.id).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Cannot delete #1 main — use /thread reset to clear it"
+        );
+        assert!(store.get_workspace_thread(&main.id).unwrap().is_some());
+
+        let fork = store
+            .fork_workspace_thread_in_project(
+                &main.id,
+                "@botA",
+                Some("temp-branch"),
+                Some("/tmp/p1-del"),
+            )
+            .unwrap();
+        seed(&store, &fork.id, 2);
+        store.pin_thread_text(&fork.id, "must keep").unwrap();
+        assert_eq!(store.list_pinned_messages(&fork.id).unwrap().len(), 1);
+        assert!(!store.list_messages(&fork.id, 10).unwrap().is_empty());
+
+        assert!(store.delete_workspace_thread(&fork.id).unwrap());
+        assert!(!store.delete_workspace_thread(&fork.id).unwrap());
+        assert!(store.get_workspace_thread(&fork.id).unwrap().is_none());
+        assert!(store.list_messages(&fork.id, 10).unwrap().is_empty());
+        assert!(store.list_pinned_messages(&fork.id).unwrap().is_empty());
+        assert!(store.get_workspace_thread(&main.id).unwrap().is_some());
     }
 }

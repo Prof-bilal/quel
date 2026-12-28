@@ -1,0 +1,7 @@
+name = "working-style"
+summary = "Always-on personal engineering style, conciseness, and local hardware constraints"
+scope = "always"
+triggers = []
+file_globs = []
+max_lessons = 15
+heal_mode = "ask"

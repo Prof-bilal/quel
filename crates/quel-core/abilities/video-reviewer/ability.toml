@@ -1,0 +1,7 @@
+name = "video-reviewer"
+summary = "Frame-by-frame video QA and script/code reviewer for Quel Studio and rendered launch clips or Reels"
+scope = "on_demand"
+triggers = ["review video", "video qa", "check reel", "quel studio", "narration sync", "pacing", "cut frames"]
+file_globs = ["*.mp4", "*.mov", "*.mkv"]
+max_lessons = 15
+heal_mode = "auto_lessons"

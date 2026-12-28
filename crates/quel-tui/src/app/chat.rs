@@ -259,8 +259,13 @@ impl App {
         }) {
             self.pending_action_approval = None;
         }
+        self.pending_action_queue.retain(|c| {
+            c.thread_id != thread_id
+                || matches!(c.kind, PendingActionKind::WardenEgressBlocked { .. })
+        });
+        self.promote_next_action_approval();
         if let Some(tx) = &self.dispatch_tx {
-            let _ = tx.send(BackendDispatch::CancelTurn {
+            let _ = tx.try_send(BackendDispatch::CancelTurn {
                 thread_id: thread_id.to_string(),
             });
         }
@@ -347,6 +352,11 @@ impl App {
         }) {
             self.pending_action_approval = None;
         }
+        self.pending_action_queue.retain(|c| {
+            c.thread_id != thread_id
+                || matches!(c.kind, PendingActionKind::WardenEgressBlocked { .. })
+        });
+        self.promote_next_action_approval();
         let block = format!("⚠ Turn failed: {}", error.trim());
         let persisted = self.with_turn_message(thread_id, &bot_handle, placeholder_idx, |last| {
             if last.body.trim().is_empty()
@@ -634,8 +644,38 @@ impl App {
         }
     }
 
+    pub(super) fn update_active_abilities_for_turn(&mut self, prompt: &str, command: Option<&str>) {
+        let mut engine =
+            quel_core::abilities::AbilityEngine::for_project(Some(self.active_project_dir()));
+        let noop = quel_core::abilities::NoopTieBreaker;
+        let decision = engine.route(prompt, command, &[], &noop);
+        let mut badges = Vec::new();
+        for name in decision
+            .always_loaded
+            .iter()
+            .chain(decision.turn_loaded.iter())
+        {
+            if let Some(bundle) = engine.get(name) {
+                badges.push(crate::ui::subagents::ActiveAbilityBadge {
+                    name: bundle.manifest.name.clone(),
+                    lesson_count: bundle.lesson_count() as u16,
+                    scope: bundle.manifest.scope.as_str().to_string(),
+                });
+            }
+        }
+        self.active_abilities = badges;
+    }
+
     pub(super) fn send_chat_message(&mut self, text: String) {
         self.rotate_tip();
+        self.update_active_abilities_for_turn(&text, None);
+        if !text.trim_start().starts_with('/')
+            && let Some(intent) =
+                quel_core::orchestrator::detect_natural_language_split_intent(&text)
+        {
+            self.open_split_preflight_roster(&intent);
+            return;
+        }
         let attachments = std::mem::take(&mut self.composer_attachments);
         let full_text = if attachments.is_empty() {
             text
@@ -1096,6 +1136,12 @@ impl App {
                 is_kickoff: false,
             };
 
+            self.maybe_enqueue_plainchunks_manual_approval(
+                &prepared.thread_id,
+                &prepared.bot_handle,
+                &prepared.runtime,
+                &prepared.user_prompt,
+            );
             self.dispatch_prepared_turn(prepared, effective_perm);
             return;
         }
@@ -1125,6 +1171,394 @@ impl App {
             bot: active_target_handle,
             task: text,
         });
+    }
+
+    /// Dispatch a BTW question against `btw_thread_id` without touching the parent chat pane.
+    pub fn dispatch_btw_question(&mut self, btw_thread_id: &str, bot_handle: &str, question: &str) {
+        if let Some(store) = &self.store {
+            let user_msg = ChatMessage {
+                sender: "You".into(),
+                handle: "@you".into(),
+                timestamp: "now".into(),
+                body: question.to_string(),
+                thinking: None,
+                thinking_expanded: false,
+                tool_calls: Vec::new(),
+                duration_ms: None,
+                ask_card: None,
+                is_user: true,
+            };
+            let _ = store.append_message(btw_thread_id, "direct", &user_msg, None);
+        }
+
+        let bot_opt = self
+            .state
+            .bots
+            .iter()
+            .find(|b| b.handle == bot_handle)
+            .cloned();
+        if self.dispatch_tx.is_some() {
+            let mut system_prompt = bot_opt
+                .as_ref()
+                .map(|b| {
+                    build_charter_status_context(
+                        b,
+                        &self.state.bots,
+                        &self.state.kanban_tasks,
+                        &self.state.approvals,
+                    )
+                })
+                .unwrap_or_else(|| "You are a helpful, concise Quel engineering assistant.".into());
+            if let Some(store) = self.store.clone()
+                && let Ok(prelude) = store.compile_thread_prelude_text(btw_thread_id)
+                && !prelude.trim().is_empty()
+            {
+                system_prompt.push_str("\n\n");
+                system_prompt.push_str(&prelude);
+            }
+            let (runtime, model, effort) = if let Some(ref bot) = bot_opt {
+                let prov = if !bot.provider.trim().is_empty() {
+                    bot.provider.clone()
+                } else {
+                    bot.runtime.clone()
+                };
+                let mdl = if !bot.model.trim().is_empty() {
+                    bot.model.clone()
+                } else {
+                    default_model_for_provider(&prov).to_string()
+                };
+                let eff = if !bot.effort.trim().is_empty() {
+                    bot.effort.clone()
+                } else {
+                    "high".to_string()
+                };
+                (prov, mdl, eff)
+            } else {
+                (
+                    self.active_provider.clone(),
+                    self.active_model.clone(),
+                    self.active_effort.clone(),
+                )
+            };
+            let (runtime, model) = self.route_non_coding_native(bot_opt.as_ref(), runtime, model);
+            let project_dir = self.active_project_dir();
+            let prepared = PendingExecutionApproval {
+                thread_id: btw_thread_id.to_string(),
+                bot_handle: bot_handle.to_string(),
+                runtime,
+                model,
+                effort,
+                cwd: project_dir,
+                system_prompt,
+                user_prompt: question.to_string(),
+                original_text: question.to_string(),
+                delegation_origin: None,
+                is_kickoff: false,
+            };
+            self.dispatch_prepared_turn(prepared, self.permission_mode);
+            return;
+        }
+
+        if let Some(card) = &mut self.btw_card
+            && card.btw_thread_id == btw_thread_id
+        {
+            card.answer = format!("BTW (demo): {question}");
+        }
+    }
+
+    /// Dispatch a real ChatTurn for a `/split` or `/split race` worker task inside its isolated worktree.
+    pub fn dispatch_mission_task_turn(
+        &mut self,
+        task: &quel_core::MissionTask,
+        mission: &quel_core::Mission,
+    ) {
+        let prompt = if task.race_group.is_empty() {
+            format!(
+                "Mission ({}) goal: {}\nAssigned track: {}\nAllowed file scope: {}\nWorktree: {}\nComplete this track cleanly and concisely, respecting all pinned constraints and non-goals.",
+                mission.mode,
+                mission.goal,
+                task.title,
+                if task.file_scope.is_empty() {
+                    "repository"
+                } else {
+                    task.file_scope.as_str()
+                },
+                task.worktree_path
+            )
+        } else {
+            format!(
+                "Mission race ({}) goal: {}\nTrack: {}\nIsolated worktree: {}\nSolve the mission goal cleanly in this worktree and verify with tests.",
+                mission.mode, mission.goal, task.title, task.worktree_path
+            )
+        };
+
+        let user_msg = ChatMessage {
+            sender: "Mission".into(),
+            handle: "@mission".into(),
+            timestamp: "now".into(),
+            body: prompt.clone(),
+            thinking: None,
+            thinking_expanded: false,
+            tool_calls: Vec::new(),
+            duration_ms: None,
+            ask_card: None,
+            is_user: true,
+        };
+        if let Some(store) = &self.store {
+            let _ = store.append_message(&task.thread_id, "direct", &user_msg, None);
+            let _ = store.update_mission_task_status(&task.id, "running");
+        }
+        self.thread_messages_cache
+            .entry(task.thread_id.clone())
+            .or_default()
+            .push(user_msg);
+
+        let bot_opt = self
+            .state
+            .bots
+            .iter()
+            .find(|b| b.handle.eq_ignore_ascii_case(&task.bot_handle))
+            .cloned();
+        let active_target_handle = bot_opt
+            .as_ref()
+            .map(|b| b.handle.clone())
+            .unwrap_or_else(|| task.bot_handle.clone());
+        let (runtime, model, effort) = if let Some(ref bot) = bot_opt {
+            let prov = if !bot.provider.trim().is_empty() {
+                bot.provider.clone()
+            } else {
+                bot.runtime.clone()
+            };
+            let mdl = if !bot.model.trim().is_empty() {
+                bot.model.clone()
+            } else {
+                default_model_for_provider(&prov).to_string()
+            };
+            let eff = if !bot.effort.trim().is_empty() {
+                bot.effort.clone()
+            } else {
+                "high".to_string()
+            };
+            (prov, mdl, eff)
+        } else {
+            (
+                self.active_provider.clone(),
+                self.active_model.clone(),
+                self.active_effort.clone(),
+            )
+        };
+        let (runtime, model) = self.route_non_coding_native(bot_opt.as_ref(), runtime, model);
+        let mut system_prompt = bot_opt
+            .as_ref()
+            .map(|b| {
+                build_charter_status_context(
+                    b,
+                    &self.state.bots,
+                    &self.state.kanban_tasks,
+                    &self.state.approvals,
+                )
+            })
+            .unwrap_or_else(|| "You are a helpful, concise Quel engineering worker.".into());
+        if !mission.brief.trim().is_empty() {
+            system_prompt.push_str("\n\n");
+            system_prompt.push_str(&mission.brief);
+        }
+        if let Some(store) = self.store.clone()
+            && let Ok(prelude) = store.compile_thread_prelude_text(&task.thread_id)
+            && !prelude.trim().is_empty()
+        {
+            system_prompt.push_str("\n\n");
+            system_prompt.push_str(&prelude);
+        }
+        let cwd = if task.worktree_path.trim().is_empty() {
+            self.active_project_dir()
+        } else {
+            std::path::PathBuf::from(&task.worktree_path)
+        };
+        let placeholder = ChatMessage {
+            sender: bot_opt
+                .as_ref()
+                .map(|b| b.name.clone())
+                .unwrap_or_else(|| active_target_handle.clone()),
+            handle: active_target_handle.clone(),
+            timestamp: "now".into(),
+            body: String::new(),
+            thinking: None,
+            thinking_expanded: false,
+            tool_calls: Vec::new(),
+            duration_ms: None,
+            ask_card: None,
+            is_user: false,
+        };
+        self.thread_messages_cache
+            .entry(task.thread_id.clone())
+            .or_default()
+            .push(placeholder.clone());
+        if self.thread_matches_active_direct(&task.thread_id) {
+            self.state.direct_messages.push(placeholder);
+        }
+        let prepared = PendingExecutionApproval {
+            thread_id: task.thread_id.clone(),
+            bot_handle: active_target_handle,
+            runtime,
+            model,
+            effort,
+            cwd,
+            system_prompt,
+            user_prompt: prompt.clone(),
+            original_text: prompt,
+            delegation_origin: None,
+            is_kickoff: false,
+        };
+        self.dispatch_prepared_turn(prepared, self.permission_mode);
+    }
+
+    /// Dispatch a native Mission Ability turn directly on the active thread (no blind /split).
+    pub fn dispatch_mission_ability_turn(
+        &mut self,
+        mission: &quel_core::Mission,
+        dossier: &quel_core::abilities::PreflightDossier,
+    ) {
+        let ability = quel_core::abilities::AbilityKind::from_mode_str(&mission.mode);
+        let Some(thread_id) = self.active_engine_thread_id() else {
+            self.state.status_toast = Some("Open a thread to run a mission".into());
+            return;
+        };
+        let bot_handle = self
+            .resolved_active_bot()
+            .unwrap_or_else(|| "@builder".to_string());
+        let bot_opt = self
+            .state
+            .bots
+            .iter()
+            .find(|b| b.handle.eq_ignore_ascii_case(&bot_handle))
+            .cloned();
+        let active_target_handle = bot_opt
+            .as_ref()
+            .map(|b| b.handle.clone())
+            .unwrap_or_else(|| bot_handle.clone());
+
+        let visible_prompt = format!(
+            "[Mission · {}] {}",
+            ability.badge(),
+            if mission.goal.trim().is_empty() {
+                "Inspect workspace"
+            } else {
+                mission.goal.trim()
+            }
+        );
+        let user_msg = ChatMessage {
+            sender: "You".into(),
+            handle: "@you".into(),
+            timestamp: "now".into(),
+            body: visible_prompt.clone(),
+            thinking: None,
+            thinking_expanded: false,
+            tool_calls: Vec::new(),
+            duration_ms: None,
+            ask_card: None,
+            is_user: true,
+        };
+        if let Some(store) = &self.store {
+            let _ = store.append_message(&thread_id, "direct", &user_msg, None);
+        }
+        self.thread_messages_cache
+            .entry(thread_id.clone())
+            .or_default()
+            .push(user_msg.clone());
+        if self.thread_matches_active_direct(&thread_id) {
+            self.state.direct_messages.push(user_msg);
+        }
+
+        let (runtime, model, effort) = if let Some(ref bot) = bot_opt {
+            let prov = if !bot.provider.trim().is_empty() {
+                bot.provider.clone()
+            } else {
+                bot.runtime.clone()
+            };
+            let mdl = if !bot.model.trim().is_empty() {
+                bot.model.clone()
+            } else {
+                default_model_for_provider(&prov).to_string()
+            };
+            let eff = if !bot.effort.trim().is_empty() {
+                bot.effort.clone()
+            } else {
+                "high".to_string()
+            };
+            (prov, mdl, eff)
+        } else {
+            (
+                self.active_provider.clone(),
+                self.active_model.clone(),
+                self.active_effort.clone(),
+            )
+        };
+        let (runtime, model) = self.route_non_coding_native(bot_opt.as_ref(), runtime, model);
+        let mut system_prompt = bot_opt
+            .as_ref()
+            .map(|b| {
+                build_charter_status_context(
+                    b,
+                    &self.state.bots,
+                    &self.state.kanban_tasks,
+                    &self.state.approvals,
+                )
+            })
+            .unwrap_or_else(|| "You are a helpful, concise Quel engineering assistant.".into());
+        if let Some(store) = self.store.clone()
+            && let Ok(prelude) = store.compile_thread_prelude_text(&thread_id)
+            && !prelude.trim().is_empty()
+        {
+            system_prompt.push_str("\n\n");
+            system_prompt.push_str(&prelude);
+        }
+        let compiled_ability = quel_core::abilities::compile_ability_prompt(mission, dossier);
+        system_prompt.push_str("\n\n");
+        system_prompt.push_str(&compiled_ability);
+
+        let placeholder = ChatMessage {
+            sender: bot_opt
+                .as_ref()
+                .map(|b| b.name.clone())
+                .unwrap_or_else(|| active_target_handle.clone()),
+            handle: active_target_handle.clone(),
+            timestamp: "now".into(),
+            body: String::new(),
+            thinking: None,
+            thinking_expanded: false,
+            tool_calls: Vec::new(),
+            duration_ms: None,
+            ask_card: None,
+            is_user: false,
+        };
+        self.thread_messages_cache
+            .entry(thread_id.clone())
+            .or_default()
+            .push(placeholder.clone());
+        if self.thread_matches_active_direct(&thread_id) {
+            self.state.direct_messages.push(placeholder);
+        }
+
+        let effective_mode = if ability.is_read_only() {
+            PermissionMode::Plan
+        } else {
+            self.permission_mode
+        };
+        let prepared = PendingExecutionApproval {
+            thread_id,
+            bot_handle: active_target_handle,
+            runtime,
+            model,
+            effort,
+            cwd: self.active_project_dir(),
+            system_prompt,
+            user_prompt: compiled_ability,
+            original_text: visible_prompt,
+            delegation_origin: None,
+            is_kickoff: false,
+        };
+        self.dispatch_prepared_turn(prepared, effective_mode);
     }
 
     pub fn dispatch_bot_in_shared_thread(
@@ -1474,7 +1908,7 @@ impl App {
             .get(&(req.thread_id.clone(), req.bot_handle.clone()))
             .cloned();
         let sent = self.dispatch_tx.as_ref().is_some_and(|tx| {
-            tx.send(BackendDispatch::ChatTurn {
+            tx.try_send(BackendDispatch::ChatTurn {
                 turn_id,
                 cancel: cancel.clone(),
                 thread_id: req.thread_id.clone(),
@@ -1600,27 +2034,50 @@ impl App {
         summary: String,
     ) {
         let lower_name = name.to_lowercase();
-        let maybe_action = if matches!(
-            lower_name.as_str(),
-            "edit"
-                | "write"
-                | "edit_file"
-                | "write_file"
-                | "patch"
-                | "str_replace"
-                | "notebook_edit"
-        ) {
-            Some(PendingActionKind::FileEdit {
-                path: summary.clone(),
-                diff_preview: format!("~ {name} {summary}"),
-            })
-        } else if matches!(
-            lower_name.as_str(),
-            "bash" | "shell" | "run_command" | "exec" | "terminal"
-        ) {
-            Some(PendingActionKind::ShellCommand {
-                command: summary.clone(),
-            })
+        let maybe_action = if [
+            "edit",
+            "write",
+            "edit_file",
+            "write_file",
+            "patch",
+            "str_replace",
+            "notebook_edit",
+            "apply_patch",
+            "file_edit",
+        ]
+        .iter()
+        .any(|n| lower_name.contains(n))
+        {
+            if summary.trim().is_empty() {
+                None
+            } else {
+                Some(PendingActionKind::FileEdit {
+                    path: summary.clone(),
+                    diff_preview: format!("~ {name} {summary}"),
+                })
+            }
+        } else if [
+            "bash",
+            "shell",
+            "run_command",
+            "exec",
+            "terminal",
+            "execute",
+            "run_shell",
+            "shell_exec",
+            "bash_tool",
+            "command",
+        ]
+        .iter()
+        .any(|n| lower_name.contains(n))
+        {
+            if summary.trim().is_empty() {
+                None
+            } else {
+                Some(PendingActionKind::ShellCommand {
+                    command: summary.clone(),
+                })
+            }
         } else {
             None
         };
@@ -1641,6 +2098,8 @@ impl App {
             let _ = self.request_action_approval(thread_id.to_string(), bot_handle, action);
         }
 
+        let summary =
+            quel_core::truncate_utf8_bytes(&summary, quel_core::MAX_CAPTURED_OUTPUT_BYTES);
         let run = self.thread_runs.entry(turn_id).or_insert_with(|| {
             ThreadRunState::new("agent".into(), None, false).with_target(thread_id, "", None)
         });
@@ -1678,6 +2137,8 @@ impl App {
         ok: bool,
         summary: String,
     ) {
+        let summary =
+            quel_core::truncate_utf8_bytes(&summary, quel_core::MAX_CAPTURED_OUTPUT_BYTES);
         let run = self.thread_runs.entry(turn_id).or_insert_with(|| {
             ThreadRunState::new("agent".into(), None, false).with_target(thread_id, "", None)
         });
@@ -1726,6 +2187,12 @@ impl App {
         } else {
             (String::new(), None)
         };
+        if let Some(card) = &mut self.btw_card
+            && card.btw_thread_id == thread_id
+        {
+            card.answer.push_str(delta);
+            return;
+        }
         self.with_turn_message(thread_id, &bot_handle, placeholder_idx, |target| {
             if target.body.starts_with("(running ") && target.body.ends_with("...)") {
                 target.body.clear();
@@ -1779,7 +2246,6 @@ impl App {
         let captured_ask_card = finished_run
             .as_ref()
             .and_then(|r| r.captured_ask_card.clone());
-
         let is_visible_thread = self.thread_matches_active_direct(thread_id);
         let handle_fallback = thread_id
             .strip_prefix("direct:")
@@ -1787,12 +2253,14 @@ impl App {
             .unwrap_or("@bot")
             .to_string();
 
-        // Clear any stale tool-approval card belonging to this finished turn before checking new bot actions.
-        if self.pending_action_approval.as_ref().is_some_and(|c| {
-            c.thread_id == thread_id
-                && !matches!(c.kind, PendingActionKind::WardenEgressBlocked { .. })
-        }) {
+        // Drop auto-approved tool cards when the turn ends; keep manual approvals until [y]/[a]/[n].
+        if let Some(card) = self.pending_action_approval.as_ref()
+            && card.thread_id == thread_id
+            && !matches!(card.kind, PendingActionKind::WardenEgressBlocked { .. })
+            && self.is_action_auto_allowed_for_thread(thread_id, &card.kind)
+        {
             self.pending_action_approval = None;
+            self.promote_next_action_approval();
         }
 
         let extracted_bots = extract_quel_create_bot_actions(&full_text);
@@ -1800,6 +2268,38 @@ impl App {
             quel_core::extract_quel_image_gen_blocks(&extracted_bots.cleaned_text);
         let image_requests = extracted_images.requests;
         let cleaned_reply_text = extracted_images.cleaned_text;
+
+        if let Some(card) = &mut self.btw_card
+            && card.btw_thread_id == thread_id
+        {
+            card.answer = cleaned_reply_text.clone();
+            if let Some(store) = &self.store {
+                let msg = ChatMessage {
+                    sender: if !run_bot_handle.is_empty() {
+                        run_bot_handle.trim_start_matches('@').to_string()
+                    } else {
+                        "bot".into()
+                    },
+                    handle: if !run_bot_handle.is_empty() {
+                        run_bot_handle.clone()
+                    } else {
+                        "@bot".into()
+                    },
+                    timestamp: "now".into(),
+                    body: cleaned_reply_text,
+                    thinking: run_thinking.clone(),
+                    thinking_expanded: false,
+                    tool_calls: run_tools.clone(),
+                    duration_ms: elapsed_ms,
+                    ask_card: None,
+                    is_user: false,
+                };
+                let _ = store.append_message(thread_id, "direct", &msg, None);
+            }
+            self.thread_runs.remove(&turn_id);
+            self.state.status_toast = Some(format!("Completed BTW ({model})"));
+            return;
+        }
 
         let mut created_bot_cards: Vec<String> = Vec::new();
         let creator_handle = if !run_bot_handle.is_empty() {
@@ -2039,7 +2539,7 @@ impl App {
                 let (image_turn_id, cancel) = self.allocate_turn_token();
                 let cancel_for_run = cancel.clone();
                 let sent = tx
-                    .send(BackendDispatch::GenerateImage {
+                    .try_send(BackendDispatch::GenerateImage {
                         turn_id: image_turn_id,
                         cancel,
                         thread_id: thread_id.to_string(),
@@ -2092,7 +2592,7 @@ impl App {
             return;
         }
 
-        self.mark_mission_task_for_thread(thread_id, "review");
+        self.complete_mission_task_for_thread(thread_id, "review", &final_body);
         self.state.status_toast = Some(format!("Completed turn ({model})"));
         self.sync_needs_you_osc();
         if !self.is_busy() && self.needs_you_count() == 0 {
