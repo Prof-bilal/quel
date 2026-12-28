@@ -82,7 +82,25 @@ impl QuelStore {
             bot_handle,
             title,
             "fork",
-            true,
+            CopyMode::All,
+            project_path_override,
+        )
+    }
+
+    /// Fork a thread for a worker/mission track, inheriting ONLY pinned messages (never unrelated chat).
+    pub fn fork_workspace_thread_pins_only_in_project(
+        &self,
+        source_id: &str,
+        bot_handle: &str,
+        title: Option<&str>,
+        project_path_override: Option<&str>,
+    ) -> Result<WorkspaceThread> {
+        self.spawn_child_thread(
+            source_id,
+            bot_handle,
+            title,
+            "fork",
+            CopyMode::PinsOnly,
             project_path_override,
         )
     }
@@ -109,7 +127,7 @@ impl QuelStore {
             bot_handle,
             title,
             "btw",
-            false,
+            CopyMode::None,
             project_path_override,
         )
     }
@@ -120,7 +138,7 @@ impl QuelStore {
         bot_handle: &str,
         title: Option<&str>,
         thread_kind: &str,
-        copy_messages: bool,
+        copy_mode: CopyMode,
         project_path_override: Option<&str>,
     ) -> Result<WorkspaceThread> {
         let source = self
@@ -199,12 +217,12 @@ impl QuelStore {
                 now,
                 source.id,
                 source.mission_task_id,
-                if copy_messages {
+                if copy_mode == CopyMode::All {
                     source.compacted_summary.clone()
                 } else {
                     String::new()
                 },
-                if copy_messages {
+                if copy_mode == CopyMode::All {
                     source.compacted_through_seq
                 } else {
                     0
@@ -212,8 +230,10 @@ impl QuelStore {
                 thread_kind,
             ],
         )?;
-        if copy_messages {
-            copy_visible_messages(&tx, source_id, &id)?;
+        match copy_mode {
+            CopyMode::All => copy_visible_messages(&tx, source_id, &id, false)?,
+            CopyMode::PinsOnly => copy_visible_messages(&tx, source_id, &id, true)?,
+            CopyMode::None => {}
         }
         tx.commit()?;
         drop(conn);
@@ -292,6 +312,50 @@ impl QuelStore {
             .filter(|r| r.pinned && !r.hidden)
             .map(|r| r.message)
             .collect())
+    }
+
+    /// Clear previously auto-pinned mission `Non-Goal: ...` entries on `thread_id`
+    /// while preserving all user-authored pins.
+    pub fn unpin_mission_non_goals(&self, thread_id: &str) -> Result<usize> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let rows = conn.execute(
+            "UPDATE messages SET pinned = 0, hidden = 1
+             WHERE thread_id = ?1 AND pinned = 1 AND body LIKE 'Non-Goal: %'",
+            params![thread_id],
+        )?;
+        Ok(rows)
+    }
+
+    /// Transactionally delete a non-main thread plus its messages, pins, artifacts,
+    /// and cached CLI session IDs. Refuses to delete root `direct:<bot>` threads.
+    pub fn delete_workspace_thread(&self, thread_id: &str) -> Result<bool> {
+        let trimmed = thread_id.trim();
+        if let Some(rest) = trimmed.strip_prefix("direct:")
+            && !rest.is_empty()
+            && !rest.contains(':')
+        {
+            anyhow::bail!("Cannot delete #1 main — use /thread reset to clear it");
+        }
+        let deleted = {
+            let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            tx.execute("DELETE FROM messages WHERE thread_id = ?1", params![trimmed])?;
+            tx.execute(
+                "DELETE FROM thread_artifacts WHERE thread_id = ?1",
+                params![trimmed],
+            )?;
+            tx.execute(
+                "DELETE FROM cli_session_ids WHERE thread_id = ?1",
+                params![trimmed],
+            )?;
+            let rows = tx.execute("DELETE FROM threads WHERE id = ?1", params![trimmed])?;
+            tx.commit()?;
+            rows > 0
+        };
+        if deleted {
+            let _ = self.clear_thread_approval_allowlist(trimmed);
+        }
+        Ok(deleted)
     }
 
     /// Mark older unpinned messages compacted. Bodies stay in SQLite.
@@ -596,13 +660,24 @@ fn load_message_rows_on(
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CopyMode {
+    All,
+    PinsOnly,
+    None,
+}
+
 fn copy_visible_messages(
     tx: &rusqlite::Transaction<'_>,
     source_id: &str,
     dest_id: &str,
+    pins_only: bool,
 ) -> Result<()> {
     let rows = load_message_rows_on(tx, source_id, false)?;
     for row in rows {
+        if pins_only && !row.pinned {
+            continue;
+        }
         let new_id = Uuid::now_v7().to_string();
         let tool_calls_json =
             serde_json::to_string(&row.message.tool_calls).unwrap_or_else(|_| "[]".into());
@@ -861,5 +936,34 @@ mod tests {
             .list_workspace_threads_for_bot("/tmp/p2a", "@botA")
             .unwrap();
         assert!(listed.iter().any(|t| t.mission_task_id == "task-42"));
+    }
+
+    #[test]
+    fn delete_workspace_thread_removes_messages_pins_and_protects_main() {
+        let store = QuelStore::open_in_memory().unwrap();
+        let main = store
+            .ensure_direct_bot_thread("/tmp/p1-del", "@botA")
+            .unwrap();
+        let err = store.delete_workspace_thread(&main.id).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Cannot delete #1 main — use /thread reset to clear it"
+        );
+        assert!(store.get_workspace_thread(&main.id).unwrap().is_some());
+
+        let fork = store
+            .fork_workspace_thread_in_project(&main.id, "@botA", Some("temp-branch"), Some("/tmp/p1-del"))
+            .unwrap();
+        seed(&store, &fork.id, 2);
+        store.pin_thread_text(&fork.id, "must keep").unwrap();
+        assert_eq!(store.list_pinned_messages(&fork.id).unwrap().len(), 1);
+        assert!(!store.list_messages(&fork.id, 10).unwrap().is_empty());
+
+        assert!(store.delete_workspace_thread(&fork.id).unwrap());
+        assert!(!store.delete_workspace_thread(&fork.id).unwrap());
+        assert!(store.get_workspace_thread(&fork.id).unwrap().is_none());
+        assert!(store.list_messages(&fork.id, 10).unwrap().is_empty());
+        assert!(store.list_pinned_messages(&fork.id).unwrap().is_empty());
+        assert!(store.get_workspace_thread(&main.id).unwrap().is_some());
     }
 }

@@ -1,0 +1,7 @@
+name = "brainstorm"
+summary = "3-round structured brainstorming: clarify with 3-option picks, challenge with hard reality, lock concrete trade-offs"
+scope = "on_demand"
+triggers = ["brainstorm", "stress test", "idea", "challenge this", "explore concept", "what should we build"]
+file_globs = []
+max_lessons = 15
+heal_mode = "auto_lessons"

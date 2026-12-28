@@ -644,8 +644,37 @@ impl App {
         }
     }
 
+    pub(super) fn update_active_abilities_for_turn(&mut self, prompt: &str, command: Option<&str>) {
+        let mut engine =
+            quel_core::abilities::AbilityEngine::for_project(Some(self.active_project_dir()));
+        let noop = quel_core::abilities::NoopTieBreaker;
+        let decision = engine.route(prompt, command, &[], &noop);
+        let mut badges = Vec::new();
+        for name in decision
+            .always_loaded
+            .iter()
+            .chain(decision.turn_loaded.iter())
+        {
+            if let Some(bundle) = engine.get(name) {
+                badges.push(crate::ui::subagents::ActiveAbilityBadge {
+                    name: bundle.manifest.name.clone(),
+                    lesson_count: bundle.lesson_count() as u16,
+                    scope: bundle.manifest.scope.as_str().to_string(),
+                });
+            }
+        }
+        self.active_abilities = badges;
+    }
+
     pub(super) fn send_chat_message(&mut self, text: String) {
         self.rotate_tip();
+        self.update_active_abilities_for_turn(&text, None);
+        if !text.trim_start().starts_with('/')
+            && let Some(intent) = quel_core::orchestrator::detect_natural_language_split_intent(&text)
+        {
+            self.open_split_preflight_roster(&intent);
+            return;
+        }
         let attachments = std::mem::take(&mut self.composer_attachments);
         let full_text = if attachments.is_empty() {
             text
@@ -1236,6 +1265,302 @@ impl App {
         }
     }
 
+    /// Dispatch a real ChatTurn for a `/split` or `/split race` worker task inside its isolated worktree.
+    pub fn dispatch_mission_task_turn(
+        &mut self,
+        task: &quel_core::MissionTask,
+        mission: &quel_core::Mission,
+    ) {
+        let prompt = if task.race_group.is_empty() {
+            format!(
+                "Mission ({}) goal: {}\nAssigned track: {}\nAllowed file scope: {}\nWorktree: {}\nComplete this track cleanly and concisely, respecting all pinned constraints and non-goals.",
+                mission.mode,
+                mission.goal,
+                task.title,
+                if task.file_scope.is_empty() {
+                    "repository"
+                } else {
+                    task.file_scope.as_str()
+                },
+                task.worktree_path
+            )
+        } else {
+            format!(
+                "Mission race ({}) goal: {}\nTrack: {}\nIsolated worktree: {}\nSolve the mission goal cleanly in this worktree and verify with tests.",
+                mission.mode, mission.goal, task.title, task.worktree_path
+            )
+        };
+
+        let user_msg = ChatMessage {
+            sender: "Mission".into(),
+            handle: "@mission".into(),
+            timestamp: "now".into(),
+            body: prompt.clone(),
+            thinking: None,
+            thinking_expanded: false,
+            tool_calls: Vec::new(),
+            duration_ms: None,
+            ask_card: None,
+            is_user: true,
+        };
+        if let Some(store) = &self.store {
+            let _ = store.append_message(&task.thread_id, "direct", &user_msg, None);
+            let _ = store.update_mission_task_status(&task.id, "running");
+        }
+        self.thread_messages_cache
+            .entry(task.thread_id.clone())
+            .or_default()
+            .push(user_msg);
+
+        let bot_opt = self
+            .state
+            .bots
+            .iter()
+            .find(|b| b.handle.eq_ignore_ascii_case(&task.bot_handle))
+            .cloned();
+        let active_target_handle = bot_opt
+            .as_ref()
+            .map(|b| b.handle.clone())
+            .unwrap_or_else(|| task.bot_handle.clone());
+        let (runtime, model, effort) = if let Some(ref bot) = bot_opt {
+            let prov = if !bot.provider.trim().is_empty() {
+                bot.provider.clone()
+            } else {
+                bot.runtime.clone()
+            };
+            let mdl = if !bot.model.trim().is_empty() {
+                bot.model.clone()
+            } else {
+                default_model_for_provider(&prov).to_string()
+            };
+            let eff = if !bot.effort.trim().is_empty() {
+                bot.effort.clone()
+            } else {
+                "high".to_string()
+            };
+            (prov, mdl, eff)
+        } else {
+            (
+                self.active_provider.clone(),
+                self.active_model.clone(),
+                self.active_effort.clone(),
+            )
+        };
+        let (runtime, model) = self.route_non_coding_native(bot_opt.as_ref(), runtime, model);
+        let mut system_prompt = bot_opt
+            .as_ref()
+            .map(|b| {
+                build_charter_status_context(
+                    b,
+                    &self.state.bots,
+                    &self.state.kanban_tasks,
+                    &self.state.approvals,
+                )
+            })
+            .unwrap_or_else(|| "You are a helpful, concise Quel engineering worker.".into());
+        if !mission.brief.trim().is_empty() {
+            system_prompt.push_str("\n\n");
+            system_prompt.push_str(&mission.brief);
+        }
+        if let Some(store) = self.store.clone()
+            && let Ok(prelude) = store.compile_thread_prelude_text(&task.thread_id)
+            && !prelude.trim().is_empty()
+        {
+            system_prompt.push_str("\n\n");
+            system_prompt.push_str(&prelude);
+        }
+        let cwd = if task.worktree_path.trim().is_empty() {
+            self.active_project_dir()
+        } else {
+            std::path::PathBuf::from(&task.worktree_path)
+        };
+        let placeholder = ChatMessage {
+            sender: bot_opt
+                .as_ref()
+                .map(|b| b.name.clone())
+                .unwrap_or_else(|| active_target_handle.clone()),
+            handle: active_target_handle.clone(),
+            timestamp: "now".into(),
+            body: String::new(),
+            thinking: None,
+            thinking_expanded: false,
+            tool_calls: Vec::new(),
+            duration_ms: None,
+            ask_card: None,
+            is_user: false,
+        };
+        self.thread_messages_cache
+            .entry(task.thread_id.clone())
+            .or_default()
+            .push(placeholder.clone());
+        if self.thread_matches_active_direct(&task.thread_id) {
+            self.state.direct_messages.push(placeholder);
+        }
+        let prepared = PendingExecutionApproval {
+            thread_id: task.thread_id.clone(),
+            bot_handle: active_target_handle,
+            runtime,
+            model,
+            effort,
+            cwd,
+            system_prompt,
+            user_prompt: prompt.clone(),
+            original_text: prompt,
+            delegation_origin: None,
+            is_kickoff: false,
+        };
+        self.dispatch_prepared_turn(prepared, self.permission_mode);
+    }
+
+    /// Dispatch a native Mission Ability turn directly on the active thread (no blind /split).
+    pub fn dispatch_mission_ability_turn(
+        &mut self,
+        mission: &quel_core::Mission,
+        dossier: &quel_core::orchestrator::PreflightDossier,
+    ) {
+        let ability = quel_core::orchestrator::AbilityKind::from_mode_str(&mission.mode);
+        let Some(thread_id) = self.active_engine_thread_id() else {
+            self.state.status_toast = Some("Open a thread to run a mission".into());
+            return;
+        };
+        let bot_handle = self
+            .resolved_active_bot()
+            .unwrap_or_else(|| "@builder".to_string());
+        let bot_opt = self
+            .state
+            .bots
+            .iter()
+            .find(|b| b.handle.eq_ignore_ascii_case(&bot_handle))
+            .cloned();
+        let active_target_handle = bot_opt
+            .as_ref()
+            .map(|b| b.handle.clone())
+            .unwrap_or_else(|| bot_handle.clone());
+
+        let visible_prompt = format!(
+            "[Mission · {}] {}",
+            ability.badge(),
+            if mission.goal.trim().is_empty() {
+                "Inspect workspace"
+            } else {
+                mission.goal.trim()
+            }
+        );
+        let user_msg = ChatMessage {
+            sender: "You".into(),
+            handle: "@you".into(),
+            timestamp: "now".into(),
+            body: visible_prompt.clone(),
+            thinking: None,
+            thinking_expanded: false,
+            tool_calls: Vec::new(),
+            duration_ms: None,
+            ask_card: None,
+            is_user: true,
+        };
+        if let Some(store) = &self.store {
+            let _ = store.append_message(&thread_id, "direct", &user_msg, None);
+        }
+        self.thread_messages_cache
+            .entry(thread_id.clone())
+            .or_default()
+            .push(user_msg.clone());
+        if self.thread_matches_active_direct(&thread_id) {
+            self.state.direct_messages.push(user_msg);
+        }
+
+        let (runtime, model, effort) = if let Some(ref bot) = bot_opt {
+            let prov = if !bot.provider.trim().is_empty() {
+                bot.provider.clone()
+            } else {
+                bot.runtime.clone()
+            };
+            let mdl = if !bot.model.trim().is_empty() {
+                bot.model.clone()
+            } else {
+                default_model_for_provider(&prov).to_string()
+            };
+            let eff = if !bot.effort.trim().is_empty() {
+                bot.effort.clone()
+            } else {
+                "high".to_string()
+            };
+            (prov, mdl, eff)
+        } else {
+            (
+                self.active_provider.clone(),
+                self.active_model.clone(),
+                self.active_effort.clone(),
+            )
+        };
+        let (runtime, model) = self.route_non_coding_native(bot_opt.as_ref(), runtime, model);
+        let mut system_prompt = bot_opt
+            .as_ref()
+            .map(|b| {
+                build_charter_status_context(
+                    b,
+                    &self.state.bots,
+                    &self.state.kanban_tasks,
+                    &self.state.approvals,
+                )
+            })
+            .unwrap_or_else(|| "You are a helpful, concise Quel engineering assistant.".into());
+        if let Some(store) = self.store.clone()
+            && let Ok(prelude) = store.compile_thread_prelude_text(&thread_id)
+            && !prelude.trim().is_empty()
+        {
+            system_prompt.push_str("\n\n");
+            system_prompt.push_str(&prelude);
+        }
+        let compiled_ability =
+            quel_core::orchestrator::compile_ability_prompt(mission, dossier);
+        system_prompt.push_str("\n\n");
+        system_prompt.push_str(&compiled_ability);
+
+        let placeholder = ChatMessage {
+            sender: bot_opt
+                .as_ref()
+                .map(|b| b.name.clone())
+                .unwrap_or_else(|| active_target_handle.clone()),
+            handle: active_target_handle.clone(),
+            timestamp: "now".into(),
+            body: String::new(),
+            thinking: None,
+            thinking_expanded: false,
+            tool_calls: Vec::new(),
+            duration_ms: None,
+            ask_card: None,
+            is_user: false,
+        };
+        self.thread_messages_cache
+            .entry(thread_id.clone())
+            .or_default()
+            .push(placeholder.clone());
+        if self.thread_matches_active_direct(&thread_id) {
+            self.state.direct_messages.push(placeholder);
+        }
+
+        let effective_mode = if ability.is_read_only() {
+            PermissionMode::Plan
+        } else {
+            self.permission_mode
+        };
+        let prepared = PendingExecutionApproval {
+            thread_id,
+            bot_handle: active_target_handle,
+            runtime,
+            model,
+            effort,
+            cwd: self.active_project_dir(),
+            system_prompt,
+            user_prompt: compiled_ability,
+            original_text: visible_prompt,
+            delegation_origin: None,
+            is_kickoff: false,
+        };
+        self.dispatch_prepared_turn(prepared, effective_mode);
+    }
+
     pub fn dispatch_bot_in_shared_thread(
         &mut self,
         thread_id: &str,
@@ -1723,10 +2048,14 @@ impl App {
         .iter()
         .any(|n| lower_name.contains(n))
         {
-            Some(PendingActionKind::FileEdit {
-                path: summary.clone(),
-                diff_preview: format!("~ {name} {summary}"),
-            })
+            if summary.trim().is_empty() {
+                None
+            } else {
+                Some(PendingActionKind::FileEdit {
+                    path: summary.clone(),
+                    diff_preview: format!("~ {name} {summary}"),
+                })
+            }
         } else if [
             "bash",
             "shell",
@@ -1742,9 +2071,13 @@ impl App {
         .iter()
         .any(|n| lower_name.contains(n))
         {
-            Some(PendingActionKind::ShellCommand {
-                command: summary.clone(),
-            })
+            if summary.trim().is_empty() {
+                None
+            } else {
+                Some(PendingActionKind::ShellCommand {
+                    command: summary.clone(),
+                })
+            }
         } else {
             None
         };
@@ -2255,7 +2588,7 @@ impl App {
             return;
         }
 
-        self.mark_mission_task_for_thread(thread_id, "review");
+        self.complete_mission_task_for_thread(thread_id, "review", &final_body);
         self.state.status_toast = Some(format!("Completed turn ({model})"));
         self.sync_needs_you_osc();
         if !self.is_busy() && self.needs_you_count() == 0 {

@@ -1,0 +1,7 @@
+name = "doc-writer"
+summary = "High-craft open-source and technical documentation (README, CONTRIBUTING, specs, release notes) grounded in real code"
+scope = "on_demand"
+triggers = ["write docs", "readme", "contributing", "documentation", "changelog", "spec doc", "architecture doc"]
+file_globs = ["README.md", "CONTRIBUTING.md", "CHANGELOG.md"]
+max_lessons = 15
+heal_mode = "auto_lessons"

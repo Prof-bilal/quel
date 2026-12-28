@@ -377,6 +377,24 @@ impl QuelStore {
             )?;
             tx.commit()?;
         }
+
+        if current_version < 7 {
+            let tx = conn.transaction()?;
+            let _ = tx.execute(
+                "ALTER TABLE missions ADD COLUMN done_checks_json TEXT NOT NULL DEFAULT '[]'",
+                [],
+            );
+            let _ = tx.execute(
+                "ALTER TABLE missions ADD COLUMN non_goals_json TEXT NOT NULL DEFAULT '[]'",
+                [],
+            );
+            let now = Utc::now().timestamp();
+            tx.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (7, ?1)",
+                params![now],
+            )?;
+            tx.commit()?;
+        }
         Ok(())
     }
 
@@ -1397,7 +1415,7 @@ mod tests {
                 )
             })
             .unwrap();
-        assert_eq!(version, 6);
+        assert_eq!(version, 7);
 
         // Index on threads(project_path) exists
         let has_idx: bool = store
@@ -1465,7 +1483,7 @@ mod tests {
                 )
             })
             .unwrap();
-        assert_eq!(v2, 6);
+        assert_eq!(v2, 7);
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 

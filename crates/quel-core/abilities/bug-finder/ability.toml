@@ -1,0 +1,7 @@
+name = "bug-finder"
+summary = "Deep static and runtime bug hunter targeting race conditions, state drift, edge cases, and future breakage"
+scope = "on_demand"
+triggers = ["find bugs", "bug scan", "why is this failing", "debug", "edge cases", "race condition", "fragile"]
+file_globs = []
+max_lessons = 15
+heal_mode = "auto_lessons"

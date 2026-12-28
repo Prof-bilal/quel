@@ -2268,7 +2268,7 @@ pub async fn dispatch_cli_turn_with_runner_and_session(
             .map(str::to_string);
         let outcome = match protocol {
             pool::DaemonProtocol::AcpJsonRpc => {
-                pool::dispatch_acp_pooled_with_pool(
+                pool::dispatch_acp_pooled_with_permission(
                     pool::global_workspace_pool(),
                     runner,
                     runtime,
@@ -2277,6 +2277,7 @@ pub async fn dispatch_cli_turn_with_runner_and_session(
                     system_prompt,
                     user_prompt,
                     sandbox,
+                    permission_mode,
                     resume.as_deref(),
                     tx.clone(),
                     cancel.clone(),

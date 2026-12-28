@@ -277,8 +277,15 @@ pub fn render_board(frame: &mut Frame, app: &App, area: Rect, focused: bool) {
             theme::amber_bold(),
         )));
         let diff = git_diff_preview(&item.detail);
-        for l in diff.lines().skip(app.board_diff_scroll as usize).take(12) {
-            lines.push(styled_diff_line(l));
+        if diff.trim().is_empty() {
+            lines.push(Line::from(Span::styled(
+                "  (no diff)",
+                theme::muted_style(),
+            )));
+        } else {
+            for l in diff.lines().skip(app.board_diff_scroll as usize).take(12) {
+                lines.push(styled_diff_line(l));
+            }
         }
     }
     if let Some(reason) = &app.approval_reject_reason {
@@ -295,7 +302,7 @@ pub fn render_board(frame: &mut Frame, app: &App, area: Rect, focused: bool) {
     );
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
-            " Tab/←→ tabs · ↑↓ select · Enter jump · y/a/n approve · m merge · x abort · Esc close",
+            " Tab/←→ tabs · ↑↓ select · Enter jump · y/a/n approve · d diff · m merge · x abort · Esc close",
             theme::muted_style(),
         ))),
         chunks[2],

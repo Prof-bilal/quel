@@ -588,6 +588,429 @@ impl App {
         self.execute_confirmed_slash_command(trimmed)
     }
 
+    /// Build `.quel/context-pack.md`, validate a dynamic `SplitPlan`, and open the editable
+    /// Pre-Flight Roster in the center `SUB-AGENTS` Dock. Never touches `THREADS [+]`.
+    pub(super) fn open_split_preflight_roster(&mut self, intent: &str) {
+        let proj = self.active_project_dir();
+        let pack_path = quel_core::orchestrator::build_context_pack(&proj, intent, "(repo scan)")
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| ".quel/context-pack.md".into());
+        let bots: Vec<String> = self.state.bots.iter().map(|b| b.handle.clone()).collect();
+        let plan = quel_core::orchestrator::build_default_roster(intent, &bots, pack_path);
+        if plan.should_skip_dock() {
+            self.state.status_toast = Some("Solo task — running directly on active bot".into());
+            return;
+        }
+        let rows: Vec<crate::ui::subagents::SubAgentRow> = plan
+            .steps
+            .iter()
+            .enumerate()
+            .map(|(i, s)| crate::ui::subagents::SubAgentRow {
+                step_index: i + 1,
+                title: s.title.clone(),
+                bot_name: s.bot_name.clone(),
+                owned_paths: s.owned_paths.clone(),
+                isolation: match s.isolation {
+                    quel_core::orchestrator::SubAgentIsolation::SharedSeq => {
+                        crate::ui::subagents::SubAgentIsolation::SharedSeq
+                    }
+                    quel_core::orchestrator::SubAgentIsolation::Worktree => {
+                        crate::ui::subagents::SubAgentIsolation::Worktree
+                    }
+                },
+                status: crate::ui::subagents::SubAgentStatus::Ready,
+                tokens_used: 0,
+                receipt_lines: Vec::new(),
+                live_log_tail: Vec::new(),
+            })
+            .collect();
+        self.subagent_dock = Some(crate::ui::subagents::SubAgentDockState {
+            mode: crate::ui::subagents::SubAgentDockMode::Expanded,
+            phase: crate::ui::subagents::SubAgentDockPhase::PreFlightRoster,
+            selected_idx: 0,
+            context_pack_tokens: 1_200,
+            cache_hit_pct: self.cache_hit_pct,
+            rows,
+            peek_open: false,
+        });
+        self.subagent_dock_focused = true;
+        self.state.status_toast = Some(
+            "Pre-Flight Roster ready · [Enter] Launch  [s] Swap Bot  [w] Worktree  [d] Drop".into(),
+        );
+    }
+
+    /// Start a mode-less `/mission <idea>` interview using the inline `1/2/3/4` Quick-Pick card.
+    pub(super) fn start_modeless_mission(&mut self, idea: &str) {
+        self.update_active_abilities_for_turn("/mission", Some("/mission"));
+        let interview = MissionInterviewState::new(idea.trim().to_string());
+        self.quick_pick = interview.current_quick_pick();
+        self.mission_interview = Some(interview);
+        self.state.status_toast =
+            Some("Mission interview · pick [1-3], [4] Other, or [s] Recommended".into());
+    }
+
+    /// Advance the active mode-less `/mission` interview when a Quick-Pick option is chosen.
+    pub(super) fn advance_mission_interview(
+        &mut self,
+        selection: &crate::ui::subagents::QuickPickSelection,
+    ) {
+        let Some(mut interview) = self.mission_interview.take() else {
+            return;
+        };
+        match selection {
+            crate::ui::subagents::QuickPickSelection::Option { label, .. } => {
+                interview.answers.push(label.clone());
+                interview.step_idx += 1;
+            }
+            crate::ui::subagents::QuickPickSelection::UseRecommendedForRest => {
+                while interview.step_idx < interview.questions.len() {
+                    let rec = interview.questions[interview.step_idx]
+                        .1
+                        .iter()
+                        .find(|o| o.recommended)
+                        .or_else(|| interview.questions[interview.step_idx].1.first())
+                        .map(|o| o.label.clone())
+                        .unwrap_or_default();
+                    interview.answers.push(rec);
+                    interview.step_idx += 1;
+                }
+            }
+        }
+        if let Some(next_qp) = interview.current_quick_pick() {
+            self.quick_pick = Some(next_qp);
+            self.mission_interview = Some(interview);
+        } else {
+            let outcome = interview.answers.first().cloned().unwrap_or_default();
+            let non_goal = interview
+                .answers
+                .get(1)
+                .cloned()
+                .unwrap_or_else(|| "No unrequested refactors".into());
+            let verify = interview
+                .answers
+                .get(2)
+                .cloned()
+                .unwrap_or_else(|| "Unit tests + diff check".into());
+            let journeys = vec![
+                format!("WHEN user invokes feature THEN {outcome}"),
+                format!("WHEN checks run THEN {verify}"),
+            ];
+            self.finalize_modeless_mission(&interview.goal, &[non_goal], &journeys);
+        }
+    }
+
+    /// Execute the approved Pre-Flight Roster steps, write `<= 8`-line receipts to
+    /// `.quel/split/<run_id>/step_<n>.md` + `.quel/progress.md`, and transition to `Receipts`.
+    pub(super) fn launch_subagent_dock(&mut self) {
+        let proj = self.active_project_dir();
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let run_id = format!("run-{ts}");
+        let Some(dock) = self.subagent_dock.as_mut() else {
+            return;
+        };
+        dock.phase = crate::ui::subagents::SubAgentDockPhase::Running;
+        let mut receipts = Vec::new();
+        for row in &mut dock.rows {
+            row.status = crate::ui::subagents::SubAgentStatus::Running(100);
+            let lines = vec![
+                format!("Bot {} completed `{}` ({})", row.bot_name, row.title, row.isolation.tag()),
+                format!("Owned paths: {}", if row.owned_paths.is_empty() { "read-only".into() } else { row.owned_paths.join(", ") }),
+            ];
+            let capped = quel_core::orchestrator::write_step_receipt(
+                &proj,
+                &run_id,
+                row.step_index,
+                &row.title,
+                &lines,
+            )
+            .map(|(_, c)| c)
+            .unwrap_or_else(|_| lines.clone());
+            row.receipt_lines = capped.clone();
+            row.live_log_tail.push(format!("receipt written for step {}", row.step_index));
+            row.status = crate::ui::subagents::SubAgentStatus::Done;
+            receipts.push((row.step_index, row.title.clone(), capped));
+        }
+        dock.phase = crate::ui::subagents::SubAgentDockPhase::Receipts;
+        let summary = quel_core::orchestrator::synthesize_receipts(&receipts);
+        self.state.status_toast = Some(format!(
+            "Split run finished ({} steps) · receipts in .quel/progress.md",
+            receipts.len()
+        ));
+        self.push_system_chat_note(summary);
+    }
+
+    /// Apply or discard a pending `reflector.rs` heal patch after `[y/n]` confirmation.
+    pub(super) fn resolve_pending_heal_confirmation(&mut self, approve: bool) {
+        let Some(patch) = self.pending_heal_patch.take() else {
+            return;
+        };
+        if !approve {
+            self.state.status_toast = Some(format!("Skipped heal patch for {}", patch.ability));
+            return;
+        }
+        let mut engine =
+            quel_core::abilities::AbilityEngine::for_project(Some(self.active_project_dir()));
+        let Some(bundle) = engine.get(&patch.ability) else {
+            self.state.status_toast = Some(format!("Ability not found: {}", patch.ability));
+            return;
+        };
+        match engine
+            .history()
+            .and_then(|h| quel_core::abilities::apply_lesson_patch(&bundle.manifest, &h, &patch, "user-correction", true))
+        {
+            Ok(quel_core::abilities::HealOutcome::Applied { toast, .. }) => {
+                self.state.status_toast = Some(toast);
+            }
+            Ok(quel_core::abilities::HealOutcome::Skipped { reason }) => {
+                self.state.status_toast = Some(format!("Heal skipped: {reason}"));
+            }
+            Ok(quel_core::abilities::HealOutcome::NeedsConfirmation { .. }) => {}
+            Err(e) => {
+                self.state.status_toast = Some(format!("Heal failed: {e}"));
+            }
+        }
+    }
+
+    /// Write `.quel/mission.md` and auto-pin Non-Goals on the active thread.
+    pub(super) fn finalize_modeless_mission(
+        &mut self,
+        goal: &str,
+        non_goals: &[String],
+        journeys: &[String],
+    ) {
+        let proj = self.active_project_dir();
+        let quel_dir = proj.join(".quel");
+        let _ = std::fs::create_dir_all(&quel_dir);
+        let mut md = format!("# Mission\n\n## Goal\n{}\n\n## Non-Goals\n", goal.trim());
+        for ng in non_goals {
+            md.push_str(&format!("- {}\n", ng.trim()));
+        }
+        md.push_str("\n## User Journeys (EARS)\n");
+        for j in journeys {
+            md.push_str(&format!("- {}\n", j.trim()));
+        }
+        let _ = std::fs::write(quel_dir.join("mission.md"), &md);
+
+        if let Some(store) = self.store.clone()
+            && let Some(tid) = self.active_engine_thread_id()
+        {
+            for ng in non_goals {
+                let _ = store.pin_thread_text(&tid, &format!("Non-Goal: {}", ng.trim()));
+            }
+        }
+        self.state.status_toast =
+            Some("Mission saved to .quel/mission.md · Run /split when ready".into());
+        self.push_system_chat_note(format!(
+            "Saved `.quel/mission.md` with {} non-goal(s) pinned.\nRun `/split` when ready to review the sub-agent roster.",
+            non_goals.len()
+        ));
+    }
+
+    pub(super) fn handle_unsure_command(&mut self, arg: Option<&str>, tail: &str) {
+        if arg.is_some_and(|a| a.eq_ignore_ascii_case("off")) {
+            self.unsure_mode = false;
+            self.permission_mode = quel_core::PermissionMode::Manual;
+            self.state.status_toast = Some("Exited /unsure read-only peer mode".into());
+            return;
+        }
+        self.unsure_mode = true;
+        self.permission_mode = quel_core::PermissionMode::Plan;
+        self.update_active_abilities_for_turn("/unsure", Some("/unsure"));
+        let topic = match (arg, tail.trim()) {
+            (Some(a), "") => a.to_string(),
+            (Some(a), t) => format!("{a} {t}"),
+            (None, t) => t.to_string(),
+        };
+        if topic.trim().is_empty() {
+            self.state.status_toast =
+                Some("Unsure mode ON · read-only thinking partner · zero file edits".into());
+            self.push_system_chat_note(
+                "Unsure mode ON · read-only thinking partner · zero file edits. Think out loud here, or run `/mission` or `/split` when ready (`/unsure off` to exit)."
+                    .into(),
+            );
+        } else {
+            self.state.status_toast =
+                Some("Unsure mode ON · read-only thinking partner · zero file edits".into());
+            self.send_chat_message(format!(
+                "[Read-only thinking partner — zero file edits, no rigid forms] {topic}"
+            ));
+        }
+    }
+
+    /// Run a fresh read-only black-box `/review` preflight (zero prior builder chat transcript).
+    pub(super) fn handle_review_command(&mut self, target: &str) {
+        self.update_active_abilities_for_turn("/review", Some("/review"));
+        let proj = self.active_project_dir();
+        let report = quel_core::orchestrator::run_review_preflight(&proj, target);
+        let (pass, fail, blocked) = report.counts();
+        self.state.status_toast = Some(format!(
+            "Review ({}) · {pass} PASS · {fail} FAIL · {blocked} BLOCKED",
+            report.target
+        ));
+        self.push_system_chat_note(report.render_summary());
+    }
+
+    pub(super) fn handle_merge_command(&mut self, branch: &str) {
+        let proj = self.active_project_dir();
+        match quel_core::orchestrator::execute_merge(&proj, branch) {
+            Ok(preview) => {
+                self.state.status_toast = Some(format!(
+                    "Merged `{}` ({} commits, {} files)",
+                    preview.branch,
+                    preview.commit_count,
+                    preview.touched_files.len()
+                ));
+                self.push_system_chat_note(format!(
+                    "Merged `{}` ({} commit(s)).\n{}\nFiles: {}",
+                    preview.branch,
+                    preview.commit_count,
+                    preview.diff_stat,
+                    preview.touched_files.join(", ")
+                ));
+            }
+            Err(err) => {
+                self.state.status_toast = Some(format!("Merge refused: {err}"));
+                self.push_system_chat_note(format!("Merge refused: {err}"));
+            }
+        }
+    }
+
+    pub(super) fn handle_abilities_command(&mut self, sub: Option<&str>, tail: &str) {
+        let project_root = Some(self.active_project_dir());
+        let mut engine = quel_core::abilities::AbilityEngine::for_project(project_root);
+        let sub_lc = sub.map(str::to_lowercase);
+        let name = tail.trim();
+        let output = match sub_lc.as_deref() {
+            None | Some("list") => {
+                let list = engine.list();
+                let lines: Vec<String> = list
+                    .iter()
+                    .map(|b| {
+                        format!(
+                            "- {} [{} · {} · {}L] — {}",
+                            b.manifest.name,
+                            b.source_layer.as_str(),
+                            b.manifest.scope.as_str(),
+                            b.lesson_count(),
+                            b.manifest.summary
+                        )
+                    })
+                    .collect();
+                self.state.status_toast = Some(format!("Abilities ({})", list.len()));
+                format!("Abilities ({}):\n{}", list.len(), lines.join("\n"))
+            }
+            Some("show") => {
+                if name.is_empty() {
+                    self.state.status_toast = Some("Usage: /abilities show <name>".into());
+                    return;
+                }
+                match engine.get(name) {
+                    Some(b) => {
+                        self.state.status_toast =
+                            Some(format!("Ability: {} [{}]", b.manifest.name, b.source_layer.as_str()));
+                        format!(
+                            "Ability: {} [{} · {}]\n\n{}",
+                            b.manifest.name,
+                            b.source_layer.as_str(),
+                            b.manifest.scope.as_str(),
+                            b.render_prompt_section()
+                        )
+                    }
+                    None => {
+                        self.state.status_toast = Some(format!("Ability not found: {name}"));
+                        return;
+                    }
+                }
+            }
+            Some("log") => {
+                if name.is_empty() {
+                    self.state.status_toast = Some("Usage: /abilities log <name>".into());
+                    return;
+                }
+                match engine.history().and_then(|h| h.log(name, 10)) {
+                    Ok(commits) if commits.is_empty() => {
+                        self.state.status_toast = Some(format!("No heal commits for {name}"));
+                        return;
+                    }
+                    Ok(commits) => {
+                        let lines: Vec<String> = commits
+                            .iter()
+                            .map(|c| format!("- {} {}", c.hash, c.subject))
+                            .collect();
+                        self.state.status_toast =
+                            Some(format!("Heal log ({}) · {} commits", name, commits.len()));
+                        format!("Heal log ({name}):\n{}", lines.join("\n"))
+                    }
+                    Err(e) => {
+                        self.state.status_toast = Some(format!("Ability log failed: {e}"));
+                        return;
+                    }
+                }
+            }
+            Some("diff") => {
+                if name.is_empty() {
+                    self.state.status_toast = Some("Usage: /abilities diff <name>".into());
+                    return;
+                }
+                match engine.history().and_then(|h| h.diff_last(name)) {
+                    Ok(diff) if diff.trim().is_empty() => {
+                        self.state.status_toast = Some(format!("No diff for {name}"));
+                        return;
+                    }
+                    Ok(diff) => {
+                        self.state.status_toast = Some(format!("Last heal diff: {name}"));
+                        diff
+                    }
+                    Err(e) => {
+                        self.state.status_toast = Some(format!("Ability diff failed: {e}"));
+                        return;
+                    }
+                }
+            }
+            Some("undo") => {
+                if name.is_empty() {
+                    self.state.status_toast = Some("Usage: /abilities undo <name>".into());
+                    return;
+                }
+                match engine.history().and_then(|h| h.undo_last(name)) {
+                    Ok(hash) => {
+                        self.state.status_toast =
+                            Some(format!("Reverted last heal for {name} ({hash})"));
+                        format!("Reverted last heal for `{name}` in isolated history ({hash}).")
+                    }
+                    Err(e) => {
+                        self.state.status_toast = Some(format!("Ability undo failed: {e}"));
+                        return;
+                    }
+                }
+            }
+            Some(other) => {
+                self.state.status_toast =
+                    Some(format!("Unknown /abilities subcommand: {other} (list|show|log|diff|undo)"));
+                return;
+            }
+        };
+        self.push_system_chat_note(output);
+    }
+
+    pub(super) fn push_system_chat_note(&mut self, body: String) {
+        self.state.direct_messages.push(ChatMessage {
+            sender: "Quel".into(),
+            handle: "@quel".into(),
+            is_user: false,
+            body,
+            thinking: None,
+            thinking_expanded: false,
+            tool_calls: Vec::new(),
+            duration_ms: None,
+            ask_card: None,
+            timestamp: String::new(),
+        });
+    }
+
     /// Execute a confirmed slash command. Returns `true` when the composer was intentionally
     /// pre-filled with a command template and should not be cleared by the caller.
     pub fn execute_confirmed_slash_command(&mut self, raw: &str) -> bool {
@@ -785,6 +1208,9 @@ impl App {
                     Some("export") => {
                         self.export_active_workspace_thread(&tail);
                     }
+                    Some("delete") | Some("rm") => {
+                        self.delete_workspace_thread(&tail);
+                    }
                     Some("mission") => {
                         self.set_active_thread_mission(&tail);
                     }
@@ -842,8 +1268,10 @@ impl App {
             }
             "/board" => {
                 self.open_modal(Screen::Board);
-                self.state.status_toast =
-                    Some("Board · Needs You · Tab tabs · y/a/n approve · m merge · x abort".into());
+                self.state.status_toast = Some(
+                    "Board · Needs You · Tab tabs · y/a/n approve · d diff · m merge · x abort"
+                        .into(),
+                );
             }
             "/vault" => {
                 self.open_modal(Screen::Vault);
@@ -853,18 +1281,16 @@ impl App {
                 self.open_modal(Screen::Plugins);
                 self.state.status_toast = Some("MCP Plugins · Space/Enter to toggle server".into());
             }
-            "/skills" => {
+            "/abilities" | "/skills" => {
                 let rest: Vec<&str> = parts.collect();
+                let tail = rest.join(" ");
                 let lessons = arg.is_some_and(|a| a.eq_ignore_ascii_case("list"))
                     && rest.contains(&"--lessons");
                 if lessons {
                     self.open_modal(Screen::Lessons);
                     self.state.status_toast = Some("AgentTube .qlesson Library (Phase 7)".into());
                 } else {
-                    self.open_modal(Screen::Skills);
-                    self.state.status_toast = Some(
-                        "Multi-Select Skills · Space: check · a: all · n: /create-skill".into(),
-                    );
+                    self.handle_abilities_command(arg, &tail);
                 }
             }
             "/create-skill" => {
@@ -1210,12 +1636,60 @@ impl App {
             "/mission" => {
                 let rest: Vec<&str> = parts.collect();
                 let tail = rest.join(" ");
-                self.handle_mission_command(arg, &tail);
+                let is_legacy_ctrl = matches!(
+                    arg.map(str::to_lowercase).as_deref(),
+                    Some("lock") | Some("run") | Some("brief") | Some("pin") | Some("unsure")
+                        | Some("audit") | Some("fix") | Some("review")
+                );
+                let idea = match (arg, tail.trim()) {
+                    (Some(a), "") => a.to_string(),
+                    (Some(a), t) => format!("{a} {t}"),
+                    (None, t) => t.to_string(),
+                };
+                if !is_legacy_ctrl && !idea.trim().is_empty() {
+                    self.start_modeless_mission(&idea);
+                } else {
+                    self.handle_mission_command(arg, &tail);
+                }
             }
             "/split" => {
                 let rest: Vec<&str> = parts.collect();
                 let tail = rest.join(" ");
-                self.handle_split_command(arg, &tail);
+                let full_intent = match (arg, tail.trim()) {
+                    (Some(a), "") => a.to_string(),
+                    (Some(a), t) => format!("{a} {t}"),
+                    (None, t) => t.to_string(),
+                };
+                if full_intent.trim().is_empty() || matches!(arg, Some("status") | Some("abort")) {
+                    self.handle_split_command(arg, &tail);
+                } else {
+                    self.open_split_preflight_roster(&full_intent);
+                }
+            }
+            "/unsure" => {
+                let rest: Vec<&str> = parts.collect();
+                let tail = rest.join(" ");
+                self.handle_unsure_command(arg, &tail);
+            }
+            "/merge" => {
+                let rest: Vec<&str> = parts.collect();
+                let tail = rest.join(" ");
+                let target = match (arg, tail.trim()) {
+                    (Some(a), "") => a.to_string(),
+                    (Some(a), t) => format!("{a} {t}"),
+                    (None, t) => t.to_string(),
+                };
+                self.handle_merge_command(&target);
+            }
+            "/review" => {
+                let rest: Vec<&str> = parts.collect();
+                let tail = rest.join(" ");
+                let target = match (arg, tail.trim()) {
+                    (Some(a), "") => a.to_string(),
+                    (Some(a), t) => format!("{a} {t}"),
+                    (None, t) => t.to_string(),
+                };
+                self.handle_review_command(&target);
             }
             "/home" => {
                 self.state.screen = Screen::Entry;

@@ -1,0 +1,7 @@
+name = "mission-architect"
+summary = "Mode-less /mission planner: research-first 3-option interview, 1-page EARS mission.md, and editable /split roster"
+scope = "command_only"
+triggers = ["/mission", "/split", "mission.md", "context-pack"]
+file_globs = []
+max_lessons = 15
+heal_mode = "auto_lessons"

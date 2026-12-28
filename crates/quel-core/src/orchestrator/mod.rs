@@ -1,6 +1,26 @@
+pub mod abilities;
 pub mod delegation;
+pub mod merge;
 pub mod mission;
 pub mod onboarding;
+pub mod review;
+pub mod split;
+
+pub use abilities::{
+    AbilityKind, PreflightDossier, compile_ability_prompt, run_ability_preflight,
+};
+pub use merge::{MergePreview, execute_merge, preview_merge};
+pub use review::{
+    JourneyVerdict, ReviewReport, check_prereq_verdict, check_verifier_write_path,
+    run_review_preflight, validate_e2e_script_anti_cheat,
+};
+pub use split::{
+    ConvergenceMode, MAX_READ_ONLY_WORKERS, MAX_RECEIPT_LINES, MAX_WRITE_WORKTREE_WORKERS,
+    SplitKind, SplitMode, SplitPlan, SplitStep, SubAgentIsolation, black_box_verify_step,
+    build_context_pack, build_default_roster, detect_natural_language_split_intent,
+    resolve_worker_prompt_slots, synthesize_receipts, validate_and_normalize_plan,
+    write_step_receipt,
+};
 
 pub use delegation::{
     DelegationError, DelegationHandoff, MAX_DELEGATION_DEPTH, build_delegation_handoff,

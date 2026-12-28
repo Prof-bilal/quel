@@ -914,13 +914,23 @@ pub fn command_prefix_for_allowlist(cmd: &str) -> Option<String> {
 pub fn risk_card_for_pending(card: &PendingActionApproval) -> ApprovalRiskCard {
     match &card.kind {
         PendingActionKind::ShellCommand { command } => {
-            ApprovalRiskCard::from_exec(&card.bot_handle, command)
+            let cmd = if command.trim().is_empty() {
+                "<shell command>"
+            } else {
+                command.as_str()
+            };
+            ApprovalRiskCard::from_exec(&card.bot_handle, cmd)
         }
         PendingActionKind::WardenEgressBlocked { host, .. } => {
             ApprovalRiskCard::from_egress(&card.bot_handle, host)
         }
         PendingActionKind::FileEdit { path, .. } => {
-            ApprovalRiskCard::from_write(&card.bot_handle, path, 1)
+            let p = if path.trim().is_empty() {
+                "<workspace file>"
+            } else {
+                path.as_str()
+            };
+            ApprovalRiskCard::from_write(&card.bot_handle, p, 1)
         }
         PendingActionKind::CreatePrivilegedBot { bot, .. } => ApprovalRiskCard {
             bot_handle: card.bot_handle.clone(),
@@ -1308,6 +1318,90 @@ pub struct PendingVideoPlan {
     pub display_text: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct MissionInterviewState {
+    pub goal: String,
+    pub step_idx: usize,
+    pub answers: Vec<String>,
+    pub questions: Vec<(String, Vec<crate::ui::subagents::QuickPickOption>)>,
+}
+
+impl MissionInterviewState {
+    pub fn new(goal: String) -> Self {
+        use crate::ui::subagents::QuickPickOption;
+        Self {
+            goal,
+            step_idx: 0,
+            answers: Vec::new(),
+            questions: vec![
+                (
+                    "Primary user outcome?".into(),
+                    vec![
+                        QuickPickOption {
+                            label: "Smallest working MVP with real tests".into(),
+                            recommended: true,
+                        },
+                        QuickPickOption {
+                            label: "Hardened production-ready slice".into(),
+                            recommended: false,
+                        },
+                        QuickPickOption {
+                            label: "Prototype to validate the idea".into(),
+                            recommended: false,
+                        },
+                    ],
+                ),
+                (
+                    "Main non-goal to pin?".into(),
+                    vec![
+                        QuickPickOption {
+                            label: "No unrequested refactors or extra dependencies".into(),
+                            recommended: true,
+                        },
+                        QuickPickOption {
+                            label: "No cloud telemetry or external auth".into(),
+                            recommended: false,
+                        },
+                        QuickPickOption {
+                            label: "No UI redesign outside target screen".into(),
+                            recommended: false,
+                        },
+                    ],
+                ),
+                (
+                    "Verification bar?".into(),
+                    vec![
+                        QuickPickOption {
+                            label: "Unit tests + real CLI/PTY black-box check".into(),
+                            recommended: true,
+                        },
+                        QuickPickOption {
+                            label: "Unit tests only (fast local check)".into(),
+                            recommended: false,
+                        },
+                        QuickPickOption {
+                            label: "Full E2E + diff audit before /merge".into(),
+                            recommended: false,
+                        },
+                    ],
+                ),
+            ],
+        }
+    }
+
+    pub fn current_quick_pick(&self) -> Option<crate::ui::subagents::QuickPickState> {
+        let (question, options) = self.questions.get(self.step_idx)?;
+        Some(crate::ui::subagents::QuickPickState {
+            step: (self.step_idx + 1) as u8,
+            total: self.questions.len() as u8,
+            question: question.clone(),
+            options: options.clone(),
+            allow_other: true,
+            typing_other: false,
+        })
+    }
+}
+
 pub struct App {
     pub state: QuelState,
     pub focus: FocusPane,
@@ -1367,6 +1461,24 @@ pub struct App {
     pub sidebar_open: bool,
     /// Right THREADS column; shown when open and the terminal is at least 118 cols.
     pub threads_sidebar_open: bool,
+    /// Bottom-right ABILITIES mini-strip badges for the current turn.
+    pub active_abilities: Vec<crate::ui::subagents::ActiveAbilityBadge>,
+    /// Optional collapsible SUB-AGENTS dock anchored above the input divider.
+    pub subagent_dock: Option<crate::ui::subagents::SubAgentDockState>,
+    /// Whether keyboard navigation is currently focused inside the SUB-AGENTS dock.
+    pub subagent_dock_focused: bool,
+    /// Optional inline 1/2/3/4 Quick-Pick card for `/mission` & `brainstorm`.
+    pub quick_pick: Option<crate::ui::subagents::QuickPickState>,
+    /// Latest selection emitted by the Quick-Pick card for downstream phases to consume.
+    pub last_quick_pick_event: Option<crate::ui::subagents::QuickPickSelection>,
+    /// Active mode-less `/mission` interview state driving `quick_pick` -> `.quel/mission.md`.
+    pub mission_interview: Option<MissionInterviewState>,
+    /// Lightweight read-only peer mode toggled by `/unsure [topic|off]`.
+    pub unsure_mode: bool,
+    /// Pending `reflector.rs` heal patch waiting for `[y/n]` confirmation.
+    pub pending_heal_patch: Option<quel_core::abilities::LessonPatch>,
+    /// Prompt cache hit percentage displayed in the top status bar (`—` when `None`).
+    pub cache_hit_pct: Option<u8>,
 
     // Multi-session concurrent background PTY playground manager (replaces blocking TTY handoff)
     pub pty_manager: crate::pty_manager::PtyManager,
@@ -1540,6 +1652,15 @@ impl App {
             custom_add_form: None,
             sidebar_open: true,
             threads_sidebar_open: true,
+            active_abilities: Vec::new(),
+            subagent_dock: None,
+            subagent_dock_focused: false,
+            quick_pick: None,
+            last_quick_pick_event: None,
+            mission_interview: None,
+            unsure_mode: false,
+            pending_heal_patch: None,
+            cache_hit_pct: None,
             pty_manager: crate::pty_manager::PtyManager::default(),
             help_open: false,
             active_modal: None,
@@ -1773,7 +1894,7 @@ impl App {
             .unwrap_or_default();
         if workspace_threads.is_empty()
             && let Ok(t) =
-                store.ensure_default_workspace_thread(&active_proj_path, &default_bot_for_thread)
+                store.ensure_direct_bot_thread(&active_proj_path, &default_bot_for_thread)
         {
             workspace_threads.push(t);
         }
@@ -1828,6 +1949,15 @@ impl App {
             custom_add_form: None,
             sidebar_open: true,
             threads_sidebar_open: true,
+            active_abilities: Vec::new(),
+            subagent_dock: None,
+            subagent_dock_focused: false,
+            quick_pick: None,
+            last_quick_pick_event: None,
+            mission_interview: None,
+            unsure_mode: false,
+            pending_heal_patch: None,
+            cache_hit_pct: None,
             pty_manager: crate::pty_manager::PtyManager::default(),
             help_open: false,
             active_modal: None,
@@ -2001,16 +2131,21 @@ impl App {
     pub fn reload_workspace_threads_for_bot(&mut self, bot_handle: &str) {
         let handle = quel_core::store::normalize_bot_handle(bot_handle);
         let proj_path = self.active_project_dir().to_string_lossy().into_owned();
+        let prev_id = self
+            .workspace_threads
+            .get(self.active_thread_idx)
+            .map(|t| t.id.clone());
         if let Some(store) = &self.store {
-            let _ = store.ensure_direct_bot_thread(&proj_path, &handle);
             let mut threads = store
                 .list_workspace_threads_for_bot(&proj_path, &handle)
                 .unwrap_or_default();
             if threads.is_empty()
-                && let Ok(t) = store.ensure_default_workspace_thread(&proj_path, &handle)
+                && let Ok(t) = store.ensure_direct_bot_thread(&proj_path, &handle)
             {
                 threads.push(t);
             }
+            let mut seen = std::collections::HashSet::new();
+            threads.retain(|t| seen.insert(t.id.clone()));
             self.workspace_threads = threads;
         } else {
             let owned: Vec<WorkspaceThread> = self
@@ -2031,7 +2166,7 @@ impl App {
                     id: format!("direct:{handle}"),
                     project_path: proj_path,
                     default_bot_handle: handle.clone(),
-                    title: "default".into(),
+                    title: "main".into(),
                     owner_bot_id: handle,
                     ..WorkspaceThread::default()
                 }]
@@ -2039,7 +2174,11 @@ impl App {
                 owned
             };
         }
-        if self.active_thread_idx >= self.workspace_threads.len() {
+        if let Some(prev) = prev_id
+            && let Some(pos) = self.workspace_threads.iter().position(|t| t.id == prev)
+        {
+            self.active_thread_idx = pos;
+        } else {
             self.active_thread_idx = 0;
         }
         self.thread_switcher_cursor = self.active_thread_idx;
@@ -2059,6 +2198,24 @@ impl App {
             "THREADS column shown (Ctrl+Shift+T or Ctrl+R to hide)".into()
         } else {
             "THREADS column hidden (Ctrl+Shift+T or Ctrl+R to show)".into()
+        });
+    }
+
+    pub fn toggle_subagent_dock(&mut self) {
+        let Some(dock) = self.subagent_dock.as_mut() else {
+            self.state.status_toast = Some("No active sub-agents".into());
+            return;
+        };
+        dock.toggle_collapse();
+        self.subagent_dock_focused = dock.mode == crate::ui::subagents::SubAgentDockMode::Expanded;
+        self.state.status_toast = Some(match dock.mode {
+            crate::ui::subagents::SubAgentDockMode::Expanded => {
+                "SUB-AGENTS dock expanded (Ctrl+S to collapse)".into()
+            }
+            crate::ui::subagents::SubAgentDockMode::Collapsed => {
+                "SUB-AGENTS dock collapsed (Ctrl+S to expand)".into()
+            }
+            crate::ui::subagents::SubAgentDockMode::Hidden => "SUB-AGENTS dock hidden".into(),
         });
     }
 
@@ -2700,6 +2857,85 @@ impl App {
                 self.thread_messages_cache.remove(&tid);
             }
             self.load_direct_history(&bot_handle);
+        }
+    }
+
+    pub fn delete_workspace_thread(&mut self, target: &str) {
+        let trimmed = target.trim();
+        if trimmed.is_empty() {
+            self.state.status_toast = Some("Usage: /thread delete <id|name>".into());
+            return;
+        }
+        let idx = if trimmed == "#1" {
+            Some(0).filter(|i| *i < self.workspace_threads.len())
+        } else if let Ok(n) = trimmed.trim_start_matches('#').parse::<usize>()
+            && n >= 1
+            && n <= self.workspace_threads.len()
+        {
+            Some(n - 1)
+        } else {
+            let lower = trimmed.to_lowercase();
+            self.workspace_threads
+                .iter()
+                .position(|t| t.id == trimmed || t.title.eq_ignore_ascii_case(trimmed))
+                .or_else(|| {
+                    self.workspace_threads
+                        .iter()
+                        .position(|t| t.title.to_lowercase().contains(&lower))
+                })
+        };
+        let Some(idx) = idx else {
+            self.state.status_toast = Some(format!("Thread not found: {trimmed}"));
+            return;
+        };
+        let target_thread = self.workspace_threads[idx].clone();
+        let is_root_main = idx == 0
+            || target_thread
+                .id
+                .strip_prefix("direct:")
+                .is_some_and(|rest| !rest.is_empty() && !rest.contains(':'));
+        if is_root_main {
+            self.state.status_toast =
+                Some("Cannot delete #1 main — use /thread reset to clear it".into());
+            return;
+        }
+        if self.has_running_turn_in_thread(&target_thread.id) {
+            self.cancel_thread_turn(&target_thread.id);
+        }
+        let was_active = idx == self.active_thread_idx;
+        let bot = self
+            .resolved_active_bot()
+            .unwrap_or_else(|| "@builder".to_string());
+        if let Some(store) = self.store.clone() {
+            match store.delete_workspace_thread(&target_thread.id) {
+                Ok(true) => {
+                    self.reload_workspace_threads_for_bot(&bot);
+                    if was_active {
+                        self.reload_focused_thread_history();
+                    }
+                    self.state.status_toast =
+                        Some(format!("Deleted thread · {}", target_thread.title));
+                }
+                Ok(false) => {
+                    self.reload_workspace_threads_for_bot(&bot);
+                    self.state.status_toast =
+                        Some(format!("Thread not found: {}", target_thread.title));
+                }
+                Err(err) => {
+                    self.state.status_toast = Some(err.to_string());
+                }
+            }
+        } else {
+            let prev_id = self
+                .workspace_threads
+                .get(self.active_thread_idx)
+                .map(|t| t.id.clone());
+            self.workspace_threads.remove(idx);
+            self.active_thread_idx = prev_id
+                .and_then(|prev| self.workspace_threads.iter().position(|t| t.id == prev))
+                .unwrap_or(0);
+            self.thread_switcher_cursor = self.active_thread_idx;
+            self.state.status_toast = Some(format!("Deleted thread · {}", target_thread.title));
         }
     }
 
@@ -3374,6 +3610,64 @@ impl App {
         }
     }
 
+    /// Mark a mission worker task complete and roll up a concise summary onto the parent thread.
+    pub fn complete_mission_task_for_thread(
+        &mut self,
+        thread_id: &str,
+        status: &str,
+        summary: &str,
+    ) {
+        self.mark_mission_task_for_thread(thread_id, status);
+        let Some(store) = self.store.clone() else {
+            return;
+        };
+        let proj = self.active_project_dir().to_string_lossy().into_owned();
+        let Ok(tasks) = store.list_mission_tasks_for_project(&proj) else {
+            return;
+        };
+        let Some(task) = tasks.into_iter().find(|t| t.thread_id == thread_id) else {
+            return;
+        };
+        let Ok(Some(worker_thread)) = store.get_workspace_thread(thread_id) else {
+            return;
+        };
+        let parent_id = worker_thread.parent_thread_id.trim().to_string();
+        if parent_id.is_empty() || parent_id == thread_id {
+            return;
+        }
+        let clipped: String = summary.trim().chars().take(360).collect();
+        let rollup_body = format!(
+            "[Worker summary · {} ({})] {}",
+            task.title,
+            task.bot_handle,
+            if clipped.is_empty() {
+                "Finished turn (ready for review)."
+            } else {
+                clipped.as_str()
+            }
+        );
+        let rollup_msg = quel_core::ChatMessage {
+            sender: format!("Worker {}", task.title),
+            handle: task.bot_handle.clone(),
+            timestamp: "now".into(),
+            body: rollup_body,
+            thinking: None,
+            thinking_expanded: false,
+            tool_calls: Vec::new(),
+            duration_ms: None,
+            ask_card: None,
+            is_user: false,
+        };
+        let _ = store.append_message(&parent_id, "direct", &rollup_msg, None);
+        self.thread_messages_cache
+            .entry(parent_id.clone())
+            .or_default()
+            .push(rollup_msg.clone());
+        if self.thread_matches_active_direct(&parent_id) {
+            self.state.direct_messages.push(rollup_msg);
+        }
+    }
+
     pub fn handle_mission_command(&mut self, arg: Option<&str>, tail: &str) {
         match arg.map(|s| s.to_ascii_lowercase()).as_deref() {
             None => {
@@ -3395,43 +3689,173 @@ impl App {
                 self.start_mission_mode(parsed, tail);
             }
             Some(other) => {
-                self.state.status_toast = Some(format!(
-                    "Unknown mission mode '{other}' · plan|build|review|fix|race|unsure"
-                ));
+                let goal = if tail.trim().is_empty() {
+                    other.to_string()
+                } else {
+                    format!("{other} {}", tail.trim())
+                };
+                self.start_modeless_mission(&goal);
             }
         }
     }
 
+    pub fn active_mission_ability_badge(&self) -> Option<String> {
+        let id = self.active_mission_id.as_deref()?;
+        let store = self.store.as_ref()?;
+        let mission = store.get_mission(id).ok().flatten()?;
+        if mission.status == "done" || mission.status == "aborted" {
+            return None;
+        }
+        let ability = quel_core::orchestrator::AbilityKind::from_mode_str(&mission.mode);
+        Some(ability.badge().to_string())
+    }
+
     pub fn start_mission_mode(&mut self, mode: quel_core::MissionMode, goal: &str) {
         self.mission_picker_open = false;
+        if !matches!(self.state.screen, Screen::DirectChat { .. })
+            && let Some(bot) = self.resolved_active_bot()
+        {
+            self.open_direct_chat(&bot);
+        }
+        let effective_goal = if goal.trim().is_empty() && mode == quel_core::MissionMode::Review {
+            "Review the entire codebase for bugs, edge cases, panics, and test gaps"
+        } else {
+            goal.trim()
+        };
         let Some(runner) = self.mission_runner() else {
             self.state.status_toast = Some("Mission requires the live store".into());
             return;
         };
-        match runner.start(mode, goal) {
+        match runner.start(mode, effective_goal) {
             Ok(mission) => {
                 self.active_mission_id = Some(mission.id.clone());
-                if mission.status == "clarifying" {
+                self.mission_brief_open = false;
+                if mode == quel_core::MissionMode::Unsure && mission.goal.trim().is_empty() {
                     self.mission_clarify_id = Some(mission.id.clone());
-                    self.mission_brief_open = true;
-                    self.state.status_toast = Some(format!(
-                        "Unsure · repo pulse · {}",
-                        mission.repo_pulse.chars().take(80).collect::<String>()
-                    ));
+                    self.focus = FocusPane::Composer;
+                    self.state.status_toast = Some(
+                        "Brainstorm · type your idea in the composer and press Enter".into(),
+                    );
                 } else {
                     self.mission_clarify_id = None;
-                    self.mission_brief_open = true;
-                    self.state.status_toast = Some(format!(
-                        "Mission Brief · {} · {} · Enter to /split",
-                        mode.as_str(),
-                        mission.goal
-                    ));
+                    self.sync_mission_non_goal_pins(&mission);
+                    self.execute_active_mission_ability();
                 }
             }
             Err(err) => {
                 self.state.status_toast = Some(format!("Mission failed: {err}"));
             }
         }
+    }
+
+    fn sync_mission_non_goal_pins(&mut self, mission: &quel_core::Mission) {
+        if let (Some(store), Some(tid)) = (self.store.clone(), self.active_engine_thread_id()) {
+            let _ = store.unpin_mission_non_goals(&tid);
+            let existing_pins: Vec<String> = store
+                .list_pinned_messages(&tid)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|m| m.body)
+                .collect();
+            for ng in &mission.non_goals {
+                let pin_text = format!("Non-Goal: {ng}");
+                if !existing_pins.iter().any(|p| p == &pin_text) {
+                    let _ = store.pin_thread_text(&tid, &pin_text);
+                }
+            }
+            self.reload_workspace_threads_for_active_project();
+            self.reload_focused_thread_history();
+        }
+    }
+
+    pub fn execute_active_mission_ability(&mut self) {
+        let Some(id) = self.active_mission_id.clone() else {
+            self.state.status_toast = Some("No active mission · /mission first".into());
+            return;
+        };
+        let Some(store) = self.store.clone() else {
+            return;
+        };
+        let Ok(Some(mission)) = store.get_mission(&id) else {
+            self.state.status_toast = Some("Active mission not found".into());
+            return;
+        };
+        let ability = quel_core::orchestrator::AbilityKind::from_mode_str(&mission.mode);
+        let proj = self.active_project_dir().to_string_lossy().into_owned();
+        let dossier = quel_core::orchestrator::run_ability_preflight(&proj, ability);
+        self.dispatch_mission_ability_turn(&mission, &dossier);
+        self.state.status_toast = Some(format!(
+            "{} · running on active thread ({} preflight findings)",
+            ability.badge(),
+            dossier.static_findings.len()
+        ));
+    }
+
+    pub fn handle_ask_card_choice(&mut self, idx: usize, chosen_text: String) {
+        if let (Some(id), Some(store)) = (self.active_mission_id.clone(), self.store.clone())
+            && let Ok(Some(mut mission)) = store.get_mission(&id)
+        {
+            if mission.mode == "unsure" {
+                let next_mode = if chosen_text.to_ascii_lowercase().contains("fix") {
+                    quel_core::MissionMode::Fix
+                } else {
+                    quel_core::MissionMode::Build
+                };
+                mission.mode = next_mode.as_str().into();
+                mission.goal = chosen_text.trim().to_string();
+                mission.done_checks =
+                    quel_core::orchestrator::mission::default_done_checks(next_mode, &mission.goal);
+                mission.non_goals =
+                    quel_core::orchestrator::mission::default_non_goals(next_mode, &mission.goal);
+                mission.locked = true;
+                mission.status = "locked".into();
+                mission.updated_at = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                mission.brief =
+                    quel_core::orchestrator::mission::format_mission_brief(&mission, &[]);
+                let _ = store.update_mission(&mission);
+                self.mission_clarify_id = None;
+                self.sync_mission_non_goal_pins(&mission);
+                self.execute_active_mission_ability();
+                return;
+            }
+            if mission.mode == "review" {
+                if idx == 2 || chosen_text.to_ascii_lowercase().starts_with("done") {
+                    mission.status = "done".into();
+                    mission.updated_at = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                    let _ = store.update_mission(&mission);
+                    self.active_mission_id = None;
+                    self.state.status_toast = Some("Review complete".into());
+                    return;
+                }
+                let next_mode = quel_core::MissionMode::Fix;
+                mission.mode = next_mode.as_str().into();
+                mission.goal = chosen_text.trim().to_string();
+                mission.done_checks =
+                    quel_core::orchestrator::mission::default_done_checks(next_mode, &mission.goal);
+                mission.non_goals =
+                    quel_core::orchestrator::mission::default_non_goals(next_mode, &mission.goal);
+                mission.locked = true;
+                mission.status = "locked".into();
+                mission.updated_at = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                mission.brief =
+                    quel_core::orchestrator::mission::format_mission_brief(&mission, &[]);
+                let _ = store.update_mission(&mission);
+                self.sync_mission_non_goal_pins(&mission);
+                self.execute_active_mission_ability();
+                return;
+            }
+        }
+        self.state.status_toast = Some(format!("Answered [{}]: {chosen_text}", idx + 1));
+        self.send_chat_message(chosen_text);
     }
 
     pub fn clarify_active_mission(&mut self, answer: &str) -> bool {
@@ -3444,9 +3868,10 @@ impl App {
         match runner.clarify(&id, answer) {
             Ok(mission) => {
                 self.mission_clarify_id = None;
-                self.active_mission_id = Some(mission.id);
-                self.state.status_toast =
-                    Some(format!("Clarified · {} · /mission lock", mission.goal));
+                self.mission_brief_open = false;
+                self.active_mission_id = Some(mission.id.clone());
+                self.sync_mission_non_goal_pins(&mission);
+                self.execute_active_mission_ability();
                 true
             }
             Err(err) => {
@@ -3466,7 +3891,12 @@ impl App {
         };
         match runner.lock(&id) {
             Ok(mission) => {
-                self.state.status_toast = Some(format!("Mission locked · {}", mission.goal));
+                self.sync_mission_non_goal_pins(&mission);
+                self.state.status_toast = Some(format!(
+                    "Mission locked · {} · {} non-goals pinned",
+                    mission.goal,
+                    mission.non_goals.len()
+                ));
             }
             Err(err) => {
                 self.state.status_toast = Some(format!("Lock failed: {err}"));
@@ -3497,11 +3927,23 @@ impl App {
             return;
         }
         self.mission_brief_open = false;
-        if self.mission_clarify_id.is_some() {
-            return;
+        if let Some(clarify_id) = self.mission_clarify_id.clone() {
+            let has_goal = self
+                .store
+                .as_ref()
+                .and_then(|s| s.get_mission(&clarify_id).ok().flatten())
+                .is_some_and(|m| !m.goal.trim().is_empty());
+            if !has_goal {
+                self.focus = FocusPane::Composer;
+                self.state.status_toast = Some(
+                    "Type your goal in the composer and press Enter to start working".into(),
+                );
+                return;
+            }
+            self.mission_clarify_id = None;
         }
         self.lock_active_mission();
-        self.run_locked_mission_split(None);
+        self.execute_active_mission_ability();
     }
 
     pub fn handle_split_command(&mut self, arg: Option<&str>, tail: &str) {
@@ -3512,10 +3954,10 @@ impl App {
             Some("merge") => self.split_merge(tail),
             Some("abort") => self.split_abort(),
             Some(spec) if spec.contains('|') || tail.contains('|') => {
-                let raw = if spec.contains('|') {
-                    format!("{spec} {tail}")
+                let raw = if tail.is_empty() {
+                    spec.to_string()
                 } else {
-                    format!("{spec}|{tail}")
+                    format!("{spec} {tail}")
                 };
                 self.run_locked_mission_split(Some(raw.trim()));
             }
@@ -3566,24 +4008,51 @@ impl App {
         let bot = self
             .resolved_active_bot()
             .unwrap_or_else(|| "@builder".into());
+        let mission_goal = self
+            .store
+            .as_ref()
+            .and_then(|s| s.get_mission(&id).ok().flatten())
+            .map(|m| m.goal)
+            .unwrap_or_else(|| "mission".into());
         let pairs: Vec<(String, String, String)> = if let Some(raw) = tracks {
             raw.split('|')
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .enumerate()
-                .map(|(i, title)| (title.to_string(), bot.clone(), format!("scope-{}", i + 1)))
+                .map(|(i, title)| {
+                    let inferred = infer_file_scope_from_track(title)
+                        .unwrap_or_else(|| format!("scope-{}", i + 1));
+                    (title.to_string(), bot.clone(), inferred)
+                })
                 .collect()
         } else {
             vec![
-                ("track-a".into(), bot.clone(), "scope-a".into()),
-                ("track-b".into(), bot.clone(), "scope-b".into()),
+                (
+                    format!("implement: {mission_goal}"),
+                    bot.clone(),
+                    "scope-a".into(),
+                ),
+                (
+                    format!("verify: {mission_goal}"),
+                    bot.clone(),
+                    "scope-b".into(),
+                ),
             ]
         };
         match runner.split_with_forks(&id, &src, &pairs) {
             Ok(tasks) => {
+                if let Some(mission) = self
+                    .store
+                    .as_ref()
+                    .and_then(|s| s.get_mission(&id).ok().flatten())
+                {
+                    for task in &tasks {
+                        self.dispatch_mission_task_turn(task, &mission);
+                    }
+                }
                 self.reload_workspace_threads_for_active_project();
                 self.state.status_toast = Some(format!(
-                    "Split into {} forked threads · max {} workers",
+                    "Split into {} isolated worktrees · dispatched · max {} workers",
                     tasks.len(),
                     quel_core::max_parallel_bots()
                 ));
@@ -3629,20 +4098,34 @@ impl App {
             };
             let _ = store.append_message(&src, "direct", &seed, None);
         }
-        let bots: Vec<String> = self
+        let mut bots: Vec<String> = self
             .state
             .bots
             .iter()
             .map(|b| b.handle.clone())
             .take(quel_core::max_parallel_bots())
             .collect();
+        if bots.is_empty()
+            && let Some(active) = self.resolved_active_bot()
+        {
+            bots.push(active);
+        }
         match runner.start_race(&id, &src, &bots) {
             Ok(tasks) => {
+                if let Some(mission) = self
+                    .store
+                    .as_ref()
+                    .and_then(|s| s.get_mission(&id).ok().flatten())
+                {
+                    for task in &tasks {
+                        self.dispatch_mission_task_turn(task, &mission);
+                    }
+                }
                 self.reload_workspace_threads_for_active_project();
                 self.needs_you_reason = Some("merge review".into());
                 self.sync_needs_you_osc();
                 self.state.status_toast = Some(format!(
-                    "Race started · {} worktrees · /split merge <task>",
+                    "Race started · {} worktrees · dispatched · /split merge <task>",
                     tasks.len()
                 ));
             }
@@ -3717,6 +4200,33 @@ impl App {
             self.state.status_toast = Some("Mission aborted".into());
         }
     }
+}
+
+fn infer_file_scope_from_track(title: &str) -> Option<String> {
+    let tokens: Vec<String> = title
+        .split_whitespace()
+        .map(|w| {
+            w.trim_matches(|c: char| matches!(c, ',' | ';' | ':' | '(' | ')' | '`' | '\'' | '"'))
+        })
+        .filter(|w| {
+            w.contains('/')
+                || w.ends_with(".rs")
+                || w.ends_with(".toml")
+                || w.ends_with(".md")
+                || w.ends_with(".ts")
+                || w.ends_with(".py")
+                || w.ends_with(".json")
+        })
+        .map(str::to_string)
+        .collect();
+    if tokens.is_empty() {
+        None
+    } else {
+        Some(tokens.join(", "))
+    }
+}
+
+impl App {
 
     pub fn set_timed_toast(&mut self, msg: impl Into<String>, dur: std::time::Duration) {
         self.state.status_toast = Some(msg.into());
@@ -6232,7 +6742,7 @@ mod tests {
             app.send_chat_message(format!("compact filler {i}"));
         }
         app.execute_slash_command("/thread compact 4");
-        let store = app.store.as_ref().unwrap();
+        let store = app.store.clone().unwrap();
         let lossless = store.list_lossless_messages(&src_id).unwrap();
         assert!(lossless.len() >= 4);
         let active = store.list_active_context_messages(&src_id, 50).unwrap();
@@ -6274,11 +6784,16 @@ mod tests {
         assert!(app.mission_clarify_id.is_none());
 
         app.execute_slash_command("/mission lock");
+        let threads_before_split = app.workspace_threads.len();
         app.execute_slash_command("/split a|b");
-        assert!(
-            app.workspace_threads
-                .iter()
-                .any(|t| t.title.contains("split"))
+        assert_eq!(
+            app.workspace_threads.len(),
+            threads_before_split,
+            "Phase 5: /split must never insert sub-agents into THREADS [+]"
+        );
+        assert_eq!(
+            app.subagent_dock.as_ref().map(|d| d.phase),
+            Some(crate::ui::subagents::SubAgentDockPhase::PreFlightRoster)
         );
         app.execute_slash_command("/split status");
         app.pending_action_approval = Some(PendingActionApproval {
@@ -7430,8 +7945,8 @@ mod tests {
         app.main_scroll = 7;
         app.auto_follow = false;
 
-        app.execute_slash_command("/skills");
-        assert_eq!(app.active_modal, Some(Screen::Skills));
+        app.execute_slash_command("/vault");
+        assert_eq!(app.active_modal, Some(Screen::Vault));
         assert_eq!(
             app.state.screen,
             Screen::DirectChat {
@@ -7849,6 +8364,8 @@ mod tests {
                 status: "draft".into(),
                 brief: String::new(),
                 repo_pulse: String::new(),
+                done_checks: Vec::new(),
+                non_goals: Vec::new(),
                 locked: false,
                 created_at: now,
                 updated_at: now,
@@ -7864,6 +8381,8 @@ mod tests {
                 status: "locked".into(),
                 brief: String::new(),
                 repo_pulse: String::new(),
+                done_checks: Vec::new(),
+                non_goals: Vec::new(),
                 locked: true,
                 created_at: now,
                 updated_at: now,
@@ -7985,6 +8504,8 @@ mod tests {
                 status: "running".into(),
                 brief: String::new(),
                 repo_pulse: String::new(),
+                done_checks: Vec::new(),
+                non_goals: Vec::new(),
                 locked: true,
                 created_at: 1,
                 updated_at: 1,
@@ -8181,9 +8702,617 @@ mod tests {
                 .all(|m| m.body != "stale cached history"),
             "compact must reload focused thread history"
         );
-        let store = app.store.as_ref().unwrap();
+        let store = app.store.clone().unwrap();
         let visible = store.list_messages(&tid, 50).unwrap();
         assert!(!visible.is_empty());
+    }
+
+    #[test]
+    fn pin_reload_list_pins_and_fork_preserves_pin_on_active_thread() {
+        let (mut app, _rx) = live_app_two_bots();
+        app.open_direct_chat("@bot1");
+        let main_count = app
+            .workspace_threads
+            .iter()
+            .filter(|t| t.thread_kind == "main")
+            .count();
+        assert_eq!(main_count, 1, "must not produce duplicate main threads");
+
+        let original_tid = app.active_thread_key_for_bot("@bot1");
+        app.execute_slash_command("/thread pin Never add external crates to Cargo.toml");
+        assert!(
+            app.state
+                .status_toast
+                .as_deref()
+                .unwrap_or_default()
+                .contains("Pin saved")
+        );
+        assert_eq!(
+            app.active_thread_key_for_bot("@bot1"),
+            original_tid,
+            "active thread must stay anchored after pin reload"
+        );
+
+        app.execute_slash_command("/thread pins");
+        assert!(
+            app.state
+                .status_toast
+                .as_deref()
+                .unwrap_or_default()
+                .contains("Never add external crates to Cargo.toml"),
+            "list pins must see the saved pin on the same thread"
+        );
+
+        app.execute_slash_command("/thread fork test-branch");
+        let forked_tid = app.active_thread_key_for_bot("@bot1");
+        assert_ne!(forked_tid, original_tid);
+        app.execute_slash_command("/thread pins");
+        assert!(
+            app.state
+                .status_toast
+                .as_deref()
+                .unwrap_or_default()
+                .contains("Never add external crates to Cargo.toml"),
+            "forked thread must inherit the pin from the active thread"
+        );
+    }
+
+    #[test]
+    fn mission_lock_replaces_previous_mission_non_goals_and_preserves_user_pins() {
+        let (mut app, _rx) = live_app_two_bots();
+        app.open_direct_chat("@bot1");
+        app.execute_slash_command("/thread pin Never add external crates to Cargo.toml");
+
+        app.execute_slash_command("/mission audit Review src/parser.rs");
+        app.execute_slash_command("/mission lock");
+        let tid = app.active_thread_key_for_bot("@bot1");
+        let pins_after_audit = app
+            .store
+            .as_ref()
+            .unwrap()
+            .list_pinned_messages(&tid)
+            .unwrap();
+        assert!(
+            pins_after_audit
+                .iter()
+                .any(|m| m.body.contains("Do not modify production files"))
+        );
+
+        app.execute_slash_command("/mission fix Fix parse_tags in src/parser.rs");
+        app.execute_slash_command("/mission lock");
+        let pins_after_fix = app
+            .store
+            .as_ref()
+            .unwrap()
+            .list_pinned_messages(&tid)
+            .unwrap();
+        assert!(
+            pins_after_fix
+                .iter()
+                .any(|m| m.body.contains("Never add external crates to Cargo.toml")),
+            "user-authored pin must survive mission re-lock"
+        );
+        assert!(
+            pins_after_fix
+                .iter()
+                .all(|m| !m.body.contains("Do not modify production files")),
+            "stale audit Non-Goal must be replaced when locking a new fix mission"
+        );
+        assert!(
+            pins_after_fix
+                .iter()
+                .any(|m| m.body.contains("Non-Goal: Do not refactor unrelated modules")),
+            "new fix mission Non-Goal must be pinned"
+        );
+    }
+
+    #[test]
+    fn empty_tool_summary_never_enqueues_empty_command_board_approval() {
+        let (mut app, _rx) = live_app_two_bots();
+        app.permission_mode = PermissionMode::Manual;
+        app.open_direct_chat("@bot1");
+        let tid = app.active_thread_key_for_bot("@bot1");
+
+        app.record_tool_started_for_turn(1, &tid, "bash".into(), "   ".into());
+        assert!(
+            app.pending_action_approval.is_none(),
+            "blank tool summary must not enqueue an empty ShellCommand approval"
+        );
+        assert!(
+            app.board_items_for_tab(BoardTab::NeedsYou)
+                .iter()
+                .all(|i| !i.title.contains("``"))
+        );
+
+        // Even if a ShellCommand card is constructed directly with an empty string, risk_card never renders ``.
+        let card = PendingActionApproval {
+            thread_id: tid,
+            bot_handle: "@bot1".into(),
+            kind: PendingActionKind::ShellCommand {
+                command: String::new(),
+            },
+            selected: 0,
+        };
+        let risk = risk_card_for_pending(&card);
+        assert!(!risk.action_summary.contains("``"));
+        assert!(risk.action_summary.contains("<shell command>"));
+    }
+
+    #[test]
+    fn mission_unsure_and_review_launch_on_active_thread_without_splitting() {
+        let (mut app, mut rx) = live_app_two_bots();
+        app.open_direct_chat("@bot1");
+        let initial_threads = app.workspace_threads.len();
+
+        // /mission unsure <idea> launches Brainstorm directly on #1 main (read-only, 0 extra threads).
+        app.execute_slash_command("/mission unsure can we add workers?");
+        assert!(!app.mission_brief_open);
+        assert_eq!(app.workspace_threads.len(), initial_threads);
+        assert_eq!(
+            app.active_mission_ability_badge().as_deref(),
+            Some("Brainstorm · read-only")
+        );
+        match rx.try_recv() {
+            Ok(BackendDispatch::ChatTurn {
+                permission_mode,
+                system_prompt,
+                ..
+            }) => {
+                assert_eq!(permission_mode, PermissionMode::Plan);
+                assert!(system_prompt.contains("EXACTLY 3 numbered options"));
+            }
+            other => panic!("expected Brainstorm ChatTurn, got {other:?}"),
+        }
+        assert!(rx.try_recv().is_err(), "must dispatch only 1 turn, not 2 split workers");
+
+        // /mission review launches Deep Review directly on #1 main (read-only, 0 extra threads).
+        app.thread_runs.clear();
+        app.execute_slash_command("/mission review");
+        assert_eq!(app.workspace_threads.len(), initial_threads);
+        assert_eq!(
+            app.active_mission_ability_badge().as_deref(),
+            Some("Deep Review · read-only")
+        );
+        match rx.try_recv() {
+            Ok(BackendDispatch::ChatTurn {
+                permission_mode,
+                system_prompt,
+                ..
+            }) => {
+                assert_eq!(permission_mode, PermissionMode::Plan);
+                assert!(system_prompt.contains("Deep Corner-Case Review"));
+            }
+            other => panic!("expected Deep Review ChatTurn, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn picking_unsure_option_transitions_to_build_on_same_thread() {
+        let (mut app, mut rx) = live_app_two_bots();
+        app.open_direct_chat("@bot1");
+        app.execute_slash_command("/mission unsure can we add workers?");
+        let _ = rx.try_recv();
+        app.thread_runs.clear();
+
+        app.handle_ask_card_choice(0, "Add std::thread worker pool in src/parser.rs".into());
+        assert_eq!(
+            app.active_mission_ability_badge().as_deref(),
+            Some("Build & Gate")
+        );
+        let tid = app.active_thread_key_for_bot("@bot1");
+        let pins = app.store.as_ref().unwrap().list_pinned_messages(&tid).unwrap();
+        assert!(
+            pins.iter()
+                .all(|p| !p.body.contains("Do not start coding before clarifying")),
+            "unsure non-goal must be replaced when transitioning to build"
+        );
+        match rx.try_recv() {
+            Ok(BackendDispatch::ChatTurn {
+                permission_mode,
+                system_prompt,
+                ..
+            }) => {
+                assert_ne!(permission_mode, PermissionMode::Plan);
+                assert!(system_prompt.contains("Add std::thread worker pool in src/parser.rs"));
+            }
+            other => panic!("expected Build ChatTurn after AskCard pick, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn thread_pin_survives_reload_and_fork_inherits_pin() {
+        let (mut app, _rx) = live_app_two_bots();
+        app.open_direct_chat("@bot1");
+        let main_id = app.active_engine_thread_id().unwrap();
+        assert_eq!(app.active_thread_idx, 0);
+
+        app.execute_slash_command("/thread pin Keep strict zero-copy parsing");
+        app.reload_workspace_threads_for_bot("@bot1");
+        assert_eq!(app.active_engine_thread_id().as_deref(), Some(main_id.as_str()));
+
+        app.execute_slash_command("/thread pins");
+        let toast = app.state.status_toast.clone().unwrap_or_default();
+        assert!(
+            toast.contains("Pins (1)") && toast.contains("Keep strict zero-copy parsing"),
+            "unexpected /thread pins toast: {toast}"
+        );
+
+        app.execute_slash_command("/thread fork test-branch");
+        assert_eq!(app.workspace_threads.len(), 2);
+        assert_eq!(app.active_workspace_thread().unwrap().1.title, "test-branch");
+        let fork_id = app.active_engine_thread_id().unwrap();
+        assert_ne!(fork_id, main_id);
+
+        // Reloading while focused on the fork must keep active_thread_idx anchored on the fork.
+        app.reload_workspace_threads_for_bot("@bot1");
+        assert_eq!(app.active_engine_thread_id().as_deref(), Some(fork_id.as_str()));
+
+        app.execute_slash_command("/thread pins");
+        let fork_toast = app.state.status_toast.clone().unwrap_or_default();
+        assert!(
+            fork_toast.contains("Pins (1)") && fork_toast.contains("Keep strict zero-copy parsing"),
+            "fork must inherit pin from parent, got: {fork_toast}"
+        );
+    }
+
+    #[test]
+    fn thread_delete_by_index_and_name_protects_main_and_reanchors_active() {
+        let (mut app, _rx) = live_app_two_bots();
+        app.open_direct_chat("@bot1");
+        let main_id = app.active_engine_thread_id().unwrap();
+
+        // /thread delete is gated as destructive through execute_slash_command.
+        app.execute_slash_command("/thread delete branch-a");
+        assert_eq!(
+            app.pending_destructive_command.as_deref(),
+            Some("/thread delete branch-a")
+        );
+        app.pending_destructive_command = None;
+
+        // Protect #1 main by index, #1, and name.
+        for protected in ["1", "#1", "main"] {
+            app.execute_confirmed_slash_command(&format!("/thread delete {protected}"));
+            assert_eq!(
+                app.state.status_toast.as_deref(),
+                Some("Cannot delete #1 main — use /thread reset to clear it"),
+                "target={protected}"
+            );
+            assert_eq!(app.workspace_threads.len(), 1);
+        }
+
+        // Create two forks with a pin on the first.
+        app.execute_slash_command("/thread fork branch-a");
+        let branch_a_id = app.active_engine_thread_id().unwrap();
+        app.execute_slash_command("/thread pin branch-a pin");
+        app.execute_slash_command("/thread fork branch-b");
+        let branch_b_id = app.active_engine_thread_id().unwrap();
+        assert_eq!(app.workspace_threads.len(), 3);
+        assert_eq!(app.active_engine_thread_id().as_deref(), Some(branch_b_id.as_str()));
+
+        // Deleting non-active branch-a by 1-based index (2) keeps branch-b active.
+        app.execute_confirmed_slash_command("/thread delete 2");
+        assert_eq!(app.workspace_threads.len(), 2);
+        assert_eq!(app.active_engine_thread_id().as_deref(), Some(branch_b_id.as_str()));
+        let store = app.store.clone().unwrap();
+        assert!(store.get_workspace_thread(&branch_a_id).unwrap().is_none());
+        assert!(store.list_pinned_messages(&branch_a_id).unwrap().is_empty());
+
+        // Deleting active branch-b by name re-anchors active thread back to #1 main.
+        app.execute_confirmed_slash_command("/thread rm branch-b");
+        assert_eq!(app.workspace_threads.len(), 1);
+        assert_eq!(app.active_thread_idx, 0);
+        assert_eq!(app.active_engine_thread_id().as_deref(), Some(main_id.as_str()));
+        assert!(store.get_workspace_thread(&branch_b_id).unwrap().is_none());
+    }
+
+    fn sample_subagent_dock(
+        mode: crate::ui::subagents::SubAgentDockMode,
+        phase: crate::ui::subagents::SubAgentDockPhase,
+    ) -> crate::ui::subagents::SubAgentDockState {
+        use crate::ui::subagents::*;
+        SubAgentDockState {
+            mode,
+            phase,
+            selected_idx: 0,
+            context_pack_tokens: 4200,
+            cache_hit_pct: Some(78),
+            peek_open: false,
+            rows: vec![
+                SubAgentRow {
+                    step_index: 1,
+                    title: "Refactor parser".into(),
+                    bot_name: "@bot1".into(),
+                    owned_paths: vec!["src/parser.rs".into()],
+                    isolation: SubAgentIsolation::SharedSeq,
+                    status: SubAgentStatus::Running(45),
+                    tokens_used: 1200,
+                    receipt_lines: vec!["Updated parse_expr".into(), "cargo test ok".into()],
+                    live_log_tail: vec!["scanning src/parser.rs".into()],
+                },
+                SubAgentRow {
+                    step_index: 2,
+                    title: "Add unit tests".into(),
+                    bot_name: "@bot2".into(),
+                    owned_paths: vec!["tests/parser_test.rs".into()],
+                    isolation: SubAgentIsolation::SharedSeq,
+                    status: SubAgentStatus::Done,
+                    tokens_used: 850,
+                    receipt_lines: vec!["3 tests passed".into()],
+                    live_log_tail: vec!["all green".into()],
+                },
+                SubAgentRow {
+                    step_index: 3,
+                    title: "Update docs".into(),
+                    bot_name: "@bot1".into(),
+                    owned_paths: vec!["README.md".into()],
+                    isolation: SubAgentIsolation::SharedSeq,
+                    status: SubAgentStatus::Blocked,
+                    tokens_used: 400,
+                    receipt_lines: vec!["waiting on API review".into()],
+                    live_log_tail: vec!["blocked".into()],
+                },
+            ],
+        }
+    }
+
+    fn buffer_text(term: &ratatui::Terminal<ratatui::backend::TestBackend>) -> String {
+        let buf = term.backend().buffer();
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                out.push_str(buf.cell((x, y)).unwrap().symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    #[test]
+    fn phase2_rounded_layout_responsive_and_abilities_strip() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let (mut app, _rx) = live_app_two_bots();
+        app.open_direct_chat("@bot1");
+        app.subagent_dock = Some(sample_subagent_dock(
+            crate::ui::subagents::SubAgentDockMode::Expanded,
+            crate::ui::subagents::SubAgentDockPhase::PreFlightRoster,
+        ));
+
+        // 140x40: all 3 rounded cards visible, empty ABILITIES shows "Auto-load ready"
+        let mut t140 = Terminal::new(TestBackend::new(140, 40)).unwrap();
+        t140.draw(|f| crate::ui::render(f, &app)).unwrap();
+        assert!(app.sidebar_rect.get().is_some());
+        assert!(app.threads_sidebar_rect.get().is_some());
+        let txt140 = buffer_text(&t140);
+        assert!(txt140.contains("╭") && txt140.contains("╯"), "rounded card borders");
+        assert!(txt140.contains("ABILITIES"));
+        assert!(txt140.contains("Auto-load ready"));
+        assert!(txt140.contains("Ctrl+S subagents"));
+        assert!(txt140.contains("—% cache") || txt140.contains("— cache"));
+
+        // Populated ABILITIES strip renders badge metadata
+        app.active_abilities = vec![crate::ui::subagents::ActiveAbilityBadge {
+            name: "rust-audit".into(),
+            lesson_count: 4,
+            scope: "repo".into(),
+        }];
+        t140.draw(|f| crate::ui::render(f, &app)).unwrap();
+        assert!(buffer_text(&t140).contains("rust-audit · 4L · repo"));
+
+        // 96x30: right sidebar auto-hidden, left + center visible
+        let mut t96 = Terminal::new(TestBackend::new(96, 30)).unwrap();
+        t96.draw(|f| crate::ui::render(f, &app)).unwrap();
+        assert!(app.sidebar_rect.get().is_some());
+        assert!(app.threads_sidebar_rect.get().is_none());
+
+        // 72x24: both sidebars auto-hidden, center card renders with zero panic
+        let mut t72 = Terminal::new(TestBackend::new(72, 24)).unwrap();
+        t72.draw(|f| crate::ui::render(f, &app)).unwrap();
+        assert!(app.sidebar_rect.get().is_none());
+        assert!(app.threads_sidebar_rect.get().is_none());
+    }
+
+    #[test]
+    fn phase2_threads_exclude_subagents_and_dock_phases_render() {
+        use crate::ui::subagents::{SubAgentDockMode, SubAgentDockPhase};
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let (mut app, _rx) = live_app_two_bots();
+        app.open_direct_chat("@bot1");
+        let user_thread_count = app.workspace_threads.len();
+        assert_eq!(user_thread_count, 1);
+
+        let mut term = Terminal::new(TestBackend::new(140, 40)).unwrap();
+        for (mode, phase, needle) in [
+            (
+                SubAgentDockMode::Expanded,
+                SubAgentDockPhase::PreFlightRoster,
+                "ROSTER",
+            ),
+            (
+                SubAgentDockMode::Expanded,
+                SubAgentDockPhase::Running,
+                "RUNNING",
+            ),
+            (
+                SubAgentDockMode::Expanded,
+                SubAgentDockPhase::Receipts,
+                "RECEIPTS",
+            ),
+            (
+                SubAgentDockMode::Collapsed,
+                SubAgentDockPhase::Running,
+                "Ctrl+S expand",
+            ),
+        ] {
+            app.subagent_dock = Some(sample_subagent_dock(mode, phase));
+            term.draw(|f| crate::ui::render(f, &app)).unwrap();
+            assert_eq!(
+                app.workspace_threads.len(),
+                user_thread_count,
+                "sub-agent rows must never enter THREADS"
+            );
+            let txt = buffer_text(&term);
+            assert!(txt.contains("SUB-AGENTS"), "missing SUB-AGENTS label");
+            assert!(txt.contains(needle), "expected {needle} in rendered buffer");
+        }
+
+        // Floating [v] Peek modal renders live_log_tail without mutating #1 main
+        let msgs_before = app.state.direct_messages.len();
+        let mut dock = sample_subagent_dock(SubAgentDockMode::Expanded, SubAgentDockPhase::Running);
+        dock.peek_open = true;
+        app.subagent_dock = Some(dock);
+        term.draw(|f| crate::ui::render(f, &app)).unwrap();
+        assert!(buffer_text(&term).contains("scanning src/parser.rs"));
+        assert_eq!(app.state.direct_messages.len(), msgs_before);
+    }
+
+    #[test]
+    fn phase2_subagent_dock_and_quick_pick_key_handlers() {
+        use crate::ui::subagents::*;
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let (mut app, _rx) = live_app_two_bots();
+        app.open_direct_chat("@bot1");
+        app.subagent_dock = Some(sample_subagent_dock(
+            SubAgentDockMode::Expanded,
+            SubAgentDockPhase::PreFlightRoster,
+        ));
+        app.subagent_dock_focused = true;
+
+        // `s` cycles bot_name across configured BOTS
+        let first_bot = app.subagent_dock.as_ref().unwrap().rows[0].bot_name.clone();
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
+        let cycled_bot = app.subagent_dock.as_ref().unwrap().rows[0].bot_name.clone();
+        assert_ne!(cycled_bot, first_bot);
+
+        // `w` toggles Worktree and enforces max-2 worktrees
+        app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE));
+        assert_eq!(
+            app.subagent_dock.as_ref().unwrap().rows[0].isolation,
+            SubAgentIsolation::Worktree
+        );
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE));
+        assert_eq!(
+            app.subagent_dock.as_ref().unwrap().rows[1].isolation,
+            SubAgentIsolation::Worktree
+        );
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE));
+        assert_eq!(
+            app.subagent_dock.as_ref().unwrap().rows[2].isolation,
+            SubAgentIsolation::SharedSeq,
+            "third row must stay SharedSeq due to max-2 worktree cap"
+        );
+
+        // `Ctrl+S` collapses and expands dock
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert_eq!(
+            app.subagent_dock.as_ref().unwrap().mode,
+            SubAgentDockMode::Collapsed
+        );
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert_eq!(
+            app.subagent_dock.as_ref().unwrap().mode,
+            SubAgentDockMode::Expanded
+        );
+
+        // `v` opens Peek, `Esc` closes Peek without hiding dock
+        app.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE));
+        assert!(app.subagent_dock.as_ref().unwrap().peek_open);
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!app.subagent_dock.as_ref().unwrap().peek_open);
+        assert_eq!(
+            app.subagent_dock.as_ref().unwrap().mode,
+            SubAgentDockMode::Expanded
+        );
+
+        // Quick-Pick `1`/`2`/`3`/`4`/`s` transitions
+        app.quick_pick = Some(QuickPickState {
+            step: 1,
+            total: 3,
+            question: "Pick test strategy".into(),
+            options: vec![
+                QuickPickOption {
+                    label: "Unit tests".into(),
+                    recommended: true,
+                },
+                QuickPickOption {
+                    label: "Integration tests".into(),
+                    recommended: false,
+                },
+                QuickPickOption {
+                    label: "Both".into(),
+                    recommended: false,
+                },
+            ],
+            allow_other: true,
+            typing_other: false,
+        });
+        let mut term = Terminal::new(TestBackend::new(120, 32)).unwrap();
+        term.draw(|f| crate::ui::render(f, &app)).unwrap();
+        assert!(buffer_text(&term).contains("Quick-Pick 1/3"));
+
+        // `4` switches to typing_other and focuses Composer
+        app.handle_key(KeyEvent::new(KeyCode::Char('4'), KeyModifiers::NONE));
+        assert!(app.quick_pick.as_ref().unwrap().typing_other);
+        assert_eq!(app.focus, FocusPane::Composer);
+
+        // `2` selects option 2 when typing_other == false
+        app.quick_pick.as_mut().unwrap().typing_other = false;
+        app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
+        assert!(app.quick_pick.is_none());
+        assert_eq!(
+            app.last_quick_pick_event,
+            Some(QuickPickSelection::Option {
+                index: 1,
+                label: "Integration tests".into()
+            })
+        );
+    }
+
+    #[test]
+    fn phase5_modeless_mission_unsure_and_nl_split_keep_threads_clean() {
+        let (mut app, _rx) = live_app_two_bots();
+        app.open_direct_chat("@bot1");
+        let thread_count_before = app.workspace_threads.len();
+
+        // Natural-language split trigger opens editable Pre-Flight Roster without adding threads.
+        app.send_chat_message("use agents to deep research Rust DBs".into());
+        assert_eq!(app.workspace_threads.len(), thread_count_before);
+        let dock = app.subagent_dock.as_ref().expect("PreFlightRoster dock");
+        assert_eq!(dock.phase, crate::ui::subagents::SubAgentDockPhase::PreFlightRoster);
+        assert_eq!(dock.rows.len(), 3);
+
+        // /unsure switches to read-only Plan mode and /unsure off restores Manual.
+        app.execute_slash_command("/unsure auth architecture");
+        assert_eq!(app.permission_mode, quel_core::PermissionMode::Plan);
+        app.execute_slash_command("/unsure off");
+        assert_eq!(app.permission_mode, quel_core::PermissionMode::Manual);
+
+        // Mode-less /mission <idea> -> QuickPick 1/3 -> `s` accepts recommended -> .quel/mission.md + pin.
+        app.execute_slash_command("/mission build a tiny todo CLI");
+        assert!(app.quick_pick.is_some());
+        assert!(app.mission_interview.is_some());
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
+        assert!(app.quick_pick.is_none());
+        assert!(app.mission_interview.is_none());
+        let mission_md = std::fs::read_to_string(app.active_project_dir().join(".quel/mission.md"))
+            .expect(".quel/mission.md");
+        assert!(mission_md.contains("build a tiny todo CLI"));
+        let tid = app.active_engine_thread_id().unwrap();
+        let pins = app.store.as_ref().unwrap().list_pinned_messages(&tid).unwrap();
+        assert!(!pins.is_empty());
+
+        // [Enter] in PreFlightRoster launches steps, writes .quel/progress.md, transitions to Receipts.
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(
+            app.subagent_dock.as_ref().map(|d| d.phase),
+            Some(crate::ui::subagents::SubAgentDockPhase::Receipts)
+        );
+        assert!(app.active_project_dir().join(".quel/progress.md").exists());
+        assert_eq!(app.workspace_threads.len(), thread_count_before);
     }
 
     fn uuid_like() -> String {
