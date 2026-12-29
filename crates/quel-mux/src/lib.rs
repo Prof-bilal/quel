@@ -10,8 +10,8 @@ use std::io::{self, Write};
 pub use acp::{AcpCapabilities, AcpClient, AcpMcpServer, TransportKind, resolve_cli_transport};
 pub use governor::{
     CgroupCaps, HeavyCmdSemaphore, MemoryPressure, MemorySnapshot, SleepInhibitor,
-    kill_process_group, process_tree_mem_mib, read_self_and_children_rss, reclaim_scope_memory,
-    terminate_process_group,
+    kill_process_group, process_tree_mem_mib, process_trees_mem_mib, read_self_and_children_rss,
+    reclaim_scope_memory, terminate_process_group,
 };
 pub use pool::{PoolSnapshot, WorkerEntry, WorkerPool, WorkerTier};
 pub use ringbuf::{MAX_RING_BYTES, RingBuf64K};

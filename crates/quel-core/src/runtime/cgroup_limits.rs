@@ -83,7 +83,13 @@ pub fn install_quel_slice_into(unit_dir: &Path) -> Result<SliceInstallReport> {
     std::fs::create_dir_all(unit_dir)
         .with_context(|| format!("create systemd user unit dir {}", unit_dir.display()))?;
     let path = unit_dir.join("quel.slice");
-    std::fs::write(&path, QUEL_SLICE_UNIT).with_context(|| format!("write {}", path.display()))?;
+    let already_current = std::fs::read_to_string(&path)
+        .ok()
+        .is_some_and(|existing| existing == QUEL_SLICE_UNIT);
+    if !already_current {
+        std::fs::write(&path, QUEL_SLICE_UNIT)
+            .with_context(|| format!("write {}", path.display()))?;
+    }
 
     let mut degraded = false;
     let mut reason = None;
@@ -93,22 +99,26 @@ pub fn install_quel_slice_into(unit_dir: &Path) -> Result<SliceInstallReport> {
         reason = Some("cgroup v2 pids controller is not delegated to the user slice".into());
     }
 
-    match Command::new("systemctl")
-        .args(["--user", "daemon-reload"])
-        .output()
-    {
-        Ok(out) if out.status.success() => {}
-        Ok(out) => {
-            degraded = true;
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            reason = Some(format!(
-                "systemctl --user daemon-reload failed: {}",
-                stderr.trim()
-            ));
-        }
-        Err(e) => {
-            degraded = true;
-            reason = Some(format!("systemctl --user unavailable: {e}"));
+    // O6: Skip synchronous `systemctl --user daemon-reload` (50–300ms startup stall) when
+    // `quel.slice` on disk already matches `QUEL_SLICE_UNIT`.
+    if !already_current {
+        match Command::new("systemctl")
+            .args(["--user", "daemon-reload"])
+            .output()
+        {
+            Ok(out) if out.status.success() => {}
+            Ok(out) => {
+                degraded = true;
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                reason = Some(format!(
+                    "systemctl --user daemon-reload failed: {}",
+                    stderr.trim()
+                ));
+            }
+            Err(e) => {
+                degraded = true;
+                reason = Some(format!("systemctl --user unavailable: {e}"));
+            }
         }
     }
 

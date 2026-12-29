@@ -209,9 +209,11 @@ pub fn build_kickoff_prompt(
     )
 }
 
-/// Extract a trailing numbered list (2-4 options) from a bot reply into an interactive `AskQuestionCard`.
+/// Extract the last numbered option list (2-4 options) from a bot reply into an interactive
+/// `AskQuestionCard`, tolerating up to 4 trailing conversational lines (e.g. "Let me know!").
 pub fn parse_ask_card_from_reply(bot_handle: &str, text: &str) -> Option<AskQuestionCard> {
     let mut options = Vec::new();
+    let mut trailing_non_option_lines = 0usize;
     for line in text.lines().rev() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -220,22 +222,33 @@ pub fn parse_ask_card_from_reply(bot_handle: &str, text: &str) -> Option<AskQues
             }
             continue;
         }
-        let extracted = trimmed
+        // Handle plain (`1. `, `1) `) and bold-prefixed (`**1.** `, `**1)** `) numbered options.
+        let unbold = trimmed.trim_start_matches('*');
+        let extracted = unbold
             .strip_prefix("1. ")
-            .or_else(|| trimmed.strip_prefix("2. "))
-            .or_else(|| trimmed.strip_prefix("3. "))
-            .or_else(|| trimmed.strip_prefix("4. "))
-            .or_else(|| trimmed.strip_prefix("1) "))
-            .or_else(|| trimmed.strip_prefix("2) "))
-            .or_else(|| trimmed.strip_prefix("3) "))
-            .or_else(|| trimmed.strip_prefix("4) "));
+            .or_else(|| unbold.strip_prefix("2. "))
+            .or_else(|| unbold.strip_prefix("3. "))
+            .or_else(|| unbold.strip_prefix("4. "))
+            .or_else(|| unbold.strip_prefix("1) "))
+            .or_else(|| unbold.strip_prefix("2) "))
+            .or_else(|| unbold.strip_prefix("3) "))
+            .or_else(|| unbold.strip_prefix("4) "))
+            .or_else(|| unbold.strip_prefix("1.** "))
+            .or_else(|| unbold.strip_prefix("2.** "))
+            .or_else(|| unbold.strip_prefix("3.** "))
+            .or_else(|| unbold.strip_prefix("4.** "));
         if let Some(opt) = extracted {
-            let clean = opt.trim().trim_matches('*').to_string();
+            let clean = opt.trim().trim_matches('*').trim().to_string();
             if !clean.is_empty() {
                 options.push(clean);
             }
         } else if !options.is_empty() {
             break;
+        } else {
+            trailing_non_option_lines += 1;
+            if trailing_non_option_lines > 4 {
+                break;
+            }
         }
     }
     options.reverse();
@@ -530,5 +543,18 @@ mod tests {
         assert!(msg.body.contains("Own sales, positioning"));
         assert!(msg.body.contains("@cto"));
         assert!(msg.ask_card.is_some());
+    }
+
+    #[test]
+    fn parse_ask_card_tolerates_trailing_text_and_bold_numbers() {
+        let reply = "Which framework should we use?\n\
+                     **1.** Next.js App Router\n\
+                     **2.** Astro static site\n\
+                     **3.** Plain HTML + Tailwind\n\n\
+                     Let me know which option you prefer!";
+        let card = parse_ask_card_from_reply("@builder", reply).expect("must extract card");
+        assert_eq!(card.options.len(), 3);
+        assert_eq!(card.options[0], "Next.js App Router");
+        assert_eq!(card.options[2], "Plain HTML + Tailwind");
     }
 }

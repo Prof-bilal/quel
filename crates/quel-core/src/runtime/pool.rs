@@ -260,6 +260,7 @@ struct PoolInner {
     entries: StdMutex<HashMap<PoolKey, Arc<DaemonSlot>>>,
     spawn_count: AtomicUsize,
     reaper_started: AtomicBool,
+    wake: tokio::sync::Notify,
     max_entries: usize,
     launchers: StdMutex<HashMap<String, LaunchFn>>,
     default_launcher: LaunchFn,
@@ -305,6 +306,7 @@ impl WorkspaceDaemonPool {
                 entries: StdMutex::new(HashMap::new()),
                 spawn_count: AtomicUsize::new(0),
                 reaper_started: AtomicBool::new(false),
+                wake: tokio::sync::Notify::new(),
                 max_entries: max_entries.max(1),
                 launchers: StdMutex::new(HashMap::new()),
                 default_launcher: launcher,
@@ -427,6 +429,7 @@ impl WorkspaceDaemonPool {
         drop(guard);
 
         self.trim_to_limit(Some(key));
+        self.inner.wake.notify_one();
         self.ensure_reaper();
         Ok(daemon)
     }
@@ -449,8 +452,37 @@ impl WorkspaceDaemonPool {
         let ttl_s = env_secs(IDLE_TTL_ENV)
             .or_else(|| env_secs(LEGACY_IDLE_TTL_ENV))
             .unwrap_or(DEFAULT_IDLE_TTL_S);
+        let ttl_ms = ttl_s.saturating_mul(1000);
         loop {
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            // O2: Sleep until next TTL deadline (or indefinitely when pool is empty) for 0.0% idle CPU.
+            let next_wait: Option<Duration> = match self.inner.entries.lock() {
+                Ok(m) if m.is_empty() => None,
+                Ok(m) => {
+                    let now = now_ms();
+                    let mut min_rem = ttl_ms.min(5_000).max(500);
+                    for slot in m.values() {
+                        if let Ok(guard) = slot.startup.try_lock()
+                            && let Some(daemon) = guard.as_ref()
+                            && daemon.active_turns.load(Ordering::SeqCst) == 0
+                        {
+                            let last = daemon.last_activity_ms();
+                            let rem = last.saturating_add(ttl_ms).saturating_sub(now).max(200);
+                            min_rem = min_rem.min(rem);
+                        }
+                    }
+                    Some(Duration::from_millis(min_rem))
+                }
+                Err(_) => Some(Duration::from_secs(5)),
+            };
+            match next_wait {
+                None => self.inner.wake.notified().await,
+                Some(dur) => {
+                    tokio::select! {
+                        _ = tokio::time::sleep(dur) => {}
+                        _ = self.inner.wake.notified() => {}
+                    }
+                }
+            }
             self.trim_to_limit(None);
             let snapshot: Vec<(PoolKey, Arc<DaemonSlot>)> = match self.inner.entries.lock() {
                 Ok(m) => m.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),

@@ -809,7 +809,16 @@ fn render_scrolled_chat_with_hits<'a>(
     header_hits: Vec<(usize, String, usize)>,
 ) {
     let full_inner = block.inner(area);
-    let total_lines = crate::ui::word_wrapped_line_count(&lines, full_inner.width.max(1));
+    let wrap_w = full_inner.width.max(1);
+    // O1: Single-pass prefix sum of wrapped heights (O(L) instead of O(M × L) per frame).
+    let mut prefix_wrapped: Vec<usize> = Vec::with_capacity(lines.len() + 1);
+    prefix_wrapped.push(0);
+    let mut total_lines = 0usize;
+    for l in &lines {
+        total_lines += crate::ui::word_wrapped_line_count(std::slice::from_ref(l), wrap_w);
+        prefix_wrapped.push(total_lines);
+    }
+
     let full_max_scroll = total_lines
         .saturating_sub(full_inner.height as usize)
         .min(u16::MAX as usize) as u16;
@@ -839,14 +848,41 @@ fn render_scrolled_chat_with_hits<'a>(
     } else {
         app.main_scroll.min(max_scroll)
     };
+    app.last_chat_scroll_y.set(scroll_y);
+
+    // Populate wrapped document lines ONLY while a mouse drag selection is active so
+    // multi-screen drag auto-scroll copies scrolled-off lines cleanly with zero idle cost.
+    if app.mouse_selection.is_some() {
+        let mut plain_wrapped = Vec::with_capacity(total_lines);
+        let max_w = wrap_w as usize;
+        for l in &lines {
+            let text: String = l.spans.iter().map(|s| s.content.as_ref()).collect();
+            if text.is_empty() {
+                plain_wrapped.push(String::new());
+                continue;
+            }
+            let mut cur = String::new();
+            let mut cur_w = 0usize;
+            for ch in text.chars() {
+                let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+                if cur_w + cw > max_w && !cur.is_empty() {
+                    plain_wrapped.push(std::mem::take(&mut cur));
+                    cur_w = 0;
+                }
+                cur.push(ch);
+                cur_w += cw;
+            }
+            plain_wrapped.push(cur);
+        }
+        *app.chat_wrapped_plain_lines.borrow_mut() = plain_wrapped;
+    }
+
     {
         let mut rects = app.tool_header_rects.borrow_mut();
         rects.clear();
         let inner = block.inner(chat_area);
-        let w = inner.width.max(1);
         for (line_idx, tid, msg_idx) in header_hits {
-            let y_before =
-                crate::ui::word_wrapped_line_count(&lines[..line_idx.min(lines.len())], w);
+            let y_before = prefix_wrapped[line_idx.min(lines.len())];
             if y_before >= scroll_y as usize {
                 let rel_y = (y_before - scroll_y as usize) as u16;
                 if rel_y < inner.height {

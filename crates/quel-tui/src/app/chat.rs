@@ -1094,7 +1094,10 @@ impl App {
                  Inspect, reference, and generate all code/media/videos strictly for THIS project, NOT for `quel` or any other repo.\n\
                  INTERACTIVE QUESTIONS: You are running inside Quel's headless chat UI (no interactive TTY). \
                  Do NOT call interactive CLI `question` / `AskUserQuestion` tools — they fail without a TTY. \
-                 Instead, ask clarifying questions directly in your text reply and optionally end with 2–4 numbered options (`1. ...`, `2. ...`) so Quel renders an interactive quick-select card.\n",
+                 Instead, ask clarifying questions directly in your text reply and optionally end with 2–4 numbered options (`1. ...`, `2. ...`) so Quel renders an interactive quick-select card.\n\
+                 DEV SERVER / PREVIEW URLS: Warden isolates sandbox loopback (`localhost`) and cleans up background processes when a turn ends. \
+                 Do NOT leave `npm run dev` / `next dev` running in the background expecting the user to open `localhost:3000`. \
+                 Instead, verify the build (`npm run build` / `tsc`), and tell the user to run `/preview` (or `/preview <cmd>`) in Quel to launch a persistent host-reachable `http://127.0.0.1:<port>` server.\n",
                 project_dir.display(),
                 project_dir.display(),
             ));
@@ -2423,12 +2426,24 @@ impl App {
         }
 
         let ask_card = captured_ask_card.or_else(|| {
-            if is_kickoff || final_body.contains('?') {
+            if is_kickoff
+                || final_body.contains('?')
+                || final_body.contains("\n1. ")
+                || final_body.contains("\n1) ")
+            {
                 parse_ask_card_from_reply(&handle_fallback, &final_body)
             } else {
                 None
             }
         });
+        if self.preview_server.is_none()
+            && (final_body.contains("http://localhost:")
+                || final_body.contains("http://127.0.0.1:"))
+        {
+            self.state.status_toast = Some(
+                "Tip: Run `/preview` to launch a host-reachable dev server (Warden isolates sandbox localhost)".into(),
+            );
+        }
 
         let finalize_msg = |msg: &mut ChatMessage| {
             msg.body = final_body.clone();

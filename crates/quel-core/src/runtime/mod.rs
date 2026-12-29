@@ -4183,23 +4183,63 @@ fn parse_cli_stream_json_events_raw(val: &serde_json::Value) -> Option<Vec<TurnE
 
 /// Extract an interactive `AskQuestionCard` when a headless CLI (`opencode` `question`,
 /// `claude` `AskUserQuestion`, etc.) attempts an interactive question tool call.
+/// Tolerates raw JSON objects, stringified JSON `input`/`arguments`/`params`, markdown fences,
+/// and common alternate field names (`choices`/`items`, `title`/`header`/`message`).
 pub fn extract_ask_card_from_tool_use(
     tool_name: &str,
     val: &serde_json::Value,
 ) -> Option<crate::models::AskQuestionCard> {
     let lower = tool_name.trim().to_ascii_lowercase();
-    if !matches!(
+    let is_ask_tool = matches!(
         lower.as_str(),
-        "question" | "ask_user" | "ask_question" | "askuserquestion" | "ask_user_question"
-    ) {
+        "question"
+            | "ask_user"
+            | "ask_question"
+            | "askuserquestion"
+            | "ask_user_question"
+            | "request_user_input"
+            | "clarify"
+    ) || lower.ends_with("_question")
+        || lower.ends_with("_ask_user")
+        || lower.ends_with(".question")
+        || lower.ends_with(":question");
+    if !is_ask_tool {
         return None;
     }
-    let input = val
+    let raw_input = val
         .pointer("/part/state/input")
         .or_else(|| val.get("input"))
-        .or_else(|| val.pointer("/part/input"))?;
+        .or_else(|| val.pointer("/part/input"))
+        .or_else(|| val.get("arguments"))
+        .or_else(|| val.pointer("/function/arguments"))
+        .or_else(|| val.get("params"))
+        .or_else(|| val.pointer("/part/state/arguments"))?;
 
-    // OpenCode / Claude format: `{ "questions": [{ "question": "...", "options": [{ "label": "...", "description": "..." }] }] }`
+    // Unwrap JSON-encoded string inputs (common across OpenAI/OpenCode/Anthropic tool streams).
+    let parsed_owned: Option<serde_json::Value> = raw_input.as_str().and_then(|s| {
+        let trimmed = s.trim();
+        let unwrapped = trimmed
+            .strip_prefix("```json")
+            .or_else(|| trimmed.strip_prefix("```"))
+            .and_then(|rest| rest.strip_suffix("```"))
+            .map(str::trim)
+            .unwrap_or(trimmed);
+        serde_json::from_str::<serde_json::Value>(unwrapped).ok()
+    });
+    let input = parsed_owned.as_ref().unwrap_or(raw_input);
+
+    // If `input` is still just a plain string prompt, surface it directly as a free-form question.
+    if let Some(plain) = input.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(crate::models::AskQuestionCard {
+            id: format!("tool-ask-{}", uuid::Uuid::new_v4()),
+            prompt: plain.to_string(),
+            options: Vec::new(),
+            selected: 0,
+            answered: None,
+        });
+    }
+
+    // OpenCode / Claude format: `{ "questions": [{ "question": "...", "options": [...] }] }`
     let q_obj = input
         .get("questions")
         .and_then(|q| q.as_array())
@@ -4210,13 +4250,21 @@ pub fn extract_ask_card_from_tool_use(
         .get("question")
         .or_else(|| q_obj.get("prompt"))
         .or_else(|| q_obj.get("text"))
+        .or_else(|| q_obj.get("message"))
+        .or_else(|| q_obj.get("header"))
+        .or_else(|| q_obj.get("title"))
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())?
         .to_string();
 
     let mut options = Vec::new();
-    if let Some(arr) = q_obj.get("options").and_then(|o| o.as_array()) {
+    let opt_arr = q_obj
+        .get("options")
+        .or_else(|| q_obj.get("choices"))
+        .or_else(|| q_obj.get("items"))
+        .and_then(|o| o.as_array());
+    if let Some(arr) = opt_arr {
         for item in arr.iter().take(4) {
             if let Some(s) = item.as_str() {
                 let clean = s.trim();
@@ -4226,12 +4274,15 @@ pub fn extract_ask_card_from_tool_use(
             } else if let Some(label) = item
                 .get("label")
                 .or_else(|| item.get("title"))
+                .or_else(|| item.get("name"))
                 .or_else(|| item.get("value"))
+                .or_else(|| item.get("text"))
                 .and_then(|v| v.as_str())
             {
                 let label = label.trim();
                 let desc = item
                     .get("description")
+                    .or_else(|| item.get("detail"))
                     .and_then(|v| v.as_str())
                     .map(str::trim)
                     .unwrap_or("");
@@ -6050,5 +6101,18 @@ warden run: resource limit exceeded: memory (2048MB)"#;
         }
         clear_runtime_mount_cache();
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn extract_ask_card_parses_stringified_json_and_alternate_keys() {
+        let val = serde_json::json!({
+            "arguments": "```json\n{\"header\":\"Pick a database\",\"choices\":[{\"title\":\"SQLite\",\"detail\":\"zero setup\"},{\"title\":\"Postgres\"}]}\n```"
+        });
+        let card = extract_ask_card_from_tool_use("ask_user_question", &val)
+            .expect("must parse stringified JSON with alternate keys");
+        assert_eq!(card.prompt, "Pick a database");
+        assert_eq!(card.options.len(), 2);
+        assert_eq!(card.options[0], "SQLite — zero setup");
+        assert_eq!(card.options[1], "Postgres");
     }
 }

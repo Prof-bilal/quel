@@ -851,15 +851,24 @@ async fn async_main(args: Vec<String>) -> Result<()> {
         if !watch_dirs.is_empty() {
             let tx_inbox = core_tx.clone();
             tokio::spawn(async move {
-                let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
+                // O2: Run synchronous inbox FS scan inside `spawn_blocking` at a calm 15s cadence
+                // (never blocking Tokio worker threads every 2s).
+                let mut interval = tokio::time::interval(std::time::Duration::from_secs(15));
+                interval.tick().await; // skip immediate duplicate scan on startup
                 loop {
                     interval.tick().await;
-                    let mut imported = Vec::new();
-                    for dir in &watch_dirs {
-                        for item in quel_core::import_media_inbox(dir) {
-                            imported.push(item.destination.to_string_lossy().to_string());
+                    let dirs_clone = watch_dirs.clone();
+                    let imported = tokio::task::spawn_blocking(move || {
+                        let mut out = Vec::new();
+                        for dir in &dirs_clone {
+                            for item in quel_core::import_media_inbox(dir) {
+                                out.push(item.destination.to_string_lossy().to_string());
+                            }
                         }
-                    }
+                        out
+                    })
+                    .await
+                    .unwrap_or_default();
                     if !imported.is_empty() {
                         let _ = tx_inbox.send(CoreEvent::MediaInboxImported(imported)).await;
                     }
@@ -1767,6 +1776,7 @@ async fn async_main(args: Vec<String>) -> Result<()> {
     // or a one-shot timer when a timed status toast (e.g. 2s "Copied to clipboard") is active.
     loop {
         let busy = app.is_busy();
+        let drag_edge_scroll = app.drag_edge_scroll_active();
         let toast_wait = app
             .toast_expires_at
             .map(|dl| dl.saturating_duration_since(std::time::Instant::now()));
@@ -1814,7 +1824,30 @@ async fn async_main(args: Vec<String>) -> Result<()> {
                             }
                         }
                         MouseEventKind::Drag(MouseButton::Left) => {
-                            if app.handle_mouse_drag(mouse.column, mouse.row) {
+                            let mut changed = app.handle_mouse_drag(mouse.column, mouse.row);
+                            // Coalesce burst drag events queued in `term_rx` before redrawing once.
+                            while let Ok(next_ev) = term_rx.try_recv() {
+                                match next_ev {
+                                    Event::Mouse(m)
+                                        if matches!(m.kind, MouseEventKind::Drag(MouseButton::Left)) =>
+                                    {
+                                        changed |= app.handle_mouse_drag(m.column, m.row);
+                                    }
+                                    Event::Mouse(m)
+                                        if matches!(m.kind, MouseEventKind::Up(MouseButton::Left)) =>
+                                    {
+                                        if app.handle_mouse_up(m.column, m.row) {
+                                            if let Some(clip) = app.pending_clipboard_copy.take() {
+                                                clipboard::copy_to_clipboard(&clip);
+                                            }
+                                            changed = true;
+                                        }
+                                        break;
+                                    }
+                                    _ => break,
+                                }
+                            }
+                            if changed {
                                 terminal.draw(|f| ui::render(f, &app))?;
                             }
                         }
@@ -2160,19 +2193,24 @@ async fn async_main(args: Vec<String>) -> Result<()> {
                 next_stream_draw = None;
                 terminal.draw(|f| ui::render(f, &app))?;
             }
+            _ = tokio::time::sleep(std::time::Duration::from_millis(60)), if drag_edge_scroll => {
+                if app.tick_drag_auto_scroll() {
+                    terminal.draw(|f| ui::render(f, &app))?;
+                }
+            }
             _ = tokio::time::sleep(std::time::Duration::from_millis(100)), if busy => {
                 app.advance_spinner();
-                // ~1 Hz off-thread `/proc` RSS/PSS sampling, ONLY while a turn is running (no idle cost)
+                // O3: ~1 Hz single-pass `/proc` RSS/PSS sampling across all in-flight agents.
                 if app.spinner_tick % 8 == 0 {
                     let pids = app.in_flight_pool_pids();
                     if !pids.is_empty() {
                         let tx_rss = core_tx.clone();
                         tokio::task::spawn_blocking(move || {
+                            let raw_pids: Vec<u32> = pids.iter().map(|(_, p)| *p).collect();
+                            let mem_map = quel_mux::process_trees_mem_mib(&raw_pids);
                             let samples: Vec<(String, f32)> = pids
                                 .into_iter()
-                                .filter_map(|(h, pid)| {
-                                    quel_mux::process_tree_mem_mib(pid).map(|mib| (h, mib))
-                                })
+                                .filter_map(|(h, pid)| mem_map.get(&pid).map(|&mib| (h, mib)))
                                 .collect();
                             if !samples.is_empty() {
                                 let _ = tx_rss.try_send(CoreEvent::PoolRssSampled(samples));

@@ -1087,6 +1087,14 @@ impl App {
         }
 
         match canonical.as_str() {
+            "/preview" | "/dev-server" => {
+                let mut rest_vec: Vec<&str> = Vec::new();
+                if let Some(a) = arg {
+                    rest_vec.push(a);
+                }
+                rest_vec.extend(parts);
+                self.handle_preview_command(&rest_vec.join(" "));
+            }
             "/agent" | "/create-bot" => {
                 self.open_wizard(arg);
                 self.state.status_toast = Some(format!("Launched interactive {canonical} wizard"));

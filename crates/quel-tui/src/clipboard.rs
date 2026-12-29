@@ -51,16 +51,20 @@ pub fn format_thread_as_markdown(messages: &[ChatMessage]) -> String {
     sections.join("\n\n---\n\n")
 }
 
-/// Universal 3-layer clipboard writer:
-/// 1. Emits OSC 52 (`\x1b]52;c;<base64>\x07`) directly to stdout (Ghostty, tmux, Herdr, SSH).
-/// 2. Writes to OS clipboard via `arboard` on a background thread (never blocks TUI loop).
-/// 3. Falls back to `wl-copy` (Wayland/Hyprland) / `xclip` / `xsel` for persistent Linux clipboard.
+/// Universal 3-layer non-blocking clipboard writer:
+/// 1. Emits OSC 52 (`\x1b]52;c;<base64>\x07`) off-thread for Ghostty, tmux, Herdr, and SSH.
+/// 2. On Wayland/Hyprland, invokes `wl-copy` first and lets its daemonized selection owner live
+///    (never killing it after 2s and avoiding `arboard` display stalls).
+/// 3. Otherwise writes via `arboard` with `xclip` / `xsel` fallback on a background thread.
 pub fn copy_to_clipboard(text: &str) {
     let clean = strip_box_borders(text);
     let seq = format_osc52(&clean);
-    let _ = io::stdout().write_all(seq.as_bytes());
-    let _ = io::stdout().flush();
-    spawn_blocking_detached(move || write_os_clipboard(clean));
+    spawn_blocking_detached(move || {
+        // Emit OSC 52 on the background thread so stdout flush never stalls mouse/key frames.
+        let _ = io::stdout().write_all(seq.as_bytes());
+        let _ = io::stdout().flush();
+        write_os_clipboard(clean);
+    });
 }
 
 fn spawn_blocking_detached<F>(f: F)
@@ -75,15 +79,34 @@ where
 }
 
 fn write_os_clipboard(owned: String) {
+    // On Wayland/Hyprland, `wl-copy` forks a lightweight clipboard owner and returns immediately.
+    // Running it first (and NEVER killing it if it stays resident) avoids `arboard` XWayland stalls
+    // and keeps the clipboard alive after copy completes.
+    if std::env::var_os("WAYLAND_DISPLAY").is_some()
+        && let Ok(mut child) = std::process::Command::new("wl-copy")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+    {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(owned.as_bytes());
+        }
+        // Reap the short-lived parent process if it forked; never kill a resident selection owner.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(150);
+        while std::time::Instant::now() < deadline {
+            if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        return;
+    }
+
     let arboard_ok = arboard::Clipboard::new()
         .and_then(|mut cb| cb.set_text(owned.clone()))
         .is_ok();
-
-    // On Wayland/Hyprland, arboard's clipboard selection vanishes when the Clipboard handle drops,
-    // so also invoke `wl-copy` (which forks a background selection owner) when WAYLAND_DISPLAY is set
-    // or when arboard could not open a display.
-    let need_helper = !arboard_ok || std::env::var_os("WAYLAND_DISPLAY").is_some();
-    if need_helper {
+    if !arboard_ok {
         for (bin, args) in [
             ("wl-copy", &[][..]),
             ("xclip", &["-selection", "clipboard"][..]),

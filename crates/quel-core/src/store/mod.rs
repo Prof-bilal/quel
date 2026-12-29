@@ -171,16 +171,34 @@ impl QuelStore {
              PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON;
              PRAGMA busy_timeout = 3000;
-             PRAGMA journal_size_limit = 67108864;
+             PRAGMA journal_size_limit = 8388608;
+             PRAGMA wal_autocheckpoint = 200;
              PRAGMA temp_store = MEMORY;
-             PRAGMA cache_size = -4000;",
+             PRAGMA cache_size = -2000;",
         )?;
-        conn.execute_batch(INIT_SQL)?;
-        let now = Utc::now().timestamp();
-        conn.execute(
-            "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (1, ?1)",
-            params![now],
-        )?;
+        // O6: Skip re-running 169 lines of `INIT_SQL` DDL on every open once schema v1 exists.
+        let has_v1: bool = conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'",
+                [],
+                |_| Ok(()),
+            )
+            .is_ok()
+            && conn
+                .query_row(
+                    "SELECT COALESCE(MAX(version), 0) >= 1 FROM schema_migrations",
+                    [],
+                    |r| r.get::<_, bool>(0),
+                )
+                .unwrap_or(false);
+        if !has_v1 {
+            conn.execute_batch(INIT_SQL)?;
+            let now = Utc::now().timestamp();
+            conn.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (1, ?1)",
+                params![now],
+            )?;
+        }
         Self::apply_incremental_migrations(&mut conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -426,6 +444,23 @@ impl QuelStore {
             let now = Utc::now().timestamp();
             tx.execute(
                 "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (7, ?1)",
+                params![now],
+            )?;
+            tx.commit()?;
+        }
+
+        // O7: Partial + covering indexes for pinned counts and visible message pagination.
+        if current_version < 8 {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_messages_pinned
+                    ON messages(thread_id) WHERE pinned = 1 AND hidden = 0;
+                 CREATE INDEX IF NOT EXISTS idx_messages_thread_hidden_seq
+                    ON messages(thread_id, hidden, seq DESC);",
+            )?;
+            let now = Utc::now().timestamp();
+            tx.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (8, ?1)",
                 params![now],
             )?;
             tx.commit()?;
@@ -1575,17 +1610,17 @@ mod tests {
                 )
             })
             .unwrap();
-        assert_eq!(version, 7);
+        assert_eq!(version, 8);
 
-        // Index on threads(project_path) exists
+        // Index on threads(project_path) and O7 covering/partial message indexes exist
         let has_idx: bool = store
             .with_conn(|c| {
                 let cnt: i64 = c.query_row(
-                    "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_threads_project_path'",
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name IN ('idx_threads_project_path','idx_messages_pinned','idx_messages_thread_hidden_seq')",
                     [],
                     |r| r.get(0),
                 )?;
-                Ok(cnt == 1)
+                Ok(cnt == 3)
             })
             .unwrap();
         assert!(has_idx);
@@ -1643,7 +1678,7 @@ mod tests {
                 )
             })
             .unwrap();
-        assert_eq!(v2, 7);
+        assert_eq!(v2, 8);
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 

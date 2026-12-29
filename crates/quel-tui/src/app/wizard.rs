@@ -1,5 +1,25 @@
 use super::*;
 
+fn sync_wizard_handle_from_name(w: &mut CreateBotWizard) {
+    let slug: String = w
+        .name
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = slug.trim_matches('-');
+    if !trimmed.is_empty() {
+        w.handle = format!("@{trimmed}");
+    }
+}
+
 impl App {
     pub(super) fn quick_create_first_bot(&mut self) {
         let runtime = self.preferred_detected_runtime();
@@ -59,6 +79,11 @@ impl App {
         let mut w = CreateBotWizard::new_with_catalog(prefill, runtimes, skills);
         w.worktree = self.active_project_dir().to_string_lossy().into_owned();
         w.available_models_by_provider = self.synced_models.clone();
+        // Default to the user's preferred detected runtime so the 3-step wizard needs no Brain step.
+        let preferred = self.preferred_detected_runtime();
+        if let Some(idx) = w.available_runtimes.iter().position(|r| r == &preferred) {
+            w.brain_idx = idx;
+        }
         self.wizard = Some(w);
     }
 
@@ -140,39 +165,12 @@ impl App {
                 self.state.status_toast = Some("Cancelled /create-bot wizard".into());
                 return;
             }
-            KeyCode::Right if w.step != 1 && w.step != 2 && w.step != 3 && w.step != 6 => {
-                if w.step < 7 {
-                    w.step += 1;
-                }
-            }
-            KeyCode::Left if w.step != 1 && w.step != 2 && w.step != 3 && w.step != 6 => {
-                w.step = w.step.saturating_sub(1);
-            }
             KeyCode::BackTab => {
                 w.step = w.step.saturating_sub(1);
             }
             _ => match w.step {
-                // Step 1: Purpose & Role (auto-presets rules + least-privilege BotPowers)
+                // Step 1: Name (auto-syncs @handle; optional Down to edit @handle or worktree)
                 0 => match key.code {
-                    KeyCode::Up | KeyCode::Char('k') => {
-                        w.role_idx = w.role_idx.saturating_sub(1);
-                        w.instructions = w.role().default_rules().to_string();
-                        w.powers = w.role().default_powers();
-                        w.avatar = w.role().default_avatar_for_bot(&w.handle).to_string();
-                    }
-                    KeyCode::Down | KeyCode::Char('j') => {
-                        if w.role_idx + 1 < BotRole::ALL.len() {
-                            w.role_idx += 1;
-                            w.instructions = w.role().default_rules().to_string();
-                            w.powers = w.role().default_powers();
-                            w.avatar = w.role().default_avatar_for_bot(&w.handle).to_string();
-                        }
-                    }
-                    KeyCode::Enter | KeyCode::Tab => w.step = 1,
-                    _ => {}
-                },
-                // Step 2: Name, @Handle & Worktree
-                1 => match key.code {
                     KeyCode::Up => w.field_focus = w.field_focus.saturating_sub(1),
                     KeyCode::Down => {
                         if w.field_focus < 2 {
@@ -180,20 +178,28 @@ impl App {
                         }
                     }
                     KeyCode::Tab => {
-                        if w.field_focus < 2 {
+                        if w.field_focus == 0 {
+                            w.step = 1;
+                        } else if w.field_focus < 2 {
                             w.field_focus += 1;
                         } else {
-                            w.step = 2;
+                            w.step = 1;
                         }
                     }
-                    KeyCode::Enter => w.step = 2,
+                    KeyCode::Enter => w.step = 1,
                     KeyCode::Backspace => {
-                        let target = match w.field_focus {
-                            0 => &mut w.name,
-                            1 => &mut w.handle,
-                            _ => &mut w.worktree,
-                        };
-                        target.pop();
+                        match w.field_focus {
+                            0 => {
+                                w.name.pop();
+                                sync_wizard_handle_from_name(&mut w);
+                            }
+                            1 => {
+                                w.handle.pop();
+                            }
+                            _ => {
+                                w.worktree.pop();
+                            }
+                        }
                     }
                     KeyCode::Char('+') if w.field_focus == 2 => {
                         let start = std::path::PathBuf::from(&w.worktree);
@@ -210,86 +216,57 @@ impl App {
                             start,
                         ));
                     }
-                    KeyCode::Char(c) => {
-                        let target = match w.field_focus {
-                            0 => &mut w.name,
-                            1 => &mut w.handle,
-                            _ => &mut w.worktree,
-                        };
-                        target.push(c);
-                    }
-                    _ => {}
-                },
-                // Step 3: System Instructions & Rules
-                2 => match key.code {
-                    KeyCode::Tab => w.step = 3,
-                    KeyCode::Enter if !key.modifiers.contains(KeyModifiers::SHIFT) => w.step = 3,
-                    KeyCode::Enter => w.instructions.push('\n'),
-                    KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        w.instructions.clear();
-                    }
-                    KeyCode::Backspace => {
-                        w.instructions.pop();
-                    }
                     KeyCode::Char(c)
                         if !key
                             .modifiers
                             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
                     {
-                        w.instructions.push(c);
+                        match w.field_focus {
+                            0 => {
+                                w.name.push(c);
+                                sync_wizard_handle_from_name(&mut w);
+                            }
+                            1 => w.handle.push(c),
+                            _ => w.worktree.push(c),
+                        }
                     }
                     _ => {}
                 },
-                // Step 4: Brain (Provider ↑↓ · Model ←→ · Effort e)
-                3 => match key.code {
-                    KeyCode::Up | KeyCode::Char('k') => {
-                        w.brain_idx = w.brain_idx.saturating_sub(1);
-                        w.model_idx = 0;
-                    }
-                    KeyCode::Down | KeyCode::Char('j') => {
-                        if w.brain_idx + 1 < w.available_runtimes.len() {
-                            w.brain_idx += 1;
-                            w.model_idx = 0;
+                // Step 2: Avatar (presets + custom symbol override)
+                1 => match key.code {
+                    KeyCode::Up | KeyCode::Left => {
+                        w.avatar_cursor = w.avatar_cursor.saturating_sub(1);
+                        if let Some((glyph, _)) = quel_core::AVATAR_PRESETS.get(w.avatar_cursor) {
+                            w.avatar = (*glyph).to_string();
                         }
                     }
-                    KeyCode::Right | KeyCode::Char('l') | KeyCode::Char('m') => {
-                        let count = w.models_for_selected_runtime().len().max(1);
-                        w.model_idx = (w.model_idx + 1) % count;
-                    }
-                    KeyCode::Left | KeyCode::Char('h') => {
-                        let count = w.models_for_selected_runtime().len().max(1);
-                        w.model_idx = (w.model_idx + count - 1) % count;
-                    }
-                    KeyCode::Char('e') => {
-                        w.effort_idx = (w.effort_idx + 1) % EFFORT_LEVELS.len();
-                    }
-                    KeyCode::Enter | KeyCode::Tab => w.step = 4,
-                    _ => {}
-                },
-                // Step 5: Skills ($skill)
-                4 => match key.code {
-                    KeyCode::Up | KeyCode::Char('k') => {
-                        w.skill_cursor = w.skill_cursor.saturating_sub(1);
-                    }
-                    KeyCode::Down | KeyCode::Char('j') => {
-                        if w.skill_cursor + 1 < w.available_skills.len() {
-                            w.skill_cursor += 1;
-                        }
-                    }
-                    KeyCode::Char(' ') => {
-                        if let Some(sk) = w.available_skills.get(w.skill_cursor).cloned() {
-                            if let Some(pos) = w.selected_skills.iter().position(|s| s == &sk) {
-                                w.selected_skills.remove(pos);
-                            } else {
-                                w.selected_skills.push(sk);
+                    KeyCode::Down | KeyCode::Right => {
+                        if w.avatar_cursor + 1 < quel_core::AVATAR_PRESETS.len() {
+                            w.avatar_cursor += 1;
+                            if let Some((glyph, _)) = quel_core::AVATAR_PRESETS.get(w.avatar_cursor)
+                            {
+                                w.avatar = (*glyph).to_string();
                             }
                         }
                     }
-                    KeyCode::Enter | KeyCode::Tab => w.step = 5,
+                    KeyCode::Backspace => {
+                        w.avatar.pop();
+                    }
+                    KeyCode::Enter | KeyCode::Tab => w.step = 2,
+                    KeyCode::Char(c)
+                        if !key
+                            .modifiers
+                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                    {
+                        if w.avatar.chars().count() >= 4 {
+                            w.avatar.clear();
+                        }
+                        w.avatar.push(c);
+                    }
                     _ => {}
                 },
-                // Step 6: Powers & Warden Sandbox Permissions
-                5 => match key.code {
+                // Step 3: Warden Sandbox Permissions & Instant Spawn (Enter / y)
+                _ => match key.code {
                     KeyCode::Up | KeyCode::Char('k') => {
                         w.power_cursor = w.power_cursor.saturating_sub(1);
                     }
@@ -312,45 +289,16 @@ impl App {
                     KeyCode::Char('c') => {
                         w.compute_target = w.compute_target.next();
                     }
-                    KeyCode::Enter | KeyCode::Tab => w.step = 6,
-                    _ => {}
-                },
-                // Step 7: Choose Avatar (presets + custom override)
-                6 => match key.code {
-                    KeyCode::Up | KeyCode::Left => {
-                        w.avatar_cursor = w.avatar_cursor.saturating_sub(1);
-                        if let Some((glyph, _)) = quel_core::AVATAR_PRESETS.get(w.avatar_cursor) {
-                            w.avatar = (*glyph).to_string();
-                        }
+                    KeyCode::Char('r') => {
+                        // Optional quick role preset cycle on Warden step without extra steps.
+                        w.role_idx = (w.role_idx + 1) % BotRole::ALL.len();
+                        w.instructions = w.role().default_rules().to_string();
+                        w.powers = w.role().default_powers();
                     }
-                    KeyCode::Down | KeyCode::Right => {
-                        if w.avatar_cursor + 1 < quel_core::AVATAR_PRESETS.len() {
-                            w.avatar_cursor += 1;
-                            if let Some((glyph, _)) = quel_core::AVATAR_PRESETS.get(w.avatar_cursor)
-                            {
-                                w.avatar = (*glyph).to_string();
-                            }
-                        }
-                    }
-                    KeyCode::Backspace => {
-                        w.avatar.pop();
-                    }
-                    KeyCode::Enter | KeyCode::Tab => w.step = 7,
-                    KeyCode::Char(c)
-                        if !key
-                            .modifiers
-                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-                    {
-                        if w.avatar.chars().count() >= 4 {
-                            w.avatar.clear();
-                        }
-                        w.avatar.push(c);
-                    }
-                    _ => {}
-                },
-                // Step 8: Confirm & Spawn
-                _ => match key.code {
                     KeyCode::Enter | KeyCode::Char('y') => {
+                        if w.handle.trim().is_empty() || w.handle.trim() == "@" {
+                            sync_wizard_handle_from_name(&mut w);
+                        }
                         if !w.handle.starts_with('@') {
                             w.handle = format!("@{}", w.handle);
                         }
@@ -394,7 +342,7 @@ impl App {
                                 ),
                             });
                             self.state.status_toast = Some(format!(
-                                "Spawned {handle} ({}/{}) . auto-kickoff started!",
+                                "Spawned {handle} ({}/{}) · auto-kickoff started!",
                                 bot.provider, bot.model
                             ));
                         }

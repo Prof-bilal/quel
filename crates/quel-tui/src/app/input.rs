@@ -240,35 +240,18 @@ impl App {
         }
         if let Some(w) = &mut self.wizard {
             let normalized = pasted.replace("\r\n", "\n").replace('\r', "\n");
-            match w.step {
-                // Step 2 (Identity): single-line Name / @Handle / Worktree
-                1 => {
-                    let clean: String = normalized
-                        .replace('\n', " ")
-                        .chars()
-                        .filter(|c| !c.is_control())
-                        .collect();
-                    match w.field_focus {
-                        0 => w.name.push_str(&clean),
-                        1 => w.handle.push_str(&clean),
-                        _ => w.worktree.push_str(&clean),
-                    }
+            if w.step == 0 {
+                // Step 1 (Name): single-line Name / @Handle / Worktree
+                let clean: String = normalized
+                    .replace('\n', " ")
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .collect();
+                match w.field_focus {
+                    0 => w.name.push_str(&clean),
+                    1 => w.handle.push_str(&clean),
+                    _ => w.worktree.push_str(&clean),
                 }
-                // Step 3 (Rules & System Instructions): preserve multi-line paste!
-                2 => {
-                    let clean: String = normalized
-                        .chars()
-                        .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
-                        .collect();
-                    if !w.instructions.is_empty()
-                        && !w.instructions.ends_with('\n')
-                        && clean.contains('\n')
-                    {
-                        w.instructions.push('\n');
-                    }
-                    w.instructions.push_str(&clean);
-                }
-                _ => {}
             }
             return;
         }
@@ -348,9 +331,9 @@ impl App {
             return false;
         }
 
-        // 2. /create-bot Step 2 clickable `[ + Browse ]` button
+        // 2. /create-bot Step 1 clickable `[ + Browse ]` button
         if let Some(w) = &mut self.wizard
-            && w.step == 1
+            && w.step == 0
             && hit(self.btn_wizard_browse.get())
         {
             w.field_focus = 2;
@@ -530,11 +513,15 @@ impl App {
                 return true;
             }
             // Begin drag selection scoped strictly inside the active main pane
+            let cur_scroll = self.last_chat_scroll_y.get();
             self.mouse_selection = Some(MouseTextSelection {
                 start_col: col,
                 start_row: row,
                 end_col: col,
                 end_row: row,
+                start_scroll: cur_scroll,
+                end_scroll: cur_scroll,
+                edge_scroll_dir: 0,
                 dragging: true,
             });
             return true;
@@ -543,21 +530,73 @@ impl App {
         false
     }
 
-    /// Update mouse drag selection strictly clamped to the active main pane.
+    fn current_effective_scroll_y(&self) -> u16 {
+        let max_s = self.last_max_scroll.get();
+        if self.auto_follow {
+            max_s
+        } else {
+            self.main_scroll.min(max_s)
+        }
+    }
+
+    /// True while a mouse drag is actively pinned to the top or bottom edge of the chat pane.
+    pub fn drag_edge_scroll_active(&self) -> bool {
+        self.mouse_selection
+            .is_some_and(|s| s.dragging && s.edge_scroll_dir != 0)
+    }
+
+    /// Periodic auto-scroll step while holding the mouse button at the top/bottom edge.
+    pub fn tick_drag_auto_scroll(&mut self) -> bool {
+        let Some(dir) = self
+            .mouse_selection
+            .filter(|s| s.dragging && s.edge_scroll_dir != 0)
+            .map(|s| s.edge_scroll_dir)
+        else {
+            return false;
+        };
+        let before = self.current_effective_scroll_y();
+        if dir < 0 {
+            self.scroll_chat_up(1);
+        } else {
+            self.scroll_chat_down(1);
+        }
+        let after = self.current_effective_scroll_y();
+        if let Some(sel) = &mut self.mouse_selection {
+            sel.end_scroll = after;
+        }
+        after != before
+    }
+
+    /// Update mouse drag selection strictly clamped to the active main pane,
+    /// auto-scrolling chat history when dragging at or beyond the top/bottom edges.
     pub fn handle_mouse_drag(&mut self, col: u16, row: u16) -> bool {
         let Some(main_r) = self.main_rect.get() else {
             return false;
         };
-        let Some(sel) = &mut self.mouse_selection else {
-            return false;
-        };
-        if !sel.dragging {
+        if !self.mouse_selection.is_some_and(|s| s.dragging) {
             return false;
         }
         let max_col = main_r.x.saturating_add(main_r.width.saturating_sub(1));
         let max_row = main_r.y.saturating_add(main_r.height.saturating_sub(1));
+        let edge_dir: i8 = if row <= main_r.y {
+            let lines = if row < main_r.y { 2 } else { 1 };
+            self.scroll_chat_up(lines);
+            -1
+        } else if row >= max_row {
+            let lines = if row > max_row { 2 } else { 1 };
+            self.scroll_chat_down(lines);
+            1
+        } else {
+            0
+        };
+        let cur_scroll = self.current_effective_scroll_y();
+        let Some(sel) = &mut self.mouse_selection else {
+            return false;
+        };
         sel.end_col = col.clamp(main_r.x, max_col);
         sel.end_row = row.clamp(main_r.y, max_row);
+        sel.end_scroll = cur_scroll;
+        sel.edge_scroll_dir = edge_dir;
         true
     }
 
@@ -578,13 +617,17 @@ impl App {
         let max_row = main_r.y.saturating_add(main_r.height.saturating_sub(1));
         sel.end_col = col.clamp(main_r.x, max_col);
         sel.end_row = row.clamp(main_r.y, max_row);
+        sel.end_scroll = self.current_effective_scroll_y();
+        sel.edge_scroll_dir = 0;
         sel.dragging = false;
 
         if !sel.is_non_empty() {
+            self.chat_wrapped_plain_lines.borrow_mut().clear();
             return false;
         }
 
         let extracted = self.extract_selected_main_text(sel, main_r);
+        self.chat_wrapped_plain_lines.borrow_mut().clear();
         if !extracted.trim().is_empty() {
             self.queue_clipboard_copy(extracted);
             return true;
@@ -597,6 +640,41 @@ impl App {
         sel: MouseTextSelection,
         main_r: ratatui::layout::Rect,
     ) -> String {
+        // When the drag scrolled across chat pages, extract from full wrapped document lines
+        // so scrolled-off lines are preserved cleanly.
+        let doc_lines = self.chat_wrapped_plain_lines.borrow();
+        if sel.start_scroll != sel.end_scroll && !doc_lines.is_empty() {
+            let ((doc_r0, c0), (doc_r1, c1)) = sel.normalized_doc(main_r.y);
+            let r0 = doc_r0.min(doc_lines.len().saturating_sub(1));
+            let r1 = doc_r1.min(doc_lines.len().saturating_sub(1));
+            let rel_c0 = c0.saturating_sub(main_r.x) as usize;
+            let rel_c1 = c1.saturating_sub(main_r.x) as usize;
+            let mut out = Vec::new();
+            for (idx, line) in doc_lines.iter().enumerate().take(r1 + 1).skip(r0) {
+                let chars: Vec<char> = line.chars().collect();
+                let start = if idx == r0 {
+                    rel_c0.min(chars.len())
+                } else {
+                    0
+                };
+                let end = if idx == r1 {
+                    (rel_c1 + 1).min(chars.len())
+                } else {
+                    chars.len()
+                };
+                if start < end {
+                    let slice: String = chars[start..end].iter().collect();
+                    out.push(slice.trim_end().to_string());
+                } else {
+                    out.push(String::new());
+                }
+            }
+            return clipboard::strip_box_borders(&out.join("\n"))
+                .trim()
+                .to_string();
+        }
+        drop(doc_lines);
+
         let lines = self.main_pane_rendered_lines.borrow();
         if lines.is_empty() {
             return String::new();

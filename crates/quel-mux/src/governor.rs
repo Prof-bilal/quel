@@ -285,11 +285,25 @@ fn descendant_pids(_root_pid: u32) -> Vec<u32> {
 /// Real memory (MiB) of `root_pid` plus all of its descendants, summing `Pss` from
 /// `/proc/<pid>/smaps_rollup` (falling back to `VmRSS`). `None` on non-Linux or if `root_pid` is gone.
 pub fn process_tree_mem_mib(root_pid: u32) -> Option<f32> {
+    process_trees_mem_mib(&[root_pid]).remove(&root_pid)
+}
+
+/// Batch version of [`process_tree_mem_mib`]: scans `/proc` ONCE for all requested `root_pids`
+/// (O(P) instead of O(N × P) when monitoring 10–20 concurrent agents).
+pub fn process_trees_mem_mib(root_pids: &[u32]) -> std::collections::HashMap<u32, f32> {
+    let mut results = std::collections::HashMap::new();
+    if root_pids.is_empty() {
+        return results;
+    }
     #[cfg(target_os = "linux")]
     {
-        use std::collections::HashMap;
+        use std::collections::{HashMap, HashSet};
         let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
-        for entry in std::fs::read_dir("/proc").ok()?.flatten() {
+        let mut alive: HashSet<u32> = HashSet::new();
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return results;
+        };
+        for entry in entries.flatten() {
             let Some(pid) = entry
                 .file_name()
                 .to_str()
@@ -297,10 +311,10 @@ pub fn process_tree_mem_mib(root_pid: u32) -> Option<f32> {
             else {
                 continue;
             };
+            alive.insert(pid);
             let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
                 continue;
             };
-            // `pid (comm) S ppid ...` — comm may contain spaces/parens, so split after the last ')'.
             let Some(rest) = stat.rsplit_once(')').map(|(_, r)| r) else {
                 continue;
             };
@@ -312,24 +326,24 @@ pub fn process_tree_mem_mib(root_pid: u32) -> Option<f32> {
                 children.entry(ppid).or_default().push(pid);
             }
         }
-        if !std::path::Path::new(&format!("/proc/{root_pid}")).exists() {
-            return None;
-        }
-        let mut total_kib = 0u64;
-        let mut stack = vec![root_pid];
-        while let Some(pid) = stack.pop() {
-            total_kib += proc_mem_kib(pid);
-            if let Some(kids) = children.get(&pid) {
-                stack.extend(kids.iter().copied());
+        let mut mem_cache: HashMap<u32, u64> = HashMap::new();
+        for &root_pid in root_pids {
+            if !alive.contains(&root_pid) {
+                continue;
             }
+            let mut total_kib = 0u64;
+            let mut stack = vec![root_pid];
+            while let Some(pid) = stack.pop() {
+                let kib = *mem_cache.entry(pid).or_insert_with(|| proc_mem_kib(pid));
+                total_kib += kib;
+                if let Some(kids) = children.get(&pid) {
+                    stack.extend(kids.iter().copied());
+                }
+            }
+            results.insert(root_pid, total_kib as f32 / 1024.0);
         }
-        Some(total_kib as f32 / 1024.0)
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = root_pid;
-        None
-    }
+    results
 }
 
 #[cfg(target_os = "linux")]

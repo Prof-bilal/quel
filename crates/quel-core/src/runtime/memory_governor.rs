@@ -80,6 +80,7 @@ struct GovernorInner {
     reclaim_bytes: u64,
     entries: Mutex<HashMap<u32, AgentMemoryEntry>>,
     reaper_started: AtomicBool,
+    wake: tokio::sync::Notify,
 }
 
 /// Process-wide (and testable) idle memory reclaim governor. Cheap to clone (`Arc` inside).
@@ -126,6 +127,7 @@ impl MemoryGovernor {
                 reclaim_bytes,
                 entries: Mutex::new(HashMap::new()),
                 reaper_started: AtomicBool::new(false),
+                wake: tokio::sync::Notify::new(),
             }),
         }
     }
@@ -206,6 +208,7 @@ impl MemoryGovernor {
         if let Ok(mut entries) = self.inner.entries.lock() {
             entries.insert(pid, entry);
         }
+        self.inner.wake.notify_one();
         self.ensure_reaper();
     }
 
@@ -243,6 +246,28 @@ impl MemoryGovernor {
             e.active_turns = e.active_turns.saturating_sub(1);
             e.last_activity_ms = now_ms();
         }
+        self.inner.wake.notify_one();
+    }
+
+    /// Compute the next wakeup duration so the reaper sleeps at 0.0% idle CPU (O2).
+    fn next_reap_wait(&self, now: u64) -> Option<std::time::Duration> {
+        let idle_ms = self.effective_idle_ms();
+        let entries = self.inner.entries.lock().ok()?;
+        if entries.is_empty() {
+            return None;
+        }
+        let mut min_wait_ms: Option<u64> = None;
+        for e in entries.values() {
+            if e.active_turns == 0 && !e.reclaim_attempted {
+                let due = e.last_activity_ms.saturating_add(idle_ms);
+                let rem = due.saturating_sub(now).max(100);
+                min_wait_ms = Some(min_wait_ms.map_or(rem, |m| m.min(rem)));
+            }
+        }
+        // When all tracked entries are active or already reclaimed, only sweep dead PIDs every 10s.
+        Some(std::time::Duration::from_millis(
+            min_wait_ms.unwrap_or(10_000),
+        ))
     }
 
     /// Snapshot `(pid, freed_bytes, active_turns)` for live/known agents.
@@ -352,7 +377,16 @@ impl MemoryGovernor {
                 }
                 let _reset = ResetOnDrop(started);
                 loop {
-                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    let wait = governor.next_reap_wait(now_ms());
+                    match wait {
+                        None => governor.inner.wake.notified().await,
+                        Some(dur) => {
+                            tokio::select! {
+                                _ = tokio::time::sleep(dur) => {}
+                                _ = governor.inner.wake.notified() => {}
+                            }
+                        }
+                    }
                     let _ = governor.reap_once(now_ms());
                 }
             });

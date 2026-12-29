@@ -712,7 +712,8 @@ pub const EFFORT_LEVELS: &[&str] = &["low", "medium", "high", "max"];
 
 #[derive(Debug, Clone)]
 pub struct CreateBotWizard {
-    pub step: usize, // 0..=6 (Role, Identity, Rules, Brain, Skills, Warden, Spawn)
+    /// Step index: in streamlined 3-step mode: 0 = Name, 1 = Avatar, 2 = Warden & Spawn.
+    pub step: usize,
     pub role_idx: usize,
     pub name: String,
     pub handle: String,

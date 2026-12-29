@@ -18,7 +18,9 @@ mod chat;
 mod commands;
 mod delegation;
 mod input;
+mod preview;
 mod wizard;
+pub use preview::PreviewServer;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MouseTextSelection {
@@ -26,19 +28,40 @@ pub struct MouseTextSelection {
     pub start_row: u16,
     pub end_col: u16,
     pub end_row: u16,
+    /// Document scroll offset (`scroll_y`) when drag started and at current drag end.
+    pub start_scroll: u16,
+    pub end_scroll: u16,
+    /// `-1` while holding at top edge (auto-scroll up), `+1` at bottom edge, `0` inside pane.
+    pub edge_scroll_dir: i8,
     pub dragging: bool,
 }
 
 impl MouseTextSelection {
-    /// Return normalized `(start, end)` in reading order `(row, col)`.
+    /// Return normalized `(start, end)` in viewport reading order `(row, col)`.
     pub fn normalized(&self) -> ((u16, u16), (u16, u16)) {
         let a = (self.start_row, self.start_col);
         let b = (self.end_row, self.end_col);
         if a <= b { (a, b) } else { (b, a) }
     }
 
+    /// Return normalized `(start, end)` in wrapped-document coordinates `(doc_line, col)`
+    /// relative to `main_y`.
+    pub fn normalized_doc(&self, main_y: u16) -> ((usize, u16), (usize, u16)) {
+        let a = (
+            self.start_scroll as usize + self.start_row.saturating_sub(main_y) as usize,
+            self.start_col,
+        );
+        let b = (
+            self.end_scroll as usize + self.end_row.saturating_sub(main_y) as usize,
+            self.end_col,
+        );
+        if a <= b { (a, b) } else { (b, a) }
+    }
+
     pub fn is_non_empty(&self) -> bool {
-        self.start_row != self.end_row || self.start_col != self.end_col
+        self.start_scroll != self.end_scroll
+            || self.start_row != self.end_row
+            || self.start_col != self.end_col
     }
 }
 
@@ -1590,6 +1613,10 @@ pub struct App {
     pub pending_clipboard_copy: Option<String>,
     pub mouse_selection: Option<MouseTextSelection>,
     pub main_pane_rendered_lines: std::cell::RefCell<Vec<String>>,
+    /// Actual `scroll_y` used on the last chat render (tracks `auto_follow` top row).
+    pub last_chat_scroll_y: std::cell::Cell<u16>,
+    /// Full wrapped plain-text lines of the active chat pane (populated ONLY during active drag).
+    pub chat_wrapped_plain_lines: std::cell::RefCell<Vec<String>>,
 
     // Security / reliability state
     pub allow_unsandboxed: bool,
@@ -1597,6 +1624,8 @@ pub struct App {
     pub warden_ready: Option<bool>,
     /// Live `quel-mux` Hot/Warm/Cold tracker (None in --demo mode).
     pub pool: Option<PoolTracker>,
+    /// Managed host-reachable dev-server preview (`/preview`), killed cleanly on Drop.
+    pub preview_server: Option<PreviewServer>,
 }
 
 impl App {
@@ -1752,9 +1781,12 @@ impl App {
             pending_clipboard_copy: None,
             mouse_selection: None,
             main_pane_rendered_lines: std::cell::RefCell::new(Vec::new()),
+            last_chat_scroll_y: std::cell::Cell::new(0),
+            chat_wrapped_plain_lines: std::cell::RefCell::new(Vec::new()),
             allow_unsandboxed: false,
             warden_ready: None,
             pool: None,
+            preview_server: None,
         }
     }
 
@@ -2047,9 +2079,12 @@ impl App {
             pending_clipboard_copy: None,
             mouse_selection: None,
             main_pane_rendered_lines: std::cell::RefCell::new(Vec::new()),
+            last_chat_scroll_y: std::cell::Cell::new(0),
+            chat_wrapped_plain_lines: std::cell::RefCell::new(Vec::new()),
             allow_unsandboxed: false,
             warden_ready: None,
             pool: Some(PoolTracker::new()),
+            preview_server: None,
         }
     }
 
@@ -5278,9 +5313,9 @@ mod tests {
         assert_eq!(w.handle, "@growth");
         assert_eq!(w.role(), BotRole::GrowthBot);
 
-        // Advance through wizard steps and confirm spawn
+        // Advance through streamlined 3-step wizard (Name -> Avatar -> Warden) and spawn
         let before = app.state.bots.len();
-        app.wizard.as_mut().unwrap().step = 7;
+        app.wizard.as_mut().unwrap().step = 2;
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(app.state.bots.len(), before + 1);
         assert!(app.state.bots.iter().any(|b| b.handle == "@growth"));
@@ -5427,6 +5462,34 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::ALT));
         assert!(!app.mouse_capture_enabled);
         assert_eq!(app.pending_mouse_capture_toggle, Some(false));
+    }
+
+    #[test]
+    fn mouse_drag_at_top_edge_auto_scrolls_and_copies_scrolled_lines() {
+        let mut app = App::new();
+        app.state.screen = Screen::TeamChat;
+        let main_r = ratatui::layout::Rect::new(24, 2, 80, 5);
+        app.main_rect.set(Some(main_r));
+        app.last_max_scroll.set(10);
+        app.auto_follow = false;
+        app.main_scroll = 5;
+        app.last_chat_scroll_y.set(5);
+        *app.chat_wrapped_plain_lines.borrow_mut() = (0..15)
+            .map(|i| format!("Line {i:02} content"))
+            .collect();
+
+        // Start drag at end of visible row 4 (doc line 5 + 2 = 7)
+        assert!(app.handle_mouse_click(40, 4));
+        // Drag to top edge (row == main_r.y) -> auto-scrolls up!
+        assert!(app.handle_mouse_drag(24, 2));
+        assert!(app.main_scroll < 5, "dragging at top edge must scroll up");
+        assert!(app.drag_edge_scroll_active());
+        assert!(app.tick_drag_auto_scroll());
+        // Release mouse at top edge -> copies across scrolled range
+        assert!(app.handle_mouse_up(24, 2));
+        let copied = app.pending_clipboard_copy.take().expect("copied text");
+        assert!(copied.contains("Line 03"), "missing scrolled line: {copied}");
+        assert!(copied.contains("Line 07"), "missing anchor line: {copied}");
     }
 
     #[test]
@@ -5579,8 +5642,8 @@ mod tests {
         let mut app = App::new();
         app.open_wizard(Some("@imagegen"));
 
-        // Step 2 (Identity): paste into name, handle, worktree
-        app.wizard.as_mut().unwrap().step = 1;
+        // Step 1 (Name / @Handle / Worktree): paste into name and worktree
+        assert_eq!(app.wizard.as_ref().unwrap().step, 0);
         app.wizard.as_mut().unwrap().field_focus = 0;
         app.wizard.as_mut().unwrap().name.clear();
         app.handle_paste("Image Director");
@@ -5592,16 +5655,6 @@ mod tests {
         assert_eq!(
             app.wizard.as_ref().unwrap().worktree,
             "/home/abullah/Projects/Axiom"
-        );
-
-        // Step 3 (Rules): Ctrl+U clears starter text, then multi-line paste preserves newlines
-        app.wizard.as_mut().unwrap().step = 2;
-        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
-        assert!(app.wizard.as_ref().unwrap().instructions.is_empty());
-        app.handle_paste("Line 1 rule\nLine 2 rule");
-        assert_eq!(
-            app.wizard.as_ref().unwrap().instructions,
-            "Line 1 rule\nLine 2 rule"
         );
     }
 
@@ -6679,7 +6732,7 @@ mod tests {
         assert!(app.wizard.is_some());
         {
             let w = app.wizard.as_mut().unwrap();
-            w.step = 6; // 7. Avatar tab
+            w.step = 1; // 2. Avatar step
         }
         // Down selects next preset
         app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
@@ -6691,9 +6744,9 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Char('★'), KeyModifiers::NONE));
         assert_eq!(app.wizard.as_ref().unwrap().avatar, "★");
 
-        // Advance to Spawn (step 7) and confirm
+        // Advance to Warden & Spawn (step 2) and confirm
         app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
-        assert_eq!(app.wizard.as_ref().unwrap().step, 7);
+        assert_eq!(app.wizard.as_ref().unwrap().step, 2);
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         let spawned = app
             .state

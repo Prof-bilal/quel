@@ -257,19 +257,21 @@ fn capture_main_pane_and_highlight_selection(frame: &mut Frame, app: &App, main_
     }
     let buf = frame.buffer_mut();
     let mut lines = Vec::with_capacity(main_rect.height as usize);
-    let sel_norm = app
+    let cur_scroll = app.last_chat_scroll_y.get() as usize;
+    let sel_doc = app
         .mouse_selection
         .filter(|s| s.is_non_empty())
-        .map(|s| s.normalized());
+        .map(|s| s.normalized_doc(main_rect.y));
 
     for row in main_rect.y..main_rect.y.saturating_add(main_rect.height) {
+        let doc_row = cur_scroll + row.saturating_sub(main_rect.y) as usize;
         let mut line = String::with_capacity(main_rect.width as usize);
         for col in main_rect.x..main_rect.x.saturating_add(main_rect.width) {
             if let Some(cell) = buf.cell_mut((col, row)) {
                 line.push_str(cell.symbol());
-                if let Some(((r0, c0), (r1, c1))) = sel_norm {
-                    let in_sel = (row > r0 || (row == r0 && col >= c0))
-                        && (row < r1 || (row == r1 && col <= c1));
+                if let Some(((r0, c0), (r1, c1))) = sel_doc {
+                    let in_sel = (doc_row > r0 || (doc_row == r0 && col >= c0))
+                        && (doc_row < r1 || (doc_row == r1 && col <= c1));
                     if in_sel {
                         cell.set_style(
                             Style::default()
@@ -347,6 +349,12 @@ fn render_top_bar(frame: &mut Frame, app: &App, area: Rect) {
         right_spans.push(Span::styled(
             format!("● {pending} approve  "),
             theme::amber_bold(),
+        ));
+    }
+    if let Some(prev) = &app.preview_server {
+        right_spans.push(Span::styled(
+            format!("● :{} (/preview)  ", prev.port),
+            theme::emerald_style().add_modifier(Modifier::BOLD),
         ));
     }
     if app.warden_ready == Some(false) {
