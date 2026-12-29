@@ -96,6 +96,11 @@ pub use orchestrator::{
     build_proactive_first_message, extract_completion_summary, extract_mentioned_bots,
     parse_ask_card_from_reply, scan_project_readonly, scan_project_readonly_light,
 };
+pub use runtime::budget_guard::{
+    BudgetGuard, BudgetVerdict, ModelCostTier, TokenUsage, build_ephemeral_subagent_capsule,
+    build_handover_note, build_rate_limit_checkpoint, estimate_cost_usd, is_rate_limit_error,
+    parse_retry_after_secs, should_trigger_handover_compaction,
+};
 pub use runtime::build_gate::{
     BUILD_GATE_SHIM_DIR_ENV, BUILD_GATE_SOCK_ENV, BuildGateAcquireReq, BuildGateDaemon,
     BuildGateDecision, BuildGateFinishReq, SHIMMED_BUILD_TOOLS, default_build_gate_socket_path,
@@ -136,7 +141,7 @@ pub use runtime::model_sync::{
 };
 pub use runtime::opencode_pool::{
     OpencodeEventState, SseParser, dispatch_opencode_pooled, find_bridge_bin, map_opencode_event,
-    maybe_run_pool_bridge, parse_sse_text, pool_enabled, run_pool_bridge,
+    maybe_run_pool_bridge, parse_sse_text, pool_enabled, resolve_git_common_root, run_pool_bridge,
 };
 pub use runtime::pool::{
     ActiveTurnGuard, DaemonProtocol, LaunchFn, PoolDispatchOutcome, PoolKey, PooledDaemon,
@@ -168,6 +173,10 @@ pub use runtime::{
     tier1_http::{
         Tier1OllamaClient, stream_native_http_cancellable, stream_native_http_cancellable_with_key,
     },
+    tier1_tools::{
+        PreExecApproval, Tier1ToolCall, Tier1ToolOutput, Tier1ToolPolicy, execute_tier1_tool,
+        tier1_tool_definitions,
+    },
 };
 pub use scheduler::SystemdUserScheduler;
 pub use security::{
@@ -184,7 +193,10 @@ pub use security::{
 pub use skills::{
     CreatedSkill, SkillDraft, create_skill_on_disk, render_skill_markdown, slugify_skill_name,
 };
-pub use store::{CachedMcpTool, QuelStore, RemoteBoxRecord};
+pub use store::{
+    BudgetPolicyRecord, CachedMcpTool, MissionCheckpoint, QuelStore, RemoteBoxRecord,
+    UsageLedgerEntry,
+};
 pub use store::thread_engine::ThreadExport;
 pub use studio::capture::{
     AbortFlag, CaptureApproval, CaptureDriver, CapturePlan, CaptureStep, CaptureTargetType,

@@ -424,6 +424,17 @@ fn render_top_bar(frame: &mut Frame, app: &App, area: Rect) {
     } else {
         right_spans.push(Span::styled("—% cache  ", theme::muted_style()));
     }
+    if app.session_tokens_used > 0 {
+        let tok_label = if app.session_tokens_used >= 1_000 {
+            format!("{:.1}k tok", app.session_tokens_used as f64 / 1000.0)
+        } else {
+            format!("{} tok", app.session_tokens_used)
+        };
+        right_spans.push(Span::styled(
+            format!("{tok_label} · ${:.3}  ", app.session_cost_usd),
+            theme::amber_bold(),
+        ));
+    }
     if app.is_busy() {
         let (rt, elapsed) = app.active_run_summary();
         right_spans.push(Span::styled(

@@ -1562,6 +1562,10 @@ pub struct App {
     pub pending_heal_patch: Option<quel_core::abilities::LessonPatch>,
     /// Prompt cache hit percentage displayed in the top status bar (`—` when `None`).
     pub cache_hit_pct: Option<u8>,
+    /// Live session token/cost counters & hard BudgetGuard (Phase 6 Usage Binding).
+    pub budget_guard: quel_core::BudgetGuard,
+    pub session_tokens_used: u64,
+    pub session_cost_usd: f64,
 
     // Multi-session concurrent background PTY playground manager (replaces blocking TTY handoff)
     pub pty_manager: crate::pty_manager::PtyManager,
@@ -1759,6 +1763,9 @@ impl App {
             unsure_mode: false,
             pending_heal_patch: None,
             cache_hit_pct: None,
+            budget_guard: quel_core::BudgetGuard::default(),
+            session_tokens_used: 0,
+            session_cost_usd: 0.0,
             pty_manager: crate::pty_manager::PtyManager::default(),
             help_open: false,
             active_modal: None,
@@ -2078,6 +2085,9 @@ impl App {
             unsure_mode: false,
             pending_heal_patch: None,
             cache_hit_pct: None,
+            budget_guard: quel_core::BudgetGuard::default(),
+            session_tokens_used: 0,
+            session_cost_usd: 0.0,
             pty_manager: crate::pty_manager::PtyManager::default(),
             help_open: false,
             active_modal: None,

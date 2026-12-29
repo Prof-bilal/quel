@@ -159,6 +159,46 @@ pub struct RemoteBoxRecord {
     pub last_checked_at: i64,
 }
 
+/// Persisted token/cost entry in `usage_ledger` (Phase 6 Usage Binding).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct UsageLedgerEntry {
+    pub id: String,
+    pub thread_id: String,
+    pub bot_handle: String,
+    pub provider: String,
+    pub model: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub cost_usd: f64,
+    pub created_at: i64,
+}
+
+/// Persisted per-scope token & daily USD cap (`budget_policies`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct BudgetPolicyRecord {
+    pub scope_key: String,
+    pub max_tokens_per_turn: u64,
+    pub max_tokens_per_session: u64,
+    pub max_usd_per_day: f64,
+    pub auto_compact_pct: u8,
+    pub updated_at: i64,
+}
+
+/// Persisted checkpoint for graceful 429 rate-limit pauses or handover compaction.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MissionCheckpoint {
+    pub id: String,
+    pub thread_id: String,
+    pub bot_handle: String,
+    pub reason: String,
+    pub handover_note: String,
+    pub resume_after_unix: i64,
+    pub status: String, // "paused_429" | "compacted" | "resumed"
+    pub created_at: i64,
+}
+
 /// Thread-safe single-writer SQLite WAL store (`$XDG_DATA_HOME/quel/quel.db`).
 #[derive(Clone)]
 pub struct QuelStore {
@@ -531,6 +571,207 @@ impl QuelStore {
             )?;
             tx.commit()?;
         }
+
+        // Phase 6: Hard Token & Quota Binding (`usage_ledger`, `budget_policies`, `mission_checkpoints`).
+        if current_version < 10 {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS usage_ledger (
+                    id                 TEXT PRIMARY KEY,
+                    thread_id          TEXT NOT NULL,
+                    bot_handle         TEXT NOT NULL,
+                    provider           TEXT NOT NULL DEFAULT '',
+                    model              TEXT NOT NULL DEFAULT '',
+                    input_tokens       INTEGER NOT NULL DEFAULT 0,
+                    output_tokens      INTEGER NOT NULL DEFAULT 0,
+                    cache_read_tokens  INTEGER NOT NULL DEFAULT 0,
+                    cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+                    cost_usd           REAL NOT NULL DEFAULT 0.0,
+                    created_at         INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_usage_ledger_thread
+                    ON usage_ledger(thread_id, created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_usage_ledger_created
+                    ON usage_ledger(created_at DESC);
+                CREATE TABLE IF NOT EXISTS budget_policies (
+                    scope_key              TEXT PRIMARY KEY,
+                    max_tokens_per_turn    INTEGER NOT NULL DEFAULT 250000,
+                    max_tokens_per_session INTEGER NOT NULL DEFAULT 2000000,
+                    max_usd_per_day        REAL NOT NULL DEFAULT 25.0,
+                    auto_compact_pct       INTEGER NOT NULL DEFAULT 60,
+                    updated_at             INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS mission_checkpoints (
+                    id                TEXT PRIMARY KEY,
+                    thread_id         TEXT NOT NULL,
+                    bot_handle        TEXT NOT NULL,
+                    reason            TEXT NOT NULL DEFAULT '',
+                    handover_note     TEXT NOT NULL DEFAULT '',
+                    resume_after_unix INTEGER NOT NULL DEFAULT 0,
+                    status            TEXT NOT NULL DEFAULT 'paused_429',
+                    created_at        INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_mission_checkpoints_status
+                    ON mission_checkpoints(status, resume_after_unix ASC);",
+            )?;
+            let now = Utc::now().timestamp();
+            tx.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (10, ?1)",
+                params![now],
+            )?;
+            tx.commit()?;
+        }
+        Ok(())
+    }
+
+    pub fn record_usage(&self, entry: &UsageLedgerEntry) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "INSERT INTO usage_ledger
+                (id, thread_id, bot_handle, provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                entry.id,
+                entry.thread_id,
+                entry.bot_handle,
+                entry.provider,
+                entry.model,
+                entry.input_tokens as i64,
+                entry.output_tokens as i64,
+                entry.cache_read_tokens as i64,
+                entry.cache_write_tokens as i64,
+                entry.cost_usd,
+                if entry.created_at > 0 {
+                    entry.created_at
+                } else {
+                    Utc::now().timestamp()
+                }
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn thread_usage_totals(&self, thread_id: &str) -> Result<(u64, f64)> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let (toks, usd): (i64, f64) = conn.query_row(
+            "SELECT COALESCE(SUM(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens), 0),
+                    COALESCE(SUM(cost_usd), 0.0)
+             FROM usage_ledger WHERE thread_id = ?1",
+            params![thread_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok((toks.max(0) as u64, usd))
+    }
+
+    pub fn daily_spend_usd(&self) -> Result<f64> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let since = Utc::now().timestamp() - 86_400;
+        let usd: f64 = conn.query_row(
+            "SELECT COALESCE(SUM(cost_usd), 0.0) FROM usage_ledger WHERE created_at >= ?1",
+            params![since],
+            |r| r.get(0),
+        )?;
+        Ok(usd)
+    }
+
+    pub fn upsert_budget_policy(&self, policy: &BudgetPolicyRecord) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "INSERT INTO budget_policies (scope_key, max_tokens_per_turn, max_tokens_per_session, max_usd_per_day, auto_compact_pct, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(scope_key) DO UPDATE SET
+                max_tokens_per_turn = excluded.max_tokens_per_turn,
+                max_tokens_per_session = excluded.max_tokens_per_session,
+                max_usd_per_day = excluded.max_usd_per_day,
+                auto_compact_pct = excluded.auto_compact_pct,
+                updated_at = excluded.updated_at",
+            params![
+                policy.scope_key,
+                policy.max_tokens_per_turn as i64,
+                policy.max_tokens_per_session as i64,
+                policy.max_usd_per_day,
+                policy.auto_compact_pct as i64,
+                Utc::now().timestamp(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_budget_policy(&self, scope_key: &str) -> Result<Option<BudgetPolicyRecord>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare(
+            "SELECT scope_key, max_tokens_per_turn, max_tokens_per_session, max_usd_per_day, auto_compact_pct, updated_at
+             FROM budget_policies WHERE scope_key = ?1",
+        )?;
+        let mut rows = stmt.query(params![scope_key])?;
+        if let Some(row) = rows.next()? {
+            Ok(Some(BudgetPolicyRecord {
+                scope_key: row.get(0)?,
+                max_tokens_per_turn: row.get::<_, i64>(1)?.max(0) as u64,
+                max_tokens_per_session: row.get::<_, i64>(2)?.max(0) as u64,
+                max_usd_per_day: row.get(3)?,
+                auto_compact_pct: row.get::<_, i64>(4)?.clamp(10, 95) as u8,
+                updated_at: row.get(5)?,
+            }))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn save_mission_checkpoint(&self, cp: &MissionCheckpoint) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "INSERT INTO mission_checkpoints (id, thread_id, bot_handle, reason, handover_note, resume_after_unix, status, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(id) DO UPDATE SET
+                handover_note = excluded.handover_note,
+                resume_after_unix = excluded.resume_after_unix,
+                status = excluded.status",
+            params![
+                cp.id,
+                cp.thread_id,
+                cp.bot_handle,
+                cp.reason,
+                cp.handover_note,
+                cp.resume_after_unix,
+                cp.status,
+                cp.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_pending_checkpoints(&self) -> Result<Vec<MissionCheckpoint>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare(
+            "SELECT id, thread_id, bot_handle, reason, handover_note, resume_after_unix, status, created_at
+             FROM mission_checkpoints WHERE status = 'paused_429' ORDER BY resume_after_unix ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(MissionCheckpoint {
+                id: row.get(0)?,
+                thread_id: row.get(1)?,
+                bot_handle: row.get(2)?,
+                reason: row.get(3)?,
+                handover_note: row.get(4)?,
+                resume_after_unix: row.get(5)?,
+                status: row.get(6)?,
+                created_at: row.get(7)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn mark_checkpoint_resumed(&self, id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "UPDATE mission_checkpoints SET status = 'resumed' WHERE id = ?1",
+            params![id],
+        )?;
         Ok(())
     }
 
@@ -1831,7 +2072,7 @@ mod tests {
                 )
             })
             .unwrap();
-        assert_eq!(version, 9);
+        assert_eq!(version, 10);
 
         // Index on threads(project_path) and O7 covering/partial message indexes exist
         let has_idx: bool = store
@@ -1899,8 +2140,59 @@ mod tests {
                 )
             })
             .unwrap();
-        assert_eq!(v2, 9);
+        assert_eq!(v2, 10);
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn usage_ledger_budget_policy_and_checkpoints_roundtrip() {
+        let store = QuelStore::open_in_memory().unwrap();
+        store
+            .record_usage(&UsageLedgerEntry {
+                id: "u1".into(),
+                thread_id: "direct:@builder".into(),
+                bot_handle: "@builder".into(),
+                provider: "anthropic".into(),
+                model: "claude-sonnet-4-6".into(),
+                input_tokens: 1000,
+                output_tokens: 500,
+                cache_read_tokens: 4000,
+                cache_write_tokens: 0,
+                cost_usd: 0.012,
+                created_at: Utc::now().timestamp(),
+            })
+            .unwrap();
+        let (toks, usd) = store.thread_usage_totals("direct:@builder").unwrap();
+        assert_eq!(toks, 5500);
+        assert!((usd - 0.012).abs() < 1e-6);
+        assert!(store.daily_spend_usd().unwrap() >= 0.012);
+
+        let pol = BudgetPolicyRecord {
+            scope_key: "global".into(),
+            max_tokens_per_turn: 120_000,
+            max_tokens_per_session: 900_000,
+            max_usd_per_day: 15.0,
+            auto_compact_pct: 60,
+            updated_at: 0,
+        };
+        store.upsert_budget_policy(&pol).unwrap();
+        let loaded = store.get_budget_policy("global").unwrap().unwrap();
+        assert_eq!(loaded.max_tokens_per_turn, 120_000);
+
+        let cp = MissionCheckpoint {
+            id: "cp-1".into(),
+            thread_id: "direct:@builder".into(),
+            bot_handle: "@builder".into(),
+            reason: "paused_429".into(),
+            handover_note: "paused mid-edit".into(),
+            resume_after_unix: 999999,
+            status: "paused_429".into(),
+            created_at: 100,
+        };
+        store.save_mission_checkpoint(&cp).unwrap();
+        assert_eq!(store.list_pending_checkpoints().unwrap().len(), 1);
+        store.mark_checkpoint_resumed("cp-1").unwrap();
+        assert!(store.list_pending_checkpoints().unwrap().is_empty());
     }
 
     #[test]

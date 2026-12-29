@@ -745,6 +745,32 @@ fn split_model(model: &str) -> Option<(String, String)> {
     Some(("opencode".to_string(), stripped.to_string()))
 }
 
+/// Resolve a git worktree to its shared repo common root so sibling worktrees sharing the
+/// same security policy & network mode can multiplex over ONE `opencode serve` daemon using
+/// the `x-opencode-directory` request header (cuts 15-agent RAM from ~4.5 GiB to <1.2 GiB).
+pub fn resolve_git_common_root(workspace: &Path) -> PathBuf {
+    if let Ok(out) = crate::security::safe_git_command()
+        .args(["rev-parse", "--git-common-dir"])
+        .current_dir(workspace)
+        .output()
+        && out.status.success()
+    {
+        let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !raw.is_empty() {
+            let p = PathBuf::from(raw);
+            let abs = if p.is_absolute() {
+                p
+            } else {
+                workspace.join(p)
+            };
+            if let Ok(canon) = std::fs::canonicalize(&abs) {
+                return canon.parent().map(Path::to_path_buf).unwrap_or(canon);
+            }
+        }
+    }
+    std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf())
+}
+
 async fn create_session(
     client: &reqwest::Client,
     base: &str,
@@ -770,6 +796,7 @@ async fn create_session(
     let resp = client
         .post(format!("{base}/api/session"))
         .basic_auth("opencode", Some(password))
+        .header("x-opencode-directory", workspace.to_string_lossy().as_ref())
         .timeout(Duration::from_secs(30))
         .json(&body)
         .send()
@@ -962,6 +989,10 @@ pub async fn dispatch_opencode_pooled(
     let prompt_resp = client
         .post(format!("{base}/api/session/{sid}/prompt"))
         .basic_auth("opencode", Some(&password))
+        .header(
+            "x-opencode-directory",
+            canonical_cwd.to_string_lossy().as_ref(),
+        )
         .timeout(Duration::from_secs(30))
         .json(&json!({ "text": combined_prompt }))
         .send()

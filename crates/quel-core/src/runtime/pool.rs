@@ -507,6 +507,11 @@ impl WorkspaceDaemonPool {
                 }
                 let now = now_ms();
                 let idle_ms = now.saturating_sub(daemon.last_activity_ms());
+                // Hot -> Warm transition: freeze idle daemon process group (`SIGSTOP`) + reclaim
+                // pages to zram after 45s idle so 15 agents stay within 8 GiB RAM.
+                if idle_ms >= 45_000 && !daemon.is_warm_frozen() {
+                    daemon.freeze_warm();
+                }
                 if !daemon.reclaim_attempted.load(Ordering::SeqCst)
                     && let Some(bytes) = global_memory_governor().reclaim_if_idle(daemon.pid, now)
                 {
@@ -659,6 +664,7 @@ pub struct PooledDaemon {
     created_seq: u64,
     reclaim_attempted: AtomicBool,
     reclaim_freed_bytes: AtomicU64,
+    warm_frozen: AtomicBool,
     events_tx: broadcast::Sender<Value>,
     acp_bridge: StdMutex<Option<Arc<AcpBridge>>>,
     child: StdMutex<Option<tokio::process::Child>>,
@@ -695,6 +701,7 @@ impl PooledDaemon {
             created_seq: NEXT_DAEMON_SEQ.fetch_add(1, Ordering::SeqCst),
             reclaim_attempted: AtomicBool::new(false),
             reclaim_freed_bytes: AtomicU64::new(0),
+            warm_frozen: AtomicBool::new(false),
             events_tx,
             acp_bridge: StdMutex::new(None),
             child: StdMutex::new(child),
@@ -785,8 +792,9 @@ impl PooledDaemon {
         self.child.lock().ok().and_then(|mut g| g.take())
     }
 
-    /// Acquire an active-turn guard. Resets idle tracking and reclaim state.
+    /// Acquire an active-turn guard. Thaws Warm frozen daemon -> Hot and resets idle tracking.
     pub fn begin_turn(self: &Arc<Self>) -> ActiveTurnGuard {
+        self.thaw_hot();
         self.active_turns.fetch_add(1, Ordering::SeqCst);
         self.touch_activity();
         self.reclaim_attempted.store(false, Ordering::SeqCst);
@@ -796,10 +804,39 @@ impl PooledDaemon {
         }
     }
 
+    pub fn is_warm_frozen(&self) -> bool {
+        self.warm_frozen.load(Ordering::SeqCst)
+    }
+
+    /// Transition an idle daemon from Hot -> Warm by freezing its process group (`SIGSTOP`)
+    /// so it consumes 0% CPU and yields pages cleanly into zram.
+    pub fn freeze_warm(&self) {
+        if self.active_turns.load(Ordering::SeqCst) > 0 {
+            return;
+        }
+        if !self.warm_frozen.swap(true, Ordering::SeqCst) && self.pid != 0 {
+            #[cfg(target_os = "linux")]
+            unsafe {
+                let _ = libc::kill(-(self.pid as libc::pid_t), libc::SIGSTOP);
+            }
+        }
+    }
+
+    /// Transition a Warm frozen daemon back to Hot (`SIGCONT`) before dispatching a turn.
+    pub fn thaw_hot(&self) {
+        if self.warm_frozen.swap(false, Ordering::SeqCst) && self.pid != 0 {
+            #[cfg(target_os = "linux")]
+            unsafe {
+                let _ = libc::kill(-(self.pid as libc::pid_t), libc::SIGCONT);
+            }
+        }
+    }
+
     fn shutdown(&self) {
         if self.stopped.swap(true, Ordering::SeqCst) {
             return;
         }
+        self.thaw_hot();
         self.alive.store(false, Ordering::SeqCst);
         global_memory_governor().unregister(self.pid);
         if let Ok(mut guard) = self.sse_task.lock()
@@ -837,6 +874,7 @@ impl PooledDaemon {
             created_seq: NEXT_DAEMON_SEQ.fetch_add(1, Ordering::SeqCst),
             reclaim_attempted: AtomicBool::new(false),
             reclaim_freed_bytes: AtomicU64::new(0),
+            warm_frozen: AtomicBool::new(false),
             events_tx,
             acp_bridge: StdMutex::new(None),
             child: StdMutex::new(None),

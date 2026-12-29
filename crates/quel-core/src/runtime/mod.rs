@@ -1,3 +1,4 @@
+pub mod budget_guard;
 pub mod build_gate;
 pub mod cgroup_limits;
 pub mod custom_registry;
@@ -10,6 +11,7 @@ pub mod psi_guard;
 pub mod slm_boost;
 pub mod snapshots;
 pub mod tier1_http;
+pub mod tier1_tools;
 
 use crate::context::redact_secrets;
 use crate::models::{Bot, BotRole, PermissionMode, ProviderEntry, RuntimeStatus, SkillItem};

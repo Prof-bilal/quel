@@ -94,6 +94,14 @@ enum CoreEvent {
         thread_id: String,
         pid: u32,
     },
+    TurnUsage {
+        thread_id: String,
+        input_tokens: u64,
+        output_tokens: u64,
+        cache_read_tokens: u64,
+        cache_write_tokens: u64,
+        cost_usd: f64,
+    },
     WardenEgressBlocked {
         turn_id: u64,
         thread_id: String,
@@ -1813,6 +1821,20 @@ async fn async_main(args: Vec<String>) -> Result<()> {
                                     TurnEvent::OomKilled { pid } => CoreEvent::StatusToast(
                                         format!("NeedsYou · OOM killed pid {pid}"),
                                     ),
+                                    TurnEvent::Usage {
+                                        input_tokens,
+                                        output_tokens,
+                                        cache_read_tokens,
+                                        cache_write_tokens,
+                                        cost_usd,
+                                    } => CoreEvent::TurnUsage {
+                                        thread_id: tid_stream.clone(),
+                                        input_tokens,
+                                        output_tokens,
+                                        cache_read_tokens,
+                                        cache_write_tokens,
+                                        cost_usd,
+                                    },
                                 };
                                 let _ = tx_stream.send(core_ev).await;
                             }
@@ -2219,6 +2241,29 @@ async fn async_main(args: Vec<String>) -> Result<()> {
                         }
                         CoreEvent::TurnFailed { turn_id, thread_id, error } => {
                             if app.is_turn_active(turn_id) {
+                                // Graceful Checkpoint-on-429: preserve in-flight progress in SQLite
+                                // instead of losing multi-agent work on opaque rate limits.
+                                if quel_core::is_rate_limit_error(&error)
+                                    && let Some(store) = &app.store
+                                {
+                                    let now_unix = std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .map(|d| d.as_secs() as i64)
+                                        .unwrap_or(0);
+                                    let cp = quel_core::build_rate_limit_checkpoint(
+                                        &thread_id,
+                                        "",
+                                        &error,
+                                        "",
+                                        now_unix,
+                                    );
+                                    let _ = store.save_mission_checkpoint(&cp);
+                                    app.state.status_toast = Some(format!(
+                                        "⏸ Rate-limited (429) — saved checkpoint `{}` (retry in {}s)",
+                                        cp.id,
+                                        quel_core::parse_retry_after_secs(&error)
+                                    ));
+                                }
                                 app.complete_turn_id(turn_id);
                                 app.clear_pending_video_plan(&thread_id);
                                 app.fail_thread_turn_for_turn(turn_id, &thread_id, &error);
@@ -2227,6 +2272,57 @@ async fn async_main(args: Vec<String>) -> Result<()> {
                         CoreEvent::TurnSpawned { turn_id, thread_id, pid } => {
                             if app.is_turn_active(turn_id) {
                                 app.record_turn_pid(turn_id, &thread_id, pid);
+                            }
+                        }
+                        CoreEvent::TurnUsage {
+                            thread_id,
+                            input_tokens,
+                            output_tokens,
+                            cache_read_tokens,
+                            cache_write_tokens,
+                            cost_usd,
+                        } => {
+                            let usage = quel_core::TokenUsage {
+                                input_tokens,
+                                output_tokens,
+                                cache_read_tokens,
+                                cache_write_tokens,
+                                cost_usd,
+                            };
+                            app.session_tokens_used =
+                                app.session_tokens_used.saturating_add(usage.total_tokens());
+                            app.session_cost_usd += cost_usd;
+                            if let Some(pct) = usage.cache_hit_pct() {
+                                app.cache_hit_pct = Some(pct);
+                            }
+                            let verdict = app.budget_guard.check_and_record(&usage, "");
+                            match verdict {
+                                quel_core::BudgetVerdict::Warning { message, .. } => {
+                                    app.state.status_toast = Some(format!("⚠ {message}"));
+                                }
+                                quel_core::BudgetVerdict::Exceeded { reason } => {
+                                    app.state.status_toast = Some(format!("⛔ {reason}"));
+                                }
+                                quel_core::BudgetVerdict::Allow => {}
+                            }
+                            if let Some(store) = &app.store {
+                                let now_unix = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map(|d| d.as_secs() as i64)
+                                    .unwrap_or(0);
+                                let _ = store.record_usage(&quel_core::UsageLedgerEntry {
+                                    id: format!("u-{}-{}", now_unix, app.session_tokens_used),
+                                    thread_id,
+                                    bot_handle: String::new(),
+                                    provider: String::new(),
+                                    model: String::new(),
+                                    input_tokens,
+                                    output_tokens,
+                                    cache_read_tokens,
+                                    cache_write_tokens,
+                                    cost_usd,
+                                    created_at: now_unix,
+                                });
                             }
                         }
                         CoreEvent::SessionId {
