@@ -1338,6 +1338,23 @@ impl App {
                 self.schedule_wizard = Some(ScheduleWizard::new(bot, when.as_deref()));
                 self.state.status_toast = Some("Opened Zero-RAM /schedule wizard".into());
             }
+            "/density" => {
+                match arg.map(|s| s.to_lowercase()).as_deref() {
+                    Some("compact") => self.card_density = CardDensity::Compact,
+                    Some("cards") => self.card_density = CardDensity::Cards,
+                    _ => {
+                        self.card_density = match self.card_density {
+                            CardDensity::Cards => CardDensity::Compact,
+                            CardDensity::Compact => CardDensity::Cards,
+                        };
+                    }
+                }
+                let label = match self.card_density {
+                    CardDensity::Cards => "Cards (Prompt Pill + Left-Rail + Micro-Cards)",
+                    CardDensity::Compact => "Compact (tight 80-col layout)",
+                };
+                self.state.status_toast = Some(format!("Chat density -> {label}"));
+            }
             "/connect" => {
                 self.connect.mcp_search_active = false;
                 let mut studio_hint = None;

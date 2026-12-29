@@ -1955,6 +1955,14 @@ impl App {
             } else {
                 LiveRunPhase::LaunchingWarden
             };
+            // Capture invisible pre-turn WIP snapshot (`refs/quel/snapshots/...`) for deterministic
+            // end-of-turn Files Changed card & 1-key `[u]` undo.
+            if let Some(snap_ref) =
+                quel_core::capture_pre_turn_snapshot(&req.cwd, &req.thread_id, turn_id)
+            {
+                self.turn_snapshots_in_flight
+                    .insert(turn_id, (req.cwd.clone(), snap_ref));
+            }
             self.thread_runs.insert(
                 turn_id,
                 ThreadRunState::new(runtime_label, req.delegation_origin, req.is_kickoff)
@@ -2466,6 +2474,23 @@ impl App {
             run_placeholder_idx,
             finalize_msg,
         );
+        // Compute deterministic end-of-turn `Files Changed` summary against the pre-turn WIP snapshot.
+        if let Some((snap_wt, snap_ref)) = self.turn_snapshots_in_flight.remove(&turn_id) {
+            let summary = quel_core::compute_files_changed_since(&snap_wt, &snap_ref);
+            if !summary.files.is_empty() {
+                let target_idx = run_placeholder_idx.unwrap_or_else(|| {
+                    if thread_id == "team" {
+                        self.state.team_messages.len().saturating_sub(1)
+                    } else {
+                        self.direct_messages_for_thread(thread_id)
+                            .len()
+                            .saturating_sub(1)
+                    }
+                });
+                self.turn_files_by_msg
+                    .insert((thread_id.to_string(), target_idx), summary);
+            }
+        }
         if thread_id != "team" {
             if persisted_msg.is_none() {
                 let effective_handle = if !run_bot_handle.is_empty() {

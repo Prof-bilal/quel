@@ -5,6 +5,7 @@ pub mod markdown;
 pub mod phase1;
 pub mod phase3;
 pub mod phase4;
+pub mod side_panel;
 pub mod subagents;
 pub mod wizard;
 
@@ -33,9 +34,51 @@ pub fn render(frame: &mut Frame, app: &App) {
 
     let workspace = root[1];
     let show_left = app.sidebar_open && workspace.width >= 80;
-    let show_threads = app.threads_sidebar_visible(workspace.width) && workspace.width >= 100;
+    let show_side_panel = app.side_panel.is_some() && workspace.width >= 90;
+    let show_threads =
+        !show_side_panel && app.threads_sidebar_visible(workspace.width) && workspace.width >= 100;
     let left_w = App::left_sidebar_width(workspace.width);
-    let center_card = if show_left && show_threads {
+    let side_panel_w = ((workspace.width as u32 * 40) / 100).clamp(34, 68) as u16;
+    let center_card = if show_left && show_side_panel {
+        let body = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([
+                Constraint::Length(left_w),
+                Constraint::Length(1),
+                Constraint::Min(30),
+                Constraint::Length(1),
+                Constraint::Length(side_panel_w),
+            ])
+            .split(workspace);
+        app.sidebar_rect.set(Some(body[0]));
+        app.threads_sidebar_rect.set(None);
+        app.side_panel_rect.set(Some(body[4]));
+        clear_threads_hitboxes(app);
+        render_sidebar(frame, app, body[0]);
+        if let Some(panel) = &app.side_panel {
+            side_panel::render_side_panel(frame, app, panel, body[4]);
+        }
+        body[2]
+    } else if show_side_panel {
+        let body = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([
+                Constraint::Min(30),
+                Constraint::Length(1),
+                Constraint::Length(side_panel_w),
+            ])
+            .split(workspace);
+        app.sidebar_rect.set(None);
+        app.threads_sidebar_rect.set(None);
+        app.side_panel_rect.set(Some(body[2]));
+        clear_sidebar_hitboxes(app);
+        clear_threads_hitboxes(app);
+        if let Some(panel) = &app.side_panel {
+            side_panel::render_side_panel(frame, app, panel, body[2]);
+        }
+        body[0]
+    } else if show_left && show_threads {
+        app.side_panel_rect.set(None);
         let body = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([
@@ -52,6 +95,7 @@ pub fn render(frame: &mut Frame, app: &App) {
         render_threads_sidebar(frame, app, body[4]);
         body[2]
     } else if show_left {
+        app.side_panel_rect.set(None);
         let body = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([
@@ -66,6 +110,7 @@ pub fn render(frame: &mut Frame, app: &App) {
         render_sidebar(frame, app, body[0]);
         body[2]
     } else if show_threads {
+        app.side_panel_rect.set(None);
         let body = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([
@@ -82,6 +127,7 @@ pub fn render(frame: &mut Frame, app: &App) {
     } else {
         app.sidebar_rect.set(None);
         app.threads_sidebar_rect.set(None);
+        app.side_panel_rect.set(None);
         clear_sidebar_hitboxes(app);
         clear_threads_hitboxes(app);
         workspace

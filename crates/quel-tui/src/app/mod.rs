@@ -1436,6 +1436,55 @@ impl MissionInterviewState {
     }
 }
 
+/// Chat output density mode toggled via `/density cards|compact`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CardDensity {
+    Cards,
+    Compact,
+}
+
+/// State for the Right Diff Side Panel (slides open in place of the right `THREADS` sidebar).
+#[derive(Debug, Clone)]
+pub struct DiffSidePanelState {
+    pub worktree: std::path::PathBuf,
+    pub snapshot_ref: String,
+    pub files: Vec<quel_core::ChangedFileStat>,
+    pub selected_file_idx: usize,
+    pub hunks: Vec<quel_core::DiffHunk>,
+    pub scroll_y: u16,
+}
+
+impl DiffSidePanelState {
+    pub fn reload_selected_hunks(&mut self) {
+        self.scroll_y = 0;
+        if let Some(f) = self.files.get(self.selected_file_idx) {
+            self.hunks = quel_core::load_file_diff_hunks(
+                &self.worktree,
+                &self.snapshot_ref,
+                &f.path,
+            );
+        } else {
+            self.hunks.clear();
+        }
+    }
+}
+
+/// State for the Right MCP Data Inspector Side Panel.
+#[derive(Debug, Clone)]
+pub struct McpInspectorState {
+    pub cards: Vec<quel_core::McpCollectedCard>,
+    pub selected_card_idx: usize,
+    pub show_raw_json: bool,
+    pub scroll_y: u16,
+}
+
+/// Unified Right Side Panel slot (replaces `THREADS` when inspecting diffs or MCP collected data).
+#[derive(Debug, Clone)]
+pub enum RightSidePanel {
+    Diff(DiffSidePanelState),
+    McpInspector(McpInspectorState),
+}
+
 pub struct App {
     pub state: QuelState,
     pub focus: FocusPane,
@@ -1551,6 +1600,14 @@ pub struct App {
     pub native_keychain_providers: std::collections::HashSet<String>,
     pub split_pty_open: bool,
     pub active_pty_idx: usize,
+    /// Hybrid Card-Based Agent Output density (`Cards` default, toggleable via `/density`).
+    pub card_density: CardDensity,
+    /// Active Right Side Panel (Diff or MCP Inspector) replacing the right `THREADS` sidebar.
+    pub side_panel: Option<RightSidePanel>,
+    /// Deterministic end-of-turn `Files Changed` summaries keyed by `(thread_id, msg_idx)`.
+    pub turn_files_by_msg: std::collections::HashMap<(String, usize), quel_core::TurnFilesSummary>,
+    /// Pre-turn invisible WIP git snapshots keyed by `turn_id` -> `(worktree, snapshot_ref)`.
+    pub turn_snapshots_in_flight: std::collections::HashMap<u64, (std::path::PathBuf, String)>,
 
     // List cursors for screens
     pub main_scroll: u16,
@@ -1569,6 +1626,7 @@ pub struct App {
     pub pty_row_rects: std::cell::RefCell<Vec<(ratatui::layout::Rect, String)>>,
     pub thread_row_rects: std::cell::RefCell<Vec<(ratatui::layout::Rect, usize)>>,
     pub threads_sidebar_rect: std::cell::Cell<Option<ratatui::layout::Rect>>,
+    pub side_panel_rect: std::cell::Cell<Option<ratatui::layout::Rect>>,
     pub pty_panel_rect: std::cell::Cell<Option<ratatui::layout::Rect>>,
     pub btn_folder_choose: std::cell::Cell<Option<ratatui::layout::Rect>>,
     pub folder_list_rect: std::cell::Cell<Option<ratatui::layout::Rect>>,
@@ -1729,6 +1787,10 @@ impl App {
             native_keychain_providers: std::collections::HashSet::new(),
             split_pty_open: false,
             active_pty_idx: 0,
+            card_density: CardDensity::Cards,
+            side_panel: None,
+            turn_files_by_msg: std::collections::HashMap::new(),
+            turn_snapshots_in_flight: std::collections::HashMap::new(),
             main_scroll: 0,
             last_max_scroll: std::cell::Cell::new(0),
             auto_follow: true,
@@ -1743,6 +1805,7 @@ impl App {
             pty_row_rects: std::cell::RefCell::new(Vec::new()),
             thread_row_rects: std::cell::RefCell::new(Vec::new()),
             threads_sidebar_rect: std::cell::Cell::new(None),
+            side_panel_rect: std::cell::Cell::new(None),
             pty_panel_rect: std::cell::Cell::new(None),
             btn_folder_choose: std::cell::Cell::new(None),
             folder_list_rect: std::cell::Cell::new(None),
@@ -2043,6 +2106,10 @@ impl App {
             native_keychain_providers: std::collections::HashSet::new(),
             split_pty_open: false,
             active_pty_idx: 0,
+            card_density: CardDensity::Cards,
+            side_panel: None,
+            turn_files_by_msg: std::collections::HashMap::new(),
+            turn_snapshots_in_flight: std::collections::HashMap::new(),
             main_scroll: 0,
             last_max_scroll: std::cell::Cell::new(0),
             auto_follow: true,
@@ -2057,6 +2124,7 @@ impl App {
             pty_row_rects: std::cell::RefCell::new(Vec::new()),
             thread_row_rects: std::cell::RefCell::new(Vec::new()),
             threads_sidebar_rect: std::cell::Cell::new(None),
+            side_panel_rect: std::cell::Cell::new(None),
             pty_panel_rect: std::cell::Cell::new(None),
             btn_folder_choose: std::cell::Cell::new(None),
             folder_list_rect: std::cell::Cell::new(None),
@@ -2659,6 +2727,233 @@ impl App {
     }
 
     /// Screen that currently receives key routing (modal overlay wins over the chat canvas).
+    /// Organic thinking shimmer glyph (`· ✢ ✳ ✶`) synced to the active animation tick.
+    pub fn shimmer_glyph(&self) -> &'static str {
+        const SHIMMER: &[&str] = &["·", "✢", "✳", "✶"];
+        SHIMMER[(self.spinner_tick / 2) % SHIMMER.len()]
+    }
+
+    /// Open the Right Diff Side Panel for the latest changed-files turn in the active thread
+    /// (falling back to live `git diff HEAD` in the active worktree).
+    pub fn open_diff_side_panel(&mut self) {
+        let active_tid = self.active_chat_thread_id();
+        let latest = self
+            .turn_files_by_msg
+            .iter()
+            .filter(|((tid, _), _)| tid == &active_tid)
+            .max_by_key(|((_, idx), _)| *idx)
+            .map(|(_, s)| s.clone());
+
+        let summary = latest.unwrap_or_else(|| {
+            let wt = self.active_worktree_path();
+            quel_core::compute_files_changed_since(&wt, "HEAD")
+        });
+
+        if summary.files.is_empty() {
+            self.state.status_toast = Some("No changed files in active worktree".into());
+            return;
+        }
+        let mut diff_state = DiffSidePanelState {
+            worktree: std::path::PathBuf::from(&summary.worktree),
+            snapshot_ref: summary.snapshot_ref,
+            files: summary.files,
+            selected_file_idx: 0,
+            hunks: Vec::new(),
+            scroll_y: 0,
+        };
+        diff_state.reload_selected_hunks();
+        self.side_panel = Some(RightSidePanel::Diff(diff_state));
+        self.state.status_toast =
+            Some("Opened Right Diff Side Panel · [Tab] next file · [r] revert · [u] undo · [Esc] close".into());
+    }
+
+    /// Open the Right MCP Data Inspector Panel for the latest turn with MCP tool calls.
+    pub fn open_mcp_inspector_panel(&mut self) {
+        let msgs: Vec<ChatMessage> = match &self.state.screen {
+            Screen::TeamChat => self.state.team_messages.clone(),
+            Screen::DirectChat { bot_handle } => {
+                let tid = self.active_thread_key_for_bot(bot_handle);
+                self.direct_messages_for_thread(&tid).to_vec()
+            }
+            _ => self.state.team_messages.clone(),
+        };
+        let mut found_cards = Vec::new();
+        for msg in msgs.iter().rev() {
+            let cards = quel_core::extract_mcp_cards_from_tool_calls(&msg.tool_calls);
+            if !cards.is_empty() {
+                found_cards = cards;
+                break;
+            }
+        }
+        if found_cards.is_empty() {
+            self.state.status_toast = Some("No MCP collected data in this thread yet".into());
+            return;
+        }
+        self.side_panel = Some(RightSidePanel::McpInspector(McpInspectorState {
+            cards: found_cards,
+            selected_card_idx: 0,
+            show_raw_json: false,
+            scroll_y: 0,
+        }));
+        self.state.status_toast =
+            Some("Opened MCP Data Inspector · [Tab] next · [r] raw JSON · [y] copy · [Esc] close".into());
+    }
+
+    /// Atomically undo the latest mutating turn's file edits using its pre-turn WIP snapshot.
+    pub fn undo_latest_turn_snapshot(&mut self) {
+        let active_tid = self.active_chat_thread_id();
+        let latest = self
+            .turn_files_by_msg
+            .iter()
+            .filter(|((tid, _), _)| tid == &active_tid)
+            .max_by_key(|((_, idx), _)| *idx)
+            .map(|((tid, idx), s)| (tid.clone(), *idx, s.clone()));
+        let Some((tid, idx, summary)) = latest else {
+            self.state.status_toast = Some("No pre-turn WIP snapshot available to undo".into());
+            return;
+        };
+        let wt = std::path::PathBuf::from(&summary.worktree);
+        match quel_core::undo_turn_snapshot(&wt, &summary.snapshot_ref) {
+            Ok(msg) => {
+                self.turn_files_by_msg.remove(&(tid, idx));
+                self.side_panel = None;
+                self.state.status_toast = Some(format!("✓ {msg}"));
+            }
+            Err(e) => {
+                self.state.status_toast = Some(format!("Undo turn failed: {e}"));
+            }
+        }
+    }
+
+    pub fn active_chat_thread_id(&self) -> String {
+        match &self.state.screen {
+            Screen::DirectChat { bot_handle } => self.active_thread_key_for_bot(bot_handle),
+            _ => "team".into(),
+        }
+    }
+
+    pub fn active_worktree_path(&self) -> std::path::PathBuf {
+        self.active_project_dir()
+    }
+
+    /// Handle keyboard navigation when the Right Side Panel (Diff or MCP Inspector) is open.
+    pub fn handle_side_panel_key(&mut self, key: KeyEvent) -> bool {
+        let Some(mut panel) = self.side_panel.take() else {
+            return false;
+        };
+        match &mut panel {
+            RightSidePanel::Diff(diff) => match key.code {
+                KeyCode::Esc | KeyCode::Char('d') => {
+                    self.state.status_toast = Some("Closed Diff Side Panel".into());
+                    return true;
+                }
+                KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => {
+                    if !diff.files.is_empty() {
+                        diff.selected_file_idx = (diff.selected_file_idx + 1) % diff.files.len();
+                        diff.reload_selected_hunks();
+                    }
+                }
+                KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') => {
+                    if !diff.files.is_empty() {
+                        diff.selected_file_idx =
+                            (diff.selected_file_idx + diff.files.len() - 1) % diff.files.len();
+                        diff.reload_selected_hunks();
+                    }
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    diff.scroll_y = diff.scroll_y.saturating_add(3);
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    diff.scroll_y = diff.scroll_y.saturating_sub(3);
+                }
+                KeyCode::Char('y') => {
+                    let text: String = diff
+                        .hunks
+                        .iter()
+                        .flat_map(|h| std::iter::once(h.header.clone()).chain(h.lines.clone()))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    crate::clipboard::copy_to_clipboard(&text);
+                    self.state.status_toast = Some("Copied file diff to clipboard".into());
+                }
+                KeyCode::Char('r') => {
+                    if let Some(f) = diff.files.get(diff.selected_file_idx).cloned() {
+                        match quel_core::revert_single_file(
+                            &diff.worktree,
+                            &diff.snapshot_ref,
+                            &f.path,
+                        ) {
+                            Ok(()) => {
+                                diff.files.remove(diff.selected_file_idx);
+                                if diff.selected_file_idx >= diff.files.len() && !diff.files.is_empty() {
+                                    diff.selected_file_idx = diff.files.len() - 1;
+                                }
+                                diff.reload_selected_hunks();
+                                self.state.status_toast =
+                                    Some(format!("✓ Reverted `{}`", f.path));
+                            }
+                            Err(e) => {
+                                self.state.status_toast = Some(format!("Revert failed: {e}"));
+                            }
+                        }
+                    }
+                }
+                KeyCode::Char('u') => {
+                    match quel_core::undo_turn_snapshot(&diff.worktree, &diff.snapshot_ref) {
+                        Ok(msg) => {
+                            self.state.status_toast = Some(format!("✓ {msg}"));
+                            return true; // closes panel cleanly
+                        }
+                        Err(e) => {
+                            self.state.status_toast = Some(format!("Undo turn failed: {e}"));
+                        }
+                    }
+                }
+                _ => {
+                    self.side_panel = Some(panel);
+                    return false;
+                }
+            },
+            RightSidePanel::McpInspector(mcp) => match key.code {
+                KeyCode::Esc | KeyCode::Char('i') => {
+                    self.state.status_toast = Some("Closed MCP Data Inspector".into());
+                    return true;
+                }
+                KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => {
+                    if !mcp.cards.is_empty() {
+                        mcp.selected_card_idx = (mcp.selected_card_idx + 1) % mcp.cards.len();
+                        mcp.scroll_y = 0;
+                    }
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    mcp.scroll_y = mcp.scroll_y.saturating_add(3);
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    mcp.scroll_y = mcp.scroll_y.saturating_sub(3);
+                }
+                KeyCode::Char('r') => {
+                    mcp.show_raw_json = !mcp.show_raw_json;
+                    mcp.scroll_y = 0;
+                }
+                KeyCode::Char('y') => {
+                    if let Some(card) = mcp.cards.get(mcp.selected_card_idx) {
+                        crate::clipboard::copy_to_clipboard(&card.redacted_payload);
+                        self.state.status_toast = Some(format!(
+                            "Copied redacted {} payload to clipboard",
+                            card.display_name
+                        ));
+                    }
+                }
+                _ => {
+                    self.side_panel = Some(panel);
+                    return false;
+                }
+            },
+        }
+        self.side_panel = Some(panel);
+        true
+    }
+
     pub fn active_screen(&self) -> Screen {
         self.active_modal
             .clone()
@@ -5613,6 +5908,49 @@ mod tests {
 
         app.handle_key(KeyEvent::new(KeyCode::Char('4'), KeyModifiers::NONE));
         assert_eq!(app.connect.tab, ConnectTab::BrainsClis);
+    }
+
+    #[test]
+    fn phase5_density_toggle_and_mcp_inspector_side_panel_work() {
+        let mut app = App::new();
+        app.state.screen = Screen::TeamChat;
+        assert_eq!(app.card_density, CardDensity::Cards);
+
+        app.execute_slash_command("/density compact");
+        assert_eq!(app.card_density, CardDensity::Compact);
+        app.execute_slash_command("/density cards");
+        assert_eq!(app.card_density, CardDensity::Cards);
+
+        app.state.team_messages.push(ChatMessage {
+            sender: "Researcher".into(),
+            handle: "@researcher".into(),
+            timestamp: "12:00".into(),
+            body: "Checked your inbox.".into(),
+            thinking: None,
+            thinking_expanded: false,
+            tool_calls: vec![ToolCallRecord {
+                name: "mcp__gmail__search_messages".into(),
+                summary: r#"{"threads":[{"subject":"Invoice #42","from":"billing@stripe.com"}]}"#.into(),
+                ok: Some(true),
+                duration_ms: Some(120),
+            }],
+            duration_ms: Some(300),
+            ask_card: None,
+            is_user: false,
+        });
+        app.focus = FocusPane::Main;
+        app.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
+        assert!(matches!(app.side_panel, Some(RightSidePanel::McpInspector(_))));
+
+        // Toggle raw JSON with 'r' and close with Esc
+        app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+        if let Some(RightSidePanel::McpInspector(ref mcp)) = app.side_panel {
+            assert!(mcp.show_raw_json);
+        } else {
+            panic!("expected McpInspector panel");
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.side_panel.is_none());
     }
 
     #[test]

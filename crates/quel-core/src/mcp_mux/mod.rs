@@ -1,5 +1,6 @@
 pub mod catalog;
 pub mod native;
+pub mod summarizer;
 
 pub use catalog::{
     CURATED_MCP_CATALOG, McpAuthKind, McpCatalogCategory, McpCatalogEntry, McpRuntimeTier,
@@ -7,6 +8,10 @@ pub use catalog::{
     filter_mcp_catalog, find_mcp_catalog_entry,
 };
 pub use native::{NATIVE_RUST_MCP_IDS, is_native_rust_mcp, native_builtin_capabilities};
+pub use summarizer::{
+    McpBrand, McpCollectedCard, detect_mcp_server_from_tool_name,
+    extract_mcp_cards_from_tool_calls, mcp_brand_for, summarize_mcp_result,
+};
 
 use crate::models::Bot;
 use crate::runtime::{ToolGuardDecision, guard_tool_call_for_bot};

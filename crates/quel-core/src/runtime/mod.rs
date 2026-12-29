@@ -8,6 +8,7 @@ pub mod opencode_pool;
 pub mod pool;
 pub mod psi_guard;
 pub mod slm_boost;
+pub mod snapshots;
 pub mod tier1_http;
 
 use crate::context::redact_secrets;

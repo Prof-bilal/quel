@@ -1036,6 +1036,14 @@ impl App {
             return;
         }
 
+        // Right Side Panel (Diff / MCP Inspector) captures navigation when open & not typing in composer.
+        if self.side_panel.is_some()
+            && self.focus != FocusPane::Composer
+            && self.handle_side_panel_key(key)
+        {
+            return;
+        }
+
         // Utility screens are floating modals over the chat canvas.
         // Esc closes the modal instantly and returns focus to the composer.
         if self.active_modal.is_some() {
@@ -2005,9 +2013,21 @@ impl App {
                     }
                 }
                 KeyCode::Char('d') => {
-                    self.toggle_approval_diff();
-                    self.state.screen = Screen::Approve;
-                    self.state.status_toast = Some("Toggled unified diff inspector".into());
+                    if matches!(self.state.screen, Screen::Approve)
+                        || !self.state.approvals.is_empty()
+                    {
+                        self.toggle_approval_diff();
+                        self.state.screen = Screen::Approve;
+                        self.state.status_toast = Some("Toggled unified diff inspector".into());
+                    } else {
+                        self.open_diff_side_panel();
+                    }
+                }
+                KeyCode::Char('i') => {
+                    self.open_mcp_inspector_panel();
+                }
+                KeyCode::Char('u') => {
+                    self.undo_latest_turn_snapshot();
                 }
                 KeyCode::Right | KeyCode::Char('l') => {
                     if !self.state.approvals.is_empty() {
@@ -2084,6 +2104,15 @@ impl App {
                     }
                     KeyCode::Char('Y') => {
                         self.copy_full_thread_markdown();
+                    }
+                    KeyCode::Char('d') => {
+                        self.open_diff_side_panel();
+                    }
+                    KeyCode::Char('i') => {
+                        self.open_mcp_inspector_panel();
+                    }
+                    KeyCode::Char('u') => {
+                        self.undo_latest_turn_snapshot();
                     }
                     KeyCode::Char('1')
                     | KeyCode::Char('2')

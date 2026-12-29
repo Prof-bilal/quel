@@ -79,10 +79,12 @@ pub use lessons::{
 };
 pub use mcp_mux::{
     CURATED_MCP_CATALOG, CapabilityMeta, DEFAULT_MCP_FREEZE_TTL_SECS, DEFAULT_MCP_IDLE_TTL_SECS,
-    MCP_AUTH_TOKEN_ENV, McpAuthKind, McpCatalogCategory, McpCatalogEntry, McpRuntimeTier,
-    NATIVE_RUST_MCP_IDS, QuelMcpMux, RECOMMENDED_MAX_ACTIVE_MCPS, catalog_entry_to_plugin,
-    check_mcp_bloat_warning, filter_mcp_catalog, find_mcp_catalog_entry, is_native_rust_mcp,
-    maybe_run_mcp_bridge, native_builtin_capabilities,
+    MCP_AUTH_TOKEN_ENV, McpAuthKind, McpBrand, McpCatalogCategory, McpCatalogEntry,
+    McpCollectedCard, McpRuntimeTier, NATIVE_RUST_MCP_IDS, QuelMcpMux, RECOMMENDED_MAX_ACTIVE_MCPS,
+    catalog_entry_to_plugin, check_mcp_bloat_warning, detect_mcp_server_from_tool_name,
+    extract_mcp_cards_from_tool_calls, filter_mcp_catalog, find_mcp_catalog_entry,
+    is_native_rust_mcp, maybe_run_mcp_bridge, mcp_brand_for, native_builtin_capabilities,
+    summarize_mcp_result,
 };
 pub use models::*;
 pub use orchestrator::mission::{
@@ -142,6 +144,12 @@ pub use runtime::pool::{
     dispatch_openai_compat_pooled_with_pool, global_workspace_pool,
 };
 pub use runtime::slm_boost::{boost_prompt_for_model, is_small_model, should_escalate_to_frontier};
+pub use runtime::snapshots::{
+    ChangedFileKind, ChangedFileStat, DenialLoopBreaker, DiffHunk, MAX_CONSECUTIVE_DENIALS,
+    TurnFilesSummary, WorktreeConflict, capture_pre_turn_snapshot, compute_files_changed_since,
+    detect_cross_worktree_conflicts, load_file_diff_hunks, parse_unified_diff_hunks,
+    revert_single_file, undo_turn_snapshot,
+};
 pub use runtime::{
     CliSandbox, NativeHttpProvider, PermissionFlagStyle, PromptDelivery, RUNTIME_DESCRIPTORS,
     RuntimeDescriptor, STANDARD_TOOL_MANIFEST, StreamMode, ToolCategory, ToolGuardDecision,

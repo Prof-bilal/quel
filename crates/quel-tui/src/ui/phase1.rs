@@ -1,10 +1,10 @@
-use crate::app::App;
+use crate::app::{App, CardDensity};
 use crate::theme;
 use crate::ui::markdown::render_markdown;
-use quel_core::ApprovalStatus;
+use quel_core::{ApprovalStatus, ChangedFileKind};
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Padding, Paragraph, Wrap};
 
@@ -226,6 +226,176 @@ fn hash_body(body: &str) -> u64 {
 
 /// Render or retrieve cached static Markdown lines for an immutable completed `ChatMessage`,
 /// returning its cached wrapped display height.
+/// Hybrid Card-Based User Prompt Card (`╭─ You · HH:MM ───╮` in Cards mode, `> ` in Compact).
+fn push_user_card<'a>(
+    lines: &mut Vec<Line<'a>>,
+    msg: &quel_core::ChatMessage,
+    density: CardDensity,
+    inner_w: u16,
+) {
+    if density == CardDensity::Compact {
+        for (li, raw_line) in msg.body.lines().enumerate() {
+            if li == 0 {
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        "> ",
+                        Style::default()
+                            .fg(theme::PROMPT_BLUE)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(raw_line.to_string(), Style::default().fg(theme::PRIMARY)),
+                ]));
+            } else {
+                lines.push(Line::from(vec![
+                    Span::styled("  ", Style::default().fg(theme::PROMPT_BLUE)),
+                    Span::styled(raw_line.to_string(), Style::default().fg(theme::PRIMARY)),
+                ]));
+            }
+        }
+        if msg.body.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "> ",
+                Style::default()
+                    .fg(theme::PROMPT_BLUE)
+                    .add_modifier(Modifier::BOLD),
+            )));
+        }
+        lines.push(Line::from(""));
+        return;
+    }
+
+    let card_w = (inner_w as usize).clamp(24, 96);
+    let label = if msg.timestamp.trim().is_empty() {
+        " You ".to_string()
+    } else {
+        format!(" You · {} ", msg.timestamp)
+    };
+    let top_dashes = card_w.saturating_sub(label.chars().count() + 4);
+    let border_st = Style::default().fg(theme::PROMPT_BLUE);
+    lines.push(Line::from(vec![
+        Span::styled("╭─", border_st),
+        Span::styled(label, border_st.add_modifier(Modifier::BOLD)),
+        Span::styled(format!("{}╮", "─".repeat(top_dashes)), border_st),
+    ]));
+    if msg.body.is_empty() {
+        lines.push(Line::from(Span::styled("│ ", border_st)));
+    } else {
+        for raw_line in msg.body.lines() {
+            lines.push(Line::from(vec![
+                Span::styled("│ ", border_st),
+                Span::styled(raw_line.to_string(), Style::default().fg(theme::PRIMARY)),
+            ]));
+        }
+    }
+    lines.push(Line::from(Span::styled(
+        format!("╰{}╯", "─".repeat(card_w.saturating_sub(2))),
+        border_st,
+    )));
+    lines.push(Line::from(""));
+}
+
+/// Branded MCP Collected-Data Micro-Cards rendered inline inside a completed agent turn.
+fn push_mcp_collected_cards<'a>(
+    lines: &mut Vec<Line<'a>>,
+    msg: &quel_core::ChatMessage,
+    inner_w: u16,
+) -> usize {
+    let cards = quel_core::extract_mcp_cards_from_tool_calls(&msg.tool_calls);
+    if cards.is_empty() {
+        return 0;
+    }
+    let card_w = (inner_w as usize).clamp(28, 92);
+    for card in &cards {
+        let (r, g, b) = card.color_rgb;
+        let brand_st = Style::default()
+            .fg(Color::Rgb(r, g, b))
+            .add_modifier(Modifier::BOLD);
+        let head = format!(" {} {} ", card.icon, card.headline);
+        let hint = " [i inspect] ";
+        let dashes = card_w.saturating_sub(head.chars().count() + hint.chars().count() + 3);
+        lines.push(Line::from(vec![
+            Span::styled("  ╭─", theme::muted_style()),
+            Span::styled(head, brand_st),
+            Span::styled("─".repeat(dashes), theme::muted_style()),
+            Span::styled(hint, theme::amber_bold()),
+            Span::styled("╮", theme::muted_style()),
+        ]));
+        for pl in card.preview_lines.iter().take(3) {
+            lines.push(Line::from(vec![
+                Span::styled("  │  ", theme::muted_style()),
+                Span::styled(pl.clone(), Style::default().fg(theme::PRIMARY)),
+            ]));
+        }
+        lines.push(Line::from(Span::styled(
+            format!("  ╰{}╯", "─".repeat(card_w.saturating_sub(2))),
+            theme::muted_style(),
+        )));
+    }
+    cards.len()
+}
+
+/// Deterministic end-of-turn `Files Changed` Micro-Card (`git diff --numstat` against pre-turn snapshot).
+fn push_files_changed_card<'a>(
+    lines: &mut Vec<Line<'a>>,
+    summary: &quel_core::TurnFilesSummary,
+    inner_w: u16,
+) {
+    if summary.files.is_empty() {
+        return;
+    }
+    let card_w = (inner_w as usize).clamp(32, 92);
+    let head = format!(
+        " Files Changed ({} {} · +{} -{}) ",
+        summary.files.len(),
+        if summary.files.len() == 1 {
+            "file"
+        } else {
+            "files"
+        },
+        summary.total_added,
+        summary.total_removed
+    );
+    let hint = " [d] Diff · [u] Undo ";
+    let dashes = card_w.saturating_sub(head.chars().count() + hint.chars().count() + 3);
+    lines.push(Line::from(vec![
+        Span::styled("  ╭─", theme::muted_style()),
+        Span::styled(head, theme::amber_bold()),
+        Span::styled("─".repeat(dashes), theme::muted_style()),
+        Span::styled(hint, theme::emerald_style()),
+        Span::styled("╮", theme::muted_style()),
+    ]));
+    for f in summary.files.iter().take(6) {
+        let tag_st = match f.kind {
+            ChangedFileKind::Added => theme::emerald_style().add_modifier(Modifier::BOLD),
+            ChangedFileKind::Deleted => theme::coral_style().add_modifier(Modifier::BOLD),
+            _ => theme::amber_bold(),
+        };
+        lines.push(Line::from(vec![
+            Span::styled("  │  ", theme::muted_style()),
+            Span::styled(format!("{} ", f.kind.tag()), tag_st),
+            Span::styled(
+                format!("{:<38} ", f.path),
+                Style::default().fg(theme::PRIMARY),
+            ),
+            Span::styled(format!("+{:<4} ", f.added), theme::emerald_style()),
+            Span::styled(format!("-{}", f.removed), theme::coral_style()),
+        ]));
+    }
+    if summary.files.len() > 6 {
+        lines.push(Line::from(vec![
+            Span::styled("  │  ", theme::muted_style()),
+            Span::styled(
+                format!("… +{} more files (press [d] for Diff Side Panel)", summary.files.len() - 6),
+                theme::muted_style(),
+            ),
+        ]));
+    }
+    lines.push(Line::from(Span::styled(
+        format!("  ╰{}╯", "─".repeat(card_w.saturating_sub(2))),
+        theme::muted_style(),
+    )));
+}
+
 fn push_cached_markdown_body<'a>(
     lines: &mut Vec<Line<'a>>,
     app: &App,
@@ -955,33 +1125,7 @@ pub fn render_team_chat(frame: &mut Frame, app: &App, area: Rect, focused: bool)
         let team_run = app.run_for_thread_message("team", idx, total_team);
         let is_streaming = team_run.is_some() && !msg.is_user;
         if msg.is_user {
-            for (li, raw_line) in msg.body.lines().enumerate() {
-                if li == 0 {
-                    lines.push(Line::from(vec![
-                        Span::styled(
-                            "> ",
-                            Style::default()
-                                .fg(theme::PROMPT_BLUE)
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(raw_line, Style::default().fg(theme::PRIMARY)),
-                    ]));
-                } else {
-                    lines.push(Line::from(vec![
-                        Span::styled("  ", Style::default().fg(theme::PROMPT_BLUE)),
-                        Span::styled(raw_line, Style::default().fg(theme::PRIMARY)),
-                    ]));
-                }
-            }
-            if msg.body.is_empty() {
-                lines.push(Line::from(Span::styled(
-                    "> ",
-                    Style::default()
-                        .fg(theme::PROMPT_BLUE)
-                        .add_modifier(Modifier::BOLD),
-                )));
-            }
-            lines.push(Line::from(""));
+            push_user_card(&mut lines, msg, app.card_density, team_inner_w);
             continue;
         }
         let sender_bot = app.state.bots.iter().find(|b| b.handle == msg.handle);
@@ -989,19 +1133,40 @@ pub fn render_team_chat(frame: &mut Frame, app: &App, area: Rect, focused: bool)
         let avatar_color = sender_bot
             .map(crate::ui::bot_avatar_color)
             .unwrap_or(theme::AMBER);
+        let rail_prefix = if app.card_density == CardDensity::Cards {
+            "┃ "
+        } else {
+            "● "
+        };
         let mut header_spans = vec![
-            Span::styled("● ", theme::emerald_style()),
+            Span::styled(
+                rail_prefix,
+                Style::default()
+                    .fg(avatar_color)
+                    .add_modifier(Modifier::BOLD),
+            ),
             Span::styled(
                 format!("{sender_avatar} "),
                 Style::default().fg(avatar_color),
             ),
             Span::styled(msg.handle.clone(), theme::amber_bold()),
         ];
-        if !is_streaming {
+        if is_streaming {
+            header_spans.push(Span::styled(
+                format!(" · {} working", app.shimmer_glyph()),
+                theme::amber_bold(),
+            ));
+        } else {
             header_spans.push(Span::styled(
                 format!(" · {}", msg.timestamp),
                 theme::muted_style(),
             ));
+            if let Some(ms) = msg.duration_ms.filter(|&m| m > 0) {
+                header_spans.push(Span::styled(
+                    format!(" · {}", format_pill_duration(ms)),
+                    theme::muted_style(),
+                ));
+            }
         }
         lines.push(Line::from(header_spans));
 
@@ -1023,6 +1188,10 @@ pub fn render_team_chat(frame: &mut Frame, app: &App, area: Rect, focused: bool)
             lines.extend(render_markdown(&msg.body, "  ", team_inner_w));
         } else {
             push_cached_markdown_body(&mut lines, app, "team", idx, msg, team_inner_w);
+            let _ = push_mcp_collected_cards(&mut lines, msg, team_inner_w);
+            if let Some(files_summary) = app.turn_files_by_msg.get(&("team".to_string(), idx)) {
+                push_files_changed_card(&mut lines, files_summary, team_inner_w);
+            }
         }
         if let Some(card) = &msg.ask_card {
             lines.push(Line::from(""));
@@ -1213,33 +1382,7 @@ pub fn render_direct_chat(
         let dm_run = app.run_for_thread_message(&dm_thread_id, idx, total_dm);
         let is_streaming = dm_run.is_some() && !msg.is_user;
         if msg.is_user {
-            for (li, raw_line) in msg.body.lines().enumerate() {
-                if li == 0 {
-                    lines.push(Line::from(vec![
-                        Span::styled(
-                            "> ",
-                            Style::default()
-                                .fg(theme::PROMPT_BLUE)
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(raw_line, Style::default().fg(theme::PRIMARY)),
-                    ]));
-                } else {
-                    lines.push(Line::from(vec![
-                        Span::styled("  ", Style::default().fg(theme::PROMPT_BLUE)),
-                        Span::styled(raw_line, Style::default().fg(theme::PRIMARY)),
-                    ]));
-                }
-            }
-            if msg.body.is_empty() {
-                lines.push(Line::from(Span::styled(
-                    "> ",
-                    Style::default()
-                        .fg(theme::PROMPT_BLUE)
-                        .add_modifier(Modifier::BOLD),
-                )));
-            }
-            lines.push(Line::from(""));
+            push_user_card(&mut lines, msg, app.card_density, dm_inner_w);
             continue;
         }
 
@@ -1248,19 +1391,40 @@ pub fn render_direct_chat(
         let avatar_color = sender_bot
             .map(crate::ui::bot_avatar_color)
             .unwrap_or(theme::AMBER);
+        let rail_prefix = if app.card_density == CardDensity::Cards {
+            "┃ "
+        } else {
+            "● "
+        };
         let mut header_spans = vec![
-            Span::styled("● ", theme::emerald_style()),
+            Span::styled(
+                rail_prefix,
+                Style::default()
+                    .fg(avatar_color)
+                    .add_modifier(Modifier::BOLD),
+            ),
             Span::styled(
                 format!("{sender_avatar} "),
                 Style::default().fg(avatar_color),
             ),
             Span::styled(msg.handle.clone(), theme::amber_bold()),
         ];
-        if !is_streaming {
+        if is_streaming {
+            header_spans.push(Span::styled(
+                format!(" · {} working", app.shimmer_glyph()),
+                theme::amber_bold(),
+            ));
+        } else {
             header_spans.push(Span::styled(
                 format!(" · {}", msg.timestamp),
                 theme::muted_style(),
             ));
+            if let Some(ms) = msg.duration_ms.filter(|&m| m > 0) {
+                header_spans.push(Span::styled(
+                    format!(" · {}", format_pill_duration(ms)),
+                    theme::muted_style(),
+                ));
+            }
         }
         lines.push(Line::from(header_spans));
 
@@ -1282,6 +1446,10 @@ pub fn render_direct_chat(
             lines.extend(render_markdown(&msg.body, "  ", dm_inner_w));
         } else {
             push_cached_markdown_body(&mut lines, app, &dm_thread_id, idx, msg, dm_inner_w);
+            let _ = push_mcp_collected_cards(&mut lines, msg, dm_inner_w);
+            if let Some(files_summary) = app.turn_files_by_msg.get(&(dm_thread_id.clone(), idx)) {
+                push_files_changed_card(&mut lines, files_summary, dm_inner_w);
+            }
         }
 
         if let Some(card) = &msg.ask_card {
