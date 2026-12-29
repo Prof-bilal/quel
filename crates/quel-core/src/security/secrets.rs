@@ -108,6 +108,17 @@ fn scan_worktree_secrets_bundle(worktree: &Path) -> (SecretScan, Vec<PathBuf>) {
         &mut deny_masks,
         &mut budget,
     );
+    // F4: Mask `.git/config` whenever it embeds remote tokens (`https://user:token@...` or `ghp_`).
+    let git_config = root.join(".git").join("config");
+    if git_config.is_file()
+        && let Ok(raw) = std::fs::read_to_string(&git_config)
+        && git_config_has_embedded_secret(&raw)
+    {
+        if let Ok(canon) = std::fs::canonicalize(&git_config) {
+            scan.extra_masks.push(canon.clone());
+            deny_masks.push(canon);
+        }
+    }
     scan.extra_masks.sort();
     scan.extra_masks.dedup();
     deny_masks.sort();
@@ -133,6 +144,31 @@ pub fn clear_secret_scan_cache() {
     if let Ok(mut cache) = SCAN_CACHE.write() {
         cache.clear();
     }
+}
+
+/// F4: Detect embedded credentials inside `.git/config` (`https://user:token@...`, `ghp_`, `oauth2:`).
+fn git_config_has_embedded_secret(raw: &str) -> bool {
+    for line in raw.lines() {
+        let lower = line.trim().to_ascii_lowercase();
+        if lower.contains("ghp_")
+            || lower.contains("gho_")
+            || lower.contains("glpat-")
+            || lower.contains("oauth2:")
+            || lower.contains("x-access-token:")
+        {
+            return true;
+        }
+        if let Some(pos) = lower.find("://") {
+            let after_scheme = &lower[pos + 3..];
+            if let Some(at) = after_scheme.find('@') {
+                let auth = &after_scheme[..at];
+                if auth.contains(':') && !auth.contains('/') {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn walk(

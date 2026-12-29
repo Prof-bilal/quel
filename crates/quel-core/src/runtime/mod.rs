@@ -12,6 +12,7 @@ pub mod slm_boost;
 pub mod snapshots;
 pub mod tier1_http;
 pub mod tier1_tools;
+pub mod worktree_leases;
 
 use crate::context::redact_secrets;
 use crate::models::{Bot, BotRole, PermissionMode, ProviderEntry, RuntimeStatus, SkillItem};

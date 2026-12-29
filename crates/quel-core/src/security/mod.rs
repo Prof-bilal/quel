@@ -12,6 +12,6 @@ pub use warden::{
     list_workspace_warden_allow_hosts, load_sandbox_network_mode, load_thread_approval_allowlist,
     load_workspace_warden_allow_hosts, persist_workspace_warden_allow_host, redact_turn_event,
     remove_workspace_warden_allow_host, safe_command_prefix, safe_git_command,
-    save_sandbox_network_mode, save_thread_approval_allowlist, thread_approval_allowlist_kv_key,
-    warden_allow_hosts_kv_key,
+    sanitize_tui_escapes, save_sandbox_network_mode, save_thread_approval_allowlist,
+    thread_approval_allowlist_kv_key, warden_allow_hosts_kv_key,
 };

@@ -1792,6 +1792,7 @@ pub fn bot_avatar_color(bot: &quel_core::Bot) -> ratatui::style::Color {
             quel_core::BotRole::GrowthBot => Color::Rgb(0xF4, 0x72, 0xB6),
             quel_core::BotRole::ResearchRea => theme::PROMPT_BLUE,
             quel_core::BotRole::Reviewer => theme::EMERALD,
+            quel_core::BotRole::OpsEngineer => Color::Rgb(0xA7, 0x8B, 0xFA),
             quel_core::BotRole::Custom => theme::PRIMARY,
         },
     }

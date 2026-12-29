@@ -117,6 +117,7 @@ impl WardenPolicySpec {
                 false,
             ),
             BotRole::Reviewer => (Vec::new(), false),
+            BotRole::OpsEngineer => (Vec::new(), bot.powers.run_shell),
             BotRole::CodingBuilder => {
                 if bot.powers.edit_worktree {
                     (vec![worktree], bot.powers.run_shell)
@@ -1743,13 +1744,47 @@ pub fn command_has_shell_injection(cmd: &str) -> bool {
 }
 
 /// Extract a safe allowlist prefix (`cargo test --workspace` → `cargo test`). Returns `None`
-/// for injected or empty commands so they are never wildcard-unlocked.
+/// for injected, empty, or dangerous bare shells/interpreters/destructive commands (F5) so they
+/// can never be wildcard-unlocked for the rest of a thread.
 pub fn safe_command_prefix(cmd: &str) -> Option<String> {
     if command_has_shell_injection(cmd) {
         return None;
     }
     let mut parts = cmd.split_whitespace();
     let first = parts.next()?;
+    let first_base = Path::new(first)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(first)
+        .to_ascii_lowercase();
+    if matches!(
+        first_base.as_str(),
+        "sh" | "bash"
+            | "zsh"
+            | "fish"
+            | "dash"
+            | "python"
+            | "python3"
+            | "node"
+            | "bun"
+            | "deno"
+            | "perl"
+            | "ruby"
+            | "rm"
+            | "rmdir"
+            | "dd"
+            | "sudo"
+            | "su"
+            | "chmod"
+            | "chown"
+            | "rsync"
+            | "curl"
+            | "wget"
+            | "eval"
+            | "exec"
+    ) {
+        return None;
+    }
     if let Some(second) = parts.next()
         && !second.starts_with('-')
         && !second.contains('/')
@@ -1759,6 +1794,52 @@ pub fn safe_command_prefix(cmd: &str) -> Option<String> {
     } else {
         Some(first.to_string())
     }
+}
+
+/// Sanitize untrusted agent/tool output against terminal escape injection (N7):
+/// strips OSC 52 (clipboard hijack), OSC 8 (hyperlink spoofing), OSC 7/title, and CSI sequences.
+pub fn sanitize_tui_escapes(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b {
+            if i + 1 < bytes.len() && bytes[i + 1] == b']' {
+                // OSC sequence: skip until BEL (0x07) or ST (`ESC \`).
+                i += 2;
+                while i < bytes.len() {
+                    if bytes[i] == 0x07 {
+                        i += 1;
+                        break;
+                    }
+                    if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            if i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+                // CSI sequence: skip until final byte 0x40..=0x7e.
+                i += 2;
+                while i < bytes.len() {
+                    let b = bytes[i];
+                    i += 1;
+                    if (0x40..=0x7e).contains(&b) {
+                        break;
+                    }
+                }
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        let ch = raw[i..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 fn command_matches_prefix(cmd: &str, prefix: &str) -> bool {
@@ -2420,6 +2501,19 @@ mod tests {
             "adding .env must invalidate mtime cache and fail closed"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn f5_prefix_hardening_and_n7_osc_escape_sanitizer() {
+        assert_eq!(safe_command_prefix("cargo test --workspace"), Some("cargo test".into()));
+        assert_eq!(safe_command_prefix("sh -c 'id'"), None);
+        assert_eq!(safe_command_prefix("bash -lc 'rm -rf /'"), None);
+        assert_eq!(safe_command_prefix("rm -rf ./build"), None);
+        assert_eq!(safe_command_prefix("rsync -a --delete /home"), None);
+        assert_eq!(safe_command_prefix("python3 -c 'import os'"), None);
+
+        let hostile = "hello \x1b]52;c;ZXZpbA==\x07world \x1b]8;;https://evil.test\x1b\\click\x1b]8;;\x1b\\!";
+        assert_eq!(sanitize_tui_escapes(hostile), "hello world click!");
     }
 
     #[test]

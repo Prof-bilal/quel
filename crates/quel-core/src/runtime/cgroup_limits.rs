@@ -133,6 +133,20 @@ pub fn protect_tui_oom_score() {
     }
 }
 
+/// Best-effort opt-in to Linux 6.4+ process-wide Kernel Samepage Merging (`PR_SET_MEMORY_MERGE = 67`)
+/// so identical anonymous pages across concurrent agent processes can be deduplicated by `ksmd`.
+pub fn enable_ksm_memory_merge() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        const PR_SET_MEMORY_MERGE: libc::c_int = 67;
+        unsafe { libc::prctl(PR_SET_MEMORY_MERGE, 1, 0, 0, 0) == 0 }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
 /// Per-bot cgroup v2 limits applied to Warden sandboxes and systemd scopes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PerBotCgroupLimits {

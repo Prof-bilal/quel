@@ -159,7 +159,17 @@ impl PtyManager {
         let id = format!("pty-{}", self.next_seq);
         self.next_seq += 1;
 
-        let title_str = title.into();
+        let raw_title = title.into();
+        // F3: Explicitly label interactive PTY sessions that are not wrapped by Warden.
+        let is_warden_wrapped = Path::new(bin)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("warden"));
+        let title_str = if is_warden_wrapped || raw_title.contains("[UNSANDBOXED]") {
+            raw_title
+        } else {
+            format!("{raw_title} [UNSANDBOXED]")
+        };
         let command_str = if args.is_empty() {
             bin.to_string()
         } else {

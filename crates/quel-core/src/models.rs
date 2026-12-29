@@ -138,6 +138,7 @@ pub enum BotRole {
     Reviewer,
     ResearchRea,
     GrowthBot,
+    OpsEngineer,
     Custom,
 }
 
@@ -162,6 +163,7 @@ impl BotRole {
         BotRole::Reviewer,
         BotRole::ResearchRea,
         BotRole::GrowthBot,
+        BotRole::OpsEngineer,
         BotRole::Custom,
     ];
 
@@ -171,6 +173,7 @@ impl BotRole {
             BotRole::Reviewer => "🛡",
             BotRole::ResearchRea => "🔬",
             BotRole::GrowthBot => "🎨",
+            BotRole::OpsEngineer => "⚙",
             BotRole::Custom => "🤖",
         }
     }
@@ -195,6 +198,7 @@ impl BotRole {
             BotRole::Reviewer => "Reviewer & Security",
             BotRole::ResearchRea => "Research / REA",
             BotRole::GrowthBot => "/market-yourself Growth Bot",
+            BotRole::OpsEngineer => "VPS / DevOps Engineer",
             BotRole::Custom => "Custom Specialist",
         }
     }
@@ -212,6 +216,9 @@ impl BotRole {
             }
             BotRole::GrowthBot => {
                 "Draft crisp developer-first posts from real shipped diffs. Never invent metrics. Respect daily drip cap."
+            }
+            BotRole::OpsEngineer => {
+                "Follow strict VPS protocol: dry-run -> diff -> Warden HITL approval -> execute -> health-check over SshQuelBox."
             }
             BotRole::Custom => "Follow project conventions and ask before destructive actions.",
         }
@@ -266,6 +273,18 @@ impl BotRole {
                 imagegen: true,
                 videogen: true,
                 videocreator: true,
+            },
+            BotRole::OpsEngineer => BotPowers {
+                read_repo: true,
+                edit_worktree: false,
+                run_shell: true,
+                shared_mcp: true,
+                web_trend_radar: false,
+                social_mode: SocialPublishMode::ReadOnly,
+                daily_publish_cap: 0,
+                imagegen: false,
+                videogen: false,
+                videocreator: false,
             },
             BotRole::Custom => BotPowers::default(),
         }

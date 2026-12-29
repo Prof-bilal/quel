@@ -92,9 +92,11 @@ pub use orchestrator::mission::{
 };
 pub use orchestrator::{
     DelegationError, DelegationHandoff, MAX_DELEGATION_DEPTH, ProjectScanSummary,
-    build_charter_status_context, build_delegation_handoff, build_kickoff_prompt,
+    VerificationVerdict, audit_research_citations, build_charter_status_context,
+    build_delegation_handoff, build_kickoff_prompt, build_ops_dry_run_plan,
     build_proactive_first_message, extract_completion_summary, extract_mentioned_bots,
     parse_ask_card_from_reply, scan_project_readonly, scan_project_readonly_light,
+    verify_coding_turn,
 };
 pub use runtime::budget_guard::{
     BudgetGuard, BudgetVerdict, ModelCostTier, TokenUsage, build_ephemeral_subagent_capsule,
@@ -110,9 +112,9 @@ pub use runtime::build_gate::{
 pub use runtime::cgroup_limits::{
     HostMemoryHealth, PerBotCgroupLimits, QUEL_AGENTS_SLICE_UNIT, QUEL_BUILDS_SLICE_UNIT,
     QUEL_SLICE_MEMORY_MAX_MIB, QUEL_SLICE_TASKS_MAX, QUEL_SLICE_UNIT, QUEL_TUI_SLICE_UNIT,
-    QuelSliceKind, SliceInstallReport, detect_host_memory_health, exit_status_looks_like_oom,
-    install_quel_slice, install_quel_slice_into, protect_tui_oom_score, quel_slice_unit_path,
-    systemd_user_unit_dir,
+    QuelSliceKind, SliceInstallReport, detect_host_memory_health, enable_ksm_memory_merge,
+    exit_status_looks_like_oom, install_quel_slice, install_quel_slice_into, protect_tui_oom_score,
+    quel_slice_unit_path, systemd_user_unit_dir,
 };
 pub use runtime::psi_guard::{
     BUILD_PREEMPTED_EXIT_CODE, PressureLevel, PsiBuildGuard, PsiSnapshot, global_psi_guard,
@@ -178,6 +180,10 @@ pub use runtime::{
         tier1_tool_definitions,
     },
 };
+pub use runtime::worktree_leases::{
+    BASE_WORKTREE_PORT, MAX_WORKTREE_SLOTS, acquire_worktree_lease, reap_orphaned_worktree_leases,
+    worktree_lease_env,
+};
 pub use scheduler::SystemdUserScheduler;
 pub use security::{
     ApprovalRiskCard, BlastRadius, DEV_NETWORK_ALLOW_HOSTS, GitHookSnapshot, KeychainSecretStore,
@@ -187,15 +193,15 @@ pub use security::{
     list_workspace_warden_allow_hosts, load_sandbox_network_mode, load_thread_approval_allowlist,
     load_workspace_warden_allow_hosts, persist_workspace_warden_allow_host, redact_turn_event,
     remove_workspace_warden_allow_host, safe_command_prefix, safe_git_command,
-    save_sandbox_network_mode, save_thread_approval_allowlist, thread_approval_allowlist_kv_key,
-    warden_allow_hosts_kv_key,
+    sanitize_tui_escapes, save_sandbox_network_mode, save_thread_approval_allowlist,
+    thread_approval_allowlist_kv_key, warden_allow_hosts_kv_key,
 };
 pub use skills::{
     CreatedSkill, SkillDraft, create_skill_on_disk, render_skill_markdown, slugify_skill_name,
 };
 pub use store::{
     BudgetPolicyRecord, CachedMcpTool, MissionCheckpoint, QuelStore, RemoteBoxRecord,
-    UsageLedgerEntry,
+    UsageLedgerEntry, WorktreeLease,
 };
 pub use store::thread_engine::ThreadExport;
 pub use studio::capture::{

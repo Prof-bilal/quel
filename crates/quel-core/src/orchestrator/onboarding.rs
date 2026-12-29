@@ -165,6 +165,9 @@ pub fn build_kickoff_prompt(
         BotRole::Reviewer => {
             "Deliver a focused security, correctness, and boundary audit checklist PLUS the top 3 high-risk areas to inspect first."
         }
+        BotRole::OpsEngineer => {
+            "Deliver a read-only infrastructure & deployment audit PLUS a dry-run operational plan with rollback steps."
+        }
         BotRole::Custom => {
             "Deliver your first concrete, role-aligned work brief and prioritized action plan grounded strictly in this project."
         }
@@ -399,6 +402,17 @@ pub fn build_proactive_first_message(
                 "Audit `{}` performance hotspots & dead code cleanup opportunities",
                 scan.project_name
             ),
+        ],
+        BotRole::OpsEngineer => vec![
+            format!(
+                "Run a read-only deployment & systemd/Docker health audit for `{}`",
+                scan.project_name
+            ),
+            format!(
+                "Draft a dry-run VPS deployment + rollback checklist for `{}`",
+                scan.project_name
+            ),
+            "Inspect remote Quel Box Warden status and open ports".into(),
         ],
         BotRole::Custom => vec![
             format!(

@@ -199,6 +199,19 @@ pub struct MissionCheckpoint {
     pub created_at: i64,
 }
 
+/// Persisted Port / Test-DB / Docker-Compose lease for one git worktree (`worktree_leases`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorktreeLease {
+    pub worktree_path: String,
+    pub bot_handle: String,
+    pub port_slot: u16,
+    pub http_port: u16,
+    pub test_db_path: String,
+    pub compose_project_name: String,
+    pub created_at: i64,
+    pub last_used_at: i64,
+}
+
 /// Thread-safe single-writer SQLite WAL store (`$XDG_DATA_HOME/quel/quel.db`).
 #[derive(Clone)]
 pub struct QuelStore {
@@ -621,6 +634,86 @@ impl QuelStore {
             )?;
             tx.commit()?;
         }
+
+        // Phase 7: Worktree Port/DB/Compose Lease Manager (`worktree_leases`).
+        if current_version < 11 {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS worktree_leases (
+                    worktree_path        TEXT PRIMARY KEY,
+                    bot_handle           TEXT NOT NULL DEFAULT '',
+                    port_slot            INTEGER NOT NULL UNIQUE,
+                    http_port            INTEGER NOT NULL UNIQUE,
+                    test_db_path         TEXT NOT NULL DEFAULT '',
+                    compose_project_name TEXT NOT NULL DEFAULT '',
+                    created_at           INTEGER NOT NULL,
+                    last_used_at         INTEGER NOT NULL
+                );",
+            )?;
+            let now = Utc::now().timestamp();
+            tx.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (11, ?1)",
+                params![now],
+            )?;
+            tx.commit()?;
+        }
+        Ok(())
+    }
+
+    pub fn upsert_worktree_lease(&self, lease: &WorktreeLease) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "INSERT INTO worktree_leases
+                (worktree_path, bot_handle, port_slot, http_port, test_db_path, compose_project_name, created_at, last_used_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(worktree_path) DO UPDATE SET
+                bot_handle = excluded.bot_handle,
+                last_used_at = excluded.last_used_at",
+            params![
+                lease.worktree_path,
+                lease.bot_handle,
+                lease.port_slot as i64,
+                lease.http_port as i64,
+                lease.test_db_path,
+                lease.compose_project_name,
+                lease.created_at,
+                lease.last_used_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_worktree_leases(&self) -> Result<Vec<WorktreeLease>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare(
+            "SELECT worktree_path, bot_handle, port_slot, http_port, test_db_path, compose_project_name, created_at, last_used_at
+             FROM worktree_leases ORDER BY port_slot ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(WorktreeLease {
+                worktree_path: row.get(0)?,
+                bot_handle: row.get(1)?,
+                port_slot: row.get::<_, i64>(2)? as u16,
+                http_port: row.get::<_, i64>(3)? as u16,
+                test_db_path: row.get(4)?,
+                compose_project_name: row.get(5)?,
+                created_at: row.get(6)?,
+                last_used_at: row.get(7)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_worktree_lease(&self, worktree_path: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "DELETE FROM worktree_leases WHERE worktree_path = ?1",
+            params![worktree_path],
+        )?;
         Ok(())
     }
 
@@ -2072,7 +2165,7 @@ mod tests {
                 )
             })
             .unwrap();
-        assert_eq!(version, 10);
+        assert_eq!(version, 11);
 
         // Index on threads(project_path) and O7 covering/partial message indexes exist
         let has_idx: bool = store
@@ -2140,7 +2233,7 @@ mod tests {
                 )
             })
             .unwrap();
-        assert_eq!(v2, 10);
+        assert_eq!(v2, 11);
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
