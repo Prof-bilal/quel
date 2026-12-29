@@ -10,6 +10,7 @@ use crate::traits::ScheduledJob;
 use anyhow::{Context, Result};
 use chrono::Utc;
 use rusqlite::{Connection, params};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -130,6 +131,32 @@ pub fn thread_belongs_to_bot(
     }
     let direct = format!("direct:{bot}");
     thread_id == direct || thread_id.starts_with(&format!("{direct}:"))
+}
+
+/// Persisted schema cache for one MCP tool (`mcp_tool_catalog`), allowing 0-spawn
+/// `search_tools` / `describe_tool` progressive disclosure across restarts.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CachedMcpTool {
+    pub server_id: String,
+    pub tool_name: String,
+    pub summary: String,
+    pub input_schema_json: String,
+    pub updated_at: i64,
+}
+
+/// Persisted VPS or GPU compute box discovered via `~/.ssh/config`, Tailscale, or 1-click pairing.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RemoteBoxRecord {
+    pub id: String,
+    pub name: String,
+    pub provider_id: String,
+    pub kind: String, // "vps" | "gpu"
+    pub ssh_target: String,
+    pub tailscale_ip: String,
+    pub ssh_key_path: String,
+    pub ollama_url: String,
+    pub warden_ready: bool,
+    pub last_checked_at: i64,
 }
 
 /// Thread-safe single-writer SQLite WAL store (`$XDG_DATA_HOME/quel/quel.db`).
@@ -465,6 +492,200 @@ impl QuelStore {
             )?;
             tx.commit()?;
         }
+
+        // Phase 4: Extend existing `mcp_tool_catalog` with `updated_at` + index (0-spawn
+        // progressive disclosure) and create `remote_boxes` for VPS / GPU boxes.
+        if current_version < 9 {
+            let tx = conn.transaction()?;
+            if let Err(err) = tx.execute(
+                "ALTER TABLE mcp_tool_catalog ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0",
+                [],
+            ) {
+                let msg = err.to_string().to_lowercase();
+                if !msg.contains("duplicate column name") {
+                    return Err(err.into());
+                }
+            }
+            tx.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_mcp_tool_catalog_server
+                    ON mcp_tool_catalog(server_id);
+                CREATE TABLE IF NOT EXISTS remote_boxes (
+                    id              TEXT PRIMARY KEY,
+                    name            TEXT NOT NULL,
+                    provider_id     TEXT NOT NULL DEFAULT '',
+                    kind            TEXT NOT NULL DEFAULT 'vps',
+                    ssh_target      TEXT NOT NULL DEFAULT '',
+                    tailscale_ip    TEXT NOT NULL DEFAULT '',
+                    ssh_key_path    TEXT NOT NULL DEFAULT '',
+                    ollama_url      TEXT NOT NULL DEFAULT '',
+                    warden_ready    INTEGER NOT NULL DEFAULT 0,
+                    last_checked_at INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE INDEX IF NOT EXISTS idx_remote_boxes_kind
+                    ON remote_boxes(kind, name);",
+            )?;
+            let now = Utc::now().timestamp();
+            tx.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (9, ?1)",
+                params![now],
+            )?;
+            tx.commit()?;
+        }
+        Ok(())
+    }
+
+    pub fn upsert_mcp_tool_catalog(&self, tools: &[CachedMcpTool]) -> Result<()> {
+        if tools.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        for t in tools {
+            // Ensure parent row exists in `mcp_servers` to satisfy foreign key constraint.
+            let (srv_name, srv_tr, srv_cmd) = crate::mcp_mux::find_mcp_catalog_entry(&t.server_id)
+                .map(|e| (e.name, e.transport, e.command_or_url))
+                .unwrap_or((t.server_id.as_str(), "streamable_http", ""));
+            tx.execute(
+                "INSERT OR IGNORE INTO mcp_servers (id, name, transport, command_or_url, enabled)
+                 VALUES (?1, ?2, ?3, ?4, 1)",
+                params![t.server_id, srv_name, srv_tr, srv_cmd],
+            )?;
+            tx.execute(
+                "INSERT INTO mcp_tool_catalog (server_id, tool_name, description, schema_json, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(server_id, tool_name) DO UPDATE SET
+                    description = excluded.description,
+                    schema_json = excluded.schema_json,
+                    updated_at = excluded.updated_at",
+                params![
+                    t.server_id,
+                    t.tool_name,
+                    t.summary,
+                    t.input_schema_json,
+                    if t.updated_at > 0 {
+                        t.updated_at
+                    } else {
+                        Utc::now().timestamp()
+                    }
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn load_mcp_tool_catalog(&self, server_id: Option<&str>) -> Result<Vec<CachedMcpTool>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        if let Some(sid) = server_id {
+            let mut stmt = conn.prepare(
+                "SELECT server_id, tool_name, description, schema_json, updated_at
+                 FROM mcp_tool_catalog WHERE server_id = ?1 ORDER BY tool_name ASC",
+            )?;
+            let rows = stmt.query_map(params![sid], |row| {
+                Ok(CachedMcpTool {
+                    server_id: row.get(0)?,
+                    tool_name: row.get(1)?,
+                    summary: row.get(2)?,
+                    input_schema_json: row.get(3)?,
+                    updated_at: row.get(4)?,
+                })
+            })?;
+            for row in rows {
+                out.push(row?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT server_id, tool_name, description, schema_json, updated_at
+                 FROM mcp_tool_catalog ORDER BY server_id ASC, tool_name ASC",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok(CachedMcpTool {
+                    server_id: row.get(0)?,
+                    tool_name: row.get(1)?,
+                    summary: row.get(2)?,
+                    input_schema_json: row.get(3)?,
+                    updated_at: row.get(4)?,
+                })
+            })?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn delete_mcp_tool_catalog(&self, server_id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "DELETE FROM mcp_tool_catalog WHERE server_id = ?1",
+            params![server_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_remote_box(&self, record: &RemoteBoxRecord) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "INSERT INTO remote_boxes
+                (id, name, provider_id, kind, ssh_target, tailscale_ip, ssh_key_path, ollama_url, warden_ready, last_checked_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                provider_id = excluded.provider_id,
+                kind = excluded.kind,
+                ssh_target = excluded.ssh_target,
+                tailscale_ip = excluded.tailscale_ip,
+                ssh_key_path = excluded.ssh_key_path,
+                ollama_url = excluded.ollama_url,
+                warden_ready = excluded.warden_ready,
+                last_checked_at = excluded.last_checked_at",
+            params![
+                record.id,
+                record.name,
+                record.provider_id,
+                record.kind,
+                record.ssh_target,
+                record.tailscale_ip,
+                record.ssh_key_path,
+                record.ollama_url,
+                if record.warden_ready { 1i64 } else { 0i64 },
+                record.last_checked_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_remote_boxes(&self) -> Result<Vec<RemoteBoxRecord>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare(
+            "SELECT id, name, provider_id, kind, ssh_target, tailscale_ip, ssh_key_path, ollama_url, warden_ready, last_checked_at
+             FROM remote_boxes ORDER BY kind ASC, name ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(RemoteBoxRecord {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                provider_id: row.get(2)?,
+                kind: row.get(3)?,
+                ssh_target: row.get(4)?,
+                tailscale_ip: row.get(5)?,
+                ssh_key_path: row.get(6)?,
+                ollama_url: row.get(7)?,
+                warden_ready: row.get::<_, i64>(8)? != 0,
+                last_checked_at: row.get(9)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_remote_box(&self, id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute("DELETE FROM remote_boxes WHERE id = ?1", params![id])?;
         Ok(())
     }
 
@@ -1610,7 +1831,7 @@ mod tests {
                 )
             })
             .unwrap();
-        assert_eq!(version, 8);
+        assert_eq!(version, 9);
 
         // Index on threads(project_path) and O7 covering/partial message indexes exist
         let has_idx: bool = store
@@ -1678,8 +1899,47 @@ mod tests {
                 )
             })
             .unwrap();
-        assert_eq!(v2, 8);
+        assert_eq!(v2, 9);
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn mcp_tool_catalog_and_remote_boxes_roundtrip() {
+        let store = QuelStore::open_in_memory().unwrap();
+        store
+            .upsert_mcp_tool_catalog(&[CachedMcpTool {
+                server_id: "github".into(),
+                tool_name: "github.list_prs".into(),
+                summary: "List open PRs".into(),
+                input_schema_json: r#"{"type":"object","properties":{"repo":{"type":"string"}}}"#
+                    .into(),
+                updated_at: 100,
+            }])
+            .unwrap();
+        let loaded = store.load_mcp_tool_catalog(Some("github")).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].tool_name, "github.list_prs");
+        store.delete_mcp_tool_catalog("github").unwrap();
+        assert!(store.load_mcp_tool_catalog(Some("github")).unwrap().is_empty());
+
+        let box_rec = RemoteBoxRecord {
+            id: "oracle-arm".into(),
+            name: "Oracle Free ARM".into(),
+            provider_id: "oracle-oci".into(),
+            kind: "vps".into(),
+            ssh_target: "ubuntu@100.64.0.10".into(),
+            tailscale_ip: "100.64.0.10".into(),
+            ssh_key_path: "~/.config/quel/keys/quel_ed25519".into(),
+            ollama_url: String::new(),
+            warden_ready: true,
+            last_checked_at: 200,
+        };
+        store.upsert_remote_box(&box_rec).unwrap();
+        let boxes = store.list_remote_boxes().unwrap();
+        assert_eq!(boxes.len(), 1);
+        assert_eq!(boxes[0], box_rec);
+        store.delete_remote_box("oracle-arm").unwrap();
+        assert!(store.list_remote_boxes().unwrap().is_empty());
     }
 
     #[test]

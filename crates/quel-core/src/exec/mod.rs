@@ -1,7 +1,10 @@
 pub mod box_init;
+pub mod gpu_providers;
 pub mod local;
 pub mod offload;
 pub mod ssh_box;
+pub mod ssh_config;
+pub mod vps_providers;
 
 /// POSIX-safe single-quote escaping for shell arguments (`'foo'\''bar'`).
 pub fn posix_single_quote(arg: &str) -> String {
@@ -101,6 +104,19 @@ pub trait ExecutionBackend: Send + Sync {
 }
 
 pub use box_init::{QuelBoxSpec, generate_oracle_cloud_init, generate_ssh_bootstrap_cmd};
+pub use gpu_providers::{
+    GPU_PROVIDER_CATALOG, GpuProviderSpec, GpuProviderTier, filter_gpu_providers,
+    find_gpu_provider, generate_colab_gpu_bridge_notebook,
+};
 pub use local::WardenLocal;
 pub use offload::{OffloadPolicy, PlacementDecision, PlacementRequest, route_placement};
 pub use ssh_box::SshQuelBox;
+pub use ssh_config::{
+    SshConfigHost, build_ollama_port_forward_args, default_quel_ssh_key_path,
+    detect_installed_cloud_clis, discover_ssh_config_hosts, ensure_quel_ssh_key,
+    ensure_quel_ssh_key_at, generate_quel_pair_command, parse_ssh_config_str,
+};
+pub use vps_providers::{
+    VPS_PROVIDER_CATALOG, VpsConnectPath, VpsProviderCategory, VpsProviderSpec,
+    filter_vps_providers, find_vps_provider,
+};

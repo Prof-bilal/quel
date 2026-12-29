@@ -25,12 +25,17 @@ pub use auth::agent_login::{
     open_agent_login_url, parse_agent_login_output, supported_agent_login_names,
 };
 pub use auth::{
-    CLOUD_PROVIDER_SPECS, CloudProviderId, GEMINI_401_BACKOFF_SECS, OPENROUTER_KEYCHAIN_ALIAS,
-    OpenRouterAuthOutcome, PkceChallenge, ProviderAuthKind, ProviderAuthSpec,
-    build_openrouter_auth_url, complete_headless_openrouter_exchange,
-    detect_cloudflare_account_id_via_wrangler, is_ssh_session, is_valid_cloudflare_account_id,
-    open_provider_key_page, parse_wrangler_account_id, provider_auth_spec,
-    run_openrouter_pkce_flow, validate_and_save_provider_key,
+    CLOUD_PROVIDER_SPECS, CloudProviderId, GEMINI_401_BACKOFF_SECS, McpOAuthOutcome,
+    OAuthAuthorizationServerMeta, OAuthProtectedResourceMeta, OAuthTokenBundle,
+    OPENROUTER_KEYCHAIN_ALIAS, OpenRouterAuthOutcome, PkceChallenge, ProviderAuthKind,
+    ProviderAuthSpec, QUEL_CIMD_CLIENT_ID, auth_server_metadata_url, build_mcp_authorize_url,
+    build_openrouter_auth_url, complete_headless_openrouter_exchange, detect_existing_cli_token,
+    detect_cloudflare_account_id_via_wrangler, discover_mcp_oauth_metadata,
+    ensure_valid_mcp_token, fetch_remote_mcp_tools, is_ssh_session,
+    is_valid_cloudflare_account_id, mcp_oauth_keychain_alias, open_provider_key_page,
+    parse_wrangler_account_id, protected_resource_metadata_url, provider_auth_spec,
+    run_mcp_oauth_flow, run_openrouter_pkce_flow, validate_and_save_provider_key,
+    validate_oauth_endpoint_url,
 };
 pub use commands::{
     CommandGroup, SLASH_COMMANDS, SlashCommand, command_is_destructive, command_match_rank,
@@ -54,8 +59,14 @@ pub use exec::box_init::{
 };
 pub use exec::{
     BackendError, ExecOutput, ExecPolicy, ExecRequest, ExecutionBackend as CoreExecutionBackend,
-    OffloadPolicy, PlacementDecision, PlacementRequest, QuelBoxSpec, SshQuelBox, WardenLocal,
-    generate_oracle_cloud_init, generate_ssh_bootstrap_cmd, route_placement,
+    GPU_PROVIDER_CATALOG, GpuProviderSpec, GpuProviderTier, OffloadPolicy, PlacementDecision,
+    PlacementRequest, QuelBoxSpec, SshConfigHost, SshQuelBox, VPS_PROVIDER_CATALOG, VpsConnectPath,
+    VpsProviderCategory, VpsProviderSpec, WardenLocal, build_ollama_port_forward_args,
+    default_quel_ssh_key_path, detect_installed_cloud_clis, discover_ssh_config_hosts,
+    ensure_quel_ssh_key, ensure_quel_ssh_key_at, filter_gpu_providers, filter_vps_providers,
+    find_gpu_provider, find_vps_provider, generate_colab_gpu_bridge_notebook,
+    generate_oracle_cloud_init, generate_quel_pair_command, generate_ssh_bootstrap_cmd,
+    parse_ssh_config_str, route_placement,
 };
 pub use http::{send_with_transient_retry, shared_http_client};
 pub use lab::{
@@ -67,9 +78,11 @@ pub use lessons::{
     lookup_error_recovery, match_lessons_for_query, starter_lessons,
 };
 pub use mcp_mux::{
-    CURATED_MCP_CATALOG, CapabilityMeta, McpCatalogCategory, McpCatalogEntry, QuelMcpMux,
-    RECOMMENDED_MAX_ACTIVE_MCPS, catalog_entry_to_plugin, check_mcp_bloat_warning,
-    filter_mcp_catalog, find_mcp_catalog_entry,
+    CURATED_MCP_CATALOG, CapabilityMeta, DEFAULT_MCP_FREEZE_TTL_SECS, DEFAULT_MCP_IDLE_TTL_SECS,
+    MCP_AUTH_TOKEN_ENV, McpAuthKind, McpCatalogCategory, McpCatalogEntry, McpRuntimeTier,
+    NATIVE_RUST_MCP_IDS, QuelMcpMux, RECOMMENDED_MAX_ACTIVE_MCPS, catalog_entry_to_plugin,
+    check_mcp_bloat_warning, filter_mcp_catalog, find_mcp_catalog_entry, is_native_rust_mcp,
+    maybe_run_mcp_bridge, native_builtin_capabilities,
 };
 pub use models::*;
 pub use orchestrator::mission::{
@@ -163,7 +176,7 @@ pub use security::{
 pub use skills::{
     CreatedSkill, SkillDraft, create_skill_on_disk, render_skill_markdown, slugify_skill_name,
 };
-pub use store::QuelStore;
+pub use store::{CachedMcpTool, QuelStore, RemoteBoxRecord};
 pub use store::thread_engine::ThreadExport;
 pub use studio::capture::{
     AbortFlag, CaptureApproval, CaptureDriver, CapturePlan, CaptureStep, CaptureTargetType,

@@ -7,6 +7,9 @@
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
+    if let Some(code) = quel_core::maybe_run_mcp_bridge().await {
+        std::process::exit(code);
+    }
     if let Some(code) = quel_core::maybe_run_pool_bridge().await {
         std::process::exit(code);
     }

@@ -2,8 +2,9 @@ use crate::app::App;
 use crate::theme;
 use crate::ui::centered_rect;
 use quel_core::{
-    CURATED_MCP_CATALOG, ConnectTab, CreateSkillWizard, McpConnectModal, QuelBoxSpec,
-    ScheduleWizard, check_mcp_bloat_warning, filter_mcp_catalog, generate_oracle_cloud_init,
+    CLOUD_PROVIDER_SPECS, CURATED_MCP_CATALOG, ConnectTab, CreateSkillWizard, GPU_PROVIDER_CATALOG,
+    McpConnectModal, QuelBoxSpec, ScheduleWizard, VPS_PROVIDER_CATALOG, check_mcp_bloat_warning,
+    filter_gpu_providers, filter_mcp_catalog, filter_vps_providers, generate_oracle_cloud_init,
     parse_natural_schedule,
 };
 use ratatui::Frame;
@@ -35,25 +36,37 @@ pub fn render_connect_screen(frame: &mut Frame, app: &App, area: Rect, focused: 
         }
     };
     let tabs = Line::from(vec![
-        Span::raw("  "),
+        Span::raw(" "),
         Span::styled(
-            " [1] VPS / Quel Box (Tailscale) ",
+            format!(" [1] VPS Boxes ({}) ", VPS_PROVIDER_CATALOG.len()),
             tab_style(c.tab == ConnectTab::VpsQuelBox),
         ),
-        Span::raw("  "),
+        Span::raw(" "),
         Span::styled(
-            " [2] MCP Marketplace ",
+            " [2] MCP & Plugins (OAuth) ",
             tab_style(c.tab == ConnectTab::McpMarketplace),
+        ),
+        Span::raw(" "),
+        Span::styled(
+            format!(" [3] GPU & Colab ({}) ", GPU_PROVIDER_CATALOG.len()),
+            tab_style(c.tab == ConnectTab::GpuColab),
+        ),
+        Span::raw(" "),
+        Span::styled(
+            " [4] Brains & CLIs ",
+            tab_style(c.tab == ConnectTab::BrainsClis),
         ),
     ]);
     frame.render_widget(
-        Paragraph::new(tabs).block(theme::panel_block("Unified /connect Wizard", focused)),
+        Paragraph::new(tabs).block(theme::panel_block("Unified /connect Hub", focused)),
         chunks[0],
     );
 
     match c.tab {
         ConnectTab::VpsQuelBox => render_vps_tab(frame, app, chunks[1]),
         ConnectTab::McpMarketplace => render_mcp_marketplace_tab(frame, app, chunks[1]),
+        ConnectTab::GpuColab => render_gpu_tab(frame, app, chunks[1]),
+        ConnectTab::BrainsClis => render_brains_tab(frame, app, chunks[1]),
     }
 
     // Unified Compute Placement Matrix
@@ -109,9 +122,9 @@ pub fn render_connect_screen(frame: &mut Frame, app: &App, area: Rect, focused: 
 fn render_vps_tab(frame: &mut Frame, app: &App, area: Rect) {
     let c = &app.connect;
     let modes = [
-        "[a] Path A: Auto-Discover Tailnet",
-        "[b] Path B: Fresh VPS (cloud-init)",
-        "[c] Path C: Existing VPS (user@ip)",
+        "[a] Auto-Discover + 20 VPS Catalog",
+        "[b] Cloud-Init (Oracle/Hetzner)",
+        "[c] 1-Line `quel pair`",
     ];
     let mut header_spans = vec![Span::raw("  ")];
     for (idx, m) in modes.iter().enumerate() {
@@ -129,7 +142,7 @@ fn render_vps_tab(frame: &mut Frame, app: &App, area: Rect) {
     let mut lines = vec![
         Line::from(header_spans),
         Line::from(Span::styled(
-            "  [a/b/c or ←/→: switch path · r: scan Tailscale · e: export setup · s: set Backend = VPS]",
+            "  [↑/↓] browse · [f] category · [Enter] open & copy pair · [p] copy `quel pair` · [t] test Warden · [g] Ed25519 key · [r] scan",
             theme::muted_style(),
         )),
         Line::from(""),
@@ -137,40 +150,117 @@ fn render_vps_tab(frame: &mut Frame, app: &App, area: Rect) {
 
     match c.vps_mode {
         0 => {
-            lines.push(Line::from(Span::styled(
-                "  Zero-Port-Forwarding Auto-Discovery (`tailscale status --json`):",
-                Style::default()
-                    .fg(theme::PRIMARY)
-                    .add_modifier(Modifier::BOLD),
-            )));
-            if c.tailscale_peers.is_empty() {
+            // Connected / auto-discovered boxes (Tailscale + ~/.ssh/config + saved DB boxes)
+            let discovered_total =
+                c.tailscale_peers.len() + c.ssh_config_hosts.len() + c.remote_boxes.len();
+            let cli_summary = if c.detected_cloud_clis.is_empty() {
+                "none".into()
+            } else {
+                c.detected_cloud_clis.join(", ")
+            };
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("  AUTO-DISCOVERED BOXES ({discovered_total})  "),
+                    Style::default()
+                        .fg(theme::PRIMARY)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(format!("CLIs: {cli_summary}"), theme::muted_style()),
+            ]));
+            for p in c.tailscale_peers.iter().take(2) {
+                let dot = if p.online { "● " } else { "○ " };
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format!("  {dot}"),
+                        if p.online {
+                            theme::emerald_style()
+                        } else {
+                            theme::muted_style()
+                        },
+                    ),
+                    Span::styled(format!("{:<18} ", p.hostname), theme::amber_bold()),
+                    Span::styled(format!("{:<16} ", p.ip), Style::default().fg(theme::PRIMARY)),
+                    Span::styled("Tailscale Linux", theme::muted_style()),
+                ]));
+            }
+            for h in c.ssh_config_hosts.iter().take(2) {
+                lines.push(Line::from(vec![
+                    Span::styled("  ● ", theme::emerald_style()),
+                    Span::styled(format!("{:<18} ", h.alias), theme::amber_bold()),
+                    Span::styled(
+                        format!("{:<22} ", h.ssh_target()),
+                        Style::default().fg(theme::PRIMARY),
+                    ),
+                    Span::styled("~/.ssh/config", theme::muted_style()),
+                ]));
+            }
+            for b in c.remote_boxes.iter().take(2) {
+                let w_badge = if b.warden_ready {
+                    "🛡 Warden READY"
+                } else {
+                    "press [t] to test Warden"
+                };
+                lines.push(Line::from(vec![
+                    Span::styled("  ● ", theme::emerald_style()),
+                    Span::styled(format!("{:<18} ", b.name), theme::amber_bold()),
+                    Span::styled(
+                        format!("{:<22} ", b.ssh_target),
+                        Style::default().fg(theme::PRIMARY),
+                    ),
+                    Span::styled(w_badge, theme::emerald_style()),
+                ]));
+            }
+            if discovered_total == 0 {
                 lines.push(Line::from(Span::styled(
-                    "  No Linux Tailscale peers scanned yet. Press [r] to scan your Tailnet.",
+                    "  None discovered yet — press [r] to scan Tailscale & ~/.ssh/config, or pick from 20 VPS providers below.",
                     theme::muted_style(),
                 )));
+            }
+            lines.push(Line::from(""));
+
+            let items = filter_vps_providers(c.vps_category_filter);
+            let cat_label = match c.vps_category_filter {
+                None => format!("All ({})", VPS_PROVIDER_CATALOG.len()),
+                Some(cat) => cat.label().to_string(),
+            };
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("  20 VPS PROVIDERS · Filter [f]: {cat_label}"),
+                    theme::amber_bold(),
+                ),
+            ]));
+            let cur = if items.is_empty() {
+                0
             } else {
-                for p in &c.tailscale_peers {
-                    let dot = if p.online {
-                        "● ONLINE "
-                    } else {
-                        "○ OFFLINE"
-                    };
-                    lines.push(Line::from(vec![
-                        Span::styled(
-                            format!("  {dot} "),
-                            if p.online {
-                                theme::emerald_style()
-                            } else {
-                                theme::muted_style()
-                            },
+                c.vps_catalog_cursor % items.len()
+            };
+            let used = lines.len();
+            let max_visible = (area.height as usize).saturating_sub(used + 3).max(3);
+            let start = cur.saturating_sub(max_visible.saturating_sub(2));
+            for (idx, spec) in items.iter().enumerate().skip(start).take(max_visible) {
+                let sel = idx == cur;
+                let marker = if sel { "▸ " } else { "  " };
+                let st = if sel {
+                    theme::amber_bold()
+                } else {
+                    Style::default().fg(theme::PRIMARY)
+                };
+                lines.push(Line::from(vec![
+                    Span::styled(format!("  {marker}{:<22} ", spec.name), st),
+                    Span::styled(
+                        format!("[{:<16}] ", spec.category.label()),
+                        theme::emerald_style(),
+                    ),
+                    Span::styled(spec.specs_and_price, theme::muted_style()),
+                ]));
+                if sel {
+                    lines.push(Line::from(Span::styled(
+                        format!(
+                            "      Connect: {} · Press [Enter] to open console + copy `quel pair`",
+                            spec.connect_path.badge()
                         ),
-                        Span::styled(format!("{:<20} ", p.hostname), theme::amber_bold()),
-                        Span::styled(
-                            format!("{:<16} ", p.ip),
-                            Style::default().fg(theme::PRIMARY),
-                        ),
-                        Span::styled(&p.dns_name, theme::muted_style()),
-                    ]));
+                        theme::muted_style(),
+                    )));
                 }
             }
         }
@@ -197,11 +287,11 @@ fn render_vps_tab(frame: &mut Frame, app: &App, area: Rect) {
                 Span::styled(&c.vps_user_host, theme::amber_bold()),
             ]));
             lines.push(Line::from(Span::styled(
-                "  1-Line Bootstrap installs: [1/4 Tailscale SSH] -> [2/4 UFW tailscale0] -> [3/4 Bubblewrap + Warden] -> [4/4 loginctl linger]",
+                "  Zero-SSH-Key 1-Line Pair: [1/4 Tailscale SSH] -> [2/4 UFW tailscale0] -> [3/4 Bubblewrap + Warden] -> [4/4 linger]",
                 Style::default().fg(theme::PRIMARY),
             )));
             lines.push(Line::from(Span::styled(
-                "  Press [e] to write bootstrap script to /tmp/quel-box-bootstrap.sh",
+                "  Press [p] to copy `quel pair` 1-liner, [g] to generate ~/.config/quel/keys/quel_ed25519, or [e] to export script.",
                 theme::emerald_style(),
             )));
         }
@@ -210,7 +300,116 @@ fn render_vps_tab(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(
         Paragraph::new(lines)
             .block(theme::panel_block(
-                "VPS / Quel Box Zero-Friction Connect (/connect vps)",
+                "VPS Boxes Zero-SSH Connect (/connect vps)",
+                false,
+            ))
+            .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
+fn render_gpu_tab(frame: &mut Frame, app: &App, area: Rect) {
+    let c = &app.connect;
+    let gpus = filter_gpu_providers(c.gpu_tier_filter);
+    let tier_label = match c.gpu_tier_filter {
+        None => format!("All ({} GPU providers)", GPU_PROVIDER_CATALOG.len()),
+        Some(t) => t.label().to_string(),
+    };
+    let mut lines = vec![
+        Line::from(vec![
+            Span::styled(format!("  Tier [f]: {tier_label}  "), theme::amber_bold()),
+            Span::styled(
+                "· [↑/↓] browse · [Enter] 1-click launch / export Colab bridge notebook",
+                theme::muted_style(),
+            ),
+        ]),
+        Line::from(""),
+    ];
+    let cur = if gpus.is_empty() {
+        0
+    } else {
+        c.gpu_cursor % gpus.len()
+    };
+    let max_visible = (area.height as usize).saturating_sub(5).max(3);
+    let start = cur.saturating_sub(max_visible.saturating_sub(2));
+    for (idx, spec) in gpus.iter().enumerate().skip(start).take(max_visible) {
+        let sel = idx == cur;
+        let marker = if sel { "▸ " } else { "  " };
+        let st = if sel {
+            theme::amber_bold()
+        } else {
+            Style::default().fg(theme::PRIMARY)
+        };
+        lines.push(Line::from(vec![
+            Span::styled(format!("  {marker}{:<28} ", spec.name), st),
+            Span::styled(format!("[{:<12}] ", spec.tier.label()), theme::emerald_style()),
+            Span::styled(spec.gpu_summary, theme::muted_style()),
+        ]));
+        if sel {
+            lines.push(Line::from(Span::styled(
+                format!("      Flow: {}", spec.connect_flow),
+                theme::muted_style(),
+            )));
+        }
+    }
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(theme::panel_block(
+                "10 GPU & Notebook Providers (/connect gpu)",
+                false,
+            ))
+            .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
+fn render_brains_tab(frame: &mut Frame, app: &App, area: Rect) {
+    let mut lines = vec![
+        Line::from(Span::styled(
+            "  Auto-detected local CLIs & 1-click Cloud OAuth/API keys · Press [Enter] to configure in /providers",
+            theme::muted_style(),
+        )),
+        Line::from(""),
+        Line::from(Span::styled("  LOCAL AGENT CLIs", theme::amber_bold())),
+    ];
+    for rt in app.state.runtimes.iter().take(6) {
+        let badge = if rt.detected { "● READY  " } else { "○ missing" };
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("  {badge} "),
+                if rt.detected {
+                    theme::emerald_style()
+                } else {
+                    theme::muted_style()
+                },
+            ),
+            Span::styled(format!("{:<16} ", rt.name), Style::default().fg(theme::PRIMARY)),
+            Span::styled(&rt.tier, theme::muted_style()),
+        ]));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "  CLOUD PROVIDERS (1-CLICK PKCE & KEYCHAIN)",
+        theme::amber_bold(),
+    )));
+    for spec in CLOUD_PROVIDER_SPECS.iter().take(6) {
+        let ok = app.connected_cloud_providers.contains(&spec.id);
+        lines.push(Line::from(vec![
+            Span::styled(
+                if ok { "  ● KEYCHAIN " } else { "  ○ not set  " },
+                if ok {
+                    theme::emerald_style()
+                } else {
+                    theme::muted_style()
+                },
+            ),
+            Span::styled(spec.label, Style::default().fg(theme::PRIMARY)),
+        ]));
+    }
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(theme::panel_block(
+                "Brains, Local CLIs & Cloud Providers (/connect brains)",
                 false,
             ))
             .wrap(Wrap { trim: false }),
@@ -282,15 +481,19 @@ fn render_mcp_marketplace_tab(frame: &mut Frame, app: &App, area: Rect) {
         } else {
             Style::default().fg(theme::PRIMARY)
         };
-        let auth_tag = if entry.requires_secret {
-            format!("key:{}", entry.secret_env_hint)
-        } else {
-            "no-key".into()
-        };
+        let ram_badge = entry.ram_badge(None);
+        let auth_tag = entry.auth_kind().label();
         lines.push(Line::from(vec![
             Span::styled(format!("  {marker}{badge}"), st),
             Span::styled(format!("{:<24} ", entry.name), st),
-            Span::styled(format!("{:<15} ", entry.transport), theme::muted_style()),
+            Span::styled(
+                format!("{:<16} ", ram_badge),
+                if ram_badge.contains("0 MiB") {
+                    theme::emerald_style()
+                } else {
+                    theme::muted_style()
+                },
+            ),
             Span::styled(
                 format!("~{:>4} tok · {auth_tag}", entry.est_tokens),
                 theme::muted_style(),
@@ -298,7 +501,10 @@ fn render_mcp_marketplace_tab(frame: &mut Frame, app: &App, area: Rect) {
         ]));
         if sel {
             lines.push(Line::from(Span::styled(
-                format!("        {} ({})", entry.description, entry.namespace),
+                format!(
+                    "        {} · [o] 1-click browser auth · [Enter] configure",
+                    entry.description
+                ),
                 theme::muted_style(),
             )));
         }
@@ -606,8 +812,8 @@ pub fn render_mcp_connect_modal(frame: &mut Frame, m: &McpConnectModal, area: Re
             Span::styled("  Connector:         ", theme::muted_style()),
             Span::styled(&m.name, theme::amber_bold()),
             Span::styled(
-                format!("  ({} · {})", m.category, m.transport),
-                theme::muted_style(),
+                format!("  {} · {}", m.ram_badge, m.auth_kind_label),
+                theme::emerald_style(),
             ),
         ]),
         Line::from(vec![
@@ -643,10 +849,15 @@ pub fn render_mcp_connect_modal(frame: &mut Frame, m: &McpConnectModal, area: Re
 
     let mut footer = vec![
         Span::styled(
-            "  [Enter] Save & Connect  ",
+            if m.supports_oauth && m.secret_input.is_empty() && !m.already_connected {
+                "  [Enter/Ctrl+O] 1-Click Browser OAuth  "
+            } else {
+                "  [Enter] Save & Connect  "
+            },
             theme::emerald_style().add_modifier(Modifier::BOLD),
         ),
-        Span::styled("· [Tab] Switch field  ", theme::muted_style()),
+        Span::styled("· [Ctrl+O] Open Browser  ", theme::amber_bold()),
+        Span::styled("· [Tab] Field  ", theme::muted_style()),
     ];
     if m.already_connected {
         footer.push(Span::styled(

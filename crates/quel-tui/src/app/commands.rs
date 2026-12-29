@@ -1342,10 +1342,16 @@ impl App {
                 self.connect.mcp_search_active = false;
                 let mut studio_hint = None;
                 match arg.map(|s| s.to_lowercase()).as_deref() {
-                    Some("vps") | Some("box") => self.connect.tab = ConnectTab::VpsQuelBox,
-                    Some("mcp") | Some("market") => {
+                    Some("vps") | Some("box") | Some("boxes") => {
+                        self.connect.tab = ConnectTab::VpsQuelBox
+                    }
+                    Some("mcp") | Some("market") | Some("plugins") => {
                         self.connect.tab = ConnectTab::McpMarketplace;
                         studio_hint = Some(quel_core::companion::mcp_connect_hint());
+                    }
+                    Some("gpu") | Some("colab") => self.connect.tab = ConnectTab::GpuColab,
+                    Some("brains") | Some("cli") | Some("clis") | Some("models") => {
+                        self.connect.tab = ConnectTab::BrainsClis
                     }
                     _ => {}
                 }
@@ -1354,7 +1360,7 @@ impl App {
                     let _ = tx.try_send(BackendDispatch::DiscoverTailscale);
                 }
                 self.state.status_toast = Some(studio_hint.unwrap_or_else(|| {
-                    "Unified /connect Wizard · [1] VPS · [2] MCP Marketplace (use `/connect mcp` for quel-studio hint)".into()
+                    "Unified /connect Hub · [1] VPS (20) · [2] MCP (OAuth) · [3] GPU (10) · [4] Brains".into()
                 }));
             }
             "/lessons" => {

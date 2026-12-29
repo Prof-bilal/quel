@@ -1021,21 +1021,32 @@ impl ScheduleWizard {
     }
 }
 
-/// Interactive `/connect` screen state (BYO Colab, VPS/Quel Box, MCP Marketplace).
+/// Interactive 4-tab `/connect` Hub (VPS Boxes, MCP & Plugins OAuth, GPU & Colab, Brains & CLIs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectTab {
     VpsQuelBox,
     McpMarketplace,
+    GpuColab,
+    BrainsClis,
 }
 
 #[derive(Debug, Clone)]
 pub struct ConnectState {
     pub tab: ConnectTab,
-    pub vps_mode: usize, // 0: Auto-Discover Tailnet, 1: Fresh cloud-init, 2: Existing user@ip
+    pub vps_mode: usize, // 0: Auto-Discover + 20 VPS Catalog, 1: Fresh cloud-init, 2: Existing user@ip
     pub vps_user_host: String,
     pub vps_hostname: String,
     pub vps_authkey: String,
     pub tailscale_peers: Vec<crate::exec::box_init::TailscalePeer>,
+    pub ssh_config_hosts: Vec<crate::exec::SshConfigHost>,
+    pub remote_boxes: Vec<crate::store::RemoteBoxRecord>,
+    pub detected_cloud_clis: Vec<String>,
+    pub vps_category_filter: Option<crate::exec::VpsProviderCategory>,
+    pub vps_catalog_cursor: usize,
+    pub gpu_tier_filter: Option<crate::exec::GpuProviderTier>,
+    pub gpu_cursor: usize,
+    pub brains_cursor: usize,
+    pub quel_ssh_pubkey: Option<String>,
     pub mcp_category_filter: Option<crate::mcp_mux::McpCatalogCategory>,
     pub mcp_search: String,
     pub mcp_search_active: bool,
@@ -1043,7 +1054,7 @@ pub struct ConnectState {
     pub connected_mcps: Vec<String>,
 }
 
-/// Interactive floating modal to really connect an MCP server (URL/Cmd + Keychain secret -> quel.db).
+/// Interactive floating modal to really connect an MCP server (1-Click Browser OAuth or Keychain -> quel.db).
 #[derive(Debug, Clone)]
 pub struct McpConnectModal {
     pub id: String,
@@ -1056,10 +1067,15 @@ pub struct McpConnectModal {
     pub secret_input: String,
     pub field_focus: usize, // 0: command_or_url, 1: secret_input
     pub already_connected: bool,
+    pub auth_kind_label: String,
+    pub supports_oauth: bool,
+    pub ram_badge: String,
+    pub oauth_or_token_url: String,
 }
 
 impl McpConnectModal {
     pub fn from_entry(entry: &crate::mcp_mux::McpCatalogEntry, already_connected: bool) -> Self {
+        let auth_kind = entry.auth_kind();
         Self {
             id: entry.id.to_string(),
             name: entry.name.to_string(),
@@ -1071,6 +1087,10 @@ impl McpConnectModal {
             secret_input: String::new(),
             field_focus: if entry.requires_secret { 1 } else { 0 },
             already_connected,
+            auth_kind_label: auth_kind.label().to_string(),
+            supports_oauth: auth_kind.supports_browser_flow(),
+            ram_badge: entry.ram_badge(None),
+            oauth_or_token_url: entry.oauth_or_token_url().to_string(),
         }
     }
 }
@@ -1084,6 +1104,15 @@ impl Default for ConnectState {
             vps_hostname: "quel-box".into(),
             vps_authkey: "tskey-auth-REPLACE_WITH_EPHEMERAL_KEY".into(),
             tailscale_peers: Vec::new(),
+            ssh_config_hosts: Vec::new(),
+            remote_boxes: Vec::new(),
+            detected_cloud_clis: Vec::new(),
+            vps_category_filter: None,
+            vps_catalog_cursor: 0,
+            gpu_tier_filter: None,
+            gpu_cursor: 0,
+            brains_cursor: 0,
+            quel_ssh_pubkey: None,
             mcp_category_filter: None,
             mcp_search: String::new(),
             mcp_search_active: false,

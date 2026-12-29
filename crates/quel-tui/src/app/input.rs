@@ -2974,7 +2974,45 @@ impl App {
                     Some(format!("Disconnected {} (saved in quel.db)", m.name));
                 return;
             }
+            KeyCode::Char('o') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if let Some(tx) = &self.dispatch_tx {
+                    let _ = tx.try_send(BackendDispatch::StartMcpOAuth {
+                        server_id: m.id.clone(),
+                        endpoint_url: Some(m.command_or_url.clone()),
+                        cancel: CancellationToken::new(),
+                    });
+                    self.state.status_toast = Some(format!(
+                        "Starting 1-click browser auth for {} ({})...",
+                        m.name, m.auth_kind_label
+                    ));
+                } else {
+                    let _ = quel_core::open_agent_login_url(&m.oauth_or_token_url);
+                    self.state.status_toast = Some(format!("Opened {}", m.oauth_or_token_url));
+                }
+                self.mcp_connect_modal = Some(m);
+                return;
+            }
             KeyCode::Enter => {
+                // 1-Click Browser OAuth path: pressing Enter with empty token on an OAuth connector
+                // launches the browser PKCE / CLI reuse flow automatically!
+                if m.requires_secret
+                    && m.secret_input.trim().is_empty()
+                    && !m.already_connected
+                    && m.supports_oauth
+                    && let Some(tx) = &self.dispatch_tx
+                {
+                    let _ = tx.try_send(BackendDispatch::StartMcpOAuth {
+                        server_id: m.id.clone(),
+                        endpoint_url: Some(m.command_or_url.clone()),
+                        cancel: CancellationToken::new(),
+                    });
+                    self.state.status_toast = Some(format!(
+                        "Opening 1-click browser OAuth for {}...",
+                        m.name
+                    ));
+                    self.mcp_connect_modal = Some(m);
+                    return;
+                }
                 let secret_ref = if !m.secret_input.trim().is_empty() {
                     let alias = format!("quel:mcp:{}", m.id);
                     if let Some(tx) = &self.dispatch_tx {
@@ -3005,14 +3043,15 @@ impl App {
                 }
                 if let Some(p) = self.state.plugins.iter_mut().find(|p| p.name == m.name) {
                     p.enabled = true;
-                    p.memory_mib = 3.5;
+                    p.memory_mib = 0.0;
                 }
                 let count = self.connect.connected_mcps.len();
                 self.state.status_toast =
                     Some(check_mcp_bloat_warning(count).unwrap_or_else(|| {
                         format!(
-                            "✓ Connected {} (saved in quel.db{})",
+                            "✓ Connected {} {} (saved in quel.db{})",
                             m.name,
+                            m.ram_badge,
                             if secret_ref.is_some() {
                                 " · token -> OS Keychain"
                             } else {
@@ -3140,85 +3179,198 @@ impl App {
             KeyCode::Char('1') => {
                 self.connect.mcp_search_active = false;
                 self.connect.tab = ConnectTab::VpsQuelBox;
-                self.state.status_toast =
-                    Some("Tab [1]: VPS / Quel Box · [a/b/c or ←/→] switch path".into());
+                self.state.status_toast = Some(
+                    "Tab [1]: VPS Boxes (20) · [f] category · [p] copy `quel pair` · [t] test Warden · [a/b/c] setup".into(),
+                );
             }
-            KeyCode::Char('2') | KeyCode::Char('3') => {
+            KeyCode::Char('2') => {
                 self.connect.mcp_search_active = false;
                 self.connect.tab = ConnectTab::McpMarketplace;
                 self.state.status_toast = Some(
-                    "Tab [2]: MCP Marketplace · [↑/↓] browse · [s] search · [f] filter".into(),
+                    "Tab [2]: MCP & Plugins (OAuth) · [↑/↓] browse · [Enter/o] 1-click connect · [s] search · [f] filter".into(),
+                );
+            }
+            KeyCode::Char('3') => {
+                self.connect.mcp_search_active = false;
+                self.connect.tab = ConnectTab::GpuColab;
+                self.state.status_toast = Some(
+                    "Tab [3]: GPU & Colab (10) · [↑/↓] browse · [f] filter tier · [Enter] 1-click connect / export notebook".into(),
+                );
+            }
+            KeyCode::Char('4') => {
+                self.connect.mcp_search_active = false;
+                self.connect.tab = ConnectTab::BrainsClis;
+                self.state.status_toast = Some(
+                    "Tab [4]: Brains & CLIs · [↑/↓] select · [Enter] open /providers or sign in".into(),
                 );
             }
             _ => match self.connect.tab {
-                ConnectTab::VpsQuelBox => match key.code {
-                    KeyCode::Char('a') => {
-                        self.connect.vps_mode = 0;
-                        self.state.status_toast = Some("VPS Path A: Auto-Discover Tailnet".into());
-                    }
-                    KeyCode::Char('b') => {
-                        self.connect.vps_mode = 1;
-                        self.state.status_toast = Some("VPS Path B: Fresh VPS (cloud-init)".into());
-                    }
-                    KeyCode::Char('c') => {
-                        self.connect.vps_mode = 2;
-                        self.state.status_toast = Some("VPS Path C: Existing VPS (user@ip)".into());
-                    }
-                    KeyCode::Right | KeyCode::Char('l') => {
-                        self.connect.vps_mode = (self.connect.vps_mode + 1) % 3;
-                    }
-                    KeyCode::Left | KeyCode::Char('h') => {
-                        self.connect.vps_mode = (self.connect.vps_mode + 2) % 3;
-                    }
-                    KeyCode::Char('r') => {
-                        if let Some(tx) = &self.dispatch_tx {
-                            let _ = tx.try_send(BackendDispatch::DiscoverTailscale);
+                ConnectTab::VpsQuelBox => {
+                    let vps_list =
+                        quel_core::filter_vps_providers(self.connect.vps_category_filter);
+                    match key.code {
+                        KeyCode::Char('a') => {
+                            self.connect.vps_mode = 0;
                             self.state.status_toast =
-                                Some("Scanning Tailscale Linux peers...".into());
-                        } else {
-                            self.state.status_toast =
-                                Some("Tailscale scan requires live mode (not --demo)".into());
+                                Some("VPS Path A: Auto-Discover + 20 VPS Catalog".into());
                         }
-                    }
-                    KeyCode::Char('e') => {
-                        let spec = QuelBoxSpec {
-                            hostname: self.connect.vps_hostname.clone(),
-                            ssh_user: "ubuntu".into(),
-                            tailscale_authkey_placeholder: self.connect.vps_authkey.clone(),
-                        };
-                        let content = if self.connect.vps_mode == 1 {
-                            generate_oracle_cloud_init(&spec)
-                        } else {
-                            generate_ssh_bootstrap_cmd(
-                                &self.connect.vps_user_host,
-                                None,
+                        KeyCode::Char('b') => {
+                            self.connect.vps_mode = 1;
+                            self.state.status_toast =
+                                Some("VPS Path B: Fresh VPS (cloud-init)".into());
+                        }
+                        KeyCode::Char('c') => {
+                            self.connect.vps_mode = 2;
+                            self.state.status_toast =
+                                Some("VPS Path C: Existing VPS / `quel pair`".into());
+                        }
+                        KeyCode::Right | KeyCode::Char('l') => {
+                            self.connect.vps_mode = (self.connect.vps_mode + 1) % 3;
+                        }
+                        KeyCode::Left | KeyCode::Char('h') => {
+                            self.connect.vps_mode = (self.connect.vps_mode + 2) % 3;
+                        }
+                        KeyCode::Up | KeyCode::Char('k') => {
+                            self.connect.vps_catalog_cursor =
+                                self.connect.vps_catalog_cursor.saturating_sub(1);
+                        }
+                        KeyCode::Down | KeyCode::Char('j') => {
+                            if self.connect.vps_catalog_cursor + 1 < vps_list.len() {
+                                self.connect.vps_catalog_cursor += 1;
+                            }
+                        }
+                        KeyCode::Char('f') => {
+                            self.connect.vps_category_filter =
+                                quel_core::VpsProviderCategory::next_filter(
+                                    self.connect.vps_category_filter,
+                                );
+                            self.connect.vps_catalog_cursor = 0;
+                        }
+                        KeyCode::Char('r') => {
+                            self.connect.ssh_config_hosts = quel_core::discover_ssh_config_hosts();
+                            self.connect.detected_cloud_clis =
+                                quel_core::detect_installed_cloud_clis()
+                                    .into_iter()
+                                    .map(str::to_string)
+                                    .collect();
+                            if let Some(tx) = &self.dispatch_tx {
+                                let _ = tx.try_send(BackendDispatch::DiscoverTailscale);
+                                self.state.status_toast = Some(format!(
+                                    "Scanning Tailnet · found {} ~/.ssh/config host(s) & {} cloud CLI(s)",
+                                    self.connect.ssh_config_hosts.len(),
+                                    self.connect.detected_cloud_clis.len()
+                                ));
+                            } else {
+                                self.state.status_toast = Some(format!(
+                                    "Found {} ~/.ssh/config host(s) (Tailscale scan requires live mode)",
+                                    self.connect.ssh_config_hosts.len()
+                                ));
+                            }
+                        }
+                        KeyCode::Char('p') => {
+                            let cmd = quel_core::generate_quel_pair_command(
                                 &self.connect.vps_hostname,
-                            )
-                        };
-                        let out_path = if self.connect.vps_mode == 1 {
-                            "/tmp/quel-box-cloud-init.yaml"
-                        } else {
-                            "/tmp/quel-box-bootstrap.sh"
-                        };
-                        let content = content.to_string();
-                        let path_for_write = out_path.to_string();
-                        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                            handle.spawn_blocking(move || {
-                                let _ = std::fs::write(&path_for_write, content);
-                            });
-                        } else {
-                            let _ = std::fs::write(out_path, content);
+                                None,
+                            );
+                            let _ = crate::clipboard::copy_to_clipboard(&cmd);
+                            self.state.status_toast = Some(
+                                "Copied 1-line `quel pair` command (Tailscale + UFW + Warden) — paste in any VPS console!".into(),
+                            );
                         }
-                        self.state.status_toast =
-                            Some(format!("Exported Quel Box setup to {out_path}"));
+                        KeyCode::Char('g') => {
+                            if let Some(tx) = &self.dispatch_tx {
+                                let _ = tx.try_send(BackendDispatch::EnsureQuelSshKey);
+                                self.state.status_toast =
+                                    Some("Ensuring ~/.config/quel/keys/quel_ed25519...".into());
+                            }
+                        }
+                        KeyCode::Char('t') => {
+                            let target = self
+                                .connect
+                                .remote_boxes
+                                .first()
+                                .map(|b| (b.id.clone(), b.ssh_target.clone(), (!b.ssh_key_path.is_empty()).then(|| b.ssh_key_path.clone())))
+                                .or_else(|| {
+                                    self.connect.ssh_config_hosts.first().map(|h| {
+                                        (
+                                            format!("ssh:{}", h.alias),
+                                            h.ssh_target(),
+                                            h.identity_file.clone(),
+                                        )
+                                    })
+                                })
+                                .unwrap_or_else(|| {
+                                    (
+                                        "default-box".into(),
+                                        self.connect.vps_user_host.clone(),
+                                        None,
+                                    )
+                                });
+                            if let Some(tx) = &self.dispatch_tx {
+                                let _ = tx.try_send(BackendDispatch::TestRemoteBoxWarden {
+                                    box_id: target.0,
+                                    ssh_target: target.1.clone(),
+                                    key_path: target.2,
+                                });
+                                self.state.status_toast =
+                                    Some(format!("Testing Warden over SSH on {}...", target.1));
+                            }
+                        }
+                        KeyCode::Enter => {
+                            if let Some(spec) = vps_list.get(self.connect.vps_catalog_cursor) {
+                                let _ = quel_core::open_agent_login_url(spec.console_url);
+                                let pair_cmd = quel_core::generate_quel_pair_command(
+                                    &self.connect.vps_hostname,
+                                    None,
+                                );
+                                let _ = crate::clipboard::copy_to_clipboard(&pair_cmd);
+                                self.state.status_toast = Some(format!(
+                                    "Opened {} ({}) & copied `quel pair` 1-liner to clipboard",
+                                    spec.name,
+                                    spec.connect_path.badge()
+                                ));
+                            }
+                        }
+                        KeyCode::Char('e') => {
+                            let spec = QuelBoxSpec {
+                                hostname: self.connect.vps_hostname.clone(),
+                                ssh_user: "ubuntu".into(),
+                                tailscale_authkey_placeholder: self.connect.vps_authkey.clone(),
+                            };
+                            let content = if self.connect.vps_mode == 1 {
+                                generate_oracle_cloud_init(&spec)
+                            } else {
+                                generate_ssh_bootstrap_cmd(
+                                    &self.connect.vps_user_host,
+                                    None,
+                                    &self.connect.vps_hostname,
+                                )
+                            };
+                            let out_path = if self.connect.vps_mode == 1 {
+                                "/tmp/quel-box-cloud-init.yaml"
+                            } else {
+                                "/tmp/quel-box-bootstrap.sh"
+                            };
+                            let content = content.to_string();
+                            let path_for_write = out_path.to_string();
+                            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                                handle.spawn_blocking(move || {
+                                    let _ = std::fs::write(&path_for_write, content);
+                                });
+                            } else {
+                                let _ = std::fs::write(out_path, content);
+                            }
+                            self.state.status_toast =
+                                Some(format!("Exported Quel Box setup to {out_path}"));
+                        }
+                        KeyCode::Char('s') => {
+                            self.state.execution_backend = ExecutionBackend::SshRemote;
+                            self.state.status_toast =
+                                Some("ExecutionBackend -> VPS / Quel Box (Tailscale SSH)".into());
+                        }
+                        _ => {}
                     }
-                    KeyCode::Char('s') => {
-                        self.state.execution_backend = ExecutionBackend::SshRemote;
-                        self.state.status_toast =
-                            Some("ExecutionBackend -> VPS / Quel Box (Tailscale SSH)".into());
-                    }
-                    _ => {}
-                },
+                }
                 ConnectTab::McpMarketplace => {
                     let items = filter_mcp_catalog(
                         &self.connect.mcp_search,
@@ -3245,6 +3397,24 @@ impl App {
                                 self.connect.mcp_cursor += 1;
                             }
                         }
+                        KeyCode::Char('o') => {
+                            if let Some(entry) = items.get(self.connect.mcp_cursor) {
+                                if !entry.requires_secret {
+                                    self.open_mcp_connect_modal(entry.id);
+                                } else if let Some(tx) = &self.dispatch_tx {
+                                    let _ = tx.try_send(BackendDispatch::StartMcpOAuth {
+                                        server_id: entry.id.to_string(),
+                                        endpoint_url: Some(entry.command_or_url.to_string()),
+                                        cancel: CancellationToken::new(),
+                                    });
+                                    self.state.status_toast = Some(format!(
+                                        "1-click connect for {} ({})...",
+                                        entry.name,
+                                        entry.auth_kind().label()
+                                    ));
+                                }
+                            }
+                        }
                         KeyCode::Enter | KeyCode::Char(' ') => {
                             if let Some(entry) = items.get(self.connect.mcp_cursor) {
                                 self.open_mcp_connect_modal(entry.id);
@@ -3253,6 +3423,69 @@ impl App {
                         _ => {}
                     }
                 }
+                ConnectTab::GpuColab => {
+                    let gpus = quel_core::filter_gpu_providers(self.connect.gpu_tier_filter);
+                    match key.code {
+                        KeyCode::Up | KeyCode::Char('k') => {
+                            self.connect.gpu_cursor = self.connect.gpu_cursor.saturating_sub(1);
+                        }
+                        KeyCode::Down | KeyCode::Char('j') => {
+                            if self.connect.gpu_cursor + 1 < gpus.len() {
+                                self.connect.gpu_cursor += 1;
+                            }
+                        }
+                        KeyCode::Char('f') => {
+                            self.connect.gpu_tier_filter =
+                                quel_core::GpuProviderTier::next_filter(
+                                    self.connect.gpu_tier_filter,
+                                );
+                            self.connect.gpu_cursor = 0;
+                        }
+                        KeyCode::Enter => {
+                            if let Some(spec) = gpus.get(self.connect.gpu_cursor) {
+                                if spec.generates_notebook {
+                                    let nb = quel_core::generate_colab_gpu_bridge_notebook(
+                                        "qwen2.5-coder:7b",
+                                    );
+                                    let out = "/tmp/quel-gpu-bridge.ipynb";
+                                    let _ = std::fs::write(out, nb);
+                                    let _ = quel_core::open_agent_login_url(spec.launch_url);
+                                    self.state.status_toast = Some(format!(
+                                        "Exported {out} & opened {} — upload & press ▶ Run",
+                                        spec.name
+                                    ));
+                                } else {
+                                    let _ = quel_core::open_agent_login_url(spec.launch_url);
+                                    self.state.status_toast = Some(format!(
+                                        "Opened {} ({}) — {}",
+                                        spec.name,
+                                        spec.tier.label(),
+                                        spec.connect_flow
+                                    ));
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                ConnectTab::BrainsClis => match key.code {
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        self.connect.brains_cursor = self.connect.brains_cursor.saturating_sub(1);
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        let total = self.state.runtimes.len() + quel_core::CLOUD_PROVIDER_SPECS.len();
+                        if self.connect.brains_cursor + 1 < total {
+                            self.connect.brains_cursor += 1;
+                        }
+                    }
+                    KeyCode::Enter => {
+                        self.open_modal(Screen::Providers);
+                        self.state.status_toast = Some(
+                            "Opened /providers — press [Enter] for 1-click Login / OpenRouter PKCE".into(),
+                        );
+                    }
+                    _ => {}
+                },
             },
         }
     }

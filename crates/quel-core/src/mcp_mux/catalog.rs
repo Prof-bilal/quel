@@ -44,6 +44,56 @@ impl McpCatalogCategory {
     }
 }
 
+/// 4-tier 1-click authentication waterfall for MCP connectors (eliminates manual token friction).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpAuthKind {
+    /// Zero credentials needed (Tier-0 Native Rust built-ins or public endpoints).
+    NoAuth,
+    /// Tier A: Native MCP OAuth 2.1 + S256 PKCE + RFC 9728 / RFC 8414 discovery + CIMD / RFC 7591.
+    OAuthMcp21,
+    /// Tier B: Browser Desktop PKCE / Device Flow or existing CLI auth (`gh`, `gcloud`, `wrangler`).
+    OAuthDesktopPkce,
+    /// Tier D: Smart deep-link straight to the provider's token creation page + OS Keychain storage.
+    DeepLinkApiKey,
+}
+
+impl McpAuthKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NoAuth => "0-click · No Key",
+            Self::OAuthMcp21 => "1-Click OAuth 2.1",
+            Self::OAuthDesktopPkce => "1-Click Browser Login",
+            Self::DeepLinkApiKey => "Deep-Link API Key",
+        }
+    }
+
+    pub fn supports_browser_flow(self) -> bool {
+        matches!(self, Self::OAuthMcp21 | Self::OAuthDesktopPkce)
+    }
+}
+
+/// Execution runtime tier for honest RAM badges in `/connect` and `/plugins`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpRuntimeTier {
+    /// In-process Rust built-in (0 MiB subprocess overhead).
+    NativeRust,
+    /// Shared `reqwest::Client` HTTPS/SSE endpoint (0 MiB subprocess overhead).
+    StreamableHttp,
+    /// Coalesced lazy stdio subprocess (0 MiB idle -> frozen at 45s -> reaped at 120s).
+    LazyStdio,
+}
+
+impl McpRuntimeTier {
+    pub fn ram_badge(self, live_rss_mib: Option<f32>) -> String {
+        match (self, live_rss_mib) {
+            (Self::NativeRust, _) => "[0 MiB · Rust]".into(),
+            (Self::StreamableHttp, _) => "[0 MiB · HTTP]".into(),
+            (Self::LazyStdio, Some(rss)) if rss > 0.1 => format!("[● LIVE {rss:.0} MiB]"),
+            (Self::LazyStdio, _) => "[~85 MiB · Lazy]".into(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct McpCatalogEntry {
     pub id: &'static str,
@@ -58,6 +108,71 @@ pub struct McpCatalogEntry {
     pub requires_secret: bool,
     pub secret_env_hint: &'static str,
     pub default_read_only: bool,
+}
+
+impl McpCatalogEntry {
+    /// Honest runtime tier driving RAM badges and mux routing.
+    pub fn runtime_tier(&self) -> McpRuntimeTier {
+        if self.transport == "native_rust" || super::native::is_native_rust_mcp(self.id) {
+            McpRuntimeTier::NativeRust
+        } else if self.transport == "streamable_http" || self.command_or_url.starts_with("http") {
+            McpRuntimeTier::StreamableHttp
+        } else {
+            McpRuntimeTier::LazyStdio
+        }
+    }
+
+    /// Best 1-click authentication waterfall tier for this connector.
+    pub fn auth_kind(&self) -> McpAuthKind {
+        if !self.requires_secret {
+            return McpAuthKind::NoAuth;
+        }
+        match self.id {
+            "linear" | "notion" | "sentry" | "cloudflare" | "stripe" | "figma" | "confluence"
+            | "jira" | "supabase" | "vercel" | "github" | "airtable" | "todoist" | "calendly" => {
+                McpAuthKind::OAuthMcp21
+            }
+            "gmail" | "google-drive" | "google-calendar" | "google-docs" | "google-sheets"
+            | "slack" | "discord" => McpAuthKind::OAuthDesktopPkce,
+            _ if self.transport == "streamable_http"
+                && self.secret_env_hint.to_ascii_uppercase().contains("OAUTH") =>
+            {
+                McpAuthKind::OAuthMcp21
+            }
+            _ => McpAuthKind::DeepLinkApiKey,
+        }
+    }
+
+    /// Direct browser URL for 1-click OAuth discovery or exact token page fallback.
+    pub fn oauth_or_token_url(&self) -> &'static str {
+        match self.id {
+            "github" => "https://github.com/settings/tokens/new?description=quel-dev-studio&scopes=repo,read:org",
+            "gmail" | "google-drive" | "google-calendar" | "google-docs" | "google-sheets" => {
+                "https://console.cloud.google.com/apis/credentials"
+            }
+            "linear" => "https://linear.app/settings/api",
+            "notion" => "https://www.notion.so/profile/integrations",
+            "sentry" => "https://sentry.io/settings/account/api/auth-tokens/",
+            "cloudflare" => "https://dash.cloudflare.com/profile/api-tokens",
+            "stripe" => "https://dashboard.stripe.com/apikeys",
+            "figma" => "https://www.figma.com/developers/api#access-tokens",
+            "supabase" => "https://supabase.com/dashboard/account/tokens",
+            "vercel" => "https://vercel.com/account/tokens",
+            "slack" => "https://api.slack.com/apps",
+            "brave-search" => "https://api.search.brave.com/app/keys",
+            "perplexity" => "https://www.perplexity.ai/settings/api",
+            "tavily" => "https://app.tavily.com/home",
+            "firecrawl" => "https://www.firecrawl.dev/app/api-keys",
+            "fal-ai" => "https://fal.ai/dashboard/keys",
+            "replicate" => "https://replicate.com/account/api-tokens",
+            _ if self.command_or_url.starts_with("http") => self.command_or_url,
+            _ => "https://registry.modelcontextprotocol.io",
+        }
+    }
+
+    pub fn ram_badge(&self, live_rss_mib: Option<f32>) -> String {
+        self.runtime_tier().ram_badge(live_rss_mib)
+    }
 }
 
 macro_rules! mcp {
@@ -492,59 +607,73 @@ pub const CURATED_MCP_CATALOG: &[McpCatalogEntry] = &[
     ),
     mcp!(
         "filesystem",
-        "Filesystem (Ref)",
-        "io.modelcontextprotocol/filesystem",
+        "Filesystem (Native Rust)",
+        "io.quel/native-filesystem",
         CodingDev,
-        "stdio",
-        "npx -y @modelcontextprotocol/server-filesystem .",
-        "Sandboxed local file read, write & directory search",
-        9,
-        1200,
+        "native_rust",
+        "builtin://filesystem",
+        "0 MiB Warden-scoped local file read & directory listing",
+        2,
+        180,
         false,
         "",
         false
     ),
     mcp!(
         "git",
-        "Git Repository (Ref)",
-        "io.modelcontextprotocol/git",
+        "Git Repository (Native Rust)",
+        "io.quel/native-git",
         CodingDev,
-        "stdio",
-        "uvx mcp-server-git",
-        "Local git status, diff, log, branches & commits",
-        9,
-        1100,
+        "native_rust",
+        "builtin://git",
+        "0 MiB safe local git status, diff & log",
+        3,
+        220,
         false,
         "",
-        false
+        true
     ),
     mcp!(
         "sequential-thinking",
-        "Sequential Thinking",
-        "io.modelcontextprotocol/seq-think",
+        "Sequential Thinking (Rust)",
+        "io.quel/native-seq-think",
         CodingDev,
-        "stdio",
-        "npx -y @modelcontextprotocol/server-sequential-thinking",
-        "Structured step-by-step reasoning & hypothesis branching",
+        "native_rust",
+        "builtin://sequential-thinking",
+        "0 MiB structured step-by-step reasoning & hypothesis branching",
         1,
-        890,
+        140,
         false,
         "",
         true
     ),
     mcp!(
         "memory",
-        "Memory Graph (Ref)",
-        "io.modelcontextprotocol/memory",
+        "Memory Graph (Native Rust)",
+        "io.quel/native-memory",
         CodingDev,
-        "stdio",
-        "npx -y @modelcontextprotocol/server-memory",
-        "Persistent entity-relation knowledge graph memory",
-        8,
-        1050,
+        "native_rust",
+        "builtin://memory",
+        "0 MiB SQLite-backed persistent key-value knowledge notes",
+        2,
+        160,
         false,
         "",
         false
+    ),
+    mcp!(
+        "repo-spine",
+        "RepoSpine AST (Native Rust)",
+        "io.quel/native-repo-spine",
+        CodingDev,
+        "native_rust",
+        "builtin://repo-spine",
+        "0 MiB cached skeleton-first repository outline",
+        1,
+        140,
+        false,
+        "",
+        true
     ),
     // ── 4. Cloud & Databases (9) ────────────────────────────────────────────
     mcp!(
@@ -901,14 +1030,14 @@ pub const CURATED_MCP_CATALOG: &[McpCatalogEntry] = &[
     ),
     mcp!(
         "fetch",
-        "Fetch Web (Ref)",
-        "io.modelcontextprotocol/fetch",
+        "Fetch Web (Native Rust)",
+        "io.quel/native-fetch",
         SearchMedia,
-        "stdio",
-        "uvx mcp-server-fetch",
-        "Fetch any URL & convert HTML to paginated Markdown",
+        "native_rust",
+        "builtin://fetch",
+        "0 MiB SSRF-safe public URL fetcher (64 KiB cap)",
         1,
-        600,
+        140,
         false,
         "",
         true
@@ -1013,12 +1142,22 @@ pub fn filter_mcp_catalog(
 }
 
 pub fn catalog_entry_to_plugin(entry: &McpCatalogEntry, enabled: bool) -> McpPlugin {
+    let mem = match entry.runtime_tier() {
+        McpRuntimeTier::NativeRust | McpRuntimeTier::StreamableHttp => 0.0,
+        // Lazy stdio servers stay at 0 MiB until invoked (and return to 0 MiB after idle reap).
+        McpRuntimeTier::LazyStdio => 0.0,
+    };
     McpPlugin {
         name: entry.name.to_string(),
-        transport: format!("{} · {}", entry.transport, entry.category.label()),
+        transport: format!(
+            "{} · {} · {}",
+            entry.ram_badge(None),
+            entry.auth_kind().label(),
+            entry.category.label()
+        ),
         enabled,
         tools_count: entry.est_tools,
-        memory_mib: if enabled { 3.5 } else { 0.0 },
+        memory_mib: mem,
     }
 }
 

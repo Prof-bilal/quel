@@ -1067,6 +1067,17 @@ pub enum BackendDispatch {
         requests: Vec<(String, u64)>,
     },
     DiscoverTailscale,
+    StartMcpOAuth {
+        server_id: String,
+        endpoint_url: Option<String>,
+        cancel: CancellationToken,
+    },
+    TestRemoteBoxWarden {
+        box_id: String,
+        ssh_target: String,
+        key_path: Option<String>,
+    },
+    EnsureQuelSshKey,
     SaveSecret {
         alias: String,
         value: String,
@@ -1796,8 +1807,17 @@ impl App {
         state.providers = build_live_providers(&state.runtimes);
         state.skills = scan_local_skills();
         let saved_mcp_ids = store.list_enabled_mcp_ids().unwrap_or_default();
+        let saved_boxes = store.list_remote_boxes().unwrap_or_default();
+        let ssh_hosts = quel_core::discover_ssh_config_hosts();
+        let detected_clis: Vec<String> = quel_core::detect_installed_cloud_clis()
+            .into_iter()
+            .map(str::to_string)
+            .collect();
         let default_connect = ConnectState {
             connected_mcps: saved_mcp_ids.clone(),
+            remote_boxes: saved_boxes,
+            ssh_config_hosts: ssh_hosts,
+            detected_cloud_clis: detected_clis,
             ..Default::default()
         };
         state.plugins = CURATED_MCP_CATALOG
@@ -5582,6 +5602,17 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(!app.connect.mcp_search_active);
         assert!(app.connect.mcp_search.is_empty());
+
+        // Press 3 -> GPU & Colab (10), f cycles tier filter; Press 4 -> Brains & CLIs
+        app.handle_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE));
+        assert_eq!(app.connect.tab, ConnectTab::GpuColab);
+        app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+        assert_eq!(app.connect.gpu_tier_filter, Some(quel_core::GpuProviderTier::Free));
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(app.connect.gpu_cursor, 1);
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('4'), KeyModifiers::NONE));
+        assert_eq!(app.connect.tab, ConnectTab::BrainsClis);
     }
 
     #[test]

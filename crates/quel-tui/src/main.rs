@@ -120,6 +120,23 @@ enum CoreEvent {
         source_summary: String,
     },
     TailscaleDiscovered(Vec<TailscalePeer>),
+    McpOAuthFinished {
+        server_id: String,
+        connected: bool,
+        tools_cached: usize,
+        message: String,
+    },
+    RemoteBoxTested {
+        box_id: String,
+        ssh_target: String,
+        ssh_key_path: String,
+        warden_ready: bool,
+        message: String,
+    },
+    QuelSshKeyReady {
+        pub_key: String,
+        path: String,
+    },
     OpenRouterHeadlessRequired {
         auth_url: String,
         verifier: String,
@@ -723,6 +740,11 @@ fn main() -> Result<()> {
 }
 
 async fn async_main(args: Vec<String>) -> Result<()> {
+    // Hidden mode 0: stdio-to-Unix-socket MCP bridge (`quel mcp-bridge --bot <handle>`).
+    if let Some(code) = quel_core::maybe_run_mcp_bridge().await {
+        std::process::exit(code);
+    }
+
     // Hidden mode 1: `$PATH` heavy-build gate shim (when invoked via cargo/tsc/npm/docker symlink).
     if let Some(code) = quel_core::maybe_run_build_gate_shim().await {
         std::process::exit(code);
@@ -809,12 +831,37 @@ async fn async_main(args: Vec<String>) -> Result<()> {
     let (core_tx, mut core_rx) = mpsc::channel::<CoreEvent>(256);
     let (dispatch_tx, mut dispatch_rx) = mpsc::channel::<BackendDispatch>(128);
 
-    // Shared Unix-socket MCP multiplexer + Build Gate Daemon (coalesces/serializes heavy builds).
+    // Shared Zero-Idle Unix-socket MCP multiplexer (Tier-0 Native Rust + HTTP + Lazy Stdio).
+    let shared_mcp_mux = quel_core::QuelMcpMux::new();
+    let secret_store_shared = std::sync::Arc::new(quel_core::KeychainSecretStore::new());
+
+    let mut app = if demo_mode {
+        App::new_demo()
+    } else {
+        match QuelStore::open_default() {
+            Ok(store) => {
+                let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+                shared_mcp_mux.attach_runtime(
+                    store.clone(),
+                    secret_store_shared.clone(),
+                    cwd,
+                );
+                App::new_live(store, dispatch_tx)
+            }
+            Err(err) => {
+                let mut fallback = App::new_demo();
+                fallback.state.status_toast = Some(format!("SQLite fallback (demo): {err}"));
+                fallback
+            }
+        }
+    };
+
+    // Start shared Unix-socket MCP multiplexer + Build Gate Daemon + PSI guard.
     // quel-studio is never registered here; QuelStudioClient spawns it only
     // when /videogen, /imggen, or a studio tool is invoked.
     if !demo_mode {
         let mux_sock = quel_core::QuelMcpMux::default_socket_path();
-        let mux = quel_core::QuelMcpMux::new();
+        let mux = shared_mcp_mux.clone();
         tokio::spawn(async move {
             if let Ok(listener) = quel_core::QuelMcpMux::bind_listener(&mux_sock).await {
                 let idle_ttl =
@@ -846,19 +893,6 @@ async fn async_main(args: Vec<String>) -> Result<()> {
             }
         });
     }
-
-    let mut app = if demo_mode {
-        App::new_demo()
-    } else {
-        match QuelStore::open_default() {
-            Ok(store) => App::new_live(store, dispatch_tx),
-            Err(err) => {
-                let mut fallback = App::new_demo();
-                fallback.state.status_toast = Some(format!("SQLite fallback (demo): {err}"));
-                fallback
-            }
-        }
-    };
 
     // Auto-import watcher for local drop folders (.quel/media_inbox/ and shots/).
     // $0 Manual Shots users download media, drop it in the folder, and Quel
@@ -950,9 +984,10 @@ async fn async_main(args: Vec<String>) -> Result<()> {
 
     // Spawn async backend dispatcher for real CLI + Tier-1 Ollama turns & model syncing
     let worker_core_tx = core_tx.clone();
+    let worker_mcp_mux = shared_mcp_mux.clone();
+    let secret_store = secret_store_shared.clone();
     tokio::spawn(async move {
         let ollama = Tier1OllamaClient::localhost();
-        let secret_store = std::sync::Arc::new(quel_core::KeychainSecretStore::new());
         let mut active_jobs = ActiveJobs::default();
         let mut agent_login_jobs: HashMap<String, AgentLoginJob> = HashMap::new();
         while let Some(cmd) = dispatch_rx.recv().await {
@@ -1002,6 +1037,137 @@ async fn async_main(args: Vec<String>) -> Result<()> {
                     tokio::spawn(async move {
                         let peers = discover_tailscale_linux_peers().await;
                         let _ = tx_out.try_send(CoreEvent::TailscaleDiscovered(peers));
+                    });
+                }
+                BackendDispatch::StartMcpOAuth {
+                    server_id,
+                    endpoint_url,
+                    cancel,
+                } => {
+                    let ks = secret_store.clone();
+                    let tx_out = worker_core_tx.clone();
+                    let mux = worker_mcp_mux.clone();
+                    tokio::spawn(async move {
+                        match quel_core::run_mcp_oauth_flow(
+                            &server_id,
+                            endpoint_url.as_deref(),
+                            ks.as_ref(),
+                            cancel,
+                        )
+                        .await
+                        {
+                            Ok((quel_core::McpOAuthOutcome::Connected {
+                                server_id: sid,
+                                tools_cached,
+                                via,
+                            }, tools)) => {
+                                mux.register_lazy_server(&sid);
+                                if !tools.is_empty() {
+                                    mux.cache_server_tools(&sid, &tools);
+                                }
+                                let _ = tx_out.try_send(CoreEvent::McpOAuthFinished {
+                                    server_id: sid.clone(),
+                                    connected: true,
+                                    tools_cached,
+                                    message: format!(
+                                        "✓ Connected `{sid}` via {via} ({tools_cached} tools cached · OS Keychain)"
+                                    ),
+                                });
+                            }
+                            Ok((quel_core::McpOAuthOutcome::OpenedTokenPage {
+                                server_id: sid,
+                                reason,
+                                ..
+                            }, _)) => {
+                                let _ = tx_out.try_send(CoreEvent::McpOAuthFinished {
+                                    server_id: sid,
+                                    connected: false,
+                                    tools_cached: 0,
+                                    message: reason,
+                                });
+                            }
+                            Ok((quel_core::McpOAuthOutcome::HeadlessFallback {
+                                server_id: sid,
+                                auth_url,
+                                ..
+                            }, _)) => {
+                                let _ = tx_out.try_send(CoreEvent::McpOAuthFinished {
+                                    server_id: sid,
+                                    connected: false,
+                                    tools_cached: 0,
+                                    message: format!("SSH headless OAuth URL: {auth_url}"),
+                                });
+                            }
+                            Ok((quel_core::McpOAuthOutcome::Cancelled, _)) => {
+                                let _ = tx_out.try_send(CoreEvent::StatusToast(
+                                    "Cancelled MCP OAuth flow".into(),
+                                ));
+                            }
+                            Err(e) => {
+                                let _ = tx_out.try_send(CoreEvent::McpOAuthFinished {
+                                    server_id,
+                                    connected: false,
+                                    tools_cached: 0,
+                                    message: format!("MCP OAuth failed: {e}"),
+                                });
+                            }
+                        }
+                    });
+                }
+                BackendDispatch::TestRemoteBoxWarden {
+                    box_id,
+                    ssh_target,
+                    key_path,
+                } => {
+                    let tx_out = worker_core_tx.clone();
+                    tokio::spawn(async move {
+                        use quel_core::CoreExecutionBackend;
+                        let ssh_box = quel_core::SshQuelBox::new(ssh_target.clone());
+                        let ssh_key_path = key_path.unwrap_or_default();
+                        match ssh_box.preflight().await {
+                            Ok(()) => {
+                                let _ = tx_out.try_send(CoreEvent::RemoteBoxTested {
+                                    box_id,
+                                    ssh_target: ssh_target.clone(),
+                                    ssh_key_path,
+                                    warden_ready: true,
+                                    message: format!("✓ Warden READY on {ssh_target}"),
+                                });
+                            }
+                            Err(e) => {
+                                let _ = tx_out.try_send(CoreEvent::RemoteBoxTested {
+                                    box_id,
+                                    ssh_target,
+                                    ssh_key_path,
+                                    warden_ready: false,
+                                    message: format!("Remote Warden preflight failed: {e}"),
+                                });
+                            }
+                        }
+                    });
+                }
+                BackendDispatch::EnsureQuelSshKey => {
+                    let tx_out = worker_core_tx.clone();
+                    tokio::spawn(async move {
+                        let res = tokio::task::spawn_blocking(quel_core::ensure_quel_ssh_key).await;
+                        match res {
+                            Ok(Ok((path, pub_key))) => {
+                                let _ = tx_out.try_send(CoreEvent::QuelSshKeyReady {
+                                    pub_key,
+                                    path: path.to_string_lossy().into_owned(),
+                                });
+                            }
+                            Ok(Err(e)) => {
+                                let _ = tx_out.try_send(CoreEvent::StatusToast(format!(
+                                    "Ed25519 keygen failed: {e}"
+                                )));
+                            }
+                            Err(e) => {
+                                let _ = tx_out.try_send(CoreEvent::StatusToast(format!(
+                                    "Ed25519 keygen task failed: {e}"
+                                )));
+                            }
+                        }
                     });
                 }
                 BackendDispatch::SaveSecret { alias, value } => {
@@ -2092,8 +2258,88 @@ async fn async_main(args: Vec<String>) -> Result<()> {
                             let n = peers.len();
                             app.connect.tailscale_peers = peers;
                             if n > 0 {
-                                app.state.status_toast = Some(format!("Discovered {n} Tailscale Linux peer(s)"));
+                                app.state.status_toast =
+                                    Some(format!("Discovered {n} Tailscale Linux peer(s)"));
                             }
+                        }
+                        CoreEvent::McpOAuthFinished {
+                            server_id,
+                            connected,
+                            tools_cached,
+                            message,
+                        } => {
+                            if connected {
+                                if let Some(entry) = quel_core::find_mcp_catalog_entry(&server_id) {
+                                    if let Some(store) = &app.store {
+                                        let alias = quel_core::mcp_oauth_keychain_alias(&server_id);
+                                        let _ = store.upsert_mcp_server(
+                                            entry.id,
+                                            entry.name,
+                                            entry.transport,
+                                            entry.command_or_url,
+                                            Some(&alias),
+                                            true,
+                                        );
+                                    }
+                                    if !app.connect.connected_mcps.iter().any(|id| id == entry.id) {
+                                        app.connect.connected_mcps.push(entry.id.to_string());
+                                    }
+                                    if let Some(p) =
+                                        app.state.plugins.iter_mut().find(|p| p.name == entry.name)
+                                    {
+                                        p.enabled = true;
+                                        p.memory_mib = 0.0;
+                                        if tools_cached > 0 {
+                                            p.tools_count = tools_cached;
+                                        }
+                                    }
+                                }
+                                app.mcp_connect_modal = None;
+                            }
+                            app.state.status_toast = Some(message);
+                        }
+                        CoreEvent::RemoteBoxTested {
+                            box_id,
+                            ssh_target,
+                            ssh_key_path,
+                            warden_ready,
+                            message,
+                        } => {
+                            let now_unix = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_secs() as i64)
+                                .unwrap_or(0);
+                            let rec = quel_core::RemoteBoxRecord {
+                                id: box_id.clone(),
+                                name: box_id.clone(),
+                                provider_id: "ssh".into(),
+                                kind: "vps".into(),
+                                ssh_target,
+                                tailscale_ip: String::new(),
+                                ssh_key_path,
+                                ollama_url: String::new(),
+                                warden_ready,
+                                last_checked_at: now_unix,
+                            };
+                            if let Some(store) = &app.store {
+                                let _ = store.upsert_remote_box(&rec);
+                            }
+                            if let Some(existing) =
+                                app.connect.remote_boxes.iter_mut().find(|b| b.id == box_id)
+                            {
+                                existing.warden_ready = warden_ready;
+                                existing.last_checked_at = rec.last_checked_at;
+                            } else {
+                                app.connect.remote_boxes.push(rec);
+                            }
+                            app.state.status_toast = Some(message);
+                        }
+                        CoreEvent::QuelSshKeyReady { pub_key, path } => {
+                            let _ = clipboard::copy_to_clipboard(&pub_key);
+                            app.connect.quel_ssh_pubkey = Some(pub_key);
+                            app.state.status_toast = Some(format!(
+                                "✓ Dedicated Ed25519 key ready ({path}) & public key copied!"
+                            ));
                         }
                         CoreEvent::OpenRouterHeadlessRequired { auth_url, verifier } => {
                             app.provider_auth_prompt = Some(app::ProviderAuthPrompt {
