@@ -21,6 +21,118 @@ TasksAccounting=yes\n\
 MemoryMax=1536M\n\
 TasksMax=128\n";
 
+/// Protected TUI/mux/build-gate slice (`MemoryMin=128M`, `CPUWeight=1000`, `IOWeight=1000`).
+pub const QUEL_TUI_SLICE_UNIT: &str = include_str!("../../../../packaging/systemd/quel-tui.slice");
+/// Concurrent agent pool slice (`MemoryHigh=2048M`, `MemoryMax=2560M`, `TasksMax=512`).
+pub const QUEL_AGENTS_SLICE_UNIT: &str =
+    include_str!("../../../../packaging/systemd/quel-agents.slice");
+/// Heavy build/test slice (`MemoryHigh=2560M`, `MemoryMax=3072M`, `CPUWeight=10`, `IOWeight=10`).
+pub const QUEL_BUILDS_SLICE_UNIT: &str =
+    include_str!("../../../../packaging/systemd/quel-builds.slice");
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuelSliceKind {
+    Tui,
+    Agents,
+    Builds,
+}
+
+impl QuelSliceKind {
+    pub fn slice_name(self) -> &'static str {
+        match self {
+            Self::Tui => "quel-tui.slice",
+            Self::Agents => "quel-agents.slice",
+            Self::Builds => "quel-builds.slice",
+        }
+    }
+}
+
+/// Host memory/swap/scheduler health diagnostics (zram, swappiness, `sched_ext`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostMemoryHealth {
+    pub total_ram_mib: u64,
+    pub zram_present: bool,
+    pub zram_comp_algorithm: Option<String>,
+    pub swappiness: Option<u32>,
+    pub sched_ext_enabled: bool,
+    pub recommendations: Vec<String>,
+}
+
+/// Inspect Linux host RAM, zram, `vm.swappiness`, and `sched_ext` status for 8 GiB tuning.
+pub fn detect_host_memory_health() -> HostMemoryHealth {
+    let total_ram_mib = std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("MemTotal:"))
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|v| v.parse::<u64>().ok())
+        })
+        .map(|kib| kib / 1024)
+        .unwrap_or(0);
+    let zram_present = Path::new("/sys/block/zram0").exists();
+    let zram_comp_algorithm = std::fs::read_to_string("/sys/block/zram0/comp_algorithm")
+        .ok()
+        .and_then(|s| {
+            s.split_whitespace()
+                .find(|tok| tok.starts_with('[') && tok.ends_with(']'))
+                .map(|tok| tok.trim_matches(|c| c == '[' || c == ']').to_string())
+        });
+    let swappiness = std::fs::read_to_string("/proc/sys/vm/swappiness")
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok());
+    let sched_ext_enabled = std::fs::read_to_string("/sys/kernel/sched_ext/state")
+        .ok()
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("enabled"));
+
+    let mut recommendations = Vec::new();
+    if !zram_present {
+        recommendations.push(
+            "Enable zram (zstd, 50-100% RAM) with `vm.swappiness=180` to compress warm agents 2.5-3x in RAM instead of disk swap thrashing."
+                .into(),
+        );
+    } else {
+        if zram_comp_algorithm.as_deref() != Some("zstd") {
+            recommendations.push(
+                "Switch zram compression algorithm to `zstd` for higher compression on JS/JSON agent heaps."
+                    .into(),
+            );
+        }
+        if swappiness.is_some_and(|s| s < 150) {
+            recommendations.push(
+                "Set `vm.swappiness=180` so idle agent pages move into zram ahead of heavy build spikes."
+                    .into(),
+            );
+        }
+    }
+    if sched_ext_enabled && !zram_present && total_ram_mib > 0 && total_ram_mib <= 9000 {
+        recommendations.push(
+            "`sched_ext` is enabled without zram on <=8 GiB RAM: heavy disk-swap thrashing during cargo builds can hit BPF watchdog stalls; enable zram or temporarily stop scx_loader during huge builds."
+                .into(),
+        );
+    }
+    HostMemoryHealth {
+        total_ram_mib,
+        zram_present,
+        zram_comp_algorithm,
+        swappiness,
+        sched_ext_enabled,
+        recommendations,
+    }
+}
+
+/// Best-effort protect the Quel TUI/mux process from the Linux OOM killer (`oom_score_adj = -500`).
+/// Silently ignores `EACCES` when running unprivileged without `CAP_SYS_RESOURCE`.
+pub fn protect_tui_oom_score() {
+    #[cfg(target_os = "linux")]
+    {
+        // Try negative protection first; if EACCES (unprivileged), fall back to 0 (never positive).
+        if std::fs::write("/proc/self/oom_score_adj", "-500\n").is_err() {
+            let _ = std::fs::write("/proc/self/oom_score_adj", "0\n");
+        }
+    }
+}
+
 /// Per-bot cgroup v2 limits applied to Warden sandboxes and systemd scopes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PerBotCgroupLimits {
@@ -83,12 +195,22 @@ pub fn install_quel_slice_into(unit_dir: &Path) -> Result<SliceInstallReport> {
     std::fs::create_dir_all(unit_dir)
         .with_context(|| format!("create systemd user unit dir {}", unit_dir.display()))?;
     let path = unit_dir.join("quel.slice");
-    let already_current = std::fs::read_to_string(&path)
-        .ok()
-        .is_some_and(|existing| existing == QUEL_SLICE_UNIT);
-    if !already_current {
-        std::fs::write(&path, QUEL_SLICE_UNIT)
-            .with_context(|| format!("write {}", path.display()))?;
+    let units = [
+        ("quel.slice", QUEL_SLICE_UNIT),
+        ("quel-tui.slice", QUEL_TUI_SLICE_UNIT),
+        ("quel-agents.slice", QUEL_AGENTS_SLICE_UNIT),
+        ("quel-builds.slice", QUEL_BUILDS_SLICE_UNIT),
+    ];
+    let mut any_changed = false;
+    for (filename, content) in units {
+        let p = unit_dir.join(filename);
+        let matches = std::fs::read_to_string(&p)
+            .ok()
+            .is_some_and(|existing| existing == content);
+        if !matches {
+            std::fs::write(&p, content).with_context(|| format!("write {}", p.display()))?;
+            any_changed = true;
+        }
     }
 
     let mut degraded = false;
@@ -100,8 +222,8 @@ pub fn install_quel_slice_into(unit_dir: &Path) -> Result<SliceInstallReport> {
     }
 
     // O6: Skip synchronous `systemctl --user daemon-reload` (50–300ms startup stall) when
-    // `quel.slice` on disk already matches `QUEL_SLICE_UNIT`.
-    if !already_current {
+    // all slice units on disk already match.
+    if any_changed {
         match Command::new("systemctl")
             .args(["--user", "daemon-reload"])
             .output()
@@ -241,6 +363,22 @@ mod tests {
         assert!(body.contains("MemoryMax=1536M"));
         assert!(body.contains("TasksMax=128"));
         assert!(!body.contains("PidsMax"));
+        // Verify all 3 Phase 3 slices were installed cleanly too.
+        assert!(
+            std::fs::read_to_string(dir.join("quel-tui.slice"))
+                .unwrap()
+                .contains("CPUWeight=1000")
+        );
+        assert!(
+            std::fs::read_to_string(dir.join("quel-agents.slice"))
+                .unwrap()
+                .contains("TasksMax=512")
+        );
+        assert!(
+            std::fs::read_to_string(dir.join("quel-builds.slice"))
+                .unwrap()
+                .contains("CPUWeight=10")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

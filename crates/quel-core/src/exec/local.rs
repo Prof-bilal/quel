@@ -40,7 +40,10 @@ impl WardenLocal {
     }
 
     pub fn default_local() -> Self {
-        Self::new(WardenRunner::default_runner(), 1)
+        Self {
+            warden: WardenRunner::default_runner(),
+            heavy_gate: crate::runtime::exec_gate::global_heavy_exec_gate().clone(),
+        }
     }
 
     pub fn heavy_gate(&self) -> &HeavyExecGate {

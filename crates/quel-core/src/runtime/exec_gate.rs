@@ -346,14 +346,39 @@ fn matches_heavy_tokens(tokens: &[&str]) -> bool {
     let second = tokens.get(1).copied().unwrap_or("");
     let third = tokens.get(2).copied().unwrap_or("");
 
+    // Unwrap `sh -c "cargo build"` / `bash -lc "npm test"` shells so wrapped builds are caught.
+    if matches!(bin, "sh" | "bash" | "zsh")
+        && matches!(second, "-c" | "-lc")
+        && tokens.len() >= 3
+    {
+        let inner = tokens[2..].join(" ");
+        let inner_trimmed = inner.trim().trim_matches(|c| c == '"' || c == '\'');
+        if !inner_trimmed.is_empty() && HeavyExecGate::is_heavy_command(inner_trimmed) {
+            return true;
+        }
+    }
+
     match bin {
-        "cargo" => matches!(second, "build" | "test" | "check" | "clippy"),
-        "npm" => second == "install" || second == "i" || (second == "run" && third == "build"),
-        "pnpm" => matches!(second, "install" | "build"),
-        "yarn" | "tsc" | "pytest" | "ffmpeg" | "make" => true,
+        "cargo" => matches!(second, "build" | "test" | "check" | "clippy" | "bench" | "doc"),
+        "rustc" => !matches!(second, "--version" | "-V" | "--help" | "-h"),
+        "npm" => {
+            matches!(second, "install" | "i" | "ci" | "test" | "t")
+                || (second == "run" && matches!(third, "build" | "test" | "lint" | "typecheck"))
+        }
+        "pnpm" => matches!(second, "install" | "i" | "build" | "test")
+            || (second == "run" && matches!(third, "build" | "test")),
+        "bun" => matches!(second, "install" | "i" | "build" | "test")
+            || (second == "run" && matches!(third, "build" | "test")),
+        "yarn" | "tsc" | "pytest" | "vitest" | "jest" | "vite" | "webpack" | "ffmpeg" | "make"
+        | "ninja" | "cmake" => !matches!(second, "--version" | "-v" | "-V" | "--help"),
+        "next" => matches!(second, "build" | "lint"),
         "go" => matches!(second, "test" | "build"),
-        "docker" => second == "build",
-        "python" | "python3" => second == "-m" && third == "pytest",
+        "docker" => second == "build" || (second == "compose" && matches!(third, "build" | "up")),
+        "uv" => matches!(second, "sync" | "pip" | "venv"),
+        "pip" | "pip3" => second == "install",
+        "python" | "python3" => {
+            second == "-m" && matches!(third, "pytest" | "pip" | "unittest" | "mypy")
+        }
         _ => false,
     }
 }

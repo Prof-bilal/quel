@@ -81,10 +81,22 @@ pub use orchestrator::{
     build_proactive_first_message, extract_completion_summary, extract_mentioned_bots,
     parse_ask_card_from_reply, scan_project_readonly, scan_project_readonly_light,
 };
+pub use runtime::build_gate::{
+    BUILD_GATE_SHIM_DIR_ENV, BUILD_GATE_SOCK_ENV, BuildGateAcquireReq, BuildGateDaemon,
+    BuildGateDecision, BuildGateFinishReq, SHIMMED_BUILD_TOOLS, default_build_gate_socket_path,
+    default_build_shim_dir, harden_docker_build_args, install_build_shims_into,
+    is_cacheable_pure_check, maybe_run_build_gate_shim, resolve_real_tool_binary,
+};
 pub use runtime::cgroup_limits::{
-    PerBotCgroupLimits, QUEL_SLICE_MEMORY_MAX_MIB, QUEL_SLICE_TASKS_MAX, QUEL_SLICE_UNIT,
-    SliceInstallReport, exit_status_looks_like_oom, install_quel_slice, install_quel_slice_into,
-    quel_slice_unit_path, systemd_user_unit_dir,
+    HostMemoryHealth, PerBotCgroupLimits, QUEL_AGENTS_SLICE_UNIT, QUEL_BUILDS_SLICE_UNIT,
+    QUEL_SLICE_MEMORY_MAX_MIB, QUEL_SLICE_TASKS_MAX, QUEL_SLICE_UNIT, QUEL_TUI_SLICE_UNIT,
+    QuelSliceKind, SliceInstallReport, detect_host_memory_health, exit_status_looks_like_oom,
+    install_quel_slice, install_quel_slice_into, protect_tui_oom_score, quel_slice_unit_path,
+    systemd_user_unit_dir,
+};
+pub use runtime::psi_guard::{
+    BUILD_PREEMPTED_EXIT_CODE, PressureLevel, PsiBuildGuard, PsiSnapshot, global_psi_guard,
+    parse_psi_str, recommended_build_jobs,
 };
 pub use runtime::custom_registry::{
     CustomAgentConfig, CustomApiFormat, CustomOutputMode, CustomProviderConfig, CustomRegistry,

@@ -143,47 +143,51 @@ impl MemoryGovernor {
         pid > 0 && self.inner.proc_root.join(pid.to_string()).exists()
     }
 
-    /// Resolve the cgroup v2 directory for `pid`, or fall back to the current user-slice leaf
-    /// cgroup when it is writable (never `/`). Returns `None` when delegation is unavailable.
+    fn self_cgroup_dir(&self) -> Option<PathBuf> {
+        let raw = std::fs::read_to_string(self.inner.proc_root.join("self/cgroup")).ok()?;
+        let rel = raw
+            .lines()
+            .find_map(|l| l.strip_prefix("0::"))
+            .map(str::trim)?;
+        if rel.is_empty() || rel == "/" {
+            return None;
+        }
+        Some(self.inner.cgroup_root.join(rel.trim_start_matches('/')))
+    }
+
+    /// Resolve the cgroup v2 leaf directory for `pid`. NEVER falls back to `/proc/self/cgroup`
+    /// and refuses to target Quel's own cgroup so the TUI is never reclaimed alongside idle agents.
     fn resolve_cgroup_dir(&self, pid: u32) -> Option<PathBuf> {
-        // Never resolve a fallback cgroup for a PID that does not exist (fake/test PIDs and
-        // already-exited CLI processes must not reclaim the current process's memory).
         if pid == 0 || !self.proc_alive(pid) {
             return None;
         }
-        let candidates = [
-            format!("{}/{}/cgroup", self.inner.proc_root.display(), pid),
-            format!("{}/self/cgroup", self.inner.proc_root.display()),
-        ];
-        for path in candidates {
-            let Ok(raw) = std::fs::read_to_string(&path) else {
-                continue;
-            };
-            let Some(rel) = raw
-                .lines()
-                .find_map(|l| l.strip_prefix("0::"))
-                .map(str::trim)
-            else {
-                continue;
-            };
-            if rel.is_empty() || rel == "/" {
-                continue;
+        let self_cg = self.self_cgroup_dir();
+        let path = format!("{}/{}/cgroup", self.inner.proc_root.display(), pid);
+        let raw = std::fs::read_to_string(&path).ok()?;
+        let rel = raw
+            .lines()
+            .find_map(|l| l.strip_prefix("0::"))
+            .map(str::trim)?;
+        if rel.is_empty() || rel == "/" {
+            return None;
+        }
+        let dir = self.inner.cgroup_root.join(rel.trim_start_matches('/'));
+        if self_cg.as_ref().is_some_and(|sc| sc == &dir) {
+            return None;
+        }
+        if dir.join("memory.reclaim").is_file() {
+            return Some(dir);
+        }
+        let mut cur = dir.parent();
+        for _ in 0..4 {
+            let Some(c) = cur else { break };
+            if self_cg.as_ref().is_some_and(|sc| sc == c) {
+                return None;
             }
-            let dir = self.inner.cgroup_root.join(rel.trim_start_matches('/'));
-            if dir.join("memory.reclaim").is_file() {
-                return Some(dir);
+            if c.join("memory.reclaim").is_file() {
+                return Some(c.to_path_buf());
             }
-            // Some sessions expose the leaf under `user.slice/user-<uid>.slice/...`; walk up a
-            // few ancestors from the process cgroup and use the deepest delegated cgroup that
-            // has a reclaim file.
-            let mut cur = dir.parent();
-            for _ in 0..4 {
-                let Some(c) = cur else { break };
-                if c.join("memory.reclaim").is_file() {
-                    return Some(c.to_path_buf());
-                }
-                cur = c.parent();
-            }
+            cur = c.parent();
         }
         None
     }

@@ -1,3 +1,4 @@
+pub mod build_gate;
 pub mod cgroup_limits;
 pub mod custom_registry;
 pub mod exec_gate;
@@ -5,6 +6,7 @@ pub mod memory_governor;
 pub mod model_sync;
 pub mod opencode_pool;
 pub mod pool;
+pub mod psi_guard;
 pub mod slm_boost;
 pub mod tier1_http;
 
@@ -42,8 +44,14 @@ where
     F: Fn(&str) -> bool,
 {
     let safe_jobs = safe_build_jobs().to_string();
-    let defaults: [(&'static str, String); 6] = [
-        ("CARGO_BUILD_JOBS", safe_jobs),
+    let makeflags = format!("-j{safe_jobs}");
+    let defaults: [(&'static str, String); 11] = [
+        ("CARGO_BUILD_JOBS", safe_jobs.clone()),
+        ("RAYON_NUM_THREADS", safe_jobs.clone()),
+        ("GOMAXPROCS", safe_jobs.clone()),
+        ("OMP_NUM_THREADS", safe_jobs.clone()),
+        ("UV_CONCURRENT_INSTALLS", safe_jobs),
+        ("MAKEFLAGS", makeflags),
         (
             "NODE_OPTIONS",
             "--max-old-space-size=512 --optimize-for-size".to_string(),
@@ -1973,12 +1981,53 @@ pub fn build_launch_command_with_masks(
             }
             for key in [
                 "CARGO_BUILD_JOBS",
+                "RAYON_NUM_THREADS",
+                "GOMAXPROCS",
+                "OMP_NUM_THREADS",
+                "UV_CONCURRENT_INSTALLS",
+                "MAKEFLAGS",
                 "NODE_OPTIONS",
+                "MALLOC_ARENA_MAX",
+                "GOGC",
                 "OPENCODE_DISABLE_LSP_DOWNLOAD",
                 "OPENCODE_DISABLE_LSP",
             ] {
                 if !spec.allow_env.iter().any(|e| e == key) {
                     spec.allow_env.push(key.to_string());
+                }
+            }
+            // Expose the host BuildGateDaemon Unix socket + `$PATH` build shims inside Warden
+            // when active, so external CLI agents cannot trigger overlapping heavy builds.
+            let build_gate_sock = build_gate::default_build_gate_socket_path();
+            let build_shim_dir = build_gate::default_build_shim_dir();
+            if build_gate_sock.exists() && build_shim_dir.is_dir() {
+                if let Some(clean_shim) = canonicalize_mount_path(&build_shim_dir)
+                    && !spec.read_paths.contains(&clean_shim)
+                {
+                    spec.read_paths.push(clean_shim);
+                }
+                if let Ok(target) = std::fs::read_link(build_shim_dir.join("cargo"))
+                    && let Some(parent) = target.parent()
+                    && let Some(clean_bin_dir) = canonicalize_mount_path(parent)
+                    && !spec.read_paths.contains(&clean_bin_dir)
+                {
+                    spec.read_paths.push(clean_bin_dir);
+                }
+                if let Some(clean_sock) = canonicalize_mount_path(&build_gate_sock) {
+                    if !spec.read_paths.contains(&clean_sock) {
+                        spec.read_paths.push(clean_sock.clone());
+                    }
+                    if !spec.write_paths.contains(&clean_sock) {
+                        spec.write_paths.push(clean_sock);
+                    }
+                }
+                for key in [
+                    build_gate::BUILD_GATE_SOCK_ENV,
+                    build_gate::BUILD_GATE_SHIM_DIR_ENV,
+                ] {
+                    if !spec.allow_env.iter().any(|e| e == key) {
+                        spec.allow_env.push(key.to_string());
+                    }
                 }
             }
             spec.sanitize_mount_paths();
@@ -2006,6 +2055,22 @@ pub fn build_launch_command_with_masks(
     }
     if let Some(dir) = &claude_config_dir {
         cmd.env("CLAUDE_CONFIG_DIR", dir);
+    }
+    let build_gate_sock = build_gate::default_build_gate_socket_path();
+    let build_shim_dir = build_gate::default_build_shim_dir();
+    if build_gate_sock.exists() && build_shim_dir.is_dir() {
+        cmd.env(build_gate::BUILD_GATE_SOCK_ENV, &build_gate_sock)
+            .env(build_gate::BUILD_GATE_SHIM_DIR_ENV, &build_shim_dir);
+        let current_path = std::env::var_os("PATH").unwrap_or_default();
+        let mut paths = vec![build_shim_dir];
+        for p in std::env::split_paths(&current_path) {
+            if !paths.contains(&p) {
+                paths.push(p);
+            }
+        }
+        if let Ok(joined) = std::env::join_paths(paths) {
+            cmd.env("PATH", joined);
+        }
     }
     cmd.env("NO_PROXY", "127.0.0.1,localhost,::1")
         .env("no_proxy", "127.0.0.1,localhost,::1");

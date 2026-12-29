@@ -723,7 +723,12 @@ fn main() -> Result<()> {
 }
 
 async fn async_main(args: Vec<String>) -> Result<()> {
-    // Hidden mode: in-sandbox Unix-socket bridge for the shared `opencode serve` daemon pool.
+    // Hidden mode 1: `$PATH` heavy-build gate shim (when invoked via cargo/tsc/npm/docker symlink).
+    if let Some(code) = quel_core::maybe_run_build_gate_shim().await {
+        std::process::exit(code);
+    }
+
+    // Hidden mode 2: in-sandbox Unix-socket bridge for the shared `opencode serve` daemon pool.
     if let Some(code) = quel_core::maybe_run_pool_bridge().await {
         std::process::exit(code);
     }
@@ -804,7 +809,7 @@ async fn async_main(args: Vec<String>) -> Result<()> {
     let (core_tx, mut core_rx) = mpsc::channel::<CoreEvent>(256);
     let (dispatch_tx, mut dispatch_rx) = mpsc::channel::<BackendDispatch>(128);
 
-    // Shared Unix-socket MCP multiplexer for catalog servers.
+    // Shared Unix-socket MCP multiplexer + Build Gate Daemon (coalesces/serializes heavy builds).
     // quel-studio is never registered here; QuelStudioClient spawns it only
     // when /videogen, /imggen, or a studio tool is invoked.
     if !demo_mode {
@@ -815,6 +820,29 @@ async fn async_main(args: Vec<String>) -> Result<()> {
                 let idle_ttl =
                     std::time::Duration::from_secs(quel_core::mcp_mux::DEFAULT_MCP_IDLE_TTL_SECS);
                 let _ = mux.serve_listener(listener, idle_ttl).await;
+            }
+        });
+
+        let build_sock = quel_core::default_build_gate_socket_path();
+        let shim_dir = quel_core::default_build_shim_dir();
+        if let Some(bridge_bin) = quel_core::find_bridge_bin() {
+            let _ = quel_core::install_build_shims_into(&shim_dir, &bridge_bin);
+        }
+        let build_gate = quel_core::BuildGateDaemon::new();
+        tokio::spawn(async move {
+            if let Ok(listener) = quel_core::BuildGateDaemon::bind_listener(&build_sock).await {
+                let _ = build_gate.serve_listener(listener).await;
+            }
+        });
+
+        // Reactive 3-level Linux PSI guard (L1 throttle, L2 freeze/spill, L3 preempt) at calm 2s cadence.
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                let snap = quel_core::PsiSnapshot::read_host();
+                let _ = quel_core::global_psi_guard().enforce_snapshot(snap);
             }
         });
     }
@@ -878,6 +906,13 @@ async fn async_main(args: Vec<String>) -> Result<()> {
     }
 
     app.allow_unsandboxed = allow_unsandboxed;
+    quel_core::protect_tui_oom_score();
+    let mem_health = quel_core::detect_host_memory_health();
+    if !demo_mode && !mem_health.zram_present && mem_health.total_ram_mib > 0 && mem_health.total_ram_mib <= 9000 {
+        let _ = core_tx.try_send(CoreEvent::StatusToast(
+            "Tip: enable zram (zstd, swappiness=180) for 2.5x agent RAM headroom on <=8 GiB".into(),
+        ));
+    }
     match install_quel_slice() {
         Ok(report) => {
             if report.degraded {
