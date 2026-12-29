@@ -753,8 +753,24 @@ impl QuelStore {
             params![thread_id, kind, now, owner],
         )?;
         let id = Uuid::now_v7().to_string();
+        // N5: Centralize secret redaction at the SQLite persistence boundary so API keys or
+        // tokens from user prompts, pooled daemons, or HTTP runtimes never land on disk.
+        let safe_body = crate::context::output_compressor::redact_secrets(&msg.body);
+        let safe_thinking = msg
+            .thinking
+            .as_deref()
+            .map(crate::context::output_compressor::redact_secrets);
+        let safe_tools: Vec<crate::models::ToolCallRecord> = msg
+            .tool_calls
+            .iter()
+            .map(|t| {
+                let mut cloned = t.clone();
+                cloned.summary = crate::context::output_compressor::redact_secrets(&cloned.summary);
+                cloned
+            })
+            .collect();
         let tool_calls_json =
-            serde_json::to_string(&msg.tool_calls).unwrap_or_else(|_| "[]".into());
+            serde_json::to_string(&safe_tools).unwrap_or_else(|_| "[]".into());
         let duration_ms_i64 = msg.duration_ms.map(|d| d as i64);
         let seq: i64 = tx.query_row(
             "SELECT COALESCE(MAX(seq), 0) + 1 FROM messages WHERE thread_id = ?1",
@@ -770,8 +786,8 @@ impl QuelStore {
                 msg.sender,
                 msg.handle,
                 if msg.is_user { 1 } else { 0 },
-                msg.body,
-                msg.thinking,
+                safe_body,
+                safe_thinking,
                 tool_calls_json,
                 duration_ms_i64,
                 submission_key,

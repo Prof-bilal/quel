@@ -1316,11 +1316,26 @@ fn push_inline_action_approval_card<'a>(
         .add_modifier(Modifier::BOLD);
     match &card.kind {
         PendingActionKind::FileEdit { path, diff_preview } => {
+            let live_in_sandbox = app
+                .thread_runs
+                .values()
+                .any(|r| r.thread_id == card.thread_id);
+            let prefix = if live_in_sandbox {
+                "Edit file (running in Warden): "
+            } else {
+                "Edit file: "
+            };
             lines.push(Line::from(vec![
-                Span::styled("Edit file: ", theme::muted_style()),
+                Span::styled(prefix, theme::muted_style()),
                 Span::styled(path.clone(), title_st),
                 Span::styled(meta, theme::muted_style()),
             ]));
+            if live_in_sandbox {
+                lines.push(Line::from(Span::styled(
+                    "  ℹ External CLI tool already running inside Warden (contained to worktree) · Esc stops immediately",
+                    theme::amber_bold(),
+                )));
+            }
             for dl in diff_preview.lines().take(6) {
                 let st = if dl.starts_with('+') {
                     theme::emerald_style()
@@ -1333,11 +1348,26 @@ fn push_inline_action_approval_card<'a>(
             }
         }
         PendingActionKind::ShellCommand { command } => {
+            let live_in_sandbox = app
+                .thread_runs
+                .values()
+                .any(|r| r.thread_id == card.thread_id);
+            let prefix = if live_in_sandbox {
+                "Run command (running in Warden): "
+            } else {
+                "Run command: "
+            };
             lines.push(Line::from(vec![
-                Span::styled("Run command: ", theme::muted_style()),
+                Span::styled(prefix, theme::muted_style()),
                 Span::styled(command.clone(), title_st),
                 Span::styled(meta, theme::muted_style()),
             ]));
+            if live_in_sandbox {
+                lines.push(Line::from(Span::styled(
+                    "  ℹ External CLI shell already running inside Warden (contained to worktree) · Esc stops immediately",
+                    theme::amber_bold(),
+                )));
+            }
         }
         PendingActionKind::CreatePrivilegedBot {
             bot, access_tag, ..

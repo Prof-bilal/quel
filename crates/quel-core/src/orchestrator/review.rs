@@ -243,7 +243,7 @@ pub fn check_prereq_verdict(
 }
 
 fn git_stdout_if_ok(project_root: &Path, args: &[&str]) -> Option<String> {
-    let out = Command::new("git")
+    let out = crate::security::safe_git_command()
         .arg("-C")
         .arg(project_root)
         .args(args)

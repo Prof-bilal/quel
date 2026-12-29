@@ -176,7 +176,13 @@ pub fn apply_lesson_patch(
         });
     }
 
-    let ability_dir = history.abilities_dir.join(patch.ability.trim());
+    // N2: Reject path traversal / invalid ability slugs before touching the filesystem.
+    let ability_slug = patch.ability.trim();
+    if !super::registry::is_valid_ability_slug(ability_slug) {
+        anyhow::bail!("Invalid ability name `{ability_slug}`: must match [a-z0-9][a-z0-9_-]*");
+    }
+
+    let ability_dir = history.abilities_dir.join(ability_slug);
     fs::create_dir_all(&ability_dir)?;
     let rel_file = patch.target.rel_file();
     let file_path = ability_dir.join(rel_file);

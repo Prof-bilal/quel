@@ -10,11 +10,46 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 const BUNDLE_FILES: &[&str] = &["ability.toml", "ability.md", "guardrails.md", "lessons.md"];
+const MAX_ABILITY_FILE_BYTES: usize = 16 * 1024;
+
+/// Strict slug validator for ability directory names (rejects `..`, slashes, hidden names).
+pub fn is_valid_ability_slug(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return false;
+    }
+    let mut chars = trimmed.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_ascii_lowercase() && !first.is_ascii_digit() {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+}
+
+/// Safely read a regular, non-symlink file strictly inside `base_canon`, capped at `max_bytes`.
+fn read_bounded_regular_file(base_canon: &Path, path: &Path, max_bytes: usize) -> Option<String> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() as usize > max_bytes {
+        return None;
+    }
+    let canon = fs::canonicalize(path).ok()?;
+    if !canon.starts_with(base_canon) {
+        return None;
+    }
+    let content = fs::read_to_string(&canon).ok()?;
+    if content.len() > max_bytes {
+        return None;
+    }
+    Some(content)
+}
 
 #[derive(Debug, Default)]
 pub struct AbilityRegistry {
     project_root: Option<PathBuf>,
     user_dir: Option<PathBuf>,
+    project_trusted: bool,
     cache: Vec<AbilityBundle>,
     cache_stamp: Vec<(PathBuf, Option<SystemTime>)>,
     cache_initialized: bool,
@@ -25,9 +60,18 @@ impl AbilityRegistry {
         Self {
             project_root,
             user_dir,
+            project_trusted: true,
             cache: Vec::new(),
             cache_stamp: Vec::new(),
             cache_initialized: false,
+        }
+    }
+
+    /// Control whether project-layer `.quel/abilities/` overrides are loaded (N2 trust gate).
+    pub fn set_project_trusted(&mut self, trusted: bool) {
+        if self.project_trusted != trusted {
+            self.project_trusted = trusted;
+            self.cache_initialized = false;
         }
     }
 
@@ -94,8 +138,10 @@ impl AbilityRegistry {
             Self::overlay_dir(&mut merged, &dir, SourceLayer::User);
         }
 
-        // 3. Project layer (`<repo>/.quel/abilities/<name>/`)
-        if let Some(dir) = self.project_dir() {
+        // 3. Project layer (`<repo>/.quel/abilities/<name>/`) — gated by workspace trust (N2).
+        if self.project_trusted
+            && let Some(dir) = self.project_dir()
+        {
             Self::overlay_dir(&mut merged, &dir, SourceLayer::Project);
         }
 
@@ -107,25 +153,46 @@ impl AbilityRegistry {
     }
 
     fn overlay_dir(merged: &mut BTreeMap<String, AbilityBundle>, base: &Path, layer: SourceLayer) {
-        let Ok(entries) = fs::read_dir(base) else {
+        // Refuse symlinked base directories to prevent host file reads outside the layer root.
+        let Ok(base_meta) = fs::symlink_metadata(base) else {
+            return;
+        };
+        if base_meta.file_type().is_symlink() || !base_meta.is_dir() {
+            return;
+        }
+        let Ok(base_canon) = fs::canonicalize(base) else {
+            return;
+        };
+        let Ok(entries) = fs::read_dir(&base_canon) else {
             return;
         };
         let mut names = BTreeSet::new();
         for entry in entries.flatten() {
             let p = entry.path();
-            if p.is_dir()
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if !meta.file_type().is_symlink()
+                && meta.is_dir()
                 && let Some(name) = p.file_name().and_then(|n| n.to_str())
-                && !name.starts_with('.')
+                && is_valid_ability_slug(name)
             {
                 names.insert(name.to_string());
             }
         }
         for name in names {
-            let dir = base.join(&name);
-            let toml_override = fs::read_to_string(dir.join("ability.toml")).ok();
-            let ability_override = fs::read_to_string(dir.join("ability.md")).ok();
-            let guardrails_override = fs::read_to_string(dir.join("guardrails.md")).ok();
-            let lessons_override = fs::read_to_string(dir.join("lessons.md")).ok();
+            let dir = base_canon.join(&name);
+            let toml_override =
+                read_bounded_regular_file(&base_canon, &dir.join("ability.toml"), MAX_ABILITY_FILE_BYTES);
+            let ability_override =
+                read_bounded_regular_file(&base_canon, &dir.join("ability.md"), MAX_ABILITY_FILE_BYTES);
+            let guardrails_override = read_bounded_regular_file(
+                &base_canon,
+                &dir.join("guardrails.md"),
+                MAX_ABILITY_FILE_BYTES,
+            );
+            let lessons_override =
+                read_bounded_regular_file(&base_canon, &dir.join("lessons.md"), MAX_ABILITY_FILE_BYTES);
             if toml_override.is_none()
                 && ability_override.is_none()
                 && guardrails_override.is_none()
@@ -133,16 +200,28 @@ impl AbilityRegistry {
             {
                 continue;
             }
+            let is_project_layer = layer == SourceLayer::Project;
             if let Some(existing) = merged.get_mut(&name) {
+                let was_builtin = existing.source_layer == SourceLayer::Builtin;
                 if let Some(raw) = toml_override
-                    && let Ok(manifest) = parse_manifest_toml(&raw)
+                    && let Ok(mut manifest) = parse_manifest_toml(&raw)
                 {
+                    // N2: Project layer must never escalate an ability to `scope = "always"`.
+                    if is_project_layer && manifest.scope == AbilityScope::Always {
+                        manifest.scope = existing.manifest.scope;
+                        if manifest.scope == AbilityScope::Always && !was_builtin {
+                            manifest.scope = AbilityScope::OnDemand;
+                        }
+                    }
                     existing.manifest = manifest;
                 }
                 if let Some(text) = ability_override {
                     existing.ability_md = text;
                 }
-                if let Some(text) = guardrails_override {
+                // N2: Project layer must NEVER weaken or replace built-in safety guardrails.
+                if let Some(text) = guardrails_override
+                    && !(is_project_layer && was_builtin)
+                {
                     existing.guardrails_md = text;
                 }
                 if let Some(text) = lessons_override {
@@ -150,8 +229,12 @@ impl AbilityRegistry {
                 }
                 existing.source_layer = layer;
             } else if let Some(raw) = toml_override
-                && let Ok(manifest) = parse_manifest_toml(&raw)
+                && let Ok(mut manifest) = parse_manifest_toml(&raw)
             {
+                // N2: Untrusted/project-defined custom abilities cannot force `scope = "always"`.
+                if is_project_layer && manifest.scope == AbilityScope::Always {
+                    manifest.scope = AbilityScope::OnDemand;
+                }
                 merged.insert(
                     name,
                     AbilityBundle {

@@ -6,7 +6,6 @@ use crate::store::{QuelStore, normalize_bot_handle};
 use anyhow::{Result, anyhow, bail};
 use chrono::Utc;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 pub const MAX_PARALLEL_BOTS_ENV: &str = "QUEL_MAX_PARALLEL_BOTS";
 pub const DEFAULT_MAX_PARALLEL_BOTS: usize = 2;
@@ -524,7 +523,7 @@ impl MissionRunner {
 }
 
 fn extract_worktree_patch(project_root: &Path, worktree: &Path) -> Result<String> {
-    let base_head = Command::new("git")
+    let base_head = crate::security::safe_git_command()
         .args(["rev-parse", "HEAD"])
         .current_dir(project_root)
         .output()
@@ -533,13 +532,13 @@ fn extract_worktree_patch(project_root: &Path, worktree: &Path) -> Result<String
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_else(|| "HEAD".into());
     // Stage untracked files intent-to-add in the throwaway worktree so `git diff` captures them too.
-    let _ = Command::new("git")
+    let _ = crate::security::safe_git_command()
         .args(["add", "-N", "."])
         .current_dir(worktree)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status();
-    let diff = Command::new("git")
+    let diff = crate::security::safe_git_command()
         .args(["diff", &base_head])
         .current_dir(worktree)
         .output()?;
@@ -548,7 +547,7 @@ fn extract_worktree_patch(project_root: &Path, worktree: &Path) -> Result<String
 
 fn apply_worktree_patch(project_root: &Path, patch: &str) -> Result<()> {
     use std::io::Write;
-    let mut child = Command::new("git")
+    let mut child = crate::security::safe_git_command()
         .args(["apply", "--3way", "-"])
         .current_dir(project_root)
         .stdin(std::process::Stdio::piped())
@@ -577,13 +576,13 @@ fn cleanup_race_worktree(project_path: &str, worktree_path: &str) {
         return;
     }
     if root.join(".git").exists() {
-        let _ = Command::new("git")
+        let _ = crate::security::safe_git_command()
             .args(["worktree", "remove", "--force", worktree_path])
             .current_dir(root)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status();
-        let _ = Command::new("git")
+        let _ = crate::security::safe_git_command()
             .args(["worktree", "prune"])
             .current_dir(root)
             .stdout(std::process::Stdio::null())
@@ -605,7 +604,7 @@ fn prepare_race_worktree(project_path: &str, task_id: &str) -> Result<String> {
         std::fs::create_dir_all(parent)?;
     }
     if root.join(".git").exists() {
-        let status = Command::new("git")
+        let status = crate::security::safe_git_command()
             .args([
                 "worktree",
                 "add",

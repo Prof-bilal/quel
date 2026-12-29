@@ -1645,22 +1645,19 @@ fn apply_runtime_profile(
             }
         }
     }
-    let is_read_only_turn = spec.write_paths.is_empty() && !spec.run_shell;
     if let Some(home) = home {
         for rel in home_dirs {
             let p = home.join(rel);
             // File entries (like `.claude.json`) are only mounted if they already exist as files.
-            // Directory entries are pre-created only for writable turns so read-only turns stay clean.
+            // Host CLI config/auth directories (`~/.claude`, `~/.codex`, `~/.gemini`,
+            // `~/.config/opencode`, `~/.local/share/opencode`, etc.) are ALWAYS mounted read-only
+            // on both read-only and writable turns so a prompt-injected agent can never persist
+            // hooks, MCP servers, or permission rules outside Warden (W-07 / F2).
+            // Only dedicated cache and log/state subdirs remain writable.
             let is_file_entry = rel.ends_with(".json") || rel.ends_with(".toml");
             if is_file_entry && !p.is_file() {
                 continue;
             }
-            // Read-only turns (`Reviewer` / `Plan`) must NEVER get write access to host CLI
-            // config dirs (`~/.claude`, `~/.codex`, `~/.config/opencode`) where hooks or
-            // auto-approve rules could be persisted outside the sandbox (W-07).
-            // They also mount `~/.local/share/<runtime>` read-only so auth/state files
-            // (e.g. `~/.local/share/opencode/auth.json`) cannot be mutated. Only cache and
-            // dedicated log/state subdirs remain writable for non-state runtime output.
             let is_runtime_state = rel.starts_with(".cache/")
                 || rel.starts_with(".local/state/")
                 || rel.ends_with("/log")
@@ -1669,7 +1666,7 @@ fn apply_runtime_profile(
                 || rel.ends_with("/transcripts")
                 || rel.ends_with("/summaries")
                 || rel.ends_with("/tmp");
-            if !is_file_entry && (!is_read_only_turn || is_runtime_state) && !p.exists() {
+            if !is_file_entry && is_runtime_state && !p.exists() {
                 let _ = std::fs::create_dir_all(&p);
             }
             if p.exists()
@@ -1678,7 +1675,7 @@ fn apply_runtime_profile(
                 if !spec.read_paths.contains(&clean) {
                     spec.read_paths.push(clean.clone());
                 }
-                if (!is_read_only_turn || is_runtime_state) && !spec.write_paths.contains(&clean) {
+                if is_runtime_state && !spec.write_paths.contains(&clean) {
                     spec.write_paths.push(clean);
                 }
             }
@@ -1867,40 +1864,44 @@ pub fn build_launch_command_with_masks(
 ) -> Result<(Command, Option<PathBuf>), WardenError> {
     let effective_cwd =
         std::fs::canonicalize(&sandbox.worktree).unwrap_or_else(|_| sandbox.worktree.clone());
-    // Read-only Reviewer/Plan turns keep `~/.local/share/opencode` read-only so auth/state cannot
-    // be mutated. OpenCode still needs a writable SQLite DB during startup; use an ephemeral
-    // in-memory DB for these stateless turns instead of making the shared state dir writable.
-    let read_only_opencode = runtime_lower == "opencode"
-        && sandbox.policy.write_paths.is_empty()
-        && !sandbox.policy.run_shell;
-    // Read-only Reviewer/Plan turns keep `~/.local/share/devin` read-only so auth and trusted
-    // workspaces cannot be mutated. Devin still needs writable session locks and its session DB;
-    // redirect those to the writable per-runtime state dir via `DEVIN_SESSIONS_DIR`.
-    let read_only_devin = runtime_lower == "devin"
-        && sandbox.policy.write_paths.is_empty()
-        && !sandbox.policy.run_shell;
-    let read_only_codex = runtime_lower == "codex"
-        && sandbox.policy.write_paths.is_empty()
-        && !sandbox.policy.run_shell;
-    let codex_home_dir = if read_only_codex {
-        prepare_codex_read_only_home()
+    // Host CLI config/auth dirs are always mounted read-only (F2/W-07). Redirect mutable
+    // runtime state/session DBs to isolated per-runtime dirs under `~/.local/state/<rt>/`
+    // (or `:memory:` for stateless read-only OpenCode turns).
+    let read_only_turn = sandbox.policy.write_paths.is_empty() && !sandbox.policy.run_shell;
+    let opencode_db_val = if runtime_lower == "opencode" {
+        if read_only_turn {
+            Some(":memory:".to_string())
+        } else {
+            dirs::home_dir().map(|home| {
+                let dir = home.join(".local/state/opencode");
+                let _ = std::fs::create_dir_all(&dir);
+                dir.join("opencode.db").to_string_lossy().into_owned()
+            })
+        }
     } else {
         None
     };
-    let read_only_qwen = runtime_lower == "qwen"
-        && sandbox.policy.write_paths.is_empty()
-        && !sandbox.policy.run_shell;
-    let qwen_home_dir = if read_only_qwen {
-        prepare_qwen_read_only_home()
-    } else {
-        None
-    };
-    let devin_sessions_dir = if read_only_devin {
+    let devin_sessions_dir = if runtime_lower == "devin" {
         dirs::home_dir().map(|home| {
             let dir = home.join(".local/state/devin/sessions");
             let _ = std::fs::create_dir_all(&dir);
             dir
         })
+    } else {
+        None
+    };
+    let codex_home_dir = if runtime_lower == "codex" {
+        prepare_codex_read_only_home()
+    } else {
+        None
+    };
+    let qwen_home_dir = if runtime_lower == "qwen" {
+        prepare_qwen_read_only_home()
+    } else {
+        None
+    };
+    let claude_config_dir = if runtime_lower == "claude" {
+        prepare_claude_isolated_home()
     } else {
         None
     };
@@ -1936,21 +1937,39 @@ pub fn build_launch_command_with_masks(
                     spec.mask_paths.push(mask);
                 }
             }
+            // Protect `.quel/abilities` inside writable worktrees so a prompt-injected agent
+            // cannot poison project abilities/guardrails (N2).
+            for root in std::iter::once(&effective_cwd).chain(sandbox.policy.write_paths.iter()) {
+                let abilities_dir = root.join(".quel").join("abilities");
+                if abilities_dir.exists()
+                    && let Some(clean) = canonicalize_mount_path(&abilities_dir)
+                    && !spec.mask_paths.contains(&clean)
+                {
+                    spec.mask_paths.push(clean);
+                }
+            }
             spec.command = std::iter::once(real_bin.to_string_lossy().into_owned())
                 .chain(args.iter().cloned())
                 .collect();
             apply_runtime_profile(runtime_lower, &real_bin, sandbox.network_mode, &mut spec);
-            if read_only_opencode && !spec.allow_env.iter().any(|e| e == "OPENCODE_DB") {
+            if opencode_db_val.is_some() && !spec.allow_env.iter().any(|e| e == "OPENCODE_DB") {
                 spec.allow_env.push("OPENCODE_DB".to_string());
             }
-            if read_only_devin && !spec.allow_env.iter().any(|e| e == "DEVIN_SESSIONS_DIR") {
+            if devin_sessions_dir.is_some()
+                && !spec.allow_env.iter().any(|e| e == "DEVIN_SESSIONS_DIR")
+            {
                 spec.allow_env.push("DEVIN_SESSIONS_DIR".to_string());
             }
-            if read_only_codex && !spec.allow_env.iter().any(|e| e == "CODEX_HOME") {
+            if codex_home_dir.is_some() && !spec.allow_env.iter().any(|e| e == "CODEX_HOME") {
                 spec.allow_env.push("CODEX_HOME".to_string());
             }
-            if read_only_qwen && !spec.allow_env.iter().any(|e| e == "QWEN_HOME") {
+            if qwen_home_dir.is_some() && !spec.allow_env.iter().any(|e| e == "QWEN_HOME") {
                 spec.allow_env.push("QWEN_HOME".to_string());
+            }
+            if claude_config_dir.is_some()
+                && !spec.allow_env.iter().any(|e| e == "CLAUDE_CONFIG_DIR")
+            {
+                spec.allow_env.push("CLAUDE_CONFIG_DIR".to_string());
             }
             for key in [
                 "CARGO_BUILD_JOBS",
@@ -1973,8 +1992,8 @@ pub fn build_launch_command_with_masks(
         }
     };
     cmd.current_dir(&effective_cwd);
-    if read_only_opencode {
-        cmd.env("OPENCODE_DB", ":memory:");
+    if let Some(db) = &opencode_db_val {
+        cmd.env("OPENCODE_DB", db);
     }
     if let Some(dir) = &devin_sessions_dir {
         cmd.env("DEVIN_SESSIONS_DIR", dir);
@@ -1984,6 +2003,9 @@ pub fn build_launch_command_with_masks(
     }
     if let Some(dir) = &qwen_home_dir {
         cmd.env("QWEN_HOME", dir);
+    }
+    if let Some(dir) = &claude_config_dir {
+        cmd.env("CLAUDE_CONFIG_DIR", dir);
     }
     cmd.env("NO_PROXY", "127.0.0.1,localhost,::1")
         .env("no_proxy", "127.0.0.1,localhost,::1");
@@ -2003,6 +2025,37 @@ pub fn build_launch_command_with_masks(
         });
     }
     Ok((cmd, policy_path))
+}
+
+/// All sandboxed turns keep `~/.claude` read-only so a prompt-injected agent cannot plant
+/// persistent hooks or permission rules outside Warden (F2). Seed an isolated writable
+/// `CLAUDE_CONFIG_DIR` under `~/.local/state/claude/home` with `0600` copies of credentials
+/// and settings so Claude Code can still write session/project state cleanly.
+fn prepare_claude_isolated_home() -> Option<PathBuf> {
+    let home = dirs::home_dir()?;
+    let src = home.join(".claude");
+    let dst = home.join(".local/state/claude/home");
+    let _ = std::fs::create_dir_all(&dst);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o700));
+    }
+    for name in [".credentials.json", "settings.json"] {
+        let from = src.join(name);
+        if !from.is_file() {
+            continue;
+        }
+        let to = dst.join(name);
+        if std::fs::copy(&from, &to).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&to, std::fs::Permissions::from_mode(0o600));
+            }
+        }
+    }
+    Some(dst)
 }
 
 /// Read-only Reviewer/Plan turns keep `~/.cline` read-only. Cline still needs a writable
@@ -2460,12 +2513,14 @@ async fn dispatch_cli_turn_once(
         append_permission_flags(&rt_lower, permission_mode, Some(cwd), &mut args);
 
         let read_only_turn = sandbox.policy.write_paths.is_empty() && !sandbox.policy.run_shell;
-        if read_only_turn && rt_lower == "cline" {
-            // Cline's default yolo mode adds a background-agent prompt that loops on
-            // `submit_and_exit`; plan mode keeps read-only turns interactive and read-only.
-            args.retain(|a| a != "--act");
-            if !args.iter().any(|a| a == "--plan") {
-                args.push("--plan".into());
+        if rt_lower == "cline" {
+            if read_only_turn {
+                // Cline's default yolo mode adds a background-agent prompt that loops on
+                // `submit_and_exit`; plan mode keeps read-only turns interactive and read-only.
+                args.retain(|a| a != "--act");
+                if !args.iter().any(|a| a == "--plan") {
+                    args.push("--plan".into());
+                }
             }
             if let Some(data_dir) = prepare_cline_read_only_data_dir() {
                 args.push("--data-dir".into());
@@ -2475,8 +2530,7 @@ async fn dispatch_cli_turn_once(
         if read_only_turn && rt_lower == "claude" {
             args.push("--no-session-persistence".into());
         }
-        if read_only_turn
-            && rt_lower == "crush"
+        if rt_lower == "crush"
             && let Some(home) = dirs::home_dir()
         {
             let data_dir = home.join(".local/state/crush/data");
@@ -4865,9 +4919,39 @@ mod sandbox_tests {
             "test-writable-db",
         )
         .unwrap();
+        let rw_envs: Vec<(String, Option<String>)> = rw_cmd
+            .as_std()
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|s| s.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        let rw_db = rw_envs
+            .iter()
+            .find(|(k, _)| k == "OPENCODE_DB")
+            .and_then(|(_, v)| v.as_deref());
         assert!(
-            !rw_cmd.as_std().get_envs().any(|(k, _)| k == "OPENCODE_DB"),
-            "writable opencode turn must keep its normal persistent DB"
+            rw_db.is_some_and(|p| p != ":memory:" && p.ends_with("opencode/opencode.db")),
+            "writable opencode turn must use an isolated persistent DB under ~/.local/state/opencode (keeping ~/.local/share/opencode read-only): {rw_envs:?}"
+        );
+        // F2: Verify writable turns also keep host CLI config dirs read-only.
+        let mut rw_claude_policy = WardenPolicySpec::for_worktree(Vec::new(), wt.clone());
+        apply_runtime_profile(
+            "claude",
+            Path::new("/usr/bin/env"),
+            SandboxNetworkMode::Strict,
+            &mut rw_claude_policy,
+        );
+        assert!(
+            !rw_claude_policy
+                .write_paths
+                .iter()
+                .any(|p| p.ends_with(".claude") || p.ends_with(".claude.json") || p.ends_with(".config/claude")),
+            "writable claude turn must keep host ~/.claude config read-only: {:?}",
+            rw_claude_policy.write_paths
         );
         let _ = std::fs::remove_dir_all(&wt);
     }

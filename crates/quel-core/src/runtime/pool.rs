@@ -52,7 +52,7 @@ fn env_max_daemons() -> usize {
 /// Append a pool/daemon lifecycle message to Quel's log file. Never write to stdout/stderr:
 /// the TUI owns the alternate screen and raw prints corrupt its borders.
 pub(crate) fn pool_log(message: impl AsRef<str>) {
-    let line = message.as_ref();
+    let line = crate::context::output_compressor::redact_secrets(message.as_ref());
     #[cfg(not(test))]
     {
         use std::io::Write;
@@ -63,12 +63,25 @@ pub(crate) fn pool_log(message: impl AsRef<str>) {
             .unwrap_or_else(|| std::env::temp_dir().join("quel-state"));
         let dir = base.join("quel").join("logs");
         if std::fs::create_dir_all(&dir).is_ok() {
-            let path = dir.join("pool.log");
-            if let Ok(mut file) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
+            #[cfg(unix)]
             {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+            }
+            let path = dir.join("pool.log");
+            let mut opts = std::fs::OpenOptions::new();
+            opts.create(true).append(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            if let Ok(mut file) = opts.open(&path) {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+                }
                 let _ = writeln!(
                     file,
                     "{} {line}",
@@ -1843,6 +1856,25 @@ pub async fn dispatch_acp_pooled_with_permission(
     bridge.set_client_policy(canonical_cwd.clone(), allow_write, allow_shell);
     let _ = tx.send(TurnEvent::Spawned { pid: daemon.pid }).await;
     let _turn_guard = daemon.begin_turn();
+    // F2: Guard git hooks & config (including linked worktrees) across every pooled ACP turn.
+    struct AcpGitHookGuard {
+        worktree: PathBuf,
+        snap: crate::security::GitHookSnapshot,
+    }
+    impl Drop for AcpGitHookGuard {
+        fn drop(&mut self) {
+            let tampered = self.snap.verify_and_restore(&self.worktree);
+            if !tampered.is_empty() {
+                pool_log(format!(
+                    "[security] restored tampered git hooks/config after pooled ACP turn: {tampered:?}"
+                ));
+            }
+        }
+    }
+    let _git_hook_guard = AcpGitHookGuard {
+        worktree: canonical_cwd.clone(),
+        snap: crate::security::GitHookSnapshot::capture(&canonical_cwd),
+    };
 
     let caps = match bridge.ensure_initialized().await {
         Ok(c) => c,
@@ -1966,7 +1998,7 @@ pub async fn dispatch_acp_pooled_with_permission(
             _ = cancel.cancelled() => {
                 let _ = bridge.notify("session/cancel", json!({ "sessionId": sid }));
                 bridge.cancel_request(prompt_id);
-                let partial = full_text.trim_end().to_string();
+                let partial = crate::context::output_compressor::redact_secrets(full_text.trim_end());
                 let _ = tx.send(TurnEvent::Cancelled { partial_text: partial.clone() }).await;
                 return Ok(PoolDispatchOutcome::Done(partial));
             }
@@ -1982,6 +2014,7 @@ pub async fn dispatch_acp_pooled_with_permission(
                         }
                         let update = params.get("update").unwrap_or(&Value::Null);
                         for ev in acp_update_to_events(update, &mut tool_names) {
+                            let ev = crate::security::redact_turn_event(ev);
                             if let TurnEvent::Delta(ref d) = ev {
                                 full_text.push_str(d);
                             }
@@ -1998,7 +2031,7 @@ pub async fn dispatch_acp_pooled_with_permission(
                 match res {
                     Ok(Ok(value)) => {
                         let stop = value.get("stopReason").and_then(|v| v.as_str()).unwrap_or("");
-                        let trimmed = full_text.trim_end().to_string();
+                        let trimmed = crate::context::output_compressor::redact_secrets(full_text.trim_end());
                         if stop == "cancelled" {
                             let _ = tx.send(TurnEvent::Cancelled { partial_text: trimmed.clone() }).await;
                             return Ok(PoolDispatchOutcome::Done(trimmed));
@@ -2065,6 +2098,25 @@ pub async fn dispatch_openai_compat_pooled_with_pool(
     };
     let _ = tx.send(TurnEvent::Spawned { pid: daemon.pid }).await;
     let _turn_guard = daemon.begin_turn();
+    // F2: Guard git hooks & config (including linked worktrees) across every pooled ACP turn.
+    struct AcpGitHookGuard {
+        worktree: PathBuf,
+        snap: crate::security::GitHookSnapshot,
+    }
+    impl Drop for AcpGitHookGuard {
+        fn drop(&mut self) {
+            let tampered = self.snap.verify_and_restore(&self.worktree);
+            if !tampered.is_empty() {
+                pool_log(format!(
+                    "[security] restored tampered git hooks/config after pooled ACP turn: {tampered:?}"
+                ));
+            }
+        }
+    }
+    let _git_hook_guard = AcpGitHookGuard {
+        worktree: canonical_cwd.clone(),
+        snap: crate::security::GitHookSnapshot::capture(&canonical_cwd),
+    };
     let client = daemon.http().clone();
     let base = daemon.base_url();
 
@@ -2168,6 +2220,7 @@ pub async fn dispatch_openai_compat_pooled_with_pool(
                             .and_then(openai_content_text)
                             && !delta.is_empty()
                         {
+                            let delta = crate::context::output_compressor::redact_secrets(&delta);
                             full_text.push_str(&delta);
                             let _ = tx.send(TurnEvent::Delta(delta)).await;
                         }
@@ -2176,7 +2229,8 @@ pub async fn dispatch_openai_compat_pooled_with_pool(
                             .and_then(|v| v.as_str())
                             && !reasoning.is_empty()
                         {
-                            let _ = tx.send(TurnEvent::Thinking(reasoning.to_string())).await;
+                            let reasoning = crate::context::output_compressor::redact_secrets(reasoning);
+                            let _ = tx.send(TurnEvent::Thinking(reasoning)).await;
                         }
                         if !content_type.contains("text/event-stream")
                             && let Some(full) = val
@@ -2184,6 +2238,7 @@ pub async fn dispatch_openai_compat_pooled_with_pool(
                                 .and_then(openai_content_text)
                             && !full.is_empty()
                         {
+                            let full = crate::context::output_compressor::redact_secrets(&full);
                             full_text.push_str(&full);
                             let _ = tx.send(TurnEvent::Delta(full)).await;
                             done = true;
@@ -2217,6 +2272,7 @@ pub async fn dispatch_openai_compat_pooled_with_pool(
                 .pointer("/choices/0/message/content")
                 .and_then(openai_content_text)
             {
+                let full = crate::context::output_compressor::redact_secrets(&full);
                 full_text.push_str(&full);
                 let _ = tx.send(TurnEvent::Delta(full)).await;
             }
@@ -2225,15 +2281,19 @@ pub async fn dispatch_openai_compat_pooled_with_pool(
                 .and_then(|v| v.get("message"))
                 .and_then(|v| v.as_str())
             {
-                anyhow::bail!("OpenAI-compatible daemon error: {err}");
+                anyhow::bail!(
+                    "OpenAI-compatible daemon error: {}",
+                    crate::context::output_compressor::redact_secrets(err)
+                );
             }
         } else if !text.trim().is_empty() {
-            full_text.push_str(text.trim());
-            let _ = tx.send(TurnEvent::Delta(text.trim().to_string())).await;
+            let safe = crate::context::output_compressor::redact_secrets(text.trim());
+            full_text.push_str(&safe);
+            let _ = tx.send(TurnEvent::Delta(safe)).await;
         }
     }
 
-    let trimmed = full_text.trim_end().to_string();
+    let trimmed = crate::context::output_compressor::redact_secrets(full_text.trim_end());
     let _ = tx
         .send(TurnEvent::ToolFinished {
             name: format!("{runtime}-pool"),

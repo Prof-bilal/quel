@@ -155,17 +155,19 @@ impl Tier1OllamaClient {
                     if let Some(delta) = parsed.message.and_then(|m| m.content)
                         && !delta.is_empty()
                     {
-                        full_text.push_str(&delta);
-                        let _ = tx.send(TurnEvent::Delta(delta)).await;
+                        let safe = crate::context::output_compressor::redact_secrets(&delta);
+                        full_text.push_str(&safe);
+                        let _ = tx.send(TurnEvent::Delta(safe)).await;
                     }
                     if parsed.done == Some(true) {
+                        let safe_full = crate::context::output_compressor::redact_secrets(&full_text);
                         let _ = tx
                             .send(TurnEvent::Finished {
-                                full_text: full_text.clone(),
+                                full_text: safe_full.clone(),
                                 model: model.to_string(),
                             })
                             .await;
-                        return Ok(full_text);
+                        return Ok(safe_full);
                     }
                 }
             }
@@ -178,18 +180,20 @@ impl Tier1OllamaClient {
                 && let Some(delta) = parsed.message.and_then(|m| m.content)
                 && !delta.is_empty()
             {
-                full_text.push_str(&delta);
-                let _ = tx.send(TurnEvent::Delta(delta)).await;
+                let safe = crate::context::output_compressor::redact_secrets(&delta);
+                full_text.push_str(&safe);
+                let _ = tx.send(TurnEvent::Delta(safe)).await;
             }
         }
 
+        let safe_full = crate::context::output_compressor::redact_secrets(&full_text);
         let _ = tx
             .send(TurnEvent::Finished {
-                full_text: full_text.clone(),
+                full_text: safe_full.clone(),
                 model: model.to_string(),
             })
             .await;
-        Ok(full_text)
+        Ok(safe_full)
     }
 }
 
@@ -487,18 +491,20 @@ pub async fn stream_native_http_cancellable_with_key(
             if let Ok(val) = serde_json::from_str::<serde_json::Value>(data)
                 && let Some(delta) = extract_sse_delta(&provider, &val)
             {
-                full_text.push_str(&delta);
-                let _ = tx.send(TurnEvent::Delta(delta)).await;
+                let safe = crate::context::output_compressor::redact_secrets(&delta);
+                full_text.push_str(&safe);
+                let _ = tx.send(TurnEvent::Delta(safe)).await;
             }
         }
     }
+    let safe_full = crate::context::output_compressor::redact_secrets(&full_text);
     let _ = tx
         .send(TurnEvent::Finished {
-            full_text: full_text.clone(),
+            full_text: safe_full.clone(),
             model: model.to_string(),
         })
         .await;
-    Ok(full_text)
+    Ok(safe_full)
 }
 
 #[cfg(test)]

@@ -111,9 +111,14 @@ impl AisSkillsLoader {
         };
 
         let actual_sha = format!("{:x}", Sha256::digest(content.as_bytes()));
-        if let Some(expected_sha) = self.lockfile_hashes.get(skill_id)
-            && &actual_sha != expected_sha
-        {
+        // N3: Fail closed — every skill must have a matching SHA-256 entry in `skills-lock.json`.
+        let Some(expected_sha) = self.lockfile_hashes.get(skill_id) else {
+            return SkillLoadOutcome::Quarantined {
+                id: skill_id.into(),
+                reason: "skill missing SHA-256 entry in skills-lock.json (fail-closed)".into(),
+            };
+        };
+        if &actual_sha != expected_sha {
             return SkillLoadOutcome::Quarantined {
                 id: skill_id.into(),
                 reason: format!("SHA-256 mismatch (expected {expected_sha}, got {actual_sha})"),
@@ -164,6 +169,14 @@ mod tests {
         std::fs::write(dir.join("rust-perf/SKILL.md"), "INJECTED PROMPT").unwrap();
         assert!(matches!(
             loader.load_skill("rust-perf"),
+            SkillLoadOutcome::Quarantined { .. }
+        ));
+
+        // Missing lockfile entry -> must fail closed and quarantine (N3)
+        std::fs::write(dir.join("skills-lock.json"), "{}").unwrap();
+        let unlocked = AisSkillsLoader::load_from_dir(&dir).unwrap();
+        assert!(matches!(
+            unlocked.load_skill("rust-perf"),
             SkillLoadOutcome::Quarantined { .. }
         ));
 

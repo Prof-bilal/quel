@@ -48,6 +48,10 @@ pub struct McpServerProcessState {
 pub struct QuelMcpMux {
     catalog: Arc<RwLock<Vec<CapabilityMeta>>>,
     bot_allowlist: Arc<RwLock<HashMap<String, Vec<String>>>>,
+    /// Per-bot transport bearer tokens (`token -> bot_handle`) preventing cross-bot impersonation (N3).
+    bot_tokens: Arc<RwLock<HashMap<String, String>>>,
+    /// Registered bot manifests used to enforce `guard_tool_call_for_bot` inside `handle_rpc` (N3).
+    registered_bots: Arc<RwLock<HashMap<String, Bot>>>,
     servers: Arc<RwLock<HashMap<String, McpServerProcessState>>>,
 }
 
@@ -62,8 +66,50 @@ impl QuelMcpMux {
         Self {
             catalog: Arc::new(RwLock::new(Vec::new())),
             bot_allowlist: Arc::new(RwLock::new(HashMap::new())),
+            bot_tokens: Arc::new(RwLock::new(HashMap::new())),
+            registered_bots: Arc::new(RwLock::new(HashMap::new())),
             servers: Arc::new(RwLock::new(HashMap::new())),
         }
+    }
+
+    /// Issue a per-bot secret bearer token and register the bot's least-privilege policy.
+    /// Pass this token only in that bot's Warden `allow_env` so sibling bots cannot impersonate it.
+    pub fn issue_bot_token(&self, bot: &Bot) -> String {
+        let token = format!(
+            "qmcp_{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        );
+        self.bot_tokens
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(token.clone(), bot.handle.clone());
+        self.registered_bots
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(bot.handle.clone(), bot.clone());
+        token
+    }
+
+    /// Register a bot's least-privilege policy so `handle_rpc` enforces `guard_tool_call_for_bot`.
+    pub fn register_bot_policy(&self, bot: &Bot) {
+        self.registered_bots
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(bot.handle.clone(), bot.clone());
+    }
+
+    /// Resolve a bearer token to its authenticated bot handle.
+    pub fn authenticate_token(&self, token: &str) -> Option<String> {
+        let trimmed = token.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        self.bot_tokens
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(trimmed)
+            .cloned()
     }
 
     /// Register an MCP server lazily (does NOT spawn on startup; spawns on first tool call).
@@ -240,14 +286,30 @@ impl QuelMcpMux {
                 "bot_handle": bot.handle,
                 "capability_id": capability_id
             }),
+            Some(&bot.handle),
         )
     }
 
     /// Handle a single JSON-RPC 2.0 request using the 4-tool progressive-disclosure contract.
     pub fn handle_rpc(&self, req: &Value) -> Value {
+        self.handle_rpc_for_bot(None, req)
+    }
+
+    /// Handle a single JSON-RPC 2.0 request with optional transport-authenticated bot identity.
+    pub fn handle_rpc_for_bot(&self, conn_bot: Option<&str>, req: &Value) -> Value {
         let id = req.get("id").cloned().unwrap_or(Value::Null);
         let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
         let params = req.get("params").unwrap_or(&Value::Null);
+
+        // Resolve authenticated caller identity: connection-bound identity > bearer token.
+        let token_bot = params
+            .get("auth_token")
+            .or_else(|| params.pointer("/arguments/_auth_token"))
+            .and_then(|v| v.as_str())
+            .and_then(|tok| self.authenticate_token(tok));
+        let authenticated_bot = conn_bot
+            .map(str::to_string)
+            .or(token_bot);
 
         match method {
             "tools/list" => json!({
@@ -265,7 +327,7 @@ impl QuelMcpMux {
             "tools/call" => {
                 let tool = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
                 let args = params.get("arguments").unwrap_or(&Value::Null);
-                let result = self.dispatch_tool(tool, args);
+                let result = self.dispatch_tool(tool, args, authenticated_bot.as_deref());
                 json!({ "jsonrpc": "2.0", "id": id, "result": result })
             }
             _ => json!({
@@ -276,18 +338,28 @@ impl QuelMcpMux {
         }
     }
 
-    fn dispatch_tool(&self, tool: &str, args: &Value) -> Value {
+    fn dispatch_tool(&self, tool: &str, args: &Value, authenticated_bot: Option<&str>) -> Value {
         let query = args
             .get("query")
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_lowercase();
         let catalog = self.catalog.read().unwrap_or_else(|e| e.into_inner());
+        let registered = self.registered_bots.read().unwrap_or_else(|e| e.into_inner());
+        let caller_bot_obj = authenticated_bot.and_then(|h| registered.get(h));
 
         match tool {
             "discover_capabilities" => {
                 let hits: Vec<Value> = catalog
                     .iter()
+                    .filter(|c| {
+                        caller_bot_obj.is_none_or(|b| {
+                            matches!(
+                                guard_tool_call_for_bot(b, &c.id, None),
+                                ToolGuardDecision::Allowed
+                            )
+                        })
+                    })
                     .filter(|c| {
                         query.is_empty()
                             || c.id.to_lowercase().contains(&query)
@@ -305,15 +377,22 @@ impl QuelMcpMux {
                     .find(|c| c.kind == "skill" && c.id == skill_id)
                 {
                     let content = cap.content.as_deref().unwrap_or("");
-                    if let Some(expected_sha) = &cap.sha256 {
-                        let actual = format!("{:x}", Sha256::digest(content.as_bytes()));
-                        if &actual != expected_sha {
-                            return json!({
-                                "error": "sha256_mismatch",
-                                "quarantined": true,
-                                "skill_id": skill_id
-                            });
-                        }
+                    // N3: Fail closed — skills MUST carry a non-empty lockfile SHA-256.
+                    let Some(expected_sha) = cap.sha256.as_deref().filter(|s| !s.trim().is_empty())
+                    else {
+                        return json!({
+                            "error": "missing_sha256",
+                            "quarantined": true,
+                            "skill_id": skill_id
+                        });
+                    };
+                    let actual = format!("{:x}", Sha256::digest(content.as_bytes()));
+                    if actual != expected_sha {
+                        return json!({
+                            "error": "sha256_mismatch",
+                            "quarantined": true,
+                            "skill_id": skill_id
+                        });
                     }
                     json!({ "skill_id": cap.id, "content": content, "verified": true })
                 } else {
@@ -324,6 +403,14 @@ impl QuelMcpMux {
                 let hits: Vec<Value> = catalog
                     .iter()
                     .filter(|c| c.kind == "mcp_tool")
+                    .filter(|c| {
+                        caller_bot_obj.is_none_or(|b| {
+                            matches!(
+                                guard_tool_call_for_bot(b, &c.id, None),
+                                ToolGuardDecision::Allowed
+                            )
+                        })
+                    })
                     .filter(|c| {
                         query.is_empty()
                             || c.id.to_lowercase().contains(&query)
@@ -341,14 +428,52 @@ impl QuelMcpMux {
                 json!({ "tools": hits })
             }
             "call_capability" => {
-                let bot = args
+                let tokens_enforced = !self
+                    .bot_tokens
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_empty();
+                let claimed_bot = args
                     .get("bot_handle")
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
+                // N3: When per-bot tokens are active, never trust caller-supplied `bot_handle`
+                // from JSON-RPC arguments; bind strictly to the authenticated token/connection.
+                let bot = match authenticated_bot {
+                    Some(auth_handle) => {
+                        if !claimed_bot.is_empty() && claimed_bot != auth_handle {
+                            return json!({
+                                "error": "bot_impersonation_blocked",
+                                "message": format!("Authenticated caller `{auth_handle}` cannot impersonate `{claimed_bot}`")
+                            });
+                        }
+                        auth_handle
+                    }
+                    None if tokens_enforced => {
+                        return json!({
+                            "error": "unauthorized_bot",
+                            "message": "Missing or invalid per-bot MCP auth token"
+                        });
+                    }
+                    None => claimed_bot,
+                };
                 let cap_id = args
                     .get("capability_id")
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
+                let target_path = args.get("target_path").and_then(|v| v.as_str()).map(Path::new);
+                // N3: Always enforce `guard_tool_call_for_bot` when bot policy is registered.
+                if let Some(bot_policy) = registered.get(bot)
+                    && let ToolGuardDecision::PermissionDenied { tool, reason } =
+                        guard_tool_call_for_bot(bot_policy, cap_id, target_path)
+                {
+                    return json!({
+                        "error": "PermissionDenied",
+                        "tool": tool,
+                        "bot_handle": bot,
+                        "message": reason
+                    });
+                }
                 let allowed = self
                     .bot_allowlist
                     .read()
@@ -409,12 +534,33 @@ impl QuelMcpMux {
 
         let (reader, mut writer) = stream.into_split();
         let mut lines = BufReader::new(reader).lines();
+        let mut conn_bot: Option<String> = None;
         while let Ok(Some(line)) = lines.next_line().await {
             if line.len() > 256 * 1024 {
                 break;
             }
             if let Ok(req) = serde_json::from_str::<Value>(&line) {
-                let resp = self.handle_rpc(&req);
+                let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                let resp = if method == "quel/authenticate" {
+                    let id = req.get("id").cloned().unwrap_or(Value::Null);
+                    let tok = req
+                        .pointer("/params/token")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    match self.authenticate_token(tok) {
+                        Some(handle) => {
+                            conn_bot = Some(handle.clone());
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "ok": true, "bot_handle": handle } })
+                        }
+                        None => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32001, "message": "Invalid bot auth token" }
+                        }),
+                    }
+                } else {
+                    self.handle_rpc_for_bot(conn_bot.as_deref(), &req)
+                };
                 let mut out = serde_json::to_string(&resp)?;
                 out.push('\n');
                 writer.write_all(out.as_bytes()).await?;
@@ -552,5 +698,67 @@ mod tests {
         assert_eq!(reaped, vec!["github".to_string()]);
         assert!(!mux.is_server_spawned("github"));
         assert!(mux.is_server_spawned("postgres"));
+    }
+
+    #[test]
+    fn mcp_mux_blocks_bot_impersonation_and_unhashed_skills() {
+        let mux = QuelMcpMux::new();
+        mux.register_capability(CapabilityMeta {
+            id: "unhashed-skill".into(),
+            kind: "skill".into(),
+            summary: "Missing hash".into(),
+            sha256: None,
+            content: Some("body".into()),
+            server_id: None,
+        });
+        let unhashed = mux.handle_rpc(&json!({
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "load_skill", "arguments": { "skill_id": "unhashed-skill" } }
+        }));
+        assert_eq!(unhashed["result"]["error"], "missing_sha256");
+        assert_eq!(unhashed["result"]["quarantined"], true);
+
+        let make_bot = |name: &str, handle: &str, role: crate::models::BotRole| Bot {
+            name: name.into(),
+            handle: handle.into(),
+            role,
+            pool: crate::models::PoolState::Cold,
+            runtime: "claude".into(),
+            provider: "claude".into(),
+            model: "claude-sonnet-4-6".into(),
+            effort: "high".into(),
+            worktree: ".".into(),
+            rss_mib: 0.0,
+            status_text: "Ready".into(),
+            instructions: String::new(),
+            powers: role.default_powers(),
+            avatar: role.default_avatar().into(),
+        };
+        let builder = make_bot("Builder", "@builder", crate::models::BotRole::CodingBuilder);
+        let reviewer = make_bot("Reviewer", "@reviewer", crate::models::BotRole::Reviewer);
+        let _builder_tok = mux.issue_bot_token(&builder);
+        let reviewer_tok = mux.issue_bot_token(&reviewer);
+        mux.allow_bot_capability("@builder", "run_shell");
+
+        // Unauthenticated call is rejected once tokens are issued.
+        let no_tok = mux.handle_rpc(&json!({
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "call_capability", "arguments": { "bot_handle": "@builder", "capability_id": "run_shell" } }
+        }));
+        assert_eq!(no_tok["result"]["error"], "unauthorized_bot");
+
+        // Reviewer cannot impersonate @builder using its own token.
+        let spoof = mux.handle_rpc(&json!({
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "auth_token": reviewer_tok,
+                "name": "call_capability",
+                "arguments": { "bot_handle": "@builder", "capability_id": "run_shell" }
+            }
+        }));
+        assert_eq!(spoof["result"]["error"], "bot_impersonation_blocked");
     }
 }

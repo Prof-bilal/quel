@@ -4,7 +4,6 @@
 use anyhow::{Context, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HealCommit {
@@ -32,7 +31,7 @@ impl AbilityHistory {
             ensure_info_exclude(repo_root, ".quel/abilities/")?;
         }
         if !self.abilities_dir.join(".git").exists() {
-            let status = Command::new("git")
+            let status = crate::security::safe_git_command()
                 .arg("-C")
                 .arg(&self.abilities_dir)
                 .args(["init", "-q"])
@@ -41,12 +40,12 @@ impl AbilityHistory {
             if !status.success() {
                 anyhow::bail!("git init failed in {}", self.abilities_dir.display());
             }
-            let _ = Command::new("git")
+            let _ = crate::security::safe_git_command()
                 .arg("-C")
                 .arg(&self.abilities_dir)
                 .args(["config", "user.name", "Quel Ability Engine"])
                 .status();
-            let _ = Command::new("git")
+            let _ = crate::security::safe_git_command()
                 .arg("-C")
                 .arg(&self.abilities_dir)
                 .args(["config", "user.email", "abilities@quel.local"])
@@ -56,7 +55,7 @@ impl AbilityHistory {
     }
 
     fn git_out(&self, args: &[&str]) -> Result<String> {
-        let out = Command::new("git")
+        let out = crate::security::safe_git_command()
             .arg("-C")
             .arg(&self.abilities_dir)
             .args(args)

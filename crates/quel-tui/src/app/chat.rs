@@ -2095,6 +2095,9 @@ impl App {
                 })
                 .or_else(|| self.resolved_active_bot())
                 .unwrap_or_else(|| "@bot".into());
+            // F1: External CLIs emit `ToolStarted` *after* starting the tool inside Warden;
+            // the UI card is observational (clearly labeled "running in Warden · Esc stops")
+            // while Warden enforces the OS sandbox boundary and Reject sends a pivot instruction.
             let _ = self.request_action_approval(thread_id.to_string(), bot_handle, action);
         }
 

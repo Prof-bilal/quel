@@ -3,7 +3,6 @@
 
 use anyhow::{Context, Result};
 use std::path::Path;
-use std::process::Command;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MergePreview {
@@ -15,7 +14,7 @@ pub struct MergePreview {
 }
 
 fn git(repo_root: &Path, args: &[&str]) -> Result<String> {
-    let out = Command::new("git")
+    let out = crate::security::safe_git_command()
         .arg("-C")
         .arg(repo_root)
         .args(args)
@@ -84,7 +83,7 @@ pub fn preview_merge(repo_root: &Path, branch: &str) -> Result<MergePreview> {
     }
 
     // Dry-run conflict check using `git merge-tree --write-tree` (non-destructive).
-    let merge_tree = Command::new("git")
+    let merge_tree = crate::security::safe_git_command()
         .arg("-C")
         .arg(repo_root)
         .args(["merge-tree", "--write-tree", "--", "HEAD", &target])

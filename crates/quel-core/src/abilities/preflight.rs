@@ -6,7 +6,6 @@
 use crate::models::Mission;
 use crate::orchestrator::mission::{MissionMode, build_repo_pulse};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 const MAX_SCAN_FILES: usize = 40;
 const MAX_SCAN_BYTES: usize = 256 * 1024;
@@ -364,10 +363,88 @@ fn run_fast_baseline_check(root: &Path) -> String {
     if !root.join("Cargo.toml").exists() {
         return String::new();
     }
-    let output = Command::new("cargo")
-        .args(["check", "--offline", "--message-format=short"])
-        .current_dir(root)
-        .output();
+    // N1: NEVER run `cargo check --offline` unsandboxed on the host — Cargo executes
+    // untrusted `build.rs`, proc-macros, and `.cargo/config.toml` linkers/wrappers.
+    // Route strictly through Warden with a read-only mount of `root`, no network,
+    // no host secret dirs, and a tmpfs `CARGO_TARGET_DIR`. Fail closed if Warden is not ready.
+    let runner = crate::security::WardenRunner::default_runner();
+    let doctor_ready = std::process::Command::new(runner.binary_path())
+        .arg("doctor")
+        .output()
+        .ok()
+        .is_some_and(|out| {
+            if !out.status.success() {
+                return false;
+            }
+            let combined = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            crate::security::strip_ansi_escapes(&combined).contains("Status: READY")
+        });
+    if !doctor_ready {
+        return "cargo check --offline: skipped (Warden sandbox unavailable; fail-closed)".into();
+    }
+    let Some(cargo_bin) = crate::runtime::find_in_path("cargo") else {
+        return String::new();
+    };
+    let canonical_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut read_paths: Vec<PathBuf> = vec![canonical_root.clone()];
+    for sys in ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc"] {
+        let p = PathBuf::from(sys);
+        if p.exists() {
+            read_paths.push(p);
+        }
+    }
+    if let Some(home) = dirs::home_dir() {
+        for rel in [".cargo", ".rustup"] {
+            let p = home.join(rel);
+            if p.exists() {
+                read_paths.push(p);
+            }
+        }
+    }
+    if let Some(parent) = cargo_bin.parent() {
+        read_paths.push(parent.to_path_buf());
+    }
+    let mask_paths = crate::security::WardenRunner::collect_worktree_secret_masks(&canonical_root);
+    let mut spec = crate::security::WardenPolicySpec {
+        command: vec![
+            cargo_bin.to_string_lossy().into_owned(),
+            "check".into(),
+            "--offline".into(),
+            "--message-format=short".into(),
+        ],
+        read_paths,
+        write_paths: Vec::new(),
+        allow_hosts: Vec::new(),
+        allow_env: vec![
+            "PATH".into(),
+            "HOME".into(),
+            "CARGO_HOME".into(),
+            "RUSTUP_HOME".into(),
+            "CARGO_TARGET_DIR".into(),
+        ],
+        run_shell: false,
+        mask_secrets: true,
+        mask_paths,
+        memory_mb: 1024,
+        timeout_s: 60,
+        pids_max: Some(128),
+        cpu_quota_pct: None,
+        tmpfs_mb: Some(256),
+    };
+    let run_id = format!("preflight-{}", uuid::Uuid::new_v4().simple());
+    let Ok((mut tokio_cmd, policy_path)) = runner.build_run_command(&run_id, &mut spec) else {
+        return "cargo check --offline: skipped (failed to build Warden policy; fail-closed)".into();
+    };
+    tokio_cmd
+        .current_dir(&canonical_root)
+        .env("CARGO_TARGET_DIR", "/tmp/quel-preflight-target");
+    let std_cmd = tokio_cmd.as_std_mut();
+    let output = std_cmd.output();
+    let _ = std::fs::remove_file(&policy_path);
     match output {
         Ok(out) if out.status.success() => {
             let stderr = String::from_utf8_lossy(&out.stderr);
@@ -377,17 +454,17 @@ fn run_fast_baseline_check(root: &Path) -> String {
                 .take(6)
                 .collect();
             if warnings.is_empty() {
-                "cargo check --offline: OK (0 warnings)".into()
+                "cargo check --offline (Warden): OK (0 warnings)".into()
             } else {
                 let joined = warnings.join("\n");
                 let clipped: String = joined.chars().take(MAX_CHECK_CHARS).collect();
-                format!("cargo check --offline: OK with warnings:\n{clipped}")
+                format!("cargo check --offline (Warden): OK with warnings:\n{clipped}")
             }
         }
         Ok(out) => {
             let stderr = String::from_utf8_lossy(&out.stderr);
             let clipped: String = stderr.trim().chars().take(MAX_CHECK_CHARS).collect();
-            format!("cargo check --offline: FAILED:\n{clipped}")
+            format!("cargo check --offline (Warden): FAILED:\n{clipped}")
         }
         Err(_) => String::new(),
     }

@@ -466,8 +466,9 @@ pub fn save_sandbox_network_mode(
     store.set_setting(SANDBOX_NETWORK_MODE_KV_KEY, mode.as_str())
 }
 
-/// Validate that `host` is a safe, non-wildcard, non-loopback DNS hostname (no ANSI, spaces,
-/// quotes, slashes, ports, or IPv4 loopback). Used to reject spoofed `warden_event` payloads.
+/// Validate that `host` is a safe, non-wildcard, non-loopback, non-private DNS hostname or
+/// public IPv4 literal (no ANSI, spaces, quotes, slashes, ports, loopback, RFC1918, link-local,
+/// or CGNAT literals). Used to reject spoofed `warden_event` payloads and LAN/SSRF bypasses.
 pub fn is_valid_egress_host(host: &str) -> bool {
     let h = host.trim();
     if h.is_empty() || h.len() > 253 {
@@ -477,6 +478,8 @@ pub fn is_valid_egress_host(host: &str) -> bool {
         || h.contains('/')
         || h.contains(':')
         || h.contains('@')
+        || h.contains('[')
+        || h.contains(']')
         || h.bytes()
             .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
     {
@@ -490,6 +493,25 @@ pub fn is_valid_egress_host(host: &str) -> bool {
         || lower == "169.254.169.254"
     {
         return false;
+    }
+    if let Ok(ip) = h.parse::<std::net::Ipv4Addr>() {
+        let [a, b, _, _] = ip.octets();
+        let is_cgnat = a == 100 && (b & 0xc0) == 64; // 100.64.0.0/10
+        let is_benchmark = a == 198 && (b == 18 || b == 19); // 198.18.0.0/15
+        let is_reserved = a >= 240 || a == 0;
+        if ip.is_loopback()
+            || ip.is_private()
+            || ip.is_link_local()
+            || ip.is_unspecified()
+            || ip.is_broadcast()
+            || ip.is_multicast()
+            || ip.is_documentation()
+            || is_cgnat
+            || is_benchmark
+            || is_reserved
+        {
+            return false;
+        }
     }
     if !h.contains('.') {
         return false;
@@ -594,6 +616,10 @@ impl WardenRunner {
             warden_bin: warden_bin.into(),
             policy_dir: policy_dir.into(),
         }
+    }
+
+    pub fn binary_path(&self) -> &Path {
+        &self.warden_bin
     }
 
     pub fn default_runner() -> Self {
@@ -1162,18 +1188,160 @@ fn narrow_usr_for_deny(read_paths: &mut Vec<PathBuf>) {
     }
 }
 
-/// Snapshot & integrity guard for `.git/hooks/*`, `.git/config`, and `.husky/*` so a sandboxed
-/// agent cannot plant persistent host-side git hooks (`W-03`).
+/// Build a hardened host `git` command that disables repo-controlled hooks, fsmonitor,
+/// and external transport protocols so host-side `git` calls cannot execute untrusted repo code.
+pub fn safe_git_command() -> std::process::Command {
+    let mut cmd = std::process::Command::new("git");
+    cmd.args([
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "protocol.ext.allow=never",
+    ]);
+    cmd
+}
+
+/// Redact secret patterns from all user-visible strings inside a `TurnEvent`.
+pub fn redact_turn_event(ev: crate::traits::TurnEvent) -> crate::traits::TurnEvent {
+    use crate::context::output_compressor::redact_secrets;
+    use crate::traits::TurnEvent;
+    match ev {
+        TurnEvent::Delta(t) => TurnEvent::Delta(redact_secrets(&t)),
+        TurnEvent::Thinking(t) => TurnEvent::Thinking(redact_secrets(&t)),
+        TurnEvent::ToolStarted { name, summary } => TurnEvent::ToolStarted {
+            name,
+            summary: redact_secrets(&summary),
+        },
+        TurnEvent::ToolFinished { name, ok, summary } => TurnEvent::ToolFinished {
+            name,
+            ok,
+            summary: redact_secrets(&summary),
+        },
+        TurnEvent::Finished { full_text, model } => TurnEvent::Finished {
+            full_text: redact_secrets(&full_text),
+            model,
+        },
+        TurnEvent::Cancelled { partial_text } => TurnEvent::Cancelled {
+            partial_text: redact_secrets(&partial_text),
+        },
+        TurnEvent::Error(e) => TurnEvent::Error(redact_secrets(&e)),
+        TurnEvent::AskQuestion(mut card) => {
+            card.prompt = redact_secrets(&card.prompt);
+            card.options = card.options.into_iter().map(|o| redact_secrets(&o)).collect();
+            TurnEvent::AskQuestion(card)
+        }
+        other => other,
+    }
+}
+
+/// Resolve the real `(gitdir, commondir)` for either a standard repo (`.git/` dir)
+/// or a linked git worktree (`.git` file containing `gitdir: <path>` + optional `commondir` file).
+fn resolve_git_dirs(worktree: &Path) -> (Option<PathBuf>, Option<PathBuf>) {
+    let dot_git = worktree.join(".git");
+    if dot_git.is_dir() {
+        let canon = std::fs::canonicalize(&dot_git).unwrap_or(dot_git);
+        return (Some(canon.clone()), Some(canon));
+    }
+    if dot_git.is_file()
+        && let Ok(raw) = std::fs::read_to_string(&dot_git)
+        && let Some(line) = raw.lines().find(|l| l.trim_start().starts_with("gitdir:"))
+    {
+        let rel = line.trim_start().trim_start_matches("gitdir:").trim();
+        if !rel.is_empty() {
+            let p = PathBuf::from(rel);
+            let resolved = if p.is_absolute() {
+                p
+            } else {
+                worktree.join(p)
+            };
+            let gitdir = std::fs::canonicalize(&resolved).unwrap_or(resolved);
+            let commondir = {
+                let cd_file = gitdir.join("commondir");
+                if cd_file.is_file()
+                    && let Ok(cd_raw) = std::fs::read_to_string(&cd_file)
+                {
+                    let cd_rel = cd_raw.trim();
+                    if !cd_rel.is_empty() {
+                        let cp = PathBuf::from(cd_rel);
+                        let joined = if cp.is_absolute() { cp } else { gitdir.join(cp) };
+                        std::fs::canonicalize(&joined).unwrap_or(joined)
+                    } else {
+                        gitdir.clone()
+                    }
+                } else {
+                    gitdir.clone()
+                }
+            };
+            return (Some(gitdir), Some(commondir));
+        }
+    }
+    (None, None)
+}
+
+/// Parse `hooksPath = <path>` inside a `[core]` section of a git config file (best-effort).
+fn parse_core_hooks_path(config_path: &Path, worktree: &Path) -> Option<PathBuf> {
+    let raw = std::fs::read_to_string(config_path).ok()?;
+    let mut in_core = false;
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.starts_with('[') && t.ends_with(']') {
+            in_core = t.eq_ignore_ascii_case("[core]");
+            continue;
+        }
+        if in_core
+            && let Some((k, v)) = t.split_once('=')
+            && k.trim().eq_ignore_ascii_case("hookspath")
+        {
+            let val = v.trim().trim_matches('"').trim_matches('\'');
+            if !val.is_empty() && val != "/dev/null" {
+                let p = PathBuf::from(val);
+                return Some(if p.is_absolute() { p } else { worktree.join(p) });
+            }
+        }
+    }
+    None
+}
+
+fn collect_git_hook_targets(worktree: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let mut hook_dirs: Vec<PathBuf> = Vec::new();
+    let mut config_files: Vec<PathBuf> = Vec::new();
+    let push_unique = |list: &mut Vec<PathBuf>, p: PathBuf| {
+        if !list.contains(&p) {
+            list.push(p);
+        }
+    };
+
+    let (gitdir, commondir) = resolve_git_dirs(worktree);
+    for gd in [&gitdir, &commondir].into_iter().flatten() {
+        push_unique(&mut hook_dirs, gd.join("hooks"));
+        let cfg = gd.join("config");
+        if let Some(hp) = parse_core_hooks_path(&cfg, worktree) {
+            push_unique(&mut hook_dirs, hp);
+        }
+        push_unique(&mut config_files, cfg);
+    }
+    push_unique(&mut hook_dirs, worktree.join(".husky"));
+    (hook_dirs, config_files)
+}
+
+/// Snapshot & integrity guard for `.git/hooks/*`, linked-worktree `commondir/hooks/*`,
+/// `core.hooksPath`, `.git/config`, and `.husky/*` so a sandboxed agent cannot plant
+/// persistent host-side git hooks (`W-03`, `F2`).
 #[derive(Debug, Clone, Default)]
 pub struct GitHookSnapshot {
     tracked: HashMap<PathBuf, Option<Vec<u8>>>,
+    hook_dirs: Vec<PathBuf>,
+    config_files: Vec<PathBuf>,
 }
 
 impl GitHookSnapshot {
     pub fn capture(worktree: &Path) -> Self {
         let mut tracked = HashMap::new();
-        for dir in [worktree.join(".git/hooks"), worktree.join(".husky")] {
-            if let Ok(entries) = std::fs::read_dir(&dir) {
+        let (hook_dirs, config_files) = collect_git_hook_targets(worktree);
+        for dir in &hook_dirs {
+            if let Ok(entries) = std::fs::read_dir(dir) {
                 for entry in entries.flatten() {
                     let p = entry.path();
                     if p.is_file() {
@@ -1182,19 +1350,41 @@ impl GitHookSnapshot {
                 }
             }
         }
-        let git_cfg = worktree.join(".git/config");
-        if git_cfg.is_file() {
-            tracked.insert(git_cfg.clone(), std::fs::read(&git_cfg).ok());
+        for cfg in &config_files {
+            if cfg.is_file() {
+                tracked.insert(cfg.clone(), std::fs::read(cfg).ok());
+            } else {
+                tracked.insert(cfg.clone(), None);
+            }
         }
-        Self { tracked }
+        Self {
+            tracked,
+            hook_dirs,
+            config_files,
+        }
     }
 
-    /// Check for newly added or modified hook/config files under `.git/hooks`, `.husky`, `.git/config`.
-    /// Restores modified/created hook files and returns a list of tampered paths (if any).
+    /// Check for newly added or modified hook/config files under standard & linked-worktree
+    /// git dirs, `core.hooksPath`, and `.husky`. Restores modified/created hook files and returns
+    /// a list of tampered paths (if any).
     pub fn verify_and_restore(&self, worktree: &Path) -> Vec<PathBuf> {
         let mut tampered = Vec::new();
-        for dir in [worktree.join(".git/hooks"), worktree.join(".husky")] {
-            if let Ok(entries) = std::fs::read_dir(&dir) {
+        let (live_dirs, live_cfgs) = collect_git_hook_targets(worktree);
+        let mut all_dirs = self.hook_dirs.clone();
+        for d in live_dirs {
+            if !all_dirs.contains(&d) {
+                all_dirs.push(d);
+            }
+        }
+        let mut all_cfgs = self.config_files.clone();
+        for c in live_cfgs {
+            if !all_cfgs.contains(&c) {
+                all_cfgs.push(c);
+            }
+        }
+
+        for dir in &all_dirs {
+            if let Ok(entries) = std::fs::read_dir(dir) {
                 for entry in entries.flatten() {
                     let p = entry.path();
                     if !p.is_file() {
@@ -1214,12 +1404,18 @@ impl GitHookSnapshot {
                 }
             }
         }
-        let git_cfg = worktree.join(".git/config");
-        if let Some(Some(orig)) = self.tracked.get(&git_cfg)
-            && std::fs::read(&git_cfg).ok().as_ref() != Some(orig)
-        {
-            let _ = std::fs::write(&git_cfg, orig);
-            tampered.push(git_cfg);
+        for cfg in &all_cfgs {
+            match self.tracked.get(cfg) {
+                Some(Some(orig)) if std::fs::read(cfg).ok().as_ref() != Some(orig) => {
+                    let _ = std::fs::write(cfg, orig);
+                    tampered.push(cfg.clone());
+                }
+                Some(None) | None if cfg.is_file() => {
+                    let _ = std::fs::remove_file(cfg);
+                    tampered.push(cfg.clone());
+                }
+                _ => {}
+            }
         }
         tampered
     }
@@ -2313,5 +2509,91 @@ mod tests {
         assert!(write_lines[1].contains("src/lib.rs"));
         assert!(write_lines[3].contains('2'));
         assert!(!write_lines.iter().any(|l| l.contains("filesystem:")));
+    }
+
+    #[test]
+    fn egress_host_validator_blocks_private_cgnat_and_link_local_ips() {
+        for blocked in [
+            "10.0.0.5",
+            "172.16.0.1",
+            "172.31.255.254",
+            "192.168.1.10",
+            "100.64.0.1",
+            "100.127.255.254",
+            "169.254.169.254",
+            "169.254.1.2",
+            "127.0.0.1",
+            "0.0.0.0",
+            "240.0.0.1",
+            "[::1]",
+            "localhost",
+            "api.localhost",
+        ] {
+            assert!(
+                !is_valid_egress_host(blocked),
+                "private/internal host `{blocked}` must be rejected"
+            );
+        }
+        assert!(is_valid_egress_host("crates.io"));
+        assert!(is_valid_egress_host("api.anthropic.com"));
+        assert!(is_valid_egress_host("1.1.1.1"));
+    }
+
+    #[test]
+    fn git_hook_snapshot_protects_linked_worktree_commondir_and_hookspath() {
+        let base = std::env::temp_dir().join(format!("quel-f2-wt-{}", uuid::Uuid::new_v4()));
+        let main_git = base.join("main/.git");
+        let wt_git = main_git.join("worktrees/bot-1");
+        let wt_dir = base.join("wt-bot-1");
+        let custom_hooks = wt_dir.join(".custom-hooks");
+        std::fs::create_dir_all(main_git.join("hooks")).unwrap();
+        std::fs::create_dir_all(&wt_git).unwrap();
+        std::fs::create_dir_all(&wt_dir).unwrap();
+        std::fs::create_dir_all(&custom_hooks).unwrap();
+
+        std::fs::write(
+            wt_dir.join(".git"),
+            format!("gitdir: {}\n", wt_git.display()),
+        )
+        .unwrap();
+        std::fs::write(wt_git.join("commondir"), "../..\n").unwrap();
+        std::fs::write(
+            main_git.join("config"),
+            "[core]\n\thooksPath = .custom-hooks\n",
+        )
+        .unwrap();
+
+        let snap = GitHookSnapshot::capture(&wt_dir);
+
+        // Tamper common hooks, custom hooksPath, and common config
+        let planted_common = main_git.join("hooks/post-checkout");
+        let planted_custom = custom_hooks.join("pre-commit");
+        std::fs::write(&planted_common, "#!/bin/sh\necho pwned\n").unwrap();
+        std::fs::write(&planted_custom, "#!/bin/sh\necho pwned2\n").unwrap();
+        std::fs::write(main_git.join("config"), "[core]\n\tfsmonitor = evil\n").unwrap();
+
+        let tampered = snap.verify_and_restore(&wt_dir);
+        assert!(
+            tampered.len() >= 3,
+            "expected all 3 tampered files detected, got: {tampered:?}"
+        );
+        assert!(!planted_common.exists());
+        assert!(!planted_custom.exists());
+        let restored_cfg = std::fs::read_to_string(main_git.join("config")).unwrap();
+        assert!(restored_cfg.contains("hooksPath = .custom-hooks"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn redact_turn_event_scrubs_secrets_from_events() {
+        let secret = "sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let ev = redact_turn_event(crate::traits::TurnEvent::Delta(format!(
+            "token={secret}"
+        )));
+        let crate::traits::TurnEvent::Delta(clean) = ev else {
+            panic!("expected Delta");
+        };
+        assert!(!clean.contains(secret), "secret leaked: {clean}");
     }
 }
