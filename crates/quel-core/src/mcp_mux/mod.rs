@@ -77,6 +77,9 @@ struct SharedStdioUpstream {
 /// 3. `search_tools` (names + 1-line summaries, 0 spawns)
 /// 4. `describe_tool` (full cached JSON Schema for ONE tool, 0 spawns)
 /// 5. `call_capability` (default-deny per-bot allowlist + Tier-0 Rust / Tier-1 HTTP / Tier-2 Lazy Stdio)
+type StdioUpstreamMap =
+    Arc<RwLock<HashMap<String, Arc<OnceCell<Arc<AsyncMutex<SharedStdioUpstream>>>>>>>;
+
 #[derive(Clone)]
 pub struct QuelMcpMux {
     catalog: Arc<RwLock<Vec<CapabilityMeta>>>,
@@ -87,7 +90,7 @@ pub struct QuelMcpMux {
     registered_bots: Arc<RwLock<HashMap<String, Bot>>>,
     servers: Arc<RwLock<HashMap<String, McpServerProcessState>>>,
     /// Coalesced lazy stdio upstream handles keyed by `server_id` (max 1 process per MCP across 15 agents).
-    stdio_upstreams: Arc<RwLock<HashMap<String, Arc<OnceCell<Arc<AsyncMutex<SharedStdioUpstream>>>>>>>,
+    stdio_upstreams: StdioUpstreamMap,
     store: Arc<RwLock<Option<QuelStore>>>,
     secrets: Arc<RwLock<Option<Arc<dyn SecretStore>>>>,
     worktree_root: Arc<RwLock<PathBuf>>,
@@ -143,7 +146,7 @@ impl QuelMcpMux {
     pub fn hydrate_from_store(&self, store: &QuelStore) {
         // 1. Register the 6 Tier-0 native Rust built-in MCP servers & tools (0 MiB).
         for id in NATIVE_RUST_MCP_IDS {
-            self.register_lazy_server_config(*id, "native_rust", &format!("builtin://{id}"), "");
+            self.register_lazy_server_config(id, "native_rust", &format!("builtin://{id}"), "");
         }
         let mut catalog = self.catalog.write().unwrap_or_else(|e| e.into_inner());
         for cap in native_builtin_capabilities() {

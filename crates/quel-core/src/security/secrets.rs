@@ -113,11 +113,10 @@ fn scan_worktree_secrets_bundle(worktree: &Path) -> (SecretScan, Vec<PathBuf>) {
     if git_config.is_file()
         && let Ok(raw) = std::fs::read_to_string(&git_config)
         && git_config_has_embedded_secret(&raw)
+        && let Ok(canon) = std::fs::canonicalize(&git_config)
     {
-        if let Ok(canon) = std::fs::canonicalize(&git_config) {
-            scan.extra_masks.push(canon.clone());
-            deny_masks.push(canon);
-        }
+        scan.extra_masks.push(canon.clone());
+        deny_masks.push(canon);
     }
     scan.extra_masks.sort();
     scan.extra_masks.dedup();

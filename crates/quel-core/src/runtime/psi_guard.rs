@@ -199,13 +199,13 @@ impl PsiBuildGuard {
         if pgid == 0 {
             return;
         }
-        if let Ok(mut guard) = self.active_builds.lock() {
-            if !guard.iter().any(|e| e.pgid == pgid) {
-                guard.push_back(ActiveBuildEntry {
-                    pgid,
-                    frozen: false,
-                });
-            }
+        if let Ok(mut guard) = self.active_builds.lock()
+            && !guard.iter().any(|e| e.pgid == pgid)
+        {
+            guard.push_back(ActiveBuildEntry {
+                pgid,
+                frozen: false,
+            });
         }
     }
 

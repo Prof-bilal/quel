@@ -3301,7 +3301,7 @@ impl App {
                                 &self.connect.vps_hostname,
                                 None,
                             );
-                            let _ = crate::clipboard::copy_to_clipboard(&cmd);
+                            crate::clipboard::copy_to_clipboard(&cmd);
                             self.state.status_toast = Some(
                                 "Copied 1-line `quel pair` command (Tailscale + UFW + Warden) — paste in any VPS console!".into(),
                             );
@@ -3352,7 +3352,7 @@ impl App {
                                     &self.connect.vps_hostname,
                                     None,
                                 );
-                                let _ = crate::clipboard::copy_to_clipboard(&pair_cmd);
+                                crate::clipboard::copy_to_clipboard(&pair_cmd);
                                 self.state.status_toast = Some(format!(
                                     "Opened {} ({}) & copied `quel pair` 1-liner to clipboard",
                                     spec.name,

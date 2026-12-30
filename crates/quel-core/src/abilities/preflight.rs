@@ -409,7 +409,7 @@ fn run_fast_baseline_check(root: &Path) -> String {
         read_paths.push(parent.to_path_buf());
     }
     let mask_paths = crate::security::WardenRunner::collect_worktree_secret_masks(&canonical_root);
-    let mut spec = crate::security::WardenPolicySpec {
+    let spec = crate::security::WardenPolicySpec {
         command: vec![
             cargo_bin.to_string_lossy().into_owned(),
             "check".into(),
@@ -436,7 +436,7 @@ fn run_fast_baseline_check(root: &Path) -> String {
         tmpfs_mb: Some(256),
     };
     let run_id = format!("preflight-{}", uuid::Uuid::new_v4().simple());
-    let Ok((mut tokio_cmd, policy_path)) = runner.build_run_command(&run_id, &mut spec) else {
+    let Ok((mut tokio_cmd, policy_path)) = runner.build_run_command(&run_id, &spec) else {
         return "cargo check --offline: skipped (failed to build Warden policy; fail-closed)".into();
     };
     tokio_cmd

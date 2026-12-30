@@ -459,7 +459,7 @@ impl WorkspaceDaemonPool {
                 Ok(m) if m.is_empty() => None,
                 Ok(m) => {
                     let now = now_ms();
-                    let mut min_rem = ttl_ms.min(5_000).max(500);
+                    let mut min_rem = ttl_ms.clamp(500, 5_000);
                     for slot in m.values() {
                         if let Ok(guard) = slot.startup.try_lock()
                             && let Some(daemon) = guard.as_ref()

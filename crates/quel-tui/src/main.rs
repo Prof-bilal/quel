@@ -2431,7 +2431,7 @@ async fn async_main(args: Vec<String>) -> Result<()> {
                             app.state.status_toast = Some(message);
                         }
                         CoreEvent::QuelSshKeyReady { pub_key, path } => {
-                            let _ = clipboard::copy_to_clipboard(&pub_key);
+                            clipboard::copy_to_clipboard(&pub_key);
                             app.connect.quel_ssh_pubkey = Some(pub_key);
                             app.state.status_toast = Some(format!(
                                 "✓ Dedicated Ed25519 key ready ({path}) & public key copied!"

@@ -101,10 +101,10 @@ pub fn detect_mcp_server_from_tool_name(raw_tool: &str) -> Option<(String, Strin
             return Some((server.to_string(), tool.to_string()));
         }
     }
-    if let Some((prefix, tool)) = lower.split_once('.') {
-        if BRAND_TABLE.iter().any(|b| b.server_id == prefix) {
-            return Some((prefix.to_string(), tool.to_string()));
-        }
+    if let Some((prefix, tool)) = lower.split_once('.')
+        && BRAND_TABLE.iter().any(|b| b.server_id == prefix)
+    {
+        return Some((prefix.to_string(), tool.to_string()));
     }
     for brand in BRAND_TABLE {
         if brand.server_id == "git" || brand.server_id == "fetch" || brand.server_id == "filesystem"
