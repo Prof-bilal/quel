@@ -155,7 +155,10 @@ enum CoreEvent {
     ClipboardImage(std::path::PathBuf),
     ClipboardText(String),
     MediaInboxImported(Vec<String>),
-    PoolRssSampled(Vec<(String, f32)>),
+    PoolRssSampled {
+        epoch: u64,
+        samples: Vec<(String, u32, quel_mux::ProcessTreeMemory)>,
+    },
     StatusToast(String),
     AgentLoginUpdate {
         agent: String,
@@ -1993,6 +1996,8 @@ async fn async_main(args: Vec<String>) -> Result<()> {
     // 30 FPS streaming redraw throttle state (key/mouse/tool/finish events still redraw immediately)
     let mut stream_dirty = false;
     let mut next_stream_draw: Option<tokio::time::Instant> = None;
+    // Single-flight gate preventing overlapping `/proc` sampling jobs on slow hosts.
+    let rss_sampling_gate = quel_mux::SamplingGate::new();
 
     // Strictly event-driven tokio::select! loop:
     // Sleeps at 0.0% CPU when idle; arms a 100ms spinner tick ONLY while a bot turn is actively running,
@@ -2491,8 +2496,8 @@ async fn async_main(args: Vec<String>) -> Result<()> {
                                 ));
                             }
                         }
-                        CoreEvent::PoolRssSampled(samples) => {
-                            app.apply_pool_rss_samples(&samples);
+                        CoreEvent::PoolRssSampled { epoch, samples } => {
+                            app.apply_pool_rss_samples(epoch, &samples);
                         }
                         CoreEvent::StatusToast(msg) => {
                             if msg.contains("OOM") {
@@ -2578,22 +2583,29 @@ async fn async_main(args: Vec<String>) -> Result<()> {
             _ = tokio::time::sleep(std::time::Duration::from_millis(100)), if busy => {
                 app.advance_spinner();
                 // O3: ~1 Hz single-pass `/proc` RSS/PSS sampling across all in-flight agents.
-                if app.spinner_tick % 8 == 0 {
-                    let pids = app.in_flight_pool_pids();
-                    if !pids.is_empty() {
-                        let tx_rss = core_tx.clone();
-                        tokio::task::spawn_blocking(move || {
-                            let raw_pids: Vec<u32> = pids.iter().map(|(_, p)| *p).collect();
-                            let mem_map = quel_mux::process_trees_mem_mib(&raw_pids);
-                            let samples: Vec<(String, f32)> = pids
-                                .into_iter()
-                                .filter_map(|(h, pid)| mem_map.get(&pid).map(|&mib| (h, mib)))
-                                .collect();
-                            if !samples.is_empty() {
-                                let _ = tx_rss.try_send(CoreEvent::PoolRssSampled(samples));
-                            }
-                        });
-                    }
+                // Guarded by `rss_sampling_gate` so slow `/proc` scans never overlap.
+                if app.spinner_tick % 8 == 0
+                    && let Some(permit) = rss_sampling_gate.try_acquire()
+                    && let Some((epoch, pids)) = app.begin_pool_rss_sample()
+                {
+                    let tx_rss = core_tx.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let _permit = permit;
+                        let raw_pids: Vec<u32> = pids.iter().map(|(_, p)| *p).collect();
+                        let accounting = quel_mux::process_trees_accounting(&raw_pids);
+                        let samples: Vec<(String, u32, quel_mux::ProcessTreeMemory)> = pids
+                            .into_iter()
+                            .map(|(h, pid)| {
+                                let reading = accounting
+                                    .per_root
+                                    .get(&pid)
+                                    .copied()
+                                    .unwrap_or_else(quel_mux::ProcessTreeMemory::unknown);
+                                (h, pid, reading)
+                            })
+                            .collect();
+                        let _ = tx_rss.try_send(CoreEvent::PoolRssSampled { epoch, samples });
+                    });
                 }
                 app.expire_toast_if_needed();
                 stream_dirty = false;

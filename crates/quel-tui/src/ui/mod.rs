@@ -723,11 +723,14 @@ fn render_bot_card(
             format!("unread · {meta}")
         };
     }
-    if rss > 0.0 {
+    let mem_badge = app
+        .bot_memory_badge(handle)
+        .or_else(|| (rss > 0.0).then(|| format!("{rss:.0} MiB")));
+    if let Some(badge) = mem_badge {
         meta = if meta.is_empty() {
-            format!("{rss:.0} MiB")
+            badge
         } else {
-            format!("{meta} · {rss:.0} MiB")
+            format!("{meta} · {badge}")
         };
     }
     if meta.is_empty() {

@@ -2413,20 +2413,28 @@ impl App {
         changed
     }
 
-    /// Return `(bot_handle, pid)` pairs for in-flight workers so RSS sampling runs off-thread.
-    pub fn in_flight_pool_pids(&self) -> Vec<(String, u32)> {
-        self.pool
-            .as_ref()
-            .map(|p| p.in_flight_pids())
-            .unwrap_or_default()
+    /// Compact sidebar memory badge distinguishing PSS, RSS fallback, mixed, partial, and unknown.
+    pub fn bot_memory_badge(&self, handle: &str) -> Option<String> {
+        self.pool.as_ref()?.format_memory_badge(handle)
     }
 
-    /// Apply off-thread `/proc` RSS/PSS readings onto the sidebar `Bot` rows.
-    pub fn apply_pool_rss_samples(&mut self, samples: &[(String, f32)]) -> bool {
+    /// Start a new off-thread `/proc` sampling epoch, returning `(epoch, [(bot_handle, pid)])`
+    /// for every in-flight worker with a known PID.
+    pub fn begin_pool_rss_sample(&mut self) -> Option<(u64, Vec<(String, u32)>)> {
+        self.pool.as_mut().and_then(|p| p.begin_sample_batch())
+    }
+
+    /// Apply off-thread `/proc` RSS/PSS readings onto the sidebar `Bot` rows,
+    /// discarding stale epochs or mismatched PIDs.
+    pub fn apply_pool_rss_samples(
+        &mut self,
+        epoch: u64,
+        samples: &[(String, u32, quel_mux::ProcessTreeMemory)],
+    ) -> bool {
         let Some(pool) = self.pool.as_mut() else {
             return false;
         };
-        let changed = pool.apply_rss_samples(samples);
+        let changed = pool.apply_accounting_samples(epoch, samples);
         pool.apply_to_bots(&mut self.state.bots);
         changed
     }
