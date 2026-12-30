@@ -146,7 +146,9 @@ impl McpCatalogEntry {
     /// Direct browser URL for 1-click OAuth discovery or exact token page fallback.
     pub fn oauth_or_token_url(&self) -> &'static str {
         match self.id {
-            "github" => "https://github.com/settings/tokens/new?description=quel-dev-studio&scopes=repo,read:org",
+            "github" => {
+                "https://github.com/settings/tokens/new?description=quel-dev-studio&scopes=repo,read:org"
+            }
             "gmail" | "google-drive" | "google-calendar" | "google-docs" | "google-sheets" => {
                 "https://console.cloud.google.com/apis/credentials"
             }

@@ -1458,11 +1458,8 @@ impl DiffSidePanelState {
     pub fn reload_selected_hunks(&mut self) {
         self.scroll_y = 0;
         if let Some(f) = self.files.get(self.selected_file_idx) {
-            self.hunks = quel_core::load_file_diff_hunks(
-                &self.worktree,
-                &self.snapshot_ref,
-                &f.path,
-            );
+            self.hunks =
+                quel_core::load_file_diff_hunks(&self.worktree, &self.snapshot_ref, &f.path);
         } else {
             self.hunks.clear();
         }
@@ -2781,8 +2778,10 @@ impl App {
         };
         diff_state.reload_selected_hunks();
         self.side_panel = Some(RightSidePanel::Diff(diff_state));
-        self.state.status_toast =
-            Some("Opened Right Diff Side Panel · [Tab] next file · [r] revert · [u] undo · [Esc] close".into());
+        self.state.status_toast = Some(
+            "Opened Right Diff Side Panel · [Tab] next file · [r] revert · [u] undo · [Esc] close"
+                .into(),
+        );
     }
 
     /// Open the Right MCP Data Inspector Panel for the latest turn with MCP tool calls.
@@ -2813,8 +2812,9 @@ impl App {
             show_raw_json: false,
             scroll_y: 0,
         }));
-        self.state.status_toast =
-            Some("Opened MCP Data Inspector · [Tab] next · [r] raw JSON · [y] copy · [Esc] close".into());
+        self.state.status_toast = Some(
+            "Opened MCP Data Inspector · [Tab] next · [r] raw JSON · [y] copy · [Esc] close".into(),
+        );
     }
 
     /// Atomically undo the latest mutating turn's file edits using its pre-turn WIP snapshot.
@@ -2903,12 +2903,13 @@ impl App {
                         ) {
                             Ok(()) => {
                                 diff.files.remove(diff.selected_file_idx);
-                                if diff.selected_file_idx >= diff.files.len() && !diff.files.is_empty() {
+                                if diff.selected_file_idx >= diff.files.len()
+                                    && !diff.files.is_empty()
+                                {
                                     diff.selected_file_idx = diff.files.len() - 1;
                                 }
                                 diff.reload_selected_hunks();
-                                self.state.status_toast =
-                                    Some(format!("✓ Reverted `{}`", f.path));
+                                self.state.status_toast = Some(format!("✓ Reverted `{}`", f.path));
                             }
                             Err(e) => {
                                 self.state.status_toast = Some(format!("Revert failed: {e}"));
@@ -5807,9 +5808,8 @@ mod tests {
         app.auto_follow = false;
         app.main_scroll = 5;
         app.last_chat_scroll_y.set(5);
-        *app.chat_wrapped_plain_lines.borrow_mut() = (0..15)
-            .map(|i| format!("Line {i:02} content"))
-            .collect();
+        *app.chat_wrapped_plain_lines.borrow_mut() =
+            (0..15).map(|i| format!("Line {i:02} content")).collect();
 
         // Start drag at end of visible row 4 (doc line 5 + 2 = 7)
         assert!(app.handle_mouse_click(40, 4));
@@ -5821,7 +5821,10 @@ mod tests {
         // Release mouse at top edge -> copies across scrolled range
         assert!(app.handle_mouse_up(24, 2));
         let copied = app.pending_clipboard_copy.take().expect("copied text");
-        assert!(copied.contains("Line 03"), "missing scrolled line: {copied}");
+        assert!(
+            copied.contains("Line 03"),
+            "missing scrolled line: {copied}"
+        );
         assert!(copied.contains("Line 07"), "missing anchor line: {copied}");
     }
 
@@ -5920,7 +5923,10 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE));
         assert_eq!(app.connect.tab, ConnectTab::GpuColab);
         app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
-        assert_eq!(app.connect.gpu_tier_filter, Some(quel_core::GpuProviderTier::Free));
+        assert_eq!(
+            app.connect.gpu_tier_filter,
+            Some(quel_core::GpuProviderTier::Free)
+        );
         app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
         assert_eq!(app.connect.gpu_cursor, 1);
 
@@ -5948,7 +5954,8 @@ mod tests {
             thinking_expanded: false,
             tool_calls: vec![ToolCallRecord {
                 name: "mcp__gmail__search_messages".into(),
-                summary: r#"{"threads":[{"subject":"Invoice #42","from":"billing@stripe.com"}]}"#.into(),
+                summary: r#"{"threads":[{"subject":"Invoice #42","from":"billing@stripe.com"}]}"#
+                    .into(),
                 ok: Some(true),
                 duration_ms: Some(120),
             }],
@@ -5958,7 +5965,10 @@ mod tests {
         });
         app.focus = FocusPane::Main;
         app.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
-        assert!(matches!(app.side_panel, Some(RightSidePanel::McpInspector(_))));
+        assert!(matches!(
+            app.side_panel,
+            Some(RightSidePanel::McpInspector(_))
+        ));
 
         // Toggle raw JSON with 'r' and close with Esc
         app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));

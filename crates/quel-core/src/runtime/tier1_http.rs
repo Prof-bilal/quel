@@ -160,7 +160,8 @@ impl Tier1OllamaClient {
                         let _ = tx.send(TurnEvent::Delta(safe)).await;
                     }
                     if parsed.done == Some(true) {
-                        let safe_full = crate::context::output_compressor::redact_secrets(&full_text);
+                        let safe_full =
+                            crate::context::output_compressor::redact_secrets(&full_text);
                         let _ = tx
                             .send(TurnEvent::Finished {
                                 full_text: safe_full.clone(),

@@ -81,10 +81,7 @@ fn render_diff_panel(frame: &mut Frame, diff: &DiffSidePanelState, area: Rect) {
             Span::styled(format!(" {} ", f.kind.tag()), theme::amber_bold()),
             Span::styled(format!("+{} ", f.added), theme::emerald_style()),
             Span::styled(format!("-{}  ", f.removed), theme::coral_style()),
-            Span::styled(
-                format!("snap: {}", diff.snapshot_ref),
-                theme::muted_style(),
-            ),
+            Span::styled(format!("snap: {}", diff.snapshot_ref), theme::muted_style()),
         ])
     });
     let mut header_lines = vec![Line::from(tab_spans)];
@@ -214,7 +211,10 @@ fn render_mcp_inspector_panel(frame: &mut Frame, mcp: &McpInspectorState, area: 
                 theme::emerald_style(),
             ),
             Span::styled(
-                format!("· {}ms · {} B · secrets redacted", card.duration_ms, card.byte_len),
+                format!(
+                    "· {}ms · {} B · secrets redacted",
+                    card.duration_ms, card.byte_len
+                ),
                 theme::muted_style(),
             ),
         ]),

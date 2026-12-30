@@ -542,7 +542,11 @@ fn parse_bot_role_loose(raw: &str) -> crate::models::BotRole {
         crate::models::BotRole::ResearchRea
     } else if low.contains("growth") || low.contains("market") || low.contains("studio") {
         crate::models::BotRole::GrowthBot
-    } else if low.contains("ops") || low.contains("vps") || low.contains("devops") || low.contains("sre") {
+    } else if low.contains("ops")
+        || low.contains("vps")
+        || low.contains("devops")
+        || low.contains("sre")
+    {
         crate::models::BotRole::OpsEngineer
     } else if low.contains("build") || low.contains("cod") || low.contains("dev") {
         crate::models::BotRole::CodingBuilder

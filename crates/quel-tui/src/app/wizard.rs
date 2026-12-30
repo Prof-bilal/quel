@@ -187,20 +187,18 @@ impl App {
                         }
                     }
                     KeyCode::Enter => w.step = 1,
-                    KeyCode::Backspace => {
-                        match w.field_focus {
-                            0 => {
-                                w.name.pop();
-                                sync_wizard_handle_from_name(&mut w);
-                            }
-                            1 => {
-                                w.handle.pop();
-                            }
-                            _ => {
-                                w.worktree.pop();
-                            }
+                    KeyCode::Backspace => match w.field_focus {
+                        0 => {
+                            w.name.pop();
+                            sync_wizard_handle_from_name(&mut w);
                         }
-                    }
+                        1 => {
+                            w.handle.pop();
+                        }
+                        _ => {
+                            w.worktree.pop();
+                        }
+                    },
                     KeyCode::Char('+') if w.field_focus == 2 => {
                         let start = std::path::PathBuf::from(&w.worktree);
                         self.folder_picker = Some(FolderPickerState::open(

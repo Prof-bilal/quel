@@ -347,10 +347,7 @@ fn matches_heavy_tokens(tokens: &[&str]) -> bool {
     let third = tokens.get(2).copied().unwrap_or("");
 
     // Unwrap `sh -c "cargo build"` / `bash -lc "npm test"` shells so wrapped builds are caught.
-    if matches!(bin, "sh" | "bash" | "zsh")
-        && matches!(second, "-c" | "-lc")
-        && tokens.len() >= 3
-    {
+    if matches!(bin, "sh" | "bash" | "zsh") && matches!(second, "-c" | "-lc") && tokens.len() >= 3 {
         let inner = tokens[2..].join(" ");
         let inner_trimmed = inner.trim().trim_matches(|c| c == '"' || c == '\'');
         if !inner_trimmed.is_empty() && HeavyExecGate::is_heavy_command(inner_trimmed) {
@@ -359,16 +356,23 @@ fn matches_heavy_tokens(tokens: &[&str]) -> bool {
     }
 
     match bin {
-        "cargo" => matches!(second, "build" | "test" | "check" | "clippy" | "bench" | "doc"),
+        "cargo" => matches!(
+            second,
+            "build" | "test" | "check" | "clippy" | "bench" | "doc"
+        ),
         "rustc" => !matches!(second, "--version" | "-V" | "--help" | "-h"),
         "npm" => {
             matches!(second, "install" | "i" | "ci" | "test" | "t")
                 || (second == "run" && matches!(third, "build" | "test" | "lint" | "typecheck"))
         }
-        "pnpm" => matches!(second, "install" | "i" | "build" | "test")
-            || (second == "run" && matches!(third, "build" | "test")),
-        "bun" => matches!(second, "install" | "i" | "build" | "test")
-            || (second == "run" && matches!(third, "build" | "test")),
+        "pnpm" => {
+            matches!(second, "install" | "i" | "build" | "test")
+                || (second == "run" && matches!(third, "build" | "test"))
+        }
+        "bun" => {
+            matches!(second, "install" | "i" | "build" | "test")
+                || (second == "run" && matches!(third, "build" | "test"))
+        }
         "yarn" | "tsc" | "pytest" | "vitest" | "jest" | "vite" | "webpack" | "ffmpeg" | "make"
         | "ninja" | "cmake" => !matches!(second, "--version" | "-v" | "-V" | "--help"),
         "next" => matches!(second, "build" | "lint"),

@@ -852,11 +852,7 @@ async fn async_main(args: Vec<String>) -> Result<()> {
         match QuelStore::open_default() {
             Ok(store) => {
                 let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-                shared_mcp_mux.attach_runtime(
-                    store.clone(),
-                    secret_store_shared.clone(),
-                    cwd,
-                );
+                shared_mcp_mux.attach_runtime(store.clone(), secret_store_shared.clone(), cwd);
                 App::new_live(store, dispatch_tx)
             }
             Err(err) => {
@@ -953,7 +949,11 @@ async fn async_main(args: Vec<String>) -> Result<()> {
     app.allow_unsandboxed = allow_unsandboxed;
     quel_core::protect_tui_oom_score();
     let mem_health = quel_core::detect_host_memory_health();
-    if !demo_mode && !mem_health.zram_present && mem_health.total_ram_mib > 0 && mem_health.total_ram_mib <= 9000 {
+    if !demo_mode
+        && !mem_health.zram_present
+        && mem_health.total_ram_mib > 0
+        && mem_health.total_ram_mib <= 9000
+    {
         let _ = core_tx.try_send(CoreEvent::StatusToast(
             "Tip: enable zram (zstd, swappiness=180) for 2.5x agent RAM headroom on <=8 GiB".into(),
         ));
@@ -1067,11 +1067,14 @@ async fn async_main(args: Vec<String>) -> Result<()> {
                         )
                         .await
                         {
-                            Ok((quel_core::McpOAuthOutcome::Connected {
-                                server_id: sid,
-                                tools_cached,
-                                via,
-                            }, tools)) => {
+                            Ok((
+                                quel_core::McpOAuthOutcome::Connected {
+                                    server_id: sid,
+                                    tools_cached,
+                                    via,
+                                },
+                                tools,
+                            )) => {
                                 mux.register_lazy_server(&sid);
                                 if !tools.is_empty() {
                                     mux.cache_server_tools(&sid, &tools);
@@ -1085,11 +1088,14 @@ async fn async_main(args: Vec<String>) -> Result<()> {
                                     ),
                                 });
                             }
-                            Ok((quel_core::McpOAuthOutcome::OpenedTokenPage {
-                                server_id: sid,
-                                reason,
-                                ..
-                            }, _)) => {
+                            Ok((
+                                quel_core::McpOAuthOutcome::OpenedTokenPage {
+                                    server_id: sid,
+                                    reason,
+                                    ..
+                                },
+                                _,
+                            )) => {
                                 let _ = tx_out.try_send(CoreEvent::McpOAuthFinished {
                                     server_id: sid,
                                     connected: false,
@@ -1097,11 +1103,14 @@ async fn async_main(args: Vec<String>) -> Result<()> {
                                     message: reason,
                                 });
                             }
-                            Ok((quel_core::McpOAuthOutcome::HeadlessFallback {
-                                server_id: sid,
-                                auth_url,
-                                ..
-                            }, _)) => {
+                            Ok((
+                                quel_core::McpOAuthOutcome::HeadlessFallback {
+                                    server_id: sid,
+                                    auth_url,
+                                    ..
+                                },
+                                _,
+                            )) => {
                                 let _ = tx_out.try_send(CoreEvent::McpOAuthFinished {
                                     server_id: sid,
                                     connected: false,

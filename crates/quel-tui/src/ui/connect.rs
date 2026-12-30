@@ -179,7 +179,10 @@ fn render_vps_tab(frame: &mut Frame, app: &App, area: Rect) {
                         },
                     ),
                     Span::styled(format!("{:<18} ", p.hostname), theme::amber_bold()),
-                    Span::styled(format!("{:<16} ", p.ip), Style::default().fg(theme::PRIMARY)),
+                    Span::styled(
+                        format!("{:<16} ", p.ip),
+                        Style::default().fg(theme::PRIMARY),
+                    ),
                     Span::styled("Tailscale Linux", theme::muted_style()),
                 ]));
             }
@@ -223,12 +226,10 @@ fn render_vps_tab(frame: &mut Frame, app: &App, area: Rect) {
                 None => format!("All ({})", VPS_PROVIDER_CATALOG.len()),
                 Some(cat) => cat.label().to_string(),
             };
-            lines.push(Line::from(vec![
-                Span::styled(
-                    format!("  20 VPS PROVIDERS · Filter [f]: {cat_label}"),
-                    theme::amber_bold(),
-                ),
-            ]));
+            lines.push(Line::from(vec![Span::styled(
+                format!("  20 VPS PROVIDERS · Filter [f]: {cat_label}"),
+                theme::amber_bold(),
+            )]));
             let cur = if items.is_empty() {
                 0
             } else {
@@ -342,7 +343,10 @@ fn render_gpu_tab(frame: &mut Frame, app: &App, area: Rect) {
         };
         lines.push(Line::from(vec![
             Span::styled(format!("  {marker}{:<28} ", spec.name), st),
-            Span::styled(format!("[{:<12}] ", spec.tier.label()), theme::emerald_style()),
+            Span::styled(
+                format!("[{:<12}] ", spec.tier.label()),
+                theme::emerald_style(),
+            ),
             Span::styled(spec.gpu_summary, theme::muted_style()),
         ]));
         if sel {
@@ -373,7 +377,11 @@ fn render_brains_tab(frame: &mut Frame, app: &App, area: Rect) {
         Line::from(Span::styled("  LOCAL AGENT CLIs", theme::amber_bold())),
     ];
     for rt in app.state.runtimes.iter().take(6) {
-        let badge = if rt.detected { "● READY  " } else { "○ missing" };
+        let badge = if rt.detected {
+            "● READY  "
+        } else {
+            "○ missing"
+        };
         lines.push(Line::from(vec![
             Span::styled(
                 format!("  {badge} "),
@@ -383,7 +391,10 @@ fn render_brains_tab(frame: &mut Frame, app: &App, area: Rect) {
                     theme::muted_style()
                 },
             ),
-            Span::styled(format!("{:<16} ", rt.name), Style::default().fg(theme::PRIMARY)),
+            Span::styled(
+                format!("{:<16} ", rt.name),
+                Style::default().fg(theme::PRIMARY),
+            ),
             Span::styled(&rt.tier, theme::muted_style()),
         ]));
     }
@@ -396,7 +407,11 @@ fn render_brains_tab(frame: &mut Frame, app: &App, area: Rect) {
         let ok = app.connected_cloud_providers.contains(&spec.id);
         lines.push(Line::from(vec![
             Span::styled(
-                if ok { "  ● KEYCHAIN " } else { "  ○ not set  " },
+                if ok {
+                    "  ● KEYCHAIN "
+                } else {
+                    "  ○ not set  "
+                },
                 if ok {
                     theme::emerald_style()
                 } else {

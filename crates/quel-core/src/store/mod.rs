@@ -1359,8 +1359,7 @@ impl QuelStore {
                 cloned
             })
             .collect();
-        let tool_calls_json =
-            serde_json::to_string(&safe_tools).unwrap_or_else(|_| "[]".into());
+        let tool_calls_json = serde_json::to_string(&safe_tools).unwrap_or_else(|_| "[]".into());
         let duration_ms_i64 = msg.duration_ms.map(|d| d as i64);
         let seq: i64 = tx.query_row(
             "SELECT COALESCE(MAX(seq), 0) + 1 FROM messages WHERE thread_id = ?1",
@@ -2305,7 +2304,12 @@ mod tests {
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].tool_name, "github.list_prs");
         store.delete_mcp_tool_catalog("github").unwrap();
-        assert!(store.load_mcp_tool_catalog(Some("github")).unwrap().is_empty());
+        assert!(
+            store
+                .load_mcp_tool_catalog(Some("github"))
+                .unwrap()
+                .is_empty()
+        );
 
         let box_rec = RemoteBoxRecord {
             id: "oracle-arm".into(),

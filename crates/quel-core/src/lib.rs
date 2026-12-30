@@ -29,9 +29,9 @@ pub use auth::{
     OAuthAuthorizationServerMeta, OAuthProtectedResourceMeta, OAuthTokenBundle,
     OPENROUTER_KEYCHAIN_ALIAS, OpenRouterAuthOutcome, PkceChallenge, ProviderAuthKind,
     ProviderAuthSpec, QUEL_CIMD_CLIENT_ID, auth_server_metadata_url, build_mcp_authorize_url,
-    build_openrouter_auth_url, complete_headless_openrouter_exchange, detect_existing_cli_token,
-    detect_cloudflare_account_id_via_wrangler, discover_mcp_oauth_metadata,
-    ensure_valid_mcp_token, fetch_remote_mcp_tools, is_ssh_session,
+    build_openrouter_auth_url, complete_headless_openrouter_exchange,
+    detect_cloudflare_account_id_via_wrangler, detect_existing_cli_token,
+    discover_mcp_oauth_metadata, ensure_valid_mcp_token, fetch_remote_mcp_tools, is_ssh_session,
     is_valid_cloudflare_account_id, mcp_oauth_keychain_alias, open_provider_key_page,
     parse_wrangler_account_id, protected_resource_metadata_url, provider_auth_spec,
     run_mcp_oauth_flow, run_openrouter_pkce_flow, validate_and_save_provider_key,
@@ -116,10 +116,6 @@ pub use runtime::cgroup_limits::{
     exit_status_looks_like_oom, install_quel_slice, install_quel_slice_into, protect_tui_oom_score,
     quel_slice_unit_path, systemd_user_unit_dir,
 };
-pub use runtime::psi_guard::{
-    BUILD_PREEMPTED_EXIT_CODE, PressureLevel, PsiBuildGuard, PsiSnapshot, global_psi_guard,
-    parse_psi_str, recommended_build_jobs,
-};
 pub use runtime::custom_registry::{
     CustomAgentConfig, CustomApiFormat, CustomOutputMode, CustomProviderConfig, CustomRegistry,
     agents_path, custom_agent_allow_hosts, custom_agent_config, custom_provider_config,
@@ -150,12 +146,20 @@ pub use runtime::pool::{
     WorkspaceDaemonPool, daemon_pool_enabled, dispatch_acp_pooled_with_pool,
     dispatch_openai_compat_pooled_with_pool, global_workspace_pool,
 };
+pub use runtime::psi_guard::{
+    BUILD_PREEMPTED_EXIT_CODE, PressureLevel, PsiBuildGuard, PsiSnapshot, global_psi_guard,
+    parse_psi_str, recommended_build_jobs,
+};
 pub use runtime::slm_boost::{boost_prompt_for_model, is_small_model, should_escalate_to_frontier};
 pub use runtime::snapshots::{
     ChangedFileKind, ChangedFileStat, DenialLoopBreaker, DiffHunk, MAX_CONSECUTIVE_DENIALS,
     TurnFilesSummary, WorktreeConflict, capture_pre_turn_snapshot, compute_files_changed_since,
     detect_cross_worktree_conflicts, load_file_diff_hunks, parse_unified_diff_hunks,
     revert_single_file, undo_turn_snapshot,
+};
+pub use runtime::worktree_leases::{
+    BASE_WORKTREE_PORT, MAX_WORKTREE_SLOTS, acquire_worktree_lease, reap_orphaned_worktree_leases,
+    worktree_lease_env,
 };
 pub use runtime::{
     CliSandbox, NativeHttpProvider, PermissionFlagStyle, PromptDelivery, RUNTIME_DESCRIPTORS,
@@ -180,10 +184,6 @@ pub use runtime::{
         tier1_tool_definitions,
     },
 };
-pub use runtime::worktree_leases::{
-    BASE_WORKTREE_PORT, MAX_WORKTREE_SLOTS, acquire_worktree_lease, reap_orphaned_worktree_leases,
-    worktree_lease_env,
-};
 pub use scheduler::SystemdUserScheduler;
 pub use security::{
     ApprovalRiskCard, BlastRadius, DEV_NETWORK_ALLOW_HOSTS, GitHookSnapshot, KeychainSecretStore,
@@ -199,11 +199,11 @@ pub use security::{
 pub use skills::{
     CreatedSkill, SkillDraft, create_skill_on_disk, render_skill_markdown, slugify_skill_name,
 };
+pub use store::thread_engine::ThreadExport;
 pub use store::{
     BudgetPolicyRecord, CachedMcpTool, MissionCheckpoint, QuelStore, RemoteBoxRecord,
     UsageLedgerEntry, WorktreeLease,
 };
-pub use store::thread_engine::ThreadExport;
 pub use studio::capture::{
     AbortFlag, CaptureApproval, CaptureDriver, CapturePlan, CaptureStep, CaptureTargetType,
     FocusRect, ManualGuidedSession, ShotEntry, ShotManifest, ShotMediaKind, driver_for,

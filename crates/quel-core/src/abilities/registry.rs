@@ -182,17 +182,26 @@ impl AbilityRegistry {
         }
         for name in names {
             let dir = base_canon.join(&name);
-            let toml_override =
-                read_bounded_regular_file(&base_canon, &dir.join("ability.toml"), MAX_ABILITY_FILE_BYTES);
-            let ability_override =
-                read_bounded_regular_file(&base_canon, &dir.join("ability.md"), MAX_ABILITY_FILE_BYTES);
+            let toml_override = read_bounded_regular_file(
+                &base_canon,
+                &dir.join("ability.toml"),
+                MAX_ABILITY_FILE_BYTES,
+            );
+            let ability_override = read_bounded_regular_file(
+                &base_canon,
+                &dir.join("ability.md"),
+                MAX_ABILITY_FILE_BYTES,
+            );
             let guardrails_override = read_bounded_regular_file(
                 &base_canon,
                 &dir.join("guardrails.md"),
                 MAX_ABILITY_FILE_BYTES,
             );
-            let lessons_override =
-                read_bounded_regular_file(&base_canon, &dir.join("lessons.md"), MAX_ABILITY_FILE_BYTES);
+            let lessons_override = read_bounded_regular_file(
+                &base_canon,
+                &dir.join("lessons.md"),
+                MAX_ABILITY_FILE_BYTES,
+            );
             if toml_override.is_none()
                 && ability_override.is_none()
                 && guardrails_override.is_none()

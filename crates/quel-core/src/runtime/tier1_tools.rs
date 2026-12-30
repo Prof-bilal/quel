@@ -326,10 +326,9 @@ where
                 }
             };
             // Real F1 pre-execution approval BEFORE writing to disk!
-            if let PreExecApproval::Deny(reason) = approve_fn(
-                "edit_patch",
-                &format!("Edit {}", canon.display()),
-            ) {
+            if let PreExecApproval::Deny(reason) =
+                approve_fn("edit_patch", &format!("Edit {}", canon.display()))
+            {
                 return Tier1ToolOutput {
                     ok: false,
                     output: format!("Edit denied before execution: {reason}"),
@@ -378,9 +377,7 @@ where
                     return;
                 }
                 let lower = rel.to_ascii_lowercase();
-                if pattern.is_empty()
-                    || lower.contains(pattern.trim_matches('*'))
-                {
+                if pattern.is_empty() || lower.contains(pattern.trim_matches('*')) {
                     hits.push(rel.to_string());
                 }
             });
@@ -611,9 +608,11 @@ mod tests {
         // 2. Approved edit applies cleanly!
         let ok = execute_tier1_tool(&bot, &mut policy, &call, |_, _| PreExecApproval::Allow).await;
         assert!(ok.ok);
-        assert!(std::fs::read_to_string(dir.join("main.rs"))
-            .unwrap()
-            .contains("panic!"));
+        assert!(
+            std::fs::read_to_string(dir.join("main.rs"))
+                .unwrap()
+                .contains("panic!")
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

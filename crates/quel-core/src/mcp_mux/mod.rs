@@ -132,13 +132,19 @@ impl QuelMcpMux {
     ) {
         *self.store.write().unwrap_or_else(|e| e.into_inner()) = Some(store.clone());
         *self.secrets.write().unwrap_or_else(|e| e.into_inner()) = Some(secrets);
-        *self.worktree_root.write().unwrap_or_else(|e| e.into_inner()) = worktree_root;
+        *self
+            .worktree_root
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = worktree_root;
         self.hydrate_from_store(&store);
     }
 
     /// Update the active worktree root used by Tier-0 native Rust `filesystem`, `git`, and `repo-spine`.
     pub fn set_worktree_root(&self, root: PathBuf) {
-        *self.worktree_root.write().unwrap_or_else(|e| e.into_inner()) = root;
+        *self
+            .worktree_root
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = root;
     }
 
     /// Hot-reload capabilities from `QuelStore` (`mcp_tool_catalog` + native Rust built-ins)
@@ -199,7 +205,12 @@ impl QuelMcpMux {
     /// Persist a batch of discovered `tools/list` schemas into SQLite `mcp_tool_catalog`
     /// and hot-load them into RAM immediately.
     pub fn cache_server_tools(&self, server_id: &str, tools: &[CachedMcpTool]) {
-        if let Some(st) = self.store.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        if let Some(st) = self
+            .store
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
             let _ = st.upsert_mcp_tool_catalog(tools);
         }
         let mut catalog = self.catalog.write().unwrap_or_else(|e| e.into_inner());
@@ -350,7 +361,11 @@ impl QuelMcpMux {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .filter_map(|(id, st)| (st.spawned).then_some(st.pid.map(|p| (id.clone(), p))).flatten())
+            .filter_map(|(id, st)| {
+                (st.spawned)
+                    .then_some(st.pid.map(|p| (id.clone(), p)))
+                    .flatten()
+            })
             .collect()
     }
 
@@ -551,9 +566,7 @@ impl QuelMcpMux {
             .or_else(|| params.pointer("/arguments/_auth_token"))
             .and_then(|v| v.as_str())
             .and_then(|tok| self.authenticate_token(tok));
-        let authenticated_bot = conn_bot
-            .map(str::to_string)
-            .or(token_bot);
+        let authenticated_bot = conn_bot.map(str::to_string).or(token_bot);
 
         match method {
             "tools/list" => json!({
@@ -644,9 +657,7 @@ impl QuelMcpMux {
         };
 
         if cfg.transport == "streamable_http" && cfg.command_or_url.starts_with("http") {
-            let res = self
-                .call_streamable_http(&cfg, cap_id, tool_args)
-                .await;
+            let res = self.call_streamable_http(&cfg, cap_id, tool_args).await;
             return json!({ "jsonrpc": "2.0", "id": id, "result": res });
         }
         if cfg.transport == "stdio" && !cfg.command_or_url.trim().is_empty() {
@@ -681,7 +692,11 @@ impl QuelMcpMux {
                 "params": { "name": cap_id, "arguments": tool_args }
             }));
         // Lazily load Bearer token from OS Keychain (never persisted in SQLite).
-        let secrets = self.secrets.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let secrets = self
+            .secrets
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         if let Some(sec) = secrets {
             let oauth_alias = format!("mcp_oauth_{}", cfg.server_id);
             let direct_alias = if cfg.secret_alias.is_empty() {
@@ -692,7 +707,11 @@ impl QuelMcpMux {
             if let Ok(Some(raw)) = sec.get(&oauth_alias).await {
                 let token = serde_json::from_str::<Value>(&raw)
                     .ok()
-                    .and_then(|v| v.get("access_token").and_then(|t| t.as_str()).map(str::to_string))
+                    .and_then(|v| {
+                        v.get("access_token")
+                            .and_then(|t| t.as_str())
+                            .map(str::to_string)
+                    })
                     .unwrap_or_else(|| raw.to_string());
                 req = req.bearer_auth(token);
             } else if let Ok(Some(tok)) = sec.get(&direct_alias).await {
@@ -763,13 +782,15 @@ impl QuelMcpMux {
             return json!({ "error": "stdio_write_failed", "message": e.to_string() });
         }
         let _ = guard.stdin.flush().await;
-        match tokio::time::timeout(std::time::Duration::from_secs(30), guard.stdout_lines.next_line())
-            .await
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            guard.stdout_lines.next_line(),
+        )
+        .await
         {
             Ok(Ok(Some(resp_line))) => {
-                let parsed = serde_json::from_str::<Value>(&resp_line).unwrap_or_else(|_| {
-                    json!({ "raw": resp_line })
-                });
+                let parsed = serde_json::from_str::<Value>(&resp_line)
+                    .unwrap_or_else(|_| json!({ "raw": resp_line }));
                 json!({
                     "ok": true,
                     "runtime": "lazy_stdio",
@@ -790,7 +811,10 @@ impl QuelMcpMux {
             .unwrap_or("")
             .to_lowercase();
         let catalog = self.catalog.read().unwrap_or_else(|e| e.into_inner());
-        let registered = self.registered_bots.read().unwrap_or_else(|e| e.into_inner());
+        let registered = self
+            .registered_bots
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         let caller_bot_obj = authenticated_bot.and_then(|h| registered.get(h));
 
         match tool {
@@ -938,7 +962,10 @@ impl QuelMcpMux {
                     .get("capability_id")
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
-                let target_path = args.get("target_path").and_then(|v| v.as_str()).map(Path::new);
+                let target_path = args
+                    .get("target_path")
+                    .and_then(|v| v.as_str())
+                    .map(Path::new);
                 // N3: Always enforce `guard_tool_call_for_bot` when bot policy is registered.
                 if let Some(bot_policy) = registered.get(bot)
                     && let ToolGuardDecision::PermissionDenied { tool, reason } =
@@ -1053,7 +1080,8 @@ impl QuelMcpMux {
                         }),
                     }
                 } else {
-                    self.handle_rpc_for_bot_async(conn_bot.as_deref(), &req).await
+                    self.handle_rpc_for_bot_async(conn_bot.as_deref(), &req)
+                        .await
                 };
                 let mut out = serde_json::to_string(&resp)?;
                 out.push('\n');
@@ -1076,7 +1104,9 @@ fn send_pgrp_signal(pid: u32, stop: bool) {
 #[cfg(not(target_os = "linux"))]
 fn send_pgrp_signal(_pid: u32, _stop: bool) {}
 
-async fn spawn_shared_stdio_upstream(cmd_str: &str) -> Result<Arc<AsyncMutex<SharedStdioUpstream>>> {
+async fn spawn_shared_stdio_upstream(
+    cmd_str: &str,
+) -> Result<Arc<AsyncMutex<SharedStdioUpstream>>> {
     let parts: Vec<&str> = cmd_str.split_whitespace().collect();
     let Some((bin, args)) = parts.split_first() else {
         anyhow::bail!("empty stdio MCP command");
@@ -1236,7 +1266,9 @@ mod tests {
             sha256: None,
             content: None,
             server_id: Some("repo-spine".into()),
-            input_schema: Some(json!({"type": "object", "properties": {"max": {"type": "integer"}}})),
+            input_schema: Some(
+                json!({"type": "object", "properties": {"max": {"type": "integer"}}}),
+            ),
         });
 
         // 1. tools/list returns ONLY the 5 progressive-disclosure tools (~350 tokens total)

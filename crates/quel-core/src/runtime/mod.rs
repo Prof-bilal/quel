@@ -5069,7 +5069,9 @@ mod sandbox_tests {
             !rw_claude_policy
                 .write_paths
                 .iter()
-                .any(|p| p.ends_with(".claude") || p.ends_with(".claude.json") || p.ends_with(".config/claude")),
+                .any(|p| p.ends_with(".claude")
+                    || p.ends_with(".claude.json")
+                    || p.ends_with(".config/claude")),
             "writable claude turn must keep host ~/.claude config read-only: {:?}",
             rw_claude_policy.write_paths
         );

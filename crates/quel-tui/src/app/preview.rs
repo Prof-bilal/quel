@@ -70,10 +70,7 @@ pub fn detect_preview_command(project_dir: &Path, port: u16) -> Option<(String, 
             None
         };
         if let Some(script) = script_name {
-            let script_body = scripts
-                .get(script)
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
+            let script_body = scripts.get(script).and_then(|v| v.as_str()).unwrap_or("");
             let pm = if project_dir.join("pnpm-lock.yaml").exists()
                 && quel_core::find_in_path("pnpm").is_some()
             {
@@ -154,11 +151,11 @@ impl App {
                 if let Some(srv) = &self.preview_server {
                     match clipboard::open_path_detached(&srv.url) {
                         Ok(()) => {
-                            self.state.status_toast = Some(format!("Opened {} in browser", srv.url));
+                            self.state.status_toast =
+                                Some(format!("Opened {} in browser", srv.url));
                         }
                         Err(e) => {
-                            self.state.status_toast =
-                                Some(format!("Open {} failed: {e}", srv.url));
+                            self.state.status_toast = Some(format!("Open {} failed: {e}", srv.url));
                         }
                     }
                 } else {
@@ -297,11 +294,7 @@ mod tests {
         assert!(args.contains(&"127.0.0.1".to_string()));
         assert!(args.contains(&"3005".to_string()));
 
-        std::fs::write(
-            dir.join("package.json"),
-            r#"{"scripts":{"dev":"vite"}}"#,
-        )
-        .unwrap();
+        std::fs::write(dir.join("package.json"), r#"{"scripts":{"dev":"vite"}}"#).unwrap();
         let (_bin, vargs) = detect_preview_command(&dir, 3006).expect("detect vite");
         assert!(vargs.contains(&"--host".to_string()));
         assert!(vargs.contains(&"3006".to_string()));
