@@ -2299,7 +2299,8 @@ pub async fn dispatch_openai_compat_pooled_with_pool(
                             .and_then(|v| v.as_str())
                             && !reasoning.is_empty()
                         {
-                            let reasoning = crate::context::output_compressor::redact_secrets(reasoning);
+                            let reasoning =
+                                crate::context::output_compressor::redact_secrets(reasoning);
                             let _ = tx.send(TurnEvent::Thinking(reasoning)).await;
                         }
                         if !content_type.contains("text/event-stream")

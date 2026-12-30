@@ -437,7 +437,8 @@ fn run_fast_baseline_check(root: &Path) -> String {
     };
     let run_id = format!("preflight-{}", uuid::Uuid::new_v4().simple());
     let Ok((mut tokio_cmd, policy_path)) = runner.build_run_command(&run_id, &spec) else {
-        return "cargo check --offline: skipped (failed to build Warden policy; fail-closed)".into();
+        return "cargo check --offline: skipped (failed to build Warden policy; fail-closed)"
+            .into();
     };
     tokio_cmd
         .current_dir(&canonical_root)

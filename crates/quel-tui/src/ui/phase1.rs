@@ -385,7 +385,10 @@ fn push_files_changed_card<'a>(
         lines.push(Line::from(vec![
             Span::styled("  │  ", theme::muted_style()),
             Span::styled(
-                format!("… +{} more files (press [d] for Diff Side Panel)", summary.files.len() - 6),
+                format!(
+                    "… +{} more files (press [d] for Diff Side Panel)",
+                    summary.files.len() - 6
+                ),
                 theme::muted_style(),
             ),
         ]));

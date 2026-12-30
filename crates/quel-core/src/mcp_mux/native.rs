@@ -126,7 +126,8 @@ pub fn native_builtin_capabilities() -> Vec<CapabilityMeta> {
         CapabilityMeta {
             id: "fetch.get".into(),
             kind: "mcp_tool".into(),
-            summary: "Fetch a public HTTPS/HTTP URL with SSRF private-IP blocking (64 KiB cap)".into(),
+            summary: "Fetch a public HTTPS/HTTP URL with SSRF private-IP blocking (64 KiB cap)"
+                .into(),
             sha256: None,
             content: None,
             server_id: Some("fetch".into()),
@@ -188,7 +189,8 @@ pub fn native_builtin_capabilities() -> Vec<CapabilityMeta> {
         CapabilityMeta {
             id: "repo-spine.outline".into(),
             kind: "mcp_tool".into(),
-            summary: "Cached skeleton-first AST & repository structure outline (0 MiB, O8 cache)".into(),
+            summary: "Cached skeleton-first AST & repository structure outline (0 MiB, O8 cache)"
+                .into(),
             sha256: None,
             content: None,
             server_id: Some("repo-spine".into()),
@@ -204,8 +206,8 @@ pub fn native_builtin_capabilities() -> Vec<CapabilityMeta> {
 
 /// Resolve `rel_or_abs` strictly inside `worktree_root`, blocking `..` escapes and external symlinks.
 fn resolve_contained_path(worktree_root: &Path, raw: &str) -> Result<PathBuf, String> {
-    let root_canon = std::fs::canonicalize(worktree_root)
-        .map_err(|e| format!("invalid worktree root: {e}"))?;
+    let root_canon =
+        std::fs::canonicalize(worktree_root).map_err(|e| format!("invalid worktree root: {e}"))?;
     let trimmed = raw.trim();
     let candidate = if trimmed.is_empty() || trimmed == "." {
         root_canon.clone()
@@ -297,7 +299,10 @@ pub fn execute_native_sync(
             Some(format_git_output("status", out))
         }
         "git.diff" => {
-            let staged = args.get("staged").and_then(|v| v.as_bool()).unwrap_or(false);
+            let staged = args
+                .get("staged")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let mut cmd = safe_git_command();
             cmd.arg("diff").arg("--stat");
             if staged {
@@ -319,10 +324,16 @@ pub fn execute_native_sync(
             Some(format_git_output("log", out))
         }
         "memory.set" => {
-            let key = args.get("key").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let key = args
+                .get("key")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
             let val = args.get("value").and_then(|v| v.as_str()).unwrap_or("");
             if key.is_empty() || key.len() > 128 {
-                return Some(json!({ "error": "invalid_key", "message": "key must be 1..=128 chars" }));
+                return Some(
+                    json!({ "error": "invalid_key", "message": "key must be 1..=128 chars" }),
+                );
             }
             let kv_key = format!("mcp_mem:{key}");
             if let Some(st) = store {
@@ -339,7 +350,11 @@ pub fn execute_native_sync(
             Some(json!({ "ok": true, "runtime": "native_rust", "key": key, "stored": true }))
         }
         "memory.get" => {
-            let key = args.get("key").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let key = args
+                .get("key")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
             let kv_key = format!("mcp_mem:{key}");
             let found = if let Some(st) = store {
                 st.get_setting(&kv_key).ok().flatten()
@@ -409,7 +424,12 @@ pub fn execute_native_sync(
                 Some(rep) => rep
                     .symbols
                     .iter()
-                    .map(|s| format!("{}:{}-{} {} {}", s.file_path, s.start_line, s.end_line, s.kind, s.name))
+                    .map(|s| {
+                        format!(
+                            "{}:{}-{} {} {}",
+                            s.file_path, s.start_line, s.end_line, s.kind, s.name
+                        )
+                    })
                     .collect::<Vec<_>>()
                     .join("\n"),
                 None => String::new(),

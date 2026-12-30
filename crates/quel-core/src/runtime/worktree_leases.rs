@@ -20,7 +20,8 @@ pub fn acquire_worktree_lease(
     worktree_path: &Path,
     bot_handle: &str,
 ) -> Result<WorktreeLease> {
-    let canon = std::fs::canonicalize(worktree_path).unwrap_or_else(|_| worktree_path.to_path_buf());
+    let canon =
+        std::fs::canonicalize(worktree_path).unwrap_or_else(|_| worktree_path.to_path_buf());
     let key = canon.to_string_lossy().into_owned();
     let existing = store.list_worktree_leases()?;
     if let Some(mut lease) = existing.iter().find(|l| l.worktree_path == key).cloned() {
@@ -33,7 +34,9 @@ pub fn acquire_worktree_lease(
     let used_slots: HashSet<u16> = existing.iter().map(|l| l.port_slot).collect();
     let slot = (0..MAX_WORKTREE_SLOTS)
         .find(|s| !used_slots.contains(s))
-        .ok_or_else(|| anyhow::anyhow!("all {MAX_WORKTREE_SLOTS} worktree port slots are in use"))?;
+        .ok_or_else(|| {
+            anyhow::anyhow!("all {MAX_WORKTREE_SLOTS} worktree port slots are in use")
+        })?;
     let http_port = BASE_WORKTREE_PORT + slot;
 
     let state_base = std::env::var_os("XDG_STATE_HOME")
@@ -107,7 +110,10 @@ mod tests {
         assert_eq!(l1.http_port, l1_again.http_port);
 
         let env = worktree_lease_env(&l1);
-        assert!(env.iter().any(|(k, v)| *k == "PORT" && v == &l1.http_port.to_string()));
+        assert!(
+            env.iter()
+                .any(|(k, v)| *k == "PORT" && v == &l1.http_port.to_string())
+        );
 
         // Deleting d2 on disk lets orphan reaper free its slot cleanly.
         let _ = std::fs::remove_dir_all(&d2);

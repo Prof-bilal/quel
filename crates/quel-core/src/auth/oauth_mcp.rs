@@ -103,7 +103,10 @@ pub fn validate_oauth_endpoint_url(raw: &str) -> Result<reqwest::Url> {
     let parsed = reqwest::Url::parse(raw.trim())
         .with_context(|| format!("invalid OAuth endpoint URL `{raw}`"))?;
     if parsed.scheme() != "https" {
-        anyhow::bail!("OAuth endpoint must use https:// (got `{}`)", parsed.scheme());
+        anyhow::bail!(
+            "OAuth endpoint must use https:// (got `{}`)",
+            parsed.scheme()
+        );
     }
     let host = parsed
         .host_str()
@@ -236,15 +239,15 @@ async fn resolve_oauth_client_id(
 }
 
 /// Tier B zero-click reuse: detect already-signed-in local CLI credentials (`gh`, `gcloud`).
-pub async fn detect_existing_cli_token(server_id: &str) -> Option<(Zeroizing<String>, &'static str)> {
+pub async fn detect_existing_cli_token(
+    server_id: &str,
+) -> Option<(Zeroizing<String>, &'static str)> {
     let id = server_id.trim().to_ascii_lowercase();
     let (bin, args, label): (&str, &[&str], &'static str) = match id.as_str() {
         "github" => ("gh", &["auth", "token"], "gh CLI"),
-        "gmail" | "google-drive" | "google-calendar" | "google-docs" | "google-sheets" => (
-            "gcloud",
-            &["auth", "print-access-token"],
-            "gcloud CLI",
-        ),
+        "gmail" | "google-drive" | "google-calendar" | "google-docs" | "google-sheets" => {
+            ("gcloud", &["auth", "print-access-token"], "gcloud CLI")
+        }
         _ => return None,
     };
     let out = tokio::time::timeout(
@@ -596,7 +599,10 @@ pub async fn run_mcp_oauth_flow(
         .get("refresh_token")
         .and_then(|v| v.as_str())
         .map(str::to_string);
-    let expires_in = val.get("expires_in").and_then(|v| v.as_i64()).unwrap_or(3600);
+    let expires_in = val
+        .get("expires_in")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(3600);
     let bundle = OAuthTokenBundle {
         access_token: access_token.clone(),
         refresh_token,

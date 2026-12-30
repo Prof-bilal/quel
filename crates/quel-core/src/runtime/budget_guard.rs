@@ -39,7 +39,9 @@ impl TokenUsage {
     pub fn add_assign(&mut self, other: &TokenUsage) {
         self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
         self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
-        self.cache_read_tokens = self.cache_read_tokens.saturating_add(other.cache_read_tokens);
+        self.cache_read_tokens = self
+            .cache_read_tokens
+            .saturating_add(other.cache_read_tokens);
         self.cache_write_tokens = self
             .cache_write_tokens
             .saturating_add(other.cache_write_tokens);
@@ -60,10 +62,13 @@ pub fn estimate_cost_usd(model: &str, usage: &TokenUsage) -> f64 {
         (3.0, 15.0, 0.30)
     } else if m.contains("haiku") || m.contains("mini") || m.contains("flash") {
         (0.25, 1.25, 0.03)
-    } else if m.contains("gpt-5") || m.contains("gpt-4.1") || m.contains("o3") || m.contains("o4")
-    {
+    } else if m.contains("gpt-5") || m.contains("gpt-4.1") || m.contains("o3") || m.contains("o4") {
         (2.5, 10.0, 0.25)
-    } else if m.contains("qwen") || m.contains("llama") || m.contains("deepseek") || m.contains("ollama") {
+    } else if m.contains("qwen")
+        || m.contains("llama")
+        || m.contains("deepseek")
+        || m.contains("ollama")
+    {
         (0.0, 0.0, 0.0)
     } else {
         (1.0, 4.0, 0.10)
@@ -238,7 +243,12 @@ pub fn build_handover_note(
     if !changed_files.is_empty() {
         lines.push(format!(
             "Files touched: {}",
-            changed_files.iter().take(6).cloned().collect::<Vec<_>>().join(", ")
+            changed_files
+                .iter()
+                .take(6)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
         ));
     }
     if !next_step.trim().is_empty() {
@@ -297,9 +307,7 @@ pub fn build_rate_limit_checkpoint(
         thread_id: thread_id.to_string(),
         bot_handle: bot_handle.to_string(),
         reason: "paused_429".into(),
-        handover_note: format!(
-            "Rate-limited ({err_text}). Partial progress preserved:\n{snippet}"
-        ),
+        handover_note: format!("Rate-limited ({err_text}). Partial progress preserved:\n{snippet}"),
         resume_after_unix: now_unix + retry_secs as i64,
         status: "paused_429".into(),
         created_at: now_unix,
@@ -406,7 +414,9 @@ mod tests {
 
     #[test]
     fn rate_limit_detection_and_handover_compaction_work() {
-        assert!(is_rate_limit_error("HTTP 429 Too Many Requests: Retry-After: 45"));
+        assert!(is_rate_limit_error(
+            "HTTP 429 Too Many Requests: Retry-After: 45"
+        ));
         assert_eq!(parse_retry_after_secs("HTTP 429 Retry-After: 45"), 45);
         assert!(should_trigger_handover_compaction(125_000, 200_000, 60));
         assert!(!should_trigger_handover_compaction(80_000, 200_000, 60));

@@ -12,7 +12,9 @@ pub enum DelegationError {
     MaxDepthExceeded,
     #[error("Target bot `{0}` not found in workspace")]
     TargetNotFound(String),
-    #[error("Privilege escalation blocked (N6): read-only `{0}` cannot delegate to read-write/shell `{1}`")]
+    #[error(
+        "Privilege escalation blocked (N6): read-only `{0}` cannot delegate to read-write/shell `{1}`"
+    )]
     PrivilegeEscalationBlocked(String, String),
 }
 

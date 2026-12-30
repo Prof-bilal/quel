@@ -259,11 +259,8 @@ pub fn load_file_diff_hunks(worktree: &Path, base_ref: &str, file_path: &str) ->
         if full.is_file()
             && let Ok(content) = std::fs::read_to_string(&full)
         {
-            let added_lines: Vec<String> = content
-                .lines()
-                .take(200)
-                .map(|l| format!("+{l}"))
-                .collect();
+            let added_lines: Vec<String> =
+                content.lines().take(200).map(|l| format!("+{l}")).collect();
             let count = added_lines.len();
             hunks.push(DiffHunk {
                 header: format!("@@ -0,0 +1,{count} @@ (new file)"),
@@ -382,19 +379,34 @@ mod tests {
     #[test]
     fn denial_loop_breaker_trips_at_three_and_resets_on_success() {
         let mut breaker = DenialLoopBreaker::new();
-        assert!(breaker.record_denial("run_shell", "outside worktree").is_none());
-        assert!(breaker.record_denial("run_shell", "outside worktree").is_none());
+        assert!(
+            breaker
+                .record_denial("run_shell", "outside worktree")
+                .is_none()
+        );
+        assert!(
+            breaker
+                .record_denial("run_shell", "outside worktree")
+                .is_none()
+        );
         let tripped = breaker.record_denial("run_shell", "outside worktree");
         assert!(tripped.is_some());
         breaker.record_success();
-        assert!(breaker.record_denial("run_shell", "outside worktree").is_none());
+        assert!(
+            breaker
+                .record_denial("run_shell", "outside worktree")
+                .is_none()
+        );
     }
 
     #[test]
     fn snapshot_diff_and_undo_roundtrip_in_temp_git_repo() {
         let dir = std::env::temp_dir().join(format!("quel-snap-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        let _ = safe_git_command().args(["init", "-q"]).current_dir(&dir).status();
+        let _ = safe_git_command()
+            .args(["init", "-q"])
+            .current_dir(&dir)
+            .status();
         let _ = safe_git_command()
             .args(["config", "user.email", "test@quel.sh"])
             .current_dir(&dir)
@@ -416,20 +428,37 @@ mod tests {
         let snap = capture_pre_turn_snapshot(&dir, "direct:@builder", 42).unwrap();
         assert!(snap.starts_with("refs/quel/snapshots/"));
 
-        std::fs::write(dir.join("app.rs"), "fn main() {\n    println!(\"hi\");\n}\n").unwrap();
+        std::fs::write(
+            dir.join("app.rs"),
+            "fn main() {\n    println!(\"hi\");\n}\n",
+        )
+        .unwrap();
         std::fs::write(dir.join("new_file.rs"), "pub fn helper() {}\n").unwrap();
 
         let summary = compute_files_changed_since(&dir, &snap);
         assert_eq!(summary.files.len(), 2);
-        assert!(summary.files.iter().any(|f| f.path == "app.rs" && f.kind == ChangedFileKind::Modified));
-        assert!(summary.files.iter().any(|f| f.path == "new_file.rs" && f.kind == ChangedFileKind::Added));
+        assert!(
+            summary
+                .files
+                .iter()
+                .any(|f| f.path == "app.rs" && f.kind == ChangedFileKind::Modified)
+        );
+        assert!(
+            summary
+                .files
+                .iter()
+                .any(|f| f.path == "new_file.rs" && f.kind == ChangedFileKind::Added)
+        );
 
         let hunks = load_file_diff_hunks(&dir, &snap, "app.rs");
         assert_eq!(hunks.len(), 1);
         assert!(hunks[0].lines.iter().any(|l| l.contains("println!")));
 
         undo_turn_snapshot(&dir, &snap).unwrap();
-        assert_eq!(std::fs::read_to_string(dir.join("app.rs")).unwrap(), "fn main() {}\n");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("app.rs")).unwrap(),
+            "fn main() {}\n"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -155,7 +155,10 @@ enum CoreEvent {
     ClipboardImage(std::path::PathBuf),
     ClipboardText(String),
     MediaInboxImported(Vec<String>),
-    PoolRssSampled(Vec<(String, f32)>),
+    PoolRssSampled {
+        epoch: u64,
+        samples: Vec<(String, u32, quel_mux::ProcessTreeMemory)>,
+    },
     StatusToast(String),
     AgentLoginUpdate {
         agent: String,
@@ -849,11 +852,7 @@ async fn async_main(args: Vec<String>) -> Result<()> {
         match QuelStore::open_default() {
             Ok(store) => {
                 let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-                shared_mcp_mux.attach_runtime(
-                    store.clone(),
-                    secret_store_shared.clone(),
-                    cwd,
-                );
+                shared_mcp_mux.attach_runtime(store.clone(), secret_store_shared.clone(), cwd);
                 App::new_live(store, dispatch_tx)
             }
             Err(err) => {
@@ -950,7 +949,11 @@ async fn async_main(args: Vec<String>) -> Result<()> {
     app.allow_unsandboxed = allow_unsandboxed;
     quel_core::protect_tui_oom_score();
     let mem_health = quel_core::detect_host_memory_health();
-    if !demo_mode && !mem_health.zram_present && mem_health.total_ram_mib > 0 && mem_health.total_ram_mib <= 9000 {
+    if !demo_mode
+        && !mem_health.zram_present
+        && mem_health.total_ram_mib > 0
+        && mem_health.total_ram_mib <= 9000
+    {
         let _ = core_tx.try_send(CoreEvent::StatusToast(
             "Tip: enable zram (zstd, swappiness=180) for 2.5x agent RAM headroom on <=8 GiB".into(),
         ));
@@ -1064,11 +1067,14 @@ async fn async_main(args: Vec<String>) -> Result<()> {
                         )
                         .await
                         {
-                            Ok((quel_core::McpOAuthOutcome::Connected {
-                                server_id: sid,
-                                tools_cached,
-                                via,
-                            }, tools)) => {
+                            Ok((
+                                quel_core::McpOAuthOutcome::Connected {
+                                    server_id: sid,
+                                    tools_cached,
+                                    via,
+                                },
+                                tools,
+                            )) => {
                                 mux.register_lazy_server(&sid);
                                 if !tools.is_empty() {
                                     mux.cache_server_tools(&sid, &tools);
@@ -1082,11 +1088,14 @@ async fn async_main(args: Vec<String>) -> Result<()> {
                                     ),
                                 });
                             }
-                            Ok((quel_core::McpOAuthOutcome::OpenedTokenPage {
-                                server_id: sid,
-                                reason,
-                                ..
-                            }, _)) => {
+                            Ok((
+                                quel_core::McpOAuthOutcome::OpenedTokenPage {
+                                    server_id: sid,
+                                    reason,
+                                    ..
+                                },
+                                _,
+                            )) => {
                                 let _ = tx_out.try_send(CoreEvent::McpOAuthFinished {
                                     server_id: sid,
                                     connected: false,
@@ -1094,11 +1103,14 @@ async fn async_main(args: Vec<String>) -> Result<()> {
                                     message: reason,
                                 });
                             }
-                            Ok((quel_core::McpOAuthOutcome::HeadlessFallback {
-                                server_id: sid,
-                                auth_url,
-                                ..
-                            }, _)) => {
+                            Ok((
+                                quel_core::McpOAuthOutcome::HeadlessFallback {
+                                    server_id: sid,
+                                    auth_url,
+                                    ..
+                                },
+                                _,
+                            )) => {
                                 let _ = tx_out.try_send(CoreEvent::McpOAuthFinished {
                                     server_id: sid,
                                     connected: false,
@@ -1993,6 +2005,8 @@ async fn async_main(args: Vec<String>) -> Result<()> {
     // 30 FPS streaming redraw throttle state (key/mouse/tool/finish events still redraw immediately)
     let mut stream_dirty = false;
     let mut next_stream_draw: Option<tokio::time::Instant> = None;
+    // Single-flight gate preventing overlapping `/proc` sampling jobs on slow hosts.
+    let rss_sampling_gate = quel_mux::SamplingGate::new();
 
     // Strictly event-driven tokio::select! loop:
     // Sleeps at 0.0% CPU when idle; arms a 100ms spinner tick ONLY while a bot turn is actively running,
@@ -2491,8 +2505,8 @@ async fn async_main(args: Vec<String>) -> Result<()> {
                                 ));
                             }
                         }
-                        CoreEvent::PoolRssSampled(samples) => {
-                            app.apply_pool_rss_samples(&samples);
+                        CoreEvent::PoolRssSampled { epoch, samples } => {
+                            app.apply_pool_rss_samples(epoch, &samples);
                         }
                         CoreEvent::StatusToast(msg) => {
                             if msg.contains("OOM") {
@@ -2578,22 +2592,29 @@ async fn async_main(args: Vec<String>) -> Result<()> {
             _ = tokio::time::sleep(std::time::Duration::from_millis(100)), if busy => {
                 app.advance_spinner();
                 // O3: ~1 Hz single-pass `/proc` RSS/PSS sampling across all in-flight agents.
-                if app.spinner_tick % 8 == 0 {
-                    let pids = app.in_flight_pool_pids();
-                    if !pids.is_empty() {
-                        let tx_rss = core_tx.clone();
-                        tokio::task::spawn_blocking(move || {
-                            let raw_pids: Vec<u32> = pids.iter().map(|(_, p)| *p).collect();
-                            let mem_map = quel_mux::process_trees_mem_mib(&raw_pids);
-                            let samples: Vec<(String, f32)> = pids
-                                .into_iter()
-                                .filter_map(|(h, pid)| mem_map.get(&pid).map(|&mib| (h, mib)))
-                                .collect();
-                            if !samples.is_empty() {
-                                let _ = tx_rss.try_send(CoreEvent::PoolRssSampled(samples));
-                            }
-                        });
-                    }
+                // Guarded by `rss_sampling_gate` so slow `/proc` scans never overlap.
+                if app.spinner_tick % 8 == 0
+                    && let Some(permit) = rss_sampling_gate.try_acquire()
+                    && let Some((epoch, pids)) = app.begin_pool_rss_sample()
+                {
+                    let tx_rss = core_tx.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let _permit = permit;
+                        let raw_pids: Vec<u32> = pids.iter().map(|(_, p)| *p).collect();
+                        let accounting = quel_mux::process_trees_accounting(&raw_pids);
+                        let samples: Vec<(String, u32, quel_mux::ProcessTreeMemory)> = pids
+                            .into_iter()
+                            .map(|(h, pid)| {
+                                let reading = accounting
+                                    .per_root
+                                    .get(&pid)
+                                    .copied()
+                                    .unwrap_or_else(quel_mux::ProcessTreeMemory::unknown);
+                                (h, pid, reading)
+                            })
+                            .collect();
+                        let _ = tx_rss.try_send(CoreEvent::PoolRssSampled { epoch, samples });
+                    });
                 }
                 app.expire_toast_if_needed();
                 stream_dirty = false;

@@ -8,7 +8,9 @@
 //! cannot trigger overlapping compilers that hang an 8 GiB laptop.
 
 use super::exec_gate::{HeavyExecGate, global_heavy_exec_gate};
-use super::psi_guard::{BUILD_PREEMPTED_EXIT_CODE, PressureLevel, PsiSnapshot, recommended_build_jobs};
+use super::psi_guard::{
+    BUILD_PREEMPTED_EXIT_CODE, PressureLevel, PsiSnapshot, recommended_build_jobs,
+};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -165,7 +167,8 @@ pub fn install_build_shims_into(shim_dir: &Path, bridge_bin: &Path) -> Result<Pa
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(shim_dir, std::fs::Permissions::from_mode(0o700));
     }
-    let canon_bridge = std::fs::canonicalize(bridge_bin).unwrap_or_else(|_| bridge_bin.to_path_buf());
+    let canon_bridge =
+        std::fs::canonicalize(bridge_bin).unwrap_or_else(|_| bridge_bin.to_path_buf());
     for tool in SHIMMED_BUILD_TOOLS {
         let link = shim_dir.join(tool);
         let already_points = std::fs::read_link(&link)
@@ -382,9 +385,7 @@ impl BuildGateDaemon {
         if let Ok(Some(done_line)) = lines.next_line().await
             && let Ok(done) = serde_json::from_str::<BuildGateFinishReq>(&done_line)
         {
-            if cacheable
-                && let Ok(mut st) = self.state.lock()
-            {
+            if cacheable && let Ok(mut st) = self.state.lock() {
                 st.pure_check_cache.insert(
                     key.clone(),
                     CachedCheckResult {
@@ -426,8 +427,16 @@ fn current_euid() -> Option<u32> {
 }
 
 /// Resolve the real binary for `tool` in `PATH`, skipping `shim_dir` so the shim never recurses.
-pub fn resolve_real_tool_binary(tool: &str, path_env: &str, shim_dir: Option<&Path>) -> Option<PathBuf> {
-    let shim_canon = shim_dir.and_then(|d| std::fs::canonicalize(d).ok().or_else(|| Some(d.to_path_buf())));
+pub fn resolve_real_tool_binary(
+    tool: &str,
+    path_env: &str,
+    shim_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    let shim_canon = shim_dir.and_then(|d| {
+        std::fs::canonicalize(d)
+            .ok()
+            .or_else(|| Some(d.to_path_buf()))
+    });
     for dir in std::env::split_paths(path_env) {
         let dir_canon = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
         if shim_canon.as_ref().is_some_and(|s| s == &dir_canon) {
@@ -478,16 +487,18 @@ pub async fn maybe_run_build_gate_shim() -> Option<i32> {
         .and_then(|n| n.to_str())
         .unwrap_or("");
 
-    let (tool, tool_args): (String, Vec<String>) = if args.get(1).map(String::as_str)
-        == Some("__build_gate_shim")
-    {
-        let t = args.get(2)?.clone();
-        (t, args.get(3..).unwrap_or(&[]).to_vec())
-    } else if SHIMMED_BUILD_TOOLS.contains(&argv0_base) {
-        (argv0_base.to_string(), args.get(1..).unwrap_or(&[]).to_vec())
-    } else {
-        return None;
-    };
+    let (tool, tool_args): (String, Vec<String>) =
+        if args.get(1).map(String::as_str) == Some("__build_gate_shim") {
+            let t = args.get(2)?.clone();
+            (t, args.get(3..).unwrap_or(&[]).to_vec())
+        } else if SHIMMED_BUILD_TOOLS.contains(&argv0_base) {
+            (
+                argv0_base.to_string(),
+                args.get(1..).unwrap_or(&[]).to_vec(),
+            )
+        } else {
+            return None;
+        };
 
     let path_env = std::env::var("PATH").unwrap_or_default();
     let shim_dir = std::env::var_os(BUILD_GATE_SHIM_DIR_ENV)
@@ -572,7 +583,10 @@ pub async fn maybe_run_build_gate_shim() -> Option<i32> {
         .env("UV_CONCURRENT_INSTALLS", &jobs_str)
         .env("MAKEFLAGS", format!("-j{max_jobs}"));
     if std::env::var_os("NODE_OPTIONS").is_none() {
-        cmd.env("NODE_OPTIONS", "--max-old-space-size=512 --optimize-for-size");
+        cmd.env(
+            "NODE_OPTIONS",
+            "--max-old-space-size=512 --optimize-for-size",
+        );
     }
 
     let out = cmd.output().await;

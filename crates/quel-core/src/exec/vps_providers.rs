@@ -228,7 +228,9 @@ pub const VPS_PROVIDER_CATALOG: &[VpsProviderSpec] = &[
     },
 ];
 
-pub fn filter_vps_providers(category: Option<VpsProviderCategory>) -> Vec<&'static VpsProviderSpec> {
+pub fn filter_vps_providers(
+    category: Option<VpsProviderCategory>,
+) -> Vec<&'static VpsProviderSpec> {
     VPS_PROVIDER_CATALOG
         .iter()
         .filter(|v| category.is_none_or(|c| v.category == c))

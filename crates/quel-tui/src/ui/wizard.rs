@@ -107,9 +107,15 @@ pub fn render_create_bot_modal(
     }
 
     let footer = match w.step {
-        0 => " Type Name (auto @handle) · ↑↓ Optional @Handle/Worktree · Enter/Tab Next · Esc Cancel",
-        1 => " ↑↓/←→ Pick Avatar · Type Custom Glyph · Enter/Tab Next · Shift+Tab Back · Esc Cancel",
-        _ => " ↑↓ Move · Space Toggle Permission · r Role Preset · c Compute · Enter/y Spawn · Shift+Tab Back · Esc Cancel",
+        0 => {
+            " Type Name (auto @handle) · ↑↓ Optional @Handle/Worktree · Enter/Tab Next · Esc Cancel"
+        }
+        1 => {
+            " ↑↓/←→ Pick Avatar · Type Custom Glyph · Enter/Tab Next · Shift+Tab Back · Esc Cancel"
+        }
+        _ => {
+            " ↑↓ Move · Space Toggle Permission · r Role Preset · c Compute · Enter/y Spawn · Shift+Tab Back · Esc Cancel"
+        }
     };
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(footer, theme::muted_style()))),

@@ -20,7 +20,8 @@ pub struct McpBrand {
 
 impl McpBrand {
     pub fn icon(&self) -> &'static str {
-        if std::env::var("QUEL_NERD_FONTS").is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("false"))
+        if std::env::var("QUEL_NERD_FONTS")
+            .is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("false"))
         {
             self.monogram
         } else {
@@ -48,28 +49,160 @@ pub struct McpCollectedCard {
 }
 
 const BRAND_TABLE: &[McpBrand] = &[
-    McpBrand { server_id: "gmail", display_name: "Gmail", nerd_glyph: "󰊫", monogram: "[GM]", color_rgb: (234, 67, 53) },
-    McpBrand { server_id: "google-drive", display_name: "Google Drive", nerd_glyph: "󰊶", monogram: "[GD]", color_rgb: (52, 168, 83) },
-    McpBrand { server_id: "google-calendar", display_name: "Calendar", nerd_glyph: "󰃭", monogram: "[GC]", color_rgb: (66, 133, 244) },
-    McpBrand { server_id: "google-docs", display_name: "Google Docs", nerd_glyph: "󰈙", monogram: "[DO]", color_rgb: (66, 133, 244) },
-    McpBrand { server_id: "google-sheets", display_name: "Google Sheets", nerd_glyph: "󰧷", monogram: "[GS]", color_rgb: (15, 157, 88) },
-    McpBrand { server_id: "github", display_name: "GitHub", nerd_glyph: "", monogram: "[GH]", color_rgb: (230, 237, 243) },
-    McpBrand { server_id: "slack", display_name: "Slack", nerd_glyph: "", monogram: "[SL]", color_rgb: (224, 30, 90) },
-    McpBrand { server_id: "discord", display_name: "Discord", nerd_glyph: "󰙯", monogram: "[DC]", color_rgb: (88, 101, 242) },
-    McpBrand { server_id: "postgres", display_name: "Postgres", nerd_glyph: "", monogram: "[PG]", color_rgb: (51, 103, 145) },
-    McpBrand { server_id: "supabase", display_name: "Supabase", nerd_glyph: "⚡", monogram: "[SB]", color_rgb: (62, 207, 142) },
-    McpBrand { server_id: "linear", display_name: "Linear", nerd_glyph: "◈", monogram: "[LN]", color_rgb: (94, 106, 210) },
-    McpBrand { server_id: "notion", display_name: "Notion", nerd_glyph: "󰈙", monogram: "[NT]", color_rgb: (240, 240, 240) },
-    McpBrand { server_id: "stripe", display_name: "Stripe", nerd_glyph: "󰆬", monogram: "[ST]", color_rgb: (99, 91, 255) },
-    McpBrand { server_id: "figma", display_name: "Figma", nerd_glyph: "cv", monogram: "[FG]", color_rgb: (162, 89, 255) },
-    McpBrand { server_id: "sentry", display_name: "Sentry", nerd_glyph: "󰀨", monogram: "[SN]", color_rgb: (108, 95, 199) },
-    McpBrand { server_id: "cloudflare", display_name: "Cloudflare", nerd_glyph: "󰅟", monogram: "[CF]", color_rgb: (243, 128, 32) },
-    McpBrand { server_id: "vercel", display_name: "Vercel", nerd_glyph: "▲", monogram: "[VC]", color_rgb: (245, 245, 245) },
-    McpBrand { server_id: "filesystem", display_name: "Filesystem", nerd_glyph: "󰉋", monogram: "[FS]", color_rgb: (255, 189, 78) },
-    McpBrand { server_id: "git", display_name: "Git", nerd_glyph: "", monogram: "[GT]", color_rgb: (240, 80, 50) },
-    McpBrand { server_id: "fetch", display_name: "Web Fetch", nerd_glyph: "󰖟", monogram: "[WB]", color_rgb: (86, 182, 194) },
-    McpBrand { server_id: "memory", display_name: "Memory", nerd_glyph: "󰧑", monogram: "[MM]", color_rgb: (198, 120, 221) },
-    McpBrand { server_id: "repo-spine", display_name: "RepoSpine", nerd_glyph: "󰙅", monogram: "[RS]", color_rgb: (80, 200, 120) },
+    McpBrand {
+        server_id: "gmail",
+        display_name: "Gmail",
+        nerd_glyph: "󰊫",
+        monogram: "[GM]",
+        color_rgb: (234, 67, 53),
+    },
+    McpBrand {
+        server_id: "google-drive",
+        display_name: "Google Drive",
+        nerd_glyph: "󰊶",
+        monogram: "[GD]",
+        color_rgb: (52, 168, 83),
+    },
+    McpBrand {
+        server_id: "google-calendar",
+        display_name: "Calendar",
+        nerd_glyph: "󰃭",
+        monogram: "[GC]",
+        color_rgb: (66, 133, 244),
+    },
+    McpBrand {
+        server_id: "google-docs",
+        display_name: "Google Docs",
+        nerd_glyph: "󰈙",
+        monogram: "[DO]",
+        color_rgb: (66, 133, 244),
+    },
+    McpBrand {
+        server_id: "google-sheets",
+        display_name: "Google Sheets",
+        nerd_glyph: "󰧷",
+        monogram: "[GS]",
+        color_rgb: (15, 157, 88),
+    },
+    McpBrand {
+        server_id: "github",
+        display_name: "GitHub",
+        nerd_glyph: "",
+        monogram: "[GH]",
+        color_rgb: (230, 237, 243),
+    },
+    McpBrand {
+        server_id: "slack",
+        display_name: "Slack",
+        nerd_glyph: "",
+        monogram: "[SL]",
+        color_rgb: (224, 30, 90),
+    },
+    McpBrand {
+        server_id: "discord",
+        display_name: "Discord",
+        nerd_glyph: "󰙯",
+        monogram: "[DC]",
+        color_rgb: (88, 101, 242),
+    },
+    McpBrand {
+        server_id: "postgres",
+        display_name: "Postgres",
+        nerd_glyph: "",
+        monogram: "[PG]",
+        color_rgb: (51, 103, 145),
+    },
+    McpBrand {
+        server_id: "supabase",
+        display_name: "Supabase",
+        nerd_glyph: "⚡",
+        monogram: "[SB]",
+        color_rgb: (62, 207, 142),
+    },
+    McpBrand {
+        server_id: "linear",
+        display_name: "Linear",
+        nerd_glyph: "◈",
+        monogram: "[LN]",
+        color_rgb: (94, 106, 210),
+    },
+    McpBrand {
+        server_id: "notion",
+        display_name: "Notion",
+        nerd_glyph: "󰈙",
+        monogram: "[NT]",
+        color_rgb: (240, 240, 240),
+    },
+    McpBrand {
+        server_id: "stripe",
+        display_name: "Stripe",
+        nerd_glyph: "󰆬",
+        monogram: "[ST]",
+        color_rgb: (99, 91, 255),
+    },
+    McpBrand {
+        server_id: "figma",
+        display_name: "Figma",
+        nerd_glyph: "cv",
+        monogram: "[FG]",
+        color_rgb: (162, 89, 255),
+    },
+    McpBrand {
+        server_id: "sentry",
+        display_name: "Sentry",
+        nerd_glyph: "󰀨",
+        monogram: "[SN]",
+        color_rgb: (108, 95, 199),
+    },
+    McpBrand {
+        server_id: "cloudflare",
+        display_name: "Cloudflare",
+        nerd_glyph: "󰅟",
+        monogram: "[CF]",
+        color_rgb: (243, 128, 32),
+    },
+    McpBrand {
+        server_id: "vercel",
+        display_name: "Vercel",
+        nerd_glyph: "▲",
+        monogram: "[VC]",
+        color_rgb: (245, 245, 245),
+    },
+    McpBrand {
+        server_id: "filesystem",
+        display_name: "Filesystem",
+        nerd_glyph: "󰉋",
+        monogram: "[FS]",
+        color_rgb: (255, 189, 78),
+    },
+    McpBrand {
+        server_id: "git",
+        display_name: "Git",
+        nerd_glyph: "",
+        monogram: "[GT]",
+        color_rgb: (240, 80, 50),
+    },
+    McpBrand {
+        server_id: "fetch",
+        display_name: "Web Fetch",
+        nerd_glyph: "󰖟",
+        monogram: "[WB]",
+        color_rgb: (86, 182, 194),
+    },
+    McpBrand {
+        server_id: "memory",
+        display_name: "Memory",
+        nerd_glyph: "󰧑",
+        monogram: "[MM]",
+        color_rgb: (198, 120, 221),
+    },
+    McpBrand {
+        server_id: "repo-spine",
+        display_name: "RepoSpine",
+        nerd_glyph: "󰙅",
+        monogram: "[RS]",
+        color_rgb: (80, 200, 120),
+    },
 ];
 
 pub fn mcp_brand_for(server_id: &str) -> McpBrand {
@@ -208,9 +341,11 @@ pub fn extract_mcp_cards_from_tool_calls(tool_calls: &[ToolCallRecord]) -> Vec<M
             continue;
         };
         let lower_tool = tool_name.to_ascii_lowercase();
-        let read_only = !["write", "create", "delete", "update", "send", "post", "push", "drop"]
-            .iter()
-            .any(|kw| lower_tool.contains(kw));
+        let read_only = ![
+            "write", "create", "delete", "update", "send", "post", "push", "drop",
+        ]
+        .iter()
+        .any(|kw| lower_tool.contains(kw));
         let payload = if tc.summary.trim().is_empty() {
             format!("Executed `{}`", tc.name)
         } else {
@@ -231,8 +366,9 @@ fn extract_primary_array(val: &Value) -> Option<&Vec<Value>> {
     if let Some(arr) = val.as_array() {
         return Some(arr);
     }
-    for key in ["items", "messages", "threads", "rows", "results", "issues", "prs", "data", "files"]
-    {
+    for key in [
+        "items", "messages", "threads", "rows", "results", "issues", "prs", "data", "files",
+    ] {
         if let Some(arr) = val.get(key).and_then(|v| v.as_array()) {
             return Some(arr);
         }
@@ -265,8 +401,16 @@ fn format_json_item(server_id: &str, item: &Value) -> Option<String> {
             let title = pick(&["title", "name", "summary"])?;
             let num = pick(&["number", "id", "key"]).unwrap_or_default();
             let state = pick(&["state", "status"]).unwrap_or_default();
-            let prefix = if num.is_empty() { String::new() } else { format!("#{num} ") };
-            let suffix = if state.is_empty() { String::new() } else { format!(" · {state}") };
+            let prefix = if num.is_empty() {
+                String::new()
+            } else {
+                format!("#{num} ")
+            };
+            let suffix = if state.is_empty() {
+                String::new()
+            } else {
+                format!(" · {state}")
+            };
             Some(format!("• {prefix}\"{title}\"{suffix}"))
         }
         _ => {

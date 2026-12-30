@@ -3035,10 +3035,8 @@ impl App {
                         endpoint_url: Some(m.command_or_url.clone()),
                         cancel: CancellationToken::new(),
                     });
-                    self.state.status_toast = Some(format!(
-                        "Opening 1-click browser OAuth for {}...",
-                        m.name
-                    ));
+                    self.state.status_toast =
+                        Some(format!("Opening 1-click browser OAuth for {}...", m.name));
                     self.mcp_connect_modal = Some(m);
                     return;
                 }
@@ -3230,7 +3228,8 @@ impl App {
                 self.connect.mcp_search_active = false;
                 self.connect.tab = ConnectTab::BrainsClis;
                 self.state.status_toast = Some(
-                    "Tab [4]: Brains & CLIs · [↑/↓] select · [Enter] open /providers or sign in".into(),
+                    "Tab [4]: Brains & CLIs · [↑/↓] select · [Enter] open /providers or sign in"
+                        .into(),
                 );
             }
             _ => match self.connect.tab {
@@ -3318,7 +3317,14 @@ impl App {
                                 .connect
                                 .remote_boxes
                                 .first()
-                                .map(|b| (b.id.clone(), b.ssh_target.clone(), (!b.ssh_key_path.is_empty()).then(|| b.ssh_key_path.clone())))
+                                .map(|b| {
+                                    (
+                                        b.id.clone(),
+                                        b.ssh_target.clone(),
+                                        (!b.ssh_key_path.is_empty())
+                                            .then(|| b.ssh_key_path.clone()),
+                                    )
+                                })
                                 .or_else(|| {
                                     self.connect.ssh_config_hosts.first().map(|h| {
                                         (
@@ -3464,10 +3470,9 @@ impl App {
                             }
                         }
                         KeyCode::Char('f') => {
-                            self.connect.gpu_tier_filter =
-                                quel_core::GpuProviderTier::next_filter(
-                                    self.connect.gpu_tier_filter,
-                                );
+                            self.connect.gpu_tier_filter = quel_core::GpuProviderTier::next_filter(
+                                self.connect.gpu_tier_filter,
+                            );
                             self.connect.gpu_cursor = 0;
                         }
                         KeyCode::Enter => {
@@ -3502,7 +3507,8 @@ impl App {
                         self.connect.brains_cursor = self.connect.brains_cursor.saturating_sub(1);
                     }
                     KeyCode::Down | KeyCode::Char('j') => {
-                        let total = self.state.runtimes.len() + quel_core::CLOUD_PROVIDER_SPECS.len();
+                        let total =
+                            self.state.runtimes.len() + quel_core::CLOUD_PROVIDER_SPECS.len();
                         if self.connect.brains_cursor + 1 < total {
                             self.connect.brains_cursor += 1;
                         }
@@ -3510,7 +3516,8 @@ impl App {
                     KeyCode::Enter => {
                         self.open_modal(Screen::Providers);
                         self.state.status_toast = Some(
-                            "Opened /providers — press [Enter] for 1-click Login / OpenRouter PKCE".into(),
+                            "Opened /providers — press [Enter] for 1-click Login / OpenRouter PKCE"
+                                .into(),
                         );
                     }
                     _ => {}

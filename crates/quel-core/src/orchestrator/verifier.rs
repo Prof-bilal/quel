@@ -118,7 +118,10 @@ pub fn audit_research_citations(report_markdown: &str) -> VerificationVerdict {
     let summary = if passed {
         format!("✓ Evidence Ledger: {cited_count} cited claim(s), 0 uncited")
     } else {
-        format!("⚠ Evidence Ledger: {} uncited claim(s)", uncited_claims.len())
+        format!(
+            "⚠ Evidence Ledger: {} uncited claim(s)",
+            uncited_claims.len()
+        )
     };
     VerificationVerdict {
         passed,

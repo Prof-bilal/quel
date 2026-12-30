@@ -1230,7 +1230,11 @@ pub fn redact_turn_event(ev: crate::traits::TurnEvent) -> crate::traits::TurnEve
         TurnEvent::Error(e) => TurnEvent::Error(redact_secrets(&e)),
         TurnEvent::AskQuestion(mut card) => {
             card.prompt = redact_secrets(&card.prompt);
-            card.options = card.options.into_iter().map(|o| redact_secrets(&o)).collect();
+            card.options = card
+                .options
+                .into_iter()
+                .map(|o| redact_secrets(&o))
+                .collect();
             TurnEvent::AskQuestion(card)
         }
         other => other,
@@ -1252,11 +1256,7 @@ fn resolve_git_dirs(worktree: &Path) -> (Option<PathBuf>, Option<PathBuf>) {
         let rel = line.trim_start().trim_start_matches("gitdir:").trim();
         if !rel.is_empty() {
             let p = PathBuf::from(rel);
-            let resolved = if p.is_absolute() {
-                p
-            } else {
-                worktree.join(p)
-            };
+            let resolved = if p.is_absolute() { p } else { worktree.join(p) };
             let gitdir = std::fs::canonicalize(&resolved).unwrap_or(resolved);
             let commondir = {
                 let cd_file = gitdir.join("commondir");
@@ -1266,7 +1266,11 @@ fn resolve_git_dirs(worktree: &Path) -> (Option<PathBuf>, Option<PathBuf>) {
                     let cd_rel = cd_raw.trim();
                     if !cd_rel.is_empty() {
                         let cp = PathBuf::from(cd_rel);
-                        let joined = if cp.is_absolute() { cp } else { gitdir.join(cp) };
+                        let joined = if cp.is_absolute() {
+                            cp
+                        } else {
+                            gitdir.join(cp)
+                        };
                         std::fs::canonicalize(&joined).unwrap_or(joined)
                     } else {
                         gitdir.clone()
@@ -2505,14 +2509,18 @@ mod tests {
 
     #[test]
     fn f5_prefix_hardening_and_n7_osc_escape_sanitizer() {
-        assert_eq!(safe_command_prefix("cargo test --workspace"), Some("cargo test".into()));
+        assert_eq!(
+            safe_command_prefix("cargo test --workspace"),
+            Some("cargo test".into())
+        );
         assert_eq!(safe_command_prefix("sh -c 'id'"), None);
         assert_eq!(safe_command_prefix("bash -lc 'rm -rf /'"), None);
         assert_eq!(safe_command_prefix("rm -rf ./build"), None);
         assert_eq!(safe_command_prefix("rsync -a --delete /home"), None);
         assert_eq!(safe_command_prefix("python3 -c 'import os'"), None);
 
-        let hostile = "hello \x1b]52;c;ZXZpbA==\x07world \x1b]8;;https://evil.test\x1b\\click\x1b]8;;\x1b\\!";
+        let hostile =
+            "hello \x1b]52;c;ZXZpbA==\x07world \x1b]8;;https://evil.test\x1b\\click\x1b]8;;\x1b\\!";
         assert_eq!(sanitize_tui_escapes(hostile), "hello world click!");
     }
 
@@ -2682,9 +2690,7 @@ mod tests {
     #[test]
     fn redact_turn_event_scrubs_secrets_from_events() {
         let secret = "sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
-        let ev = redact_turn_event(crate::traits::TurnEvent::Delta(format!(
-            "token={secret}"
-        )));
+        let ev = redact_turn_event(crate::traits::TurnEvent::Delta(format!("token={secret}")));
         let crate::traits::TurnEvent::Delta(clean) = ev else {
             panic!("expected Delta");
         };
