@@ -4243,7 +4243,7 @@ impl App {
         let dossier = quel_core::abilities::run_ability_preflight(&proj, ability);
         self.dispatch_mission_ability_turn(&mission, &dossier);
         self.state.status_toast = Some(format!(
-            "{} · running on active thread ({} preflight findings)",
+            "{} · static preflight ({} findings) · running on active thread",
             ability.badge(),
             dossier.static_findings.len()
         ));

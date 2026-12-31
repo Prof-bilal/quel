@@ -4,11 +4,15 @@
 //! and project (`<repo>/.quel/abilities/`) ability bundles, 3-tier auto-routing,
 //! cache-safe prompt compilation slots, and isolated git-backed heal history.
 
+#[cfg(target_os = "linux")]
+pub mod cargo_check;
 pub mod history;
 pub mod preflight;
 pub mod reflector;
 pub mod registry;
 pub mod router;
+#[cfg(unix)]
+pub(crate) mod source;
 
 pub use history::{AbilityHistory, HealCommit};
 pub use preflight::{AbilityKind, PreflightDossier, compile_ability_prompt, run_ability_preflight};
