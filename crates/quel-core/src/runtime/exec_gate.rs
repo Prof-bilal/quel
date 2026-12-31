@@ -104,6 +104,7 @@ pub struct HeavyExecGate {
     queue: Arc<Semaphore>,
     interrupted: Arc<AtomicU64>,
     holders: Arc<StdMutex<Vec<HeavyExecHolder>>>,
+    quarantined: Arc<StdMutex<Vec<HeavyExecPermit>>>,
 }
 
 static GLOBAL_HEAVY_EXEC_GATE: LazyLock<HeavyExecGate> =
@@ -141,6 +142,7 @@ impl HeavyExecGate {
             queue: Arc::new(Semaphore::new(MAX_WAITERS)),
             interrupted: Arc::new(AtomicU64::new(0)),
             holders: Arc::new(StdMutex::new(Vec::new())),
+            quarantined: Arc::new(StdMutex::new(Vec::new())),
         }
     }
 
@@ -214,6 +216,15 @@ impl HeavyExecGate {
 
     pub(crate) fn record_interruption(&self) {
         self.interrupted.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Retain a permit for the lifetime of this gate when descendant cleanup cannot be verified.
+    pub(crate) fn quarantine_permit(&self, permit: HeavyExecPermit) {
+        if let Ok(mut guard) = self.quarantined.lock() {
+            guard.push(permit);
+        } else {
+            std::mem::forget(permit);
+        }
     }
 
     pub(crate) async fn acquire_heavy(

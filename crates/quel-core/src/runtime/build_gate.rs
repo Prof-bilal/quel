@@ -25,7 +25,187 @@ pub const SHIMMED_BUILD_TOOLS: &[&str] = &[
 pub const BUILD_GATE_SOCK_ENV: &str = "QUEL_BUILD_GATE_SOCK";
 pub const BUILD_GATE_SHIM_DIR_ENV: &str = "QUEL_BUILD_SHIM_DIR";
 const REQUEST: &[u8] = b"quel-build-v2\n";
+const ACK_CLEAN_EXIT: u8 = 1;
+const ACK_CLEAN_INTERRUPTED: u8 = 2;
 const CONNECTION_LIMIT: usize = 32;
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone)]
+enum PeerContainment {
+    /// Dedicated per-sandbox Warden cgroup v2 (`warden-*.scope`, distinct from daemon cgroup).
+    WardenCgroup(PathBuf),
+    /// Dedicated PID namespace distinct from the daemon's PID namespace (e.g. Warden without systemd scope).
+    PidNamespace(String),
+    /// No verified container boundary separates the peer from the host/daemon.
+    Uncontained,
+}
+
+#[cfg(target_os = "linux")]
+impl PeerContainment {
+    fn capture(peer_pid: Option<i32>) -> Self {
+        let Some(pid) = peer_pid.filter(|&p| p > 0) else {
+            return Self::Uncontained;
+        };
+        let self_uid = unsafe { libc::geteuid() };
+        if let Some(cg_dir) = Self::verified_warden_cgroup(pid, self_uid) {
+            return Self::WardenCgroup(cg_dir);
+        }
+        if let (Ok(peer_ns), Ok(self_ns)) = (
+            std::fs::read_link(format!("/proc/{pid}/ns/pid")),
+            std::fs::read_link("/proc/self/ns/pid"),
+        ) && peer_ns != self_ns
+        {
+            return Self::PidNamespace(peer_ns.to_string_lossy().into_owned());
+        }
+        Self::Uncontained
+    }
+
+    fn verified_warden_cgroup(peer_pid: i32, expected_uid: u32) -> Option<PathBuf> {
+        use std::os::unix::fs::MetadataExt;
+        let peer_raw = std::fs::read_to_string(format!("/proc/{peer_pid}/cgroup")).ok()?;
+        let self_raw = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+        let peer_rel = peer_raw.trim().rsplit("::").next()?;
+        let self_rel = self_raw.trim().rsplit("::").next()?;
+        if peer_rel.is_empty() || peer_rel == self_rel {
+            return None;
+        }
+        let cg_dir = PathBuf::from(format!("/sys/fs/cgroup{peer_rel}"));
+        let name = cg_dir.file_name()?.to_str()?;
+        if !(name.starts_with("warden-") && name.ends_with(".scope")) {
+            return None;
+        }
+        let kill_path = cg_dir.join("cgroup.kill");
+        let meta = std::fs::metadata(&kill_path).ok()?;
+        if meta.uid() != expected_uid {
+            return None;
+        }
+        Some(cg_dir)
+    }
+
+    async fn terminate_and_verify_empty(&self) -> Result<()> {
+        match self {
+            Self::WardenCgroup(cg_dir) => {
+                let kill_path = cg_dir.join("cgroup.kill");
+                let events_path = cg_dir.join("cgroup.events");
+                let procs_path = cg_dir.join("cgroup.procs");
+                for _ in 0..250 {
+                    match std::fs::write(&kill_path, b"1\n") {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                        Err(e) => {
+                            return Err(anyhow::anyhow!(
+                                "failed to kill Warden cgroup {}: {e}",
+                                cg_dir.display()
+                            ));
+                        }
+                    }
+                    let populated_zero = match std::fs::read_to_string(&events_path) {
+                        Ok(raw) => raw.lines().any(|l| l.trim() == "populated 0"),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                        Err(_) => false,
+                    };
+                    let procs_empty = match std::fs::read_to_string(&procs_path) {
+                        Ok(raw) => raw.trim().is_empty(),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                        Err(_) => false,
+                    };
+                    if populated_zero && procs_empty {
+                        return Ok(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                anyhow::bail!(
+                    "Warden cgroup {} remained populated after cleanup",
+                    cg_dir.display()
+                )
+            }
+            Self::PidNamespace(target_ns) => {
+                let expected_uid = unsafe { libc::geteuid() };
+                for _ in 0..250 {
+                    let matching = collect_pid_ns_members(target_ns, expected_uid);
+                    if matching.is_empty() {
+                        return Ok(());
+                    }
+                    for pid in matching {
+                        kill_verified_pid_ns_member(pid, target_ns, expected_uid);
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                anyhow::bail!("PID namespace {target_ns} remained populated after cleanup")
+            }
+            Self::Uncontained => {
+                anyhow::bail!(
+                    "abrupt shim death without verified containment; build slot quarantined"
+                )
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn proc_euid(pid: i32) -> Option<u32> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            // Fields: real, effective, saved, fs
+            return rest.split_whitespace().nth(1)?.parse::<u32>().ok();
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn collect_pid_ns_members(target_ns: &str, expected_uid: u32) -> Vec<i32> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Ok(pid) = name.parse::<i32>() else {
+            continue;
+        };
+        if pid <= 0 {
+            continue;
+        }
+        if let Ok(ns) = std::fs::read_link(format!("/proc/{pid}/ns/pid"))
+            && ns.to_string_lossy() == target_ns
+            && proc_euid(pid) == Some(expected_uid)
+        {
+            out.push(pid);
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "linux")]
+fn kill_verified_pid_ns_member(pid: i32, target_ns: &str, expected_uid: u32) {
+    let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::c_int, 0u32) as i32 };
+    if pidfd < 0 {
+        return;
+    }
+    // Re-verify ownership and namespace membership after opening pidfd to close PID-reuse races.
+    let still_owned = std::fs::read_link(format!("/proc/{pid}/ns/pid"))
+        .ok()
+        .is_some_and(|ns| ns.to_string_lossy() == target_ns)
+        && proc_euid(pid) == Some(expected_uid);
+    if still_owned {
+        unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                pidfd,
+                libc::SIGKILL,
+                std::ptr::null::<libc::siginfo_t>(),
+                0u32,
+            );
+        }
+    }
+    unsafe {
+        libc::close(pidfd);
+    }
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
@@ -222,17 +402,21 @@ impl BuildGateDaemon {
         decide: impl FnOnce() -> BuildGateDecision,
     ) -> Result<()> {
         #[cfg(target_os = "linux")]
-        anyhow::ensure!(
-            stream.peer_cred()?.uid() == unsafe { libc::geteuid() },
-            "unexpected build peer"
-        );
+        let containment = {
+            let cred = stream.peer_cred()?;
+            anyhow::ensure!(
+                cred.uid() == unsafe { libc::geteuid() },
+                "unexpected build peer"
+            );
+            PeerContainment::capture(cred.pid())
+        };
         let mut stream = stream;
         let mut header = [0; REQUEST.len()];
         timeout(Duration::from_secs(5), stream.read_exact(&mut header)).await??;
         anyhow::ensure!(header == REQUEST, "unsupported build protocol");
 
         let cancel = CancellationToken::new();
-        let _permit = tokio::select! {
+        let permit = tokio::select! {
             biased;
             _ = stream.read_u8() => return Ok(()),
             result = self.gate.acquire_heavy("build-shim","sandbox build",&cancel, |_| {}) => result?,
@@ -243,11 +427,24 @@ impl BuildGateDaemon {
         frame.push(b'\n');
         stream.write_all(&frame).await?;
         if matches!(decision, BuildGateDecision::Run { .. }) {
-            // One completion byte after wait(), or EOF on disconnect.
-            if !matches!(stream.read_u8().await, Ok(1)) {
-                self.gate.record_interruption();
+            // 1 = clean exit (descendants verified gone), 2 = clean interrupt (descendants verified gone).
+            // Raw EOF / error = abrupt shim death; retain permit until containment cleanup is confirmed.
+            match stream.read_u8().await {
+                Ok(ACK_CLEAN_EXIT) => {}
+                Ok(ACK_CLEAN_INTERRUPTED) => {
+                    self.gate.record_interruption();
+                }
+                _ => {
+                    self.gate.record_interruption();
+                    #[cfg(target_os = "linux")]
+                    if let Err(err) = containment.terminate_and_verify_empty().await {
+                        self.gate.quarantine_permit(permit);
+                        return Err(err);
+                    }
+                }
             }
         }
+        drop(permit);
         Ok(())
     }
 }
@@ -410,7 +607,7 @@ async fn run_admitted(mut cmd: tokio::process::Command, socket: &Path) -> Result
     if let Some(status) = status {
         #[cfg(target_os = "linux")]
         kill_and_reap_owned_descendants().await?;
-        let _ = lease.write_u8(1).await;
+        let _ = lease.write_u8(ACK_CLEAN_EXIT).await;
         return Ok(status
             .code()
             .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)));
@@ -422,6 +619,7 @@ async fn run_admitted(mut cmd: tokio::process::Command, socket: &Path) -> Result
     let _ = child.kill().await;
     #[cfg(target_os = "linux")]
     kill_and_reap_owned_descendants().await?;
+    let _ = lease.write_u8(ACK_CLEAN_INTERRUPTED).await;
     anyhow::bail!("build interrupted")
 }
 
@@ -555,14 +753,32 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(gate.active_slots(), 1);
-        drop(first);
+        // Clean verified interruption (ACK_CLEAN_INTERRUPTED) releases the live lease.
+        first.write_u8(ACK_CLEAN_INTERRUPTED).await.unwrap();
         handler.await.unwrap().unwrap();
         assert_eq!(gate.active_slots(), 0);
         let (mut third, next) = connect();
         third.write_all(REQUEST).await.unwrap();
         third.read_u8().await.unwrap();
-        third.write_u8(1).await.unwrap();
+        third.write_u8(ACK_CLEAN_EXIT).await.unwrap();
         next.await.unwrap().unwrap();
         assert_eq!(gate.active_slots(), 0);
+
+        // Abrupt uncontained disconnect (raw EOF without 1 or 2) fails closed and quarantines the slot.
+        let (mut fourth, abrupt) = connect();
+        fourth.write_all(REQUEST).await.unwrap();
+        fourth.read_u8().await.unwrap();
+        drop(fourth);
+        let res = abrupt.await.unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            assert!(res.is_err());
+            assert_eq!(gate.active_slots(), 1);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            res.unwrap();
+            assert_eq!(gate.active_slots(), 0);
+        }
     }
 }

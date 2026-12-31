@@ -110,9 +110,22 @@ else:
             stderr=sp.PIPE,
         )
 
+    def sock_connectable():
+        import socket
+        if not sock.exists():
+            return False
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            s.connect(str(sock))
+            return True
+        except OSError:
+            return False
+        finally:
+            s.close()
+
     def start_daemon():
         p = sp.Popen([binaries / "build14_gate", sock], env=env)
-        await_ready(sock.exists, label="daemon socket")
+        await_ready(sock_connectable, label="daemon socket connectable")
         return p
 
     # Start an unrelated sibling process that must NEVER be affected by shim cleanup.
@@ -215,7 +228,8 @@ else:
             "stray_killed_before_release": not pid_alive(stray_pid),
         }
 
-        # 4. Abrupt shim loss (SIGKILL to shim) -> direct child killed via PR_SET_PDEATHSIG, permit released
+        # 4. Abrupt shim loss (SIGKILL to uncontained host shim) -> direct child killed via
+        #    PR_SET_PDEATHSIG, daemon fails closed and quarantines the slot until restart.
         (root / "direct.pid").unlink(missing_ok=True)
         shim_proc = req("hold-direct")
         await_ready(lambda: (root / "direct.pid").exists() and (root / "direct.pid").stat().st_size > 0,
@@ -224,13 +238,22 @@ else:
         os.kill(shim_proc.pid, signal.SIGKILL)
         shim_proc.wait(timeout=3)
         await_ready(lambda: not pid_alive(direct_pid), timeout_s=3.0, label="PR_SET_PDEATHSIG direct child death")
+        quarantined_waiter = req("blocked-by-quarantine")
+        time.sleep(0.25)
+        assert quarantined_waiter.poll() is None, "uncontained abrupt shim death must fail closed and retain slot!"
+        quarantined_waiter.terminate()
+        quarantined_waiter.wait(timeout=3)
+        daemon.terminate()
+        daemon.wait(timeout=3)
+        daemon = start_daemon()
         after_shim_kill = req("after-shim-sigkill")
         out, err = after_shim_kill.communicate(timeout=5)
         assert after_shim_kill.returncode == 0 and out.strip() == b"ok:after-shim-sigkill"
-        results["abrupt_shim_sigkill"] = {
+        results["abrupt_shim_sigkill_uncontained_fail_closed"] = {
             "pass": True,
             "direct_child_killed": not pid_alive(direct_pid),
-            "permit_released": True,
+            "slot_quarantined_fail_closed": True,
+            "recovered_after_restart": True,
         }
 
         # 5. 2 MiB binary output stream + exit 17 + bad launch (125)

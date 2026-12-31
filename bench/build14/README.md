@@ -179,6 +179,32 @@ itself terminates the direct child via `PR_SET_PDEATHSIG(SIGKILL)` and releases 
 daemon permit on socket EOF, while any detached grandchild relies on the enclosing
 Warden sandbox namespace/cgroup for teardown.
 
+3. **Abrupt shim `SIGKILL` containment & fail-closed quarantine (`runtime/build_gate.rs`, `runtime/exec_gate.rs`)**:
+   - The shim now sends `ACK_CLEAN_EXIT (1)` or `ACK_CLEAN_INTERRUPTED (2)` **only after**
+     `kill_and_reap_owned_descendants()` confirms `ECHILD`.
+   - At socket accept, `BuildGateDaemon` captures `PeerContainment` from kernel `SO_PEERCRED`:
+     1. **Tier 1 (`WardenCgroup`)**: dedicated `warden-*.scope` cgroup v2 distinct from the
+        daemon's cgroup and owned by `geteuid()` -> on raw EOF (abrupt shim death), retains the
+        permit, writes `1` to `cgroup.kill`, and polls until `populated 0` and `cgroup.procs`
+        is empty (or `ENOENT`) before releasing the permit.
+     2. **Tier 2 (`PidNamespace`)**: dedicated PID namespace distinct from the daemon's
+        `/proc/self/ns/pid` (when systemd user scope is unavailable) -> retains the permit,
+        opens `pidfd_open`, re-verifies `/proc/<pid>/ns/pid` and effective UID to close PID-reuse
+        races, sends `SIGKILL` via `pidfd_send_signal`, and polls until zero members remain
+        before releasing the permit.
+     3. **Tier 3 (`Uncontained`)**: same cgroup and same PID namespace -> fails closed by
+        quarantining the permit (`HeavyExecGate::quarantine_permit`) until daemon restart so no
+        second build is admitted while detached host descendants remain unconfirmed.
+   - **Verified inside real strict Warden (`bench/build14/warden_abrupt_shim.py`, `warden_abrupt_shim.json`)**:
+     - `warden_cgroup_scope`: 7 -> 0 PIDs in `6.74 ms`, next build admitted `+71.7 ms` *after*
+       all `setsid()`/`setpgid()` descendants exited (`next_build_rc=0`), host & sibling Warden
+       canaries alive.
+     - `warden_pid_ns_fallback` (shared host cgroup, no `warden-*.scope`): 7 -> 0 PIDs in
+       `13.4 ms`, next build admitted `+67.32 ms` *after* all descendants exited (`next_build_rc=0`),
+       host & sibling Warden canaries alive.
+     - `reliability.py` uncontained host shim `SIGKILL`: direct child killed via `PR_SET_PDEATHSIG`,
+       slot quarantined fail-closed, recovered after daemon restart.
+
 ### Representative offline A/B (`bench/build14/ab_rep.py`, `ab_rep.jsonl`)
 
 Five alternating paired repetitions (`AB`, `BA`, `AB`, `BA`, `AB`) comparing normal
