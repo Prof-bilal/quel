@@ -37,6 +37,18 @@ pub struct PoolSnapshot {
     pub psi_some_avg10: f32,
 }
 
+/// Outcome of requesting a Hot worker slot from [`WorkerPool`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HotAcquireResult {
+    /// Worker is now `Hot` (with any evicted idle LRU worker handle returned for reclaim).
+    Admitted { evicted_to_warm: Option<String> },
+    /// All `hot_cap` slots are currently occupied by in-flight workers; worker was NOT promoted.
+    AtCapacity {
+        in_flight_hot: usize,
+        hot_cap: usize,
+    },
+}
+
 /// Hot (cap 2-3) -> Warm (>30s idle) -> Cold (>10m idle or PSI spike, 0 MiB) worker pool.
 pub struct WorkerPool {
     workers: HashMap<String, WorkerEntry>,
@@ -84,6 +96,14 @@ impl WorkerPool {
         self.workers.contains_key(bot_handle)
     }
 
+    pub fn hot_cap(&self) -> usize {
+        self.hot_cap
+    }
+
+    pub fn in_flight_count(&self) -> usize {
+        self.workers.values().filter(|w| w.in_flight).count()
+    }
+
     /// Record a real measured RSS/PSS (MiB) for a worker.
     pub fn set_rss(&mut self, bot_handle: &str, rss_mib: f32) {
         if let Some(w) = self.workers.get_mut(bot_handle) {
@@ -91,12 +111,38 @@ impl WorkerPool {
         }
     }
 
-    /// A turn started: mark in-flight and promote to `Hot`. Returns any LRU worker evicted to `Warm`.
-    pub fn mark_started(&mut self, bot_handle: &str, now: Instant) -> Option<String> {
-        if let Some(w) = self.workers.get_mut(bot_handle) {
+    /// Bounded turn start: admits and marks `in_flight` ONLY if a Hot slot is available (or an
+    /// idle Hot worker can be evicted to Warm). Never oversubscribes `hot_cap`.
+    pub fn try_mark_started(&mut self, bot_handle: &str, now: Instant) -> HotAcquireResult {
+        if self
+            .workers
+            .get(bot_handle)
+            .is_some_and(|w| w.tier == WorkerTier::Tier1)
+        {
+            if let Some(w) = self.workers.get_mut(bot_handle) {
+                w.in_flight = true;
+                w.last_active = now;
+            }
+            return HotAcquireResult::Admitted {
+                evicted_to_warm: None,
+            };
+        }
+        let res = self.try_acquire_hot(bot_handle, now);
+        if matches!(res, HotAcquireResult::Admitted { .. })
+            && let Some(w) = self.workers.get_mut(bot_handle)
+        {
             w.in_flight = true;
         }
-        self.acquire_hot(bot_handle, now)
+        res
+    }
+
+    /// A turn started: mark in-flight and promote to `Hot` if capacity permits.
+    /// Returns any LRU idle worker evicted to `Warm`.
+    pub fn mark_started(&mut self, bot_handle: &str, now: Instant) -> Option<String> {
+        match self.try_mark_started(bot_handle, now) {
+            HotAcquireResult::Admitted { evicted_to_warm } => evicted_to_warm,
+            HotAcquireResult::AtCapacity { .. } => None,
+        }
     }
 
     /// A turn ended: clear in-flight, start the `Warm` grace window (process is gone => 0 MiB live).
@@ -121,9 +167,11 @@ impl WorkerPool {
             .min()
     }
 
-    /// Promote a bot to `Hot`, evicting the LRU idle `Hot` worker to `Warm` if at `hot_cap`.
-    /// Returns the handle of any evicted worker so the caller can trigger `memory.reclaim`.
-    pub fn acquire_hot(&mut self, bot_handle: &str, now: Instant) -> Option<String> {
+    /// Bounded Hot slot acquisition: promotes `bot_handle` to `Hot`, evicting the LRU idle `Hot`
+    /// worker to `Warm` if at `hot_cap`. If all `hot_cap` slots are currently `in_flight`, refuses
+    /// promotion and returns [`HotAcquireResult::AtCapacity`] instead of oversubscribing.
+    /// Never fabricates RAM savings on eviction; measured memory stays truthful until sampled.
+    pub fn try_acquire_hot(&mut self, bot_handle: &str, now: Instant) -> HotAcquireResult {
         let already_hot = self
             .workers
             .get(bot_handle)
@@ -136,8 +184,8 @@ impl WorkerPool {
                 .values()
                 .filter(|w| w.tier == WorkerTier::Hot)
                 .count();
-            if current_hot >= self.hot_cap
-                && let Some(lru_handle) = self
+            if current_hot >= self.hot_cap {
+                if let Some(lru_handle) = self
                     .workers
                     .values()
                     .filter(|w| {
@@ -145,12 +193,22 @@ impl WorkerPool {
                     })
                     .min_by_key(|w| w.last_active)
                     .map(|w| w.bot_handle.clone())
-            {
-                if let Some(w) = self.workers.get_mut(&lru_handle) {
-                    w.tier = WorkerTier::Warm;
-                    w.rss_mib *= 0.45;
+                {
+                    if let Some(w) = self.workers.get_mut(&lru_handle) {
+                        w.tier = WorkerTier::Warm;
+                    }
+                    evicted = Some(lru_handle);
+                } else {
+                    let in_flight_hot = self
+                        .workers
+                        .values()
+                        .filter(|w| w.tier == WorkerTier::Hot && w.in_flight)
+                        .count();
+                    return HotAcquireResult::AtCapacity {
+                        in_flight_hot,
+                        hot_cap: self.hot_cap,
+                    };
                 }
-                evicted = Some(lru_handle);
             }
         }
 
@@ -158,7 +216,19 @@ impl WorkerPool {
             w.tier = WorkerTier::Hot;
             w.last_active = now;
         }
-        evicted
+        HotAcquireResult::Admitted {
+            evicted_to_warm: evicted,
+        }
+    }
+
+    /// Promote a bot to `Hot`, evicting the LRU idle `Hot` worker to `Warm` if at `hot_cap`.
+    /// Returns the handle of any evicted worker so the caller can trigger `memory.reclaim`.
+    /// Does not promote if all `hot_cap` slots are in-flight.
+    pub fn acquire_hot(&mut self, bot_handle: &str, now: Instant) -> Option<String> {
+        match self.try_acquire_hot(bot_handle, now) {
+            HotAcquireResult::Admitted { evicted_to_warm } => evicted_to_warm,
+            HotAcquireResult::AtCapacity { .. } => None,
+        }
     }
 
     /// Sweep idle workers according to `warm_after` (30s), `cold_after` (10m), and host PSI.
@@ -289,5 +359,64 @@ mod tests {
         let snap = pool.snapshot(0, 4, &MemoryPressure::default());
         assert_eq!(snap.cold_count, 3);
         assert_eq!(snap.total_rss_mib, 0.0);
+    }
+
+    #[test]
+    fn try_acquire_hot_refuses_when_all_slots_in_flight_and_never_fabricates_rss() {
+        let t0 = Instant::now();
+        let mut pool =
+            WorkerPool::with_thresholds(2, Duration::from_secs(30), Duration::from_secs(600));
+        for h in ["@b1", "@b2", "@b3"] {
+            pool.register(WorkerEntry {
+                bot_handle: h.into(),
+                runtime: "opencode".into(),
+                tier: WorkerTier::Cold,
+                in_flight: false,
+                is_acp: false,
+                acp_session_id: None,
+                cgroup_unit: None,
+                rss_mib: 100.0,
+                last_active: t0,
+            });
+        }
+
+        assert_eq!(
+            pool.try_mark_started("@b1", t0),
+            HotAcquireResult::Admitted {
+                evicted_to_warm: None
+            }
+        );
+        assert_eq!(
+            pool.try_mark_started("@b2", t0 + Duration::from_secs(1)),
+            HotAcquireResult::Admitted {
+                evicted_to_warm: None
+            }
+        );
+        // All 2 Hot slots are in-flight: @b3 must NOT be promoted to Hot.
+        assert_eq!(
+            pool.try_mark_started("@b3", t0 + Duration::from_secs(2)),
+            HotAcquireResult::AtCapacity {
+                in_flight_hot: 2,
+                hot_cap: 2
+            }
+        );
+        assert_eq!(pool.tier_of("@b3"), Some(WorkerTier::Cold));
+        assert!(!pool.is_in_flight("@b3"));
+
+        // Idle Hot worker eviction preserves real measured RSS (never fakes *= 0.45).
+        pool.workers.get_mut("@b1").unwrap().in_flight = false;
+        pool.set_rss("@b1", 120.0);
+        assert_eq!(
+            pool.try_acquire_hot("@b3", t0 + Duration::from_secs(3)),
+            HotAcquireResult::Admitted {
+                evicted_to_warm: Some("@b1".into())
+            }
+        );
+        assert_eq!(pool.tier_of("@b1"), Some(WorkerTier::Warm));
+        assert_eq!(
+            pool.rss_of("@b1"),
+            120.0,
+            "eviction must not fabricate RSS savings"
+        );
     }
 }

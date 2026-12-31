@@ -463,7 +463,7 @@ impl WorkspaceDaemonPool {
                     for slot in m.values() {
                         if let Ok(guard) = slot.startup.try_lock()
                             && let Some(daemon) = guard.as_ref()
-                            && daemon.active_turns.load(Ordering::SeqCst) == 0
+                            && daemon.active_turns() == 0
                         {
                             let last = daemon.last_activity_ms();
                             let rem = last.saturating_add(ttl_ms).saturating_sub(now).max(200);
@@ -502,13 +502,14 @@ impl WorkspaceDaemonPool {
                     self.remove_entry(&key, &daemon);
                     continue;
                 }
-                if daemon.active_turns.load(Ordering::SeqCst) != 0 {
+                if daemon.active_turns() != 0 {
                     continue;
                 }
                 let now = now_ms();
                 let idle_ms = now.saturating_sub(daemon.last_activity_ms());
-                // Hot -> Warm transition: freeze idle daemon process group (`SIGSTOP`) + reclaim
-                // pages to zram after 45s idle so 15 agents stay within 8 GiB RAM.
+                // Hot -> Warm/Parked transition: freeze verified idle Quel-owned daemon process
+                // group (`SIGSTOP`) + reclaim pages after 45s idle. Never parks active turns or
+                // reused PIDs.
                 if idle_ms >= 45_000 && !daemon.is_warm_frozen() {
                     daemon.freeze_warm();
                 }
@@ -647,6 +648,21 @@ impl WorkspaceDaemonPool {
     }
 }
 
+/// Authoritative lifecycle state of a Quel-owned [`PooledDaemon`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DaemonState {
+    Running,
+    WarmIdle,
+    Parked,
+    Stopped,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DaemonLifecycle {
+    active_turns: usize,
+    state: DaemonState,
+}
+
 /// A shared pooled daemon (HTTP/SSE opencode server, ACP process, or OpenAI-compatible server).
 static NEXT_DAEMON_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -659,12 +675,12 @@ pub struct PooledDaemon {
     runtime_id: String,
     http: reqwest::Client,
     alive: Arc<AtomicBool>,
-    active_turns: AtomicUsize,
+    root_start_time: Option<u64>,
+    lifecycle: StdMutex<DaemonLifecycle>,
     last_activity_ms: AtomicU64,
     created_seq: u64,
     reclaim_attempted: AtomicBool,
     reclaim_freed_bytes: AtomicU64,
-    warm_frozen: AtomicBool,
     events_tx: broadcast::Sender<Value>,
     acp_bridge: StdMutex<Option<Arc<AcpBridge>>>,
     child: StdMutex<Option<tokio::process::Child>>,
@@ -687,6 +703,11 @@ impl PooledDaemon {
         child: Option<tokio::process::Child>,
         sse_task: Option<tokio::task::JoinHandle<()>>,
     ) -> Arc<Self> {
+        let root_start_time = if pid != 0 {
+            quel_mux::read_pid_start_time(pid)
+        } else {
+            None
+        };
         Arc::new(Self {
             pid,
             port,
@@ -696,12 +717,15 @@ impl PooledDaemon {
             runtime_id,
             http,
             alive: Arc::new(AtomicBool::new(true)),
-            active_turns: AtomicUsize::new(0),
+            root_start_time,
+            lifecycle: StdMutex::new(DaemonLifecycle {
+                active_turns: 0,
+                state: DaemonState::WarmIdle,
+            }),
             last_activity_ms: AtomicU64::new(now_ms()),
             created_seq: NEXT_DAEMON_SEQ.fetch_add(1, Ordering::SeqCst),
             reclaim_attempted: AtomicBool::new(false),
             reclaim_freed_bytes: AtomicU64::new(0),
-            warm_frozen: AtomicBool::new(false),
             events_tx,
             acp_bridge: StdMutex::new(None),
             child: StdMutex::new(child),
@@ -755,7 +779,35 @@ impl PooledDaemon {
     }
 
     pub fn active_turns(&self) -> usize {
-        self.active_turns.load(Ordering::SeqCst)
+        self.lifecycle.lock().map(|g| g.active_turns).unwrap_or(0)
+    }
+
+    pub fn daemon_state(&self) -> DaemonState {
+        self.lifecycle
+            .lock()
+            .map(|g| g.state)
+            .unwrap_or(DaemonState::Stopped)
+    }
+
+    /// Verify that `self.pid` still refers to the exact process instance Quel spawned
+    /// (preventing signals/reclaim on a kernel-reused PID). Returns `false` if the PID
+    /// exited, was reused, or `self.pid == 0`.
+    pub fn verify_owned_pid(&self) -> bool {
+        if self.pid == 0 {
+            return false;
+        }
+        if let Some(expected) = self.root_start_time {
+            match quel_mux::read_pid_start_time(self.pid) {
+                Some(actual) if actual == expected => true,
+                _ => {
+                    self.alive.store(false, Ordering::SeqCst);
+                    false
+                }
+            }
+        } else {
+            // Non-Linux or synthetic test daemon without recorded start_time: only trust `child` handle.
+            self.child.lock().map(|g| g.is_some()).unwrap_or(false)
+        }
     }
 
     pub fn reclaim_attempted(&self) -> bool {
@@ -792,10 +844,22 @@ impl PooledDaemon {
         self.child.lock().ok().and_then(|mut g| g.take())
     }
 
-    /// Acquire an active-turn guard. Thaws Warm frozen daemon -> Hot and resets idle tracking.
+    /// Acquire an active-turn guard atomically under `self.lifecycle`: thaws a Parked daemon
+    /// (`SIGCONT` after verifying PID ownership) and increments `active_turns` in one critical
+    /// section so `freeze_warm()` can never race and stop an active turn.
     pub fn begin_turn(self: &Arc<Self>) -> ActiveTurnGuard {
-        self.thaw_hot();
-        self.active_turns.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut lc) = self.lifecycle.lock() {
+            lc.active_turns = lc.active_turns.saturating_add(1);
+            if lc.state == DaemonState::Parked && self.verify_owned_pid() {
+                #[cfg(target_os = "linux")]
+                unsafe {
+                    let _ = libc::kill(-(self.pid as libc::pid_t), libc::SIGCONT);
+                }
+            }
+            if lc.state != DaemonState::Stopped {
+                lc.state = DaemonState::Running;
+            }
+        }
         self.touch_activity();
         self.reclaim_attempted.store(false, Ordering::SeqCst);
         global_memory_governor().turn_started(self.pid);
@@ -805,30 +869,50 @@ impl PooledDaemon {
     }
 
     pub fn is_warm_frozen(&self) -> bool {
-        self.warm_frozen.load(Ordering::SeqCst)
+        self.daemon_state() == DaemonState::Parked
     }
 
-    /// Transition an idle daemon from Hot -> Warm by freezing its process group (`SIGSTOP`)
-    /// so it consumes 0% CPU and yields pages cleanly into zram.
-    pub fn freeze_warm(&self) {
-        if self.active_turns.load(Ordering::SeqCst) > 0 {
-            return;
+    /// Transition a verified idle Quel-owned daemon from `WarmIdle` -> `Parked` (`SIGSTOP`).
+    /// Never freezes active turns, external `ollama` services, or reused PIDs.
+    /// Returns `true` if the daemon was parked.
+    pub fn freeze_warm(&self) -> bool {
+        if self.runtime_id.to_ascii_lowercase().contains("ollama") {
+            return false;
         }
-        if !self.warm_frozen.swap(true, Ordering::SeqCst) && self.pid != 0 {
-            #[cfg(target_os = "linux")]
-            unsafe {
-                let _ = libc::kill(-(self.pid as libc::pid_t), libc::SIGSTOP);
-            }
+        let Ok(mut lc) = self.lifecycle.lock() else {
+            return false;
+        };
+        if lc.active_turns > 0 || lc.state != DaemonState::WarmIdle {
+            return false;
         }
+        if !self.verify_owned_pid() {
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        unsafe {
+            let _ = libc::kill(-(self.pid as libc::pid_t), libc::SIGSTOP);
+        }
+        lc.state = DaemonState::Parked;
+        true
     }
 
-    /// Transition a Warm frozen daemon back to Hot (`SIGCONT`) before dispatching a turn.
+    /// Transition a `Parked` daemon back to `WarmIdle` (`SIGCONT`) after verifying PID ownership.
     pub fn thaw_hot(&self) {
-        if self.warm_frozen.swap(false, Ordering::SeqCst) && self.pid != 0 {
-            #[cfg(target_os = "linux")]
-            unsafe {
-                let _ = libc::kill(-(self.pid as libc::pid_t), libc::SIGCONT);
+        let Ok(mut lc) = self.lifecycle.lock() else {
+            return;
+        };
+        if lc.state == DaemonState::Parked {
+            if self.verify_owned_pid() {
+                #[cfg(target_os = "linux")]
+                unsafe {
+                    let _ = libc::kill(-(self.pid as libc::pid_t), libc::SIGCONT);
+                }
             }
+            lc.state = if lc.active_turns > 0 {
+                DaemonState::Running
+            } else {
+                DaemonState::WarmIdle
+            };
         }
     }
 
@@ -836,7 +920,20 @@ impl PooledDaemon {
         if self.stopped.swap(true, Ordering::SeqCst) {
             return;
         }
-        self.thaw_hot();
+        let was_parked = if let Ok(mut lc) = self.lifecycle.lock() {
+            let p = lc.state == DaemonState::Parked;
+            lc.state = DaemonState::Stopped;
+            p
+        } else {
+            false
+        };
+        let owned = self.verify_owned_pid();
+        if was_parked && owned {
+            #[cfg(target_os = "linux")]
+            unsafe {
+                let _ = libc::kill(-(self.pid as libc::pid_t), libc::SIGCONT);
+            }
+        }
         self.alive.store(false, Ordering::SeqCst);
         global_memory_governor().unregister(self.pid);
         if let Ok(mut guard) = self.sse_task.lock()
@@ -844,7 +941,7 @@ impl PooledDaemon {
         {
             handle.abort();
         }
-        if self.child.lock().map(|g| g.is_some()).unwrap_or(false) && self.pid != 0 {
+        if owned && self.child.lock().map(|g| g.is_some()).unwrap_or(false) && self.pid != 0 {
             quel_mux::kill_process_group(self.pid);
         }
         if !self.socket_path.as_os_str().is_empty() {
@@ -869,12 +966,45 @@ impl PooledDaemon {
             runtime_id: "opencode".into(),
             http: crate::http::shared_http_client().clone(),
             alive: Arc::new(AtomicBool::new(true)),
-            active_turns: AtomicUsize::new(0),
+            root_start_time: None,
+            lifecycle: StdMutex::new(DaemonLifecycle {
+                active_turns: 0,
+                state: DaemonState::WarmIdle,
+            }),
             last_activity_ms: AtomicU64::new(now_ms()),
             created_seq: NEXT_DAEMON_SEQ.fetch_add(1, Ordering::SeqCst),
             reclaim_attempted: AtomicBool::new(false),
             reclaim_freed_bytes: AtomicU64::new(0),
-            warm_frozen: AtomicBool::new(false),
+            events_tx,
+            acp_bridge: StdMutex::new(None),
+            child: StdMutex::new(None),
+            sse_task: StdMutex::new(None),
+            policy_path: StdMutex::new(None),
+            stopped: AtomicBool::new(false),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fake_with_start_time(pid: u32, port: u16, start_time: Option<u64>) -> Arc<Self> {
+        let (events_tx, _) = broadcast::channel(64);
+        Arc::new(Self {
+            pid,
+            port,
+            password: "test".into(),
+            socket_path: PathBuf::new(),
+            protocol: DaemonProtocol::OpenCodeHttpSse,
+            runtime_id: "opencode".into(),
+            http: crate::http::shared_http_client().clone(),
+            alive: Arc::new(AtomicBool::new(true)),
+            root_start_time: start_time,
+            lifecycle: StdMutex::new(DaemonLifecycle {
+                active_turns: 0,
+                state: DaemonState::WarmIdle,
+            }),
+            last_activity_ms: AtomicU64::new(now_ms()),
+            created_seq: NEXT_DAEMON_SEQ.fetch_add(1, Ordering::SeqCst),
+            reclaim_attempted: AtomicBool::new(false),
+            reclaim_freed_bytes: AtomicU64::new(0),
             events_tx,
             acp_bridge: StdMutex::new(None),
             child: StdMutex::new(None),
@@ -892,7 +1022,12 @@ pub struct ActiveTurnGuard {
 impl Drop for ActiveTurnGuard {
     fn drop(&mut self) {
         self.daemon.touch_activity();
-        self.daemon.active_turns.fetch_sub(1, Ordering::SeqCst);
+        if let Ok(mut lc) = self.daemon.lifecycle.lock() {
+            lc.active_turns = lc.active_turns.saturating_sub(1);
+            if lc.active_turns == 0 && lc.state == DaemonState::Running {
+                lc.state = DaemonState::WarmIdle;
+            }
+        }
         global_memory_governor().turn_finished(self.daemon.pid);
     }
 }
@@ -3293,5 +3428,33 @@ ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
         assert_eq!(p_full["result"]["outcome"]["optionId"], "allow_once");
 
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn active_daemon_never_parked_and_pid_reuse_blocks_freeze_and_resume_race() {
+        // Active daemon must never freeze.
+        let active_d = PooledDaemon::fake_with_start_time(
+            std::process::id(),
+            0,
+            quel_mux::read_pid_start_time(std::process::id()),
+        );
+        let guard = active_d.begin_turn();
+        assert_eq!(active_d.daemon_state(), DaemonState::Running);
+        assert!(
+            !active_d.freeze_warm(),
+            "active daemon with in-flight turn must never be parked"
+        );
+        assert_eq!(active_d.daemon_state(), DaemonState::Running);
+        drop(guard);
+        assert_eq!(active_d.daemon_state(), DaemonState::WarmIdle);
+
+        // PID reuse (mismatched starttime) must refuse freeze and mark daemon dead.
+        let reused_d =
+            PooledDaemon::fake_with_start_time(std::process::id(), 0, Some(u64::MAX - 1));
+        assert!(
+            !reused_d.freeze_warm(),
+            "daemon with mismatched starttime (PID reuse) must not be signalled"
+        );
+        assert!(!reused_d.is_alive());
     }
 }

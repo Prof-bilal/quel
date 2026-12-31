@@ -8,6 +8,7 @@ pub mod model_sync;
 pub mod opencode_pool;
 pub mod pool;
 pub mod psi_guard;
+pub mod scheduler;
 pub mod slm_boost;
 pub mod snapshots;
 pub mod tier1_http;

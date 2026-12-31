@@ -469,6 +469,14 @@ fn latest_nonempty_line(text: &str) -> Option<&str> {
 
 fn live_thinking_fallback(run: &crate::app::ThreadRunState) -> String {
     match run.phase {
+        crate::app::LiveRunPhase::Queued => {
+            match (run.queued_position, run.queued_reason.as_deref()) {
+                (Some(pos), Some(reason)) => format!("Queued #{pos} ({reason}) · Esc cancels"),
+                (Some(pos), None) => format!("Queued #{pos} · Esc cancels"),
+                (None, Some(reason)) => format!("Queued ({reason}) · Esc cancels"),
+                (None, None) => "Queued · Esc cancels".to_string(),
+            }
+        }
         crate::app::LiveRunPhase::LaunchingWarden => "Launching Warden sandbox…".to_string(),
         crate::app::LiveRunPhase::Starting => {
             format!("Starting {}…", short_runtime_name(run))
@@ -478,6 +486,9 @@ fn live_thinking_fallback(run: &crate::app::ThreadRunState) -> String {
 }
 
 pub fn live_phase_label(run: &crate::app::ThreadRunState, msg_body: &str) -> String {
+    if run.phase == crate::app::LiveRunPhase::Queued {
+        return live_thinking_fallback(run);
+    }
     if run.phase == crate::app::LiveRunPhase::AwaitingWardenApproval {
         return "Warden approval…".to_string();
     }

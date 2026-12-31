@@ -63,6 +63,7 @@ pub fn idle_reclaim_secs() -> u64 {
 #[derive(Debug, Clone)]
 struct AgentMemoryEntry {
     pid: u32,
+    start_time: Option<u64>,
     label: String,
     kind: AgentKind,
     active_turns: usize,
@@ -70,6 +71,13 @@ struct AgentMemoryEntry {
     reclaim_attempted: bool,
     freed_bytes: u64,
     cgroup: Option<PathBuf>,
+}
+
+fn read_proc_start_time(proc_root: &Path, pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(proc_root.join(pid.to_string()).join("stat")).ok()?;
+    let rest = stat.rsplit_once(')').map(|(_, r)| r)?;
+    // After ')': 0=state, 1=ppid, ..., 19=starttime (field 22 of /proc/<pid>/stat).
+    rest.split_whitespace().nth(19)?.parse::<u64>().ok()
 }
 
 struct GovernorInner {
@@ -143,6 +151,18 @@ impl MemoryGovernor {
         pid > 0 && self.inner.proc_root.join(pid.to_string()).exists()
     }
 
+    /// Verify that `pid` is still the same process instance (not a kernel-reused PID).
+    fn proc_matches_identity(&self, pid: u32, expected_start_time: Option<u64>) -> bool {
+        if !self.proc_alive(pid) {
+            return false;
+        }
+        if let Some(expected) = expected_start_time {
+            read_proc_start_time(&self.inner.proc_root, pid) == Some(expected)
+        } else {
+            true
+        }
+    }
+
     fn self_cgroup_dir(&self) -> Option<PathBuf> {
         let raw = std::fs::read_to_string(self.inner.proc_root.join("self/cgroup")).ok()?;
         let rel = raw
@@ -194,13 +214,16 @@ impl MemoryGovernor {
 
     /// Register a newly spawned agent process. `active_turns` is 1 for a CLI turn process and 0
     /// for a pooled daemon that starts idle until its first turn begins.
+    /// Never registers external host services such as `ollama`.
     pub fn register_agent(&self, pid: u32, label: &str, kind: AgentKind, active_turns: usize) {
-        if pid == 0 {
+        if pid == 0 || label.to_ascii_lowercase().contains("ollama") {
             return;
         }
+        let start_time = read_proc_start_time(&self.inner.proc_root, pid);
         let cgroup = self.resolve_cgroup_dir(pid);
         let entry = AgentMemoryEntry {
             pid,
+            start_time,
             label: label.to_string(),
             kind,
             active_turns,
@@ -302,10 +325,12 @@ impl MemoryGovernor {
     }
 
     /// If `pid` is idle past the threshold and has not yet been reclaimed since its last turn,
-    /// attempt `memory.reclaim` once. Returns `Some(freed_bytes)` when an attempt was made.
+    /// attempt `memory.reclaim` once after verifying PID identity (`starttime`).
+    /// Returns `Some(freed_bytes)` when an attempt was made, or `None` if active, not yet idle,
+    /// or if the PID was reused/exited.
     pub fn reclaim_if_idle(&self, pid: u32, at_ms: u64) -> Option<u64> {
         let idle_ms = self.effective_idle_ms();
-        let dir = {
+        let (dir, expected_start_time) = {
             let mut entries = self.inner.entries.lock().ok()?;
             let e = entries.get_mut(&pid)?;
             if e.active_turns != 0 || e.reclaim_attempted {
@@ -314,12 +339,20 @@ impl MemoryGovernor {
             if at_ms.saturating_sub(e.last_activity_ms) < idle_ms {
                 return None;
             }
+            if !self.proc_matches_identity(pid, e.start_time) {
+                entries.remove(&pid);
+                return None;
+            }
             e.reclaim_attempted = true;
             if e.cgroup.is_none() {
                 e.cgroup = self.resolve_cgroup_dir(pid);
             }
-            e.cgroup.clone()
+            (e.cgroup.clone(), e.start_time)
         };
+        if !self.proc_matches_identity(pid, expected_start_time) {
+            self.unregister(pid);
+            return None;
+        }
         let freed = dir.as_deref().map(|d| self.reclaim_in_dir(d)).unwrap_or(0);
         if let Ok(mut entries) = self.inner.entries.lock()
             && let Some(e) = entries.get_mut(&pid)
@@ -329,13 +362,13 @@ impl MemoryGovernor {
         Some(freed)
     }
 
-    /// Remove dead PIDs and reclaim every live idle agent past the threshold.
+    /// Remove dead or PID-reused entries and reclaim every live idle agent past the threshold.
     pub fn reap_once(&self, at_ms: u64) -> Vec<ReclaimEvent> {
         let pids: Vec<u32> = {
             let Ok(mut entries) = self.inner.entries.lock() else {
                 return Vec::new();
             };
-            entries.retain(|pid, _| self.proc_alive(*pid));
+            entries.retain(|pid, e| self.proc_matches_identity(*pid, e.start_time));
             entries.keys().copied().collect()
         };
         let mut events = Vec::new();
@@ -557,5 +590,50 @@ mod tests {
         assert_eq!(gov.reclaim_if_idle(1, now_ms() + 60_000), None);
         gov.turn_finished(1);
         assert_eq!(gov.reclaim_if_idle(1, now_ms() + 60_000), Some(0));
+    }
+
+    #[test]
+    fn pid_reuse_detected_by_starttime_and_ollama_never_registered() {
+        let base = std::env::temp_dir().join(format!("quel-gov-reuse-{}", uuid::Uuid::new_v4()));
+        let proc_root = base.join("proc");
+        let cgroup_root = base.join("cg");
+        std::fs::create_dir_all(proc_root.join("5151")).unwrap();
+        std::fs::write(
+            proc_root.join("5151/stat"),
+            "5151 (opencode) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 90001 0 0\n",
+        )
+        .unwrap();
+
+        let gov = MemoryGovernor::with_config(
+            Some(1),
+            cgroup_root,
+            proc_root.clone(),
+            DEFAULT_RECLAIM_BYTES,
+        );
+        // External ollama service must never be registered for reclaim/parking.
+        gov.register_agent(5151, "ollama", AgentKind::PooledDaemon, 0);
+        assert_eq!(gov.agent_kind(5151), None);
+
+        gov.register_agent(5151, "opencode", AgentKind::PooledDaemon, 0);
+        assert_eq!(gov.agent_kind(5151), Some(AgentKind::PooledDaemon));
+
+        // Simulate kernel PID reuse: same PID 5151, new starttime 99999.
+        std::fs::write(
+            proc_root.join("5151/stat"),
+            "5151 (unrelated) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 99999 0 0\n",
+        )
+        .unwrap();
+        assert_eq!(
+            gov.reclaim_if_idle(5151, now_ms() + 60_000),
+            None,
+            "reused PID must never be reclaimed"
+        );
+        assert_eq!(
+            gov.agent_kind(5151),
+            None,
+            "stale reused PID must be evicted from governor"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

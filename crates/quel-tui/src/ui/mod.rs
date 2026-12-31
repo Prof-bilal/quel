@@ -695,6 +695,7 @@ fn render_bot_card(
         return;
     }
     let is_working = app.is_bot_working(handle);
+    let queued_status = app.queued_bot_status(handle);
     let is_unread = app.is_bot_unread(handle);
     let rss = bot_obj.map_or(0.0, |b| b.rss_mib);
     let provider = bot_obj
@@ -714,13 +715,21 @@ fn render_bot_card(
     } else {
         String::new()
     };
-    if is_working {
+    if let Some((pos, reason)) = queued_status {
+        meta = format!("⏳ Queued #{pos} ({reason})");
+    } else if is_working {
         meta = format!("{} Working · {meta}", app.spinner_glyph());
     } else if is_unread {
         meta = if meta.is_empty() {
             "unread".into()
         } else {
             format!("unread · {meta}")
+        };
+    } else if pool == PoolState::Warm {
+        meta = if meta.is_empty() {
+            "Warm idle".into()
+        } else {
+            format!("Warm idle · {meta}")
         };
     }
     let mem_badge = app

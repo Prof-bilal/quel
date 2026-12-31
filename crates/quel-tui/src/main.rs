@@ -94,6 +94,16 @@ enum CoreEvent {
         thread_id: String,
         pid: u32,
     },
+    TurnQueued {
+        turn_id: u64,
+        thread_id: String,
+        position: usize,
+        reason: String,
+    },
+    TurnAdmitted {
+        turn_id: u64,
+        thread_id: String,
+    },
     TurnUsage {
         thread_id: String,
         input_tokens: u64,
@@ -158,6 +168,7 @@ enum CoreEvent {
     PoolRssSampled {
         epoch: u64,
         samples: Vec<(String, u32, quel_mux::ProcessTreeMemory)>,
+        host_pressure: quel_mux::MemoryPressure,
     },
     StatusToast(String),
     AgentLoginUpdate {
@@ -430,8 +441,10 @@ fn spawn_agent_login(
     Some(input_tx)
 }
 
-/// `BackendDispatch::CancelTurn`: abort the thread's job and confirm with `CoreEvent::TurnCancelled`.
+/// `BackendDispatch::CancelTurn`: abort the thread's job (including any queued request)
+/// and confirm with `CoreEvent::TurnCancelled`.
 fn handle_cancel_turn(jobs: &mut ActiveJobs, thread_id: String, tx: &mpsc::Sender<CoreEvent>) {
+    quel_core::global_agent_scheduler().cancel_queued_for_thread(&thread_id);
     jobs.cancel(&thread_id);
     let _ = tx.try_send(CoreEvent::TurnCancelled { thread_id });
 }
@@ -890,6 +903,8 @@ async fn async_main(args: Vec<String>) -> Result<()> {
         });
 
         // Reactive 3-level Linux PSI guard (L1 throttle, L2 freeze/spill, L3 preempt) at calm 2s cadence.
+        // When agents are active or queued, also refreshes the scheduler's off-thread pressure telemetry
+        // so queued turns wake promptly on recovery without polling from the TUI thread.
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
             interval.tick().await;
@@ -897,6 +912,12 @@ async fn async_main(args: Vec<String>) -> Result<()> {
                 interval.tick().await;
                 let snap = quel_core::PsiSnapshot::read_host();
                 let _ = quel_core::global_psi_guard().enforce_snapshot(snap);
+                let sched = quel_core::global_agent_scheduler();
+                let s = sched.snapshot();
+                if s.active_local > 0 || s.queued_count > 0 {
+                    let host = quel_mux::MemoryPressure::read_host();
+                    sched.update_telemetry(host, None, std::time::Instant::now());
+                }
             }
         });
     }
@@ -1756,6 +1777,49 @@ async fn async_main(args: Vec<String>) -> Result<()> {
                     let ks = secret_store.clone();
                     let job_thread_id = thread_id.clone();
                     let job = tokio::spawn(async move {
+                        // Single bounded admission gate (Issue #10): acquire a race-safe RAII
+                        // permit BEFORE spawning any local CLI or pooled daemon turn.
+                        let run_id = format!("turn-{turn_id}");
+                        let admission_req = quel_core::AdmissionRequest::new(
+                            run_id,
+                            thread_id.clone(),
+                            bot_handle.clone(),
+                            runtime.clone(),
+                        );
+                        let tx_queue = tx_out.clone();
+                        let tid_queue = thread_id.clone();
+                        let _admission_permit = match quel_core::global_agent_scheduler()
+                            .acquire_or_queue(admission_req, &cancel, move |ticket| {
+                                let _ = tx_queue.try_send(CoreEvent::TurnQueued {
+                                    turn_id,
+                                    thread_id: tid_queue,
+                                    position: ticket.position,
+                                    reason: ticket.reason.short_label(),
+                                });
+                            })
+                            .await
+                        {
+                            Ok(permit) => {
+                                let _ = tx_out.try_send(CoreEvent::TurnAdmitted {
+                                    turn_id,
+                                    thread_id: thread_id.clone(),
+                                });
+                                permit
+                            }
+                            Err(quel_core::AdmissionError::Cancelled) => {
+                                let _ = tx_out.try_send(CoreEvent::TurnCancelled { thread_id });
+                                return;
+                            }
+                            Err(err) => {
+                                let _ = tx_out.try_send(CoreEvent::TurnFailed {
+                                    turn_id,
+                                    thread_id,
+                                    error: format!("[{bot_handle}] {err}"),
+                                });
+                                return;
+                            }
+                        };
+
                         let (turn_tx, mut turn_rx) = mpsc::channel::<TurnEvent>(64);
                         let tid_stream = thread_id.clone();
                         let tx_stream = tx_out.clone();
@@ -2288,6 +2352,16 @@ async fn async_main(args: Vec<String>) -> Result<()> {
                                 app.record_turn_pid(turn_id, &thread_id, pid);
                             }
                         }
+                        CoreEvent::TurnQueued { turn_id, thread_id, position, reason } => {
+                            if app.is_turn_active(turn_id) {
+                                app.mark_turn_queued(turn_id, &thread_id, position, reason);
+                            }
+                        }
+                        CoreEvent::TurnAdmitted { turn_id, thread_id } => {
+                            if app.is_turn_active(turn_id) {
+                                app.mark_turn_admitted(turn_id, &thread_id);
+                            }
+                        }
                         CoreEvent::TurnUsage {
                             thread_id,
                             input_tokens,
@@ -2505,7 +2579,8 @@ async fn async_main(args: Vec<String>) -> Result<()> {
                                 ));
                             }
                         }
-                        CoreEvent::PoolRssSampled { epoch, samples } => {
+                        CoreEvent::PoolRssSampled { epoch, samples, host_pressure } => {
+                            app.update_pool_host_pressure(host_pressure);
                             app.apply_pool_rss_samples(epoch, &samples);
                         }
                         CoreEvent::StatusToast(msg) => {
@@ -2602,6 +2677,12 @@ async fn async_main(args: Vec<String>) -> Result<()> {
                         let _permit = permit;
                         let raw_pids: Vec<u32> = pids.iter().map(|(_, p)| *p).collect();
                         let accounting = quel_mux::process_trees_accounting(&raw_pids);
+                        let host_pressure = quel_mux::MemoryPressure::read_host();
+                        quel_core::global_agent_scheduler().update_telemetry(
+                            host_pressure.clone(),
+                            Some(accounting.clone()),
+                            std::time::Instant::now(),
+                        );
                         let samples: Vec<(String, u32, quel_mux::ProcessTreeMemory)> = pids
                             .into_iter()
                             .map(|(h, pid)| {
@@ -2613,7 +2694,11 @@ async fn async_main(args: Vec<String>) -> Result<()> {
                                 (h, pid, reading)
                             })
                             .collect();
-                        let _ = tx_rss.try_send(CoreEvent::PoolRssSampled { epoch, samples });
+                        let _ = tx_rss.try_send(CoreEvent::PoolRssSampled {
+                            epoch,
+                            samples,
+                            host_pressure,
+                        });
                     });
                 }
                 app.expire_toast_if_needed();
@@ -2843,5 +2928,47 @@ mod tests {
     #[test]
     fn renders_all_phases_without_panic() {
         run_headless_render_check().expect("headless render check should succeed");
+    }
+
+    #[test]
+    fn tui_queued_turn_is_not_hot_shows_reason_and_cancels_cleanly() {
+        let mut app = App::new_demo();
+        let (tx, mut rx) = mpsc::channel::<BackendDispatch>(16);
+        app.dispatch_tx = Some(tx);
+        app.pool = Some(pool_tracker::PoolTracker::new());
+
+        let (turn_id, cancel) = app.allocate_turn_token();
+        app.thread_runs.insert(
+            turn_id,
+            app::ThreadRunState::new("@builder · opencode [auto]".into(), None, false)
+                .with_target("direct:@builder", "@builder", None)
+                .bind_turn(turn_id, cancel.clone()),
+        );
+        app.mark_turn_queued(turn_id, "direct:@builder", 1, "slots 2/2".into());
+
+        // Queued turn must NOT be counted as Hot/running in PoolTracker.
+        assert!(!app.running_bot_handles().contains("@builder"));
+        assert_eq!(app.queued_bot_status("@builder"), Some((1, "slots 2/2")));
+        let run = app.thread_runs.get(&turn_id).unwrap();
+        let label = ui::phase1::live_phase_label(run, "");
+        assert!(
+            label.contains("Queued #1") && label.contains("slots 2/2"),
+            "unexpected queued label: {label}"
+        );
+
+        // Transitioning to admitted moves out of Queued state.
+        app.mark_turn_admitted(turn_id, "direct:@builder");
+        assert!(app.queued_bot_status("@builder").is_none());
+        assert!(app.running_bot_handles().contains("@builder"));
+
+        // Re-queue and cancel via TUI cancel path: cancels token and emits CancelTurn.
+        app.mark_turn_queued(turn_id, "direct:@builder", 2, "low RAM 400/1024 MiB".into());
+        assert!(app.cancel_thread_turn("direct:@builder"));
+        assert!(cancel.is_cancelled());
+        assert!(app.thread_runs.is_empty());
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(BackendDispatch::CancelTurn { thread_id }) if thread_id == "direct:@builder"
+        ));
     }
 }

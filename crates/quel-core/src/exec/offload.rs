@@ -109,6 +109,10 @@ mod tests {
             full_avg10: 3.0,
             mem_available_pct: 11.0,
             mem_available_mib: 880,
+            mem_total_mib: 8192,
+            meminfo_available: true,
+            psi_available: true,
+            ..Default::default()
         };
 
         // Strict LocalOnly never offloads

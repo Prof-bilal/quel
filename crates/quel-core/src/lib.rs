@@ -142,13 +142,19 @@ pub use runtime::opencode_pool::{
     maybe_run_pool_bridge, parse_sse_text, pool_enabled, resolve_git_common_root, run_pool_bridge,
 };
 pub use runtime::pool::{
-    ActiveTurnGuard, DaemonProtocol, LaunchFn, PoolDispatchOutcome, PoolKey, PooledDaemon,
-    WorkspaceDaemonPool, daemon_pool_enabled, dispatch_acp_pooled_with_pool,
+    ActiveTurnGuard, DaemonProtocol, DaemonState, LaunchFn, PoolDispatchOutcome, PoolKey,
+    PooledDaemon, WorkspaceDaemonPool, daemon_pool_enabled, dispatch_acp_pooled_with_pool,
     dispatch_openai_compat_pooled_with_pool, global_workspace_pool,
 };
 pub use runtime::psi_guard::{
     BUILD_PREEMPTED_EXIT_CODE, PressureLevel, PsiBuildGuard, PsiSnapshot, global_psi_guard,
     parse_psi_str, recommended_build_jobs,
+};
+pub use runtime::scheduler::{
+    AdmissionError, AdmissionPermit, AdmissionRequest, AgentRunState, AgentScheduler,
+    LOCAL_TREE_BUDGET_MIB_ENV, MAX_ACTIVE_LOCAL_ENV, MAX_ACTIVE_REMOTE_ENV, MAX_QUEUE_LEN_ENV,
+    MIN_HEADROOM_MIB_ENV, QueueReason, QueueTicket, QueuedItemSnapshot, ResumeCapability,
+    SchedulerConfig, SchedulerSnapshot, WorkloadClass, global_agent_scheduler,
 };
 pub use runtime::slm_boost::{boost_prompt_for_model, is_small_model, should_escalate_to_frontier};
 pub use runtime::snapshots::{
