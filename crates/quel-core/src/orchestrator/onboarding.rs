@@ -1,4 +1,3 @@
-use crate::context::RepoSpineReader;
 use crate::models::{ApprovalItem, AskQuestionCard, Bot, BotRole, ChatMessage, KanbanTask};
 use std::path::Path;
 
@@ -19,12 +18,12 @@ pub fn scan_project_readonly_light(worktree: &str) -> ProjectScanSummary {
     scan_project_readonly_inner(worktree, false)
 }
 
-/// Perform a bounded, read-only scan of the bot's bound project directory (including RepoSpine).
+/// Perform a bounded, read-only scan of the bot's bound project directory (including public Rust functions).
 pub fn scan_project_readonly(worktree: &str) -> ProjectScanSummary {
     scan_project_readonly_inner(worktree, true)
 }
 
-fn scan_project_readonly_inner(worktree: &str, include_repospine: bool) -> ProjectScanSummary {
+fn scan_project_readonly_inner(worktree: &str, include_outline: bool) -> ProjectScanSummary {
     let path = Path::new(worktree);
     let project_name = path
         .file_name()
@@ -37,7 +36,10 @@ fn scan_project_readonly_inner(worktree: &str, include_repospine: bool) -> Proje
     let mut readme_excerpt = None;
 
     if let Ok(rd) = std::fs::read_dir(path) {
-        for entry in rd.flatten().take(40) {
+        for entry in rd.take(40).flatten() {
+            if !entry.file_type().is_ok_and(|t| t.is_file() || t.is_dir()) {
+                continue;
+            }
             let name = entry.file_name().to_string_lossy().to_string();
             // Never inspect or surface secrets
             let lower = name.to_lowercase();
@@ -51,7 +53,7 @@ fn scan_project_readonly_inner(worktree: &str, include_repospine: bool) -> Proje
                 continue;
             }
             if !name.starts_with('.') {
-                top_entries.push(name.clone());
+                top_entries.push(crate::context::redact_secrets(&name));
             }
             match name.as_str() {
                 "Cargo.toml" => detected_stack.push("Rust".into()),
@@ -61,9 +63,12 @@ fn scan_project_readonly_inner(worktree: &str, include_repospine: bool) -> Proje
                 "PHASES.md" => detected_stack.push("Quel Roadmap".into()),
                 _ => {}
             }
+            #[cfg(unix)]
             if readme_excerpt.is_none()
                 && (name.eq_ignore_ascii_case("README.md") || name.eq_ignore_ascii_case("README"))
-                && let Ok(raw) = std::fs::read_to_string(entry.path())
+                && let Ok(dir) = crate::abilities::source::open_root(path)
+                && let Ok(bytes) = crate::abilities::source::read_file(&dir, &name, 8192)
+                && let Ok(raw) = String::from_utf8(bytes)
             {
                 let excerpt = raw
                     .lines()
@@ -73,7 +78,12 @@ fn scan_project_readonly_inner(worktree: &str, include_repospine: bool) -> Proje
                     .collect::<Vec<_>>()
                     .join(" · ");
                 if !excerpt.is_empty() {
-                    readme_excerpt = Some(excerpt.chars().take(160).collect());
+                    readme_excerpt = Some(
+                        crate::context::redact_secrets(&excerpt)
+                            .chars()
+                            .take(160)
+                            .collect(),
+                    );
                 }
             }
         }
@@ -83,26 +93,12 @@ fn scan_project_readonly_inner(worktree: &str, include_repospine: bool) -> Proje
     detected_stack.sort();
     detected_stack.dedup();
 
-    let repospine_summary = if include_repospine {
-        RepoSpineReader::new(path)
-            .query_skeleton("", 10)
-            .ok()
-            .filter(|rep| !rep.symbols.is_empty())
-            .map(|rep| {
-                let items: Vec<String> = rep
-                    .symbols
-                    .iter()
-                    .take(10)
-                    .map(|s| format!("{} ({}:L{})", s.name, s.file_path, s.start_line))
-                    .collect();
-                format!("[{}] {}", rep.index_status, items.join("; "))
-            })
-    } else {
-        None
-    };
+    let repospine_summary = include_outline
+        .then(|| crate::abilities::preflight::public_outline(path))
+        .flatten();
 
     ProjectScanSummary {
-        project_name,
+        project_name: crate::context::redact_secrets(&project_name),
         root_path: worktree.to_string(),
         detected_stack,
         top_entries,
@@ -135,7 +131,7 @@ pub fn build_kickoff_prompt(
     let spine = scan
         .repospine_summary
         .as_deref()
-        .unwrap_or("(no RepoSpine symbols indexed)");
+        .unwrap_or("(no public functions detected)");
     let sibling_list: Vec<String> = siblings
         .iter()
         .filter(|b| b.handle != bot.handle)
@@ -179,11 +175,11 @@ pub fn build_kickoff_prompt(
          STRICT MODE: Read-only / draft-only kickoff. Do NOT write source files, mutate git state, or execute external publishing/shell actions before user confirmation.\n\n\
          1. Your Charter / System Instructions:\n{}\n\n\
          2. Read-Only Project Scan:\n\
-         - Project: {} ({})\n\
+         - Project: {}\n\
          - Stack: {stack}\n\
          - Top Entries: {entries}\n\
          - README Excerpt: {readme}\n\
-         - RepoSpine Skeleton: {spine}\n\
+         - Public Rust functions: {spine}\n\
          - Sibling Bots: {}\n\
          - Org Board Tasks:\n{}\n\n\
          3. Required First Kickoff Output:\n\
@@ -198,7 +194,6 @@ pub fn build_kickoff_prompt(
         bot.role.label(),
         bot.instructions,
         scan.project_name,
-        scan.root_path,
         if sibling_list.is_empty() {
             "none".into()
         } else {
@@ -324,7 +319,7 @@ pub fn build_proactive_first_message(
 
     let body = format!(
         "Hey! I'm **{} ({})** — your **{}**.\n\
-         I read my instructions and scanned **`{}`** (`{}`) [{stack_str}].\n\n\
+         I read my instructions and scanned **`{}`** [{stack_str}].\n\n\
          **Project Scan & Charter:**\n\
          • Role Charter: {charter_preview}\n\
          • Detected Files: `{files_str}`{readme_line}\n\
@@ -335,13 +330,11 @@ pub fn build_proactive_first_message(
         bot.handle,
         bot.role.label(),
         scan.project_name,
-        scan.root_path,
     );
 
     let thinking = format!(
-        "Read charter ({} chars) · Scanned {} ({} entries: {files_str}, stack: {stack_str}) · Siblings: {} · Ready inside Warden sandbox.",
+        "Read charter ({} chars) · Static inspection ({} entries: {files_str}, stack: {stack_str}) · Siblings: {} · No project code executed.",
         bot.instructions.len(),
-        scan.root_path,
         scan.top_entries.len(),
         siblings.len()
     );

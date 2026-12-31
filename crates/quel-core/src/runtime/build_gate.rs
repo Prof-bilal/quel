@@ -721,13 +721,24 @@ async fn kill_and_reap_owned_descendants() -> Result<()> {
     anyhow::bail!("owned build descendants remained active after cleanup")
 }
 
-async fn run_admitted(mut cmd: tokio::process::Command, socket: &Path) -> Result<i32> {
+// Dedicated CLI/shim processes only. This takes ownership of all child processes.
+pub(crate) async fn run_admitted(
+    mut cmd: tokio::process::Command,
+    socket: &Path,
+    deadline: Option<Duration>,
+) -> Result<i32> {
     use std::os::unix::process::ExitStatusExt;
     use tokio::signal::unix::{SignalKind, signal};
-    let (mut lease, jobs) = timeout(Duration::from_secs(310), request_slot(socket)).await??;
     let mut term = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut hup = signal(SignalKind::hangup())?;
+    let (mut lease, jobs) = tokio::select! {
+        biased;
+        result = timeout(Duration::from_secs(310), request_slot(socket)) => result??,
+        _ = term.recv() => anyhow::bail!("build interrupted while queued"),
+        _ = interrupt.recv() => anyhow::bail!("build interrupted while queued"),
+        _ = hup.recv() => anyhow::bail!("build interrupted while queued"),
+    };
     #[cfg(target_os = "linux")]
     if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) } != 0 {
         anyhow::bail!("failed to enable verified child subreaper containment");
@@ -770,10 +781,17 @@ async fn run_admitted(mut cmd: tokio::process::Command, socket: &Path) -> Result
         }
     };
     let pid = child.id().context("missing child pid")?;
+    let expiry = async {
+        match deadline {
+            Some(limit) => tokio::time::sleep(limit).await,
+            None => std::future::pending().await,
+        }
+    };
     let status = tokio::select! {
         biased;
         status = child.wait() => Some(status?),
         _ = lease.read_u8() => None,
+        _ = expiry => None,
         _ = term.recv() => None,
         _ = interrupt.recv() => None,
         _ = hup.recv() => None,
@@ -852,10 +870,14 @@ pub async fn maybe_run_build_gate_shim() -> Option<i32> {
     let mut cmd = tokio::process::Command::new(real_bin);
     cmd.args(effective_args)
         .env("PATH", std::env::join_paths(paths).ok()?);
-    Some(run_admitted(cmd, &socket).await.unwrap_or_else(|error| {
-        eprintln!("quel-build-shim: {error}");
-        BUILD_PREEMPTED_EXIT_CODE
-    }))
+    Some(
+        run_admitted(cmd, &socket, None)
+            .await
+            .unwrap_or_else(|error| {
+                eprintln!("quel-build-shim: {error}");
+                BUILD_PREEMPTED_EXIT_CODE
+            }),
+    )
 }
 
 #[cfg(test)]

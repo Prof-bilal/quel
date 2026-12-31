@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import socket
 import subprocess as sp
 import sys
 import tempfile
@@ -14,6 +15,21 @@ def await_ready(predicate):
             return
         time.sleep(.01)
     raise TimeoutError('fixture failed to become ready')
+
+
+def await_listening(proc, sock):
+    def ready():
+        if proc.poll() is not None:
+            raise RuntimeError(f'build gate exited early with {proc.returncode}')
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+                probe.settimeout(0.2)
+                probe.connect(str(sock))
+                return True
+        except OSError:
+            return False
+
+    await_ready(ready)
 
 
 def exercise(binaries, root, version):
@@ -50,7 +66,7 @@ else:
 
     def start():
         proc = sp.Popen([binaries/'build14_gate',sock],env=env)
-        await_ready(sock.exists)
+        await_listening(proc, sock)
         return proc
 
     daemon = start()

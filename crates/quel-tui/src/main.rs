@@ -727,6 +727,7 @@ Options:\n  \
   --allow-unsandboxed    Allow turns without Warden sandboxing\n  \
   --render-check         Headless TUI render check\n  \
   --run-job <id>         Run one scheduled job and exit\n  \
+  quel preflight --cargo-check   Offline Rust snapshot in Warden (requires running Quel build gate)\n  \
   status --json          Print Omarchy/Waybar status JSON\n  \
   box cloud-init         Print Oracle Cloud init script\n  \
   -h, --help             Show this help\n  \
@@ -777,6 +778,16 @@ async fn async_main(args: Vec<String>) -> Result<()> {
     // Hidden mode 2: in-sandbox Unix-socket bridge for the shared `opencode serve` daemon pool.
     if let Some(code) = quel_core::maybe_run_pool_bridge().await {
         std::process::exit(code);
+    }
+
+    if args.get(1).is_some_and(|a| a == "preflight") {
+        if args[2..] != ["--cargo-check"] {
+            anyhow::bail!("usage: quel preflight --cargo-check");
+        }
+        #[cfg(target_os = "linux")]
+        std::process::exit(quel_core::abilities::cargo_check::run_cli().await);
+        #[cfg(not(target_os = "linux"))]
+        anyhow::bail!("Sandboxed check blocked. Linux Warden required.");
     }
 
     // Headless video CLI (`quel video modes|render|capture`) via lazy quel-studio MCP.
