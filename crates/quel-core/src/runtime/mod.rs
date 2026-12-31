@@ -1998,40 +1998,7 @@ pub fn build_launch_command_with_masks(
                     spec.allow_env.push(key.to_string());
                 }
             }
-            // Expose the host BuildGateDaemon Unix socket + `$PATH` build shims inside Warden
-            // when active, so external CLI agents cannot trigger overlapping heavy builds.
-            let build_gate_sock = build_gate::default_build_gate_socket_path();
-            let build_shim_dir = build_gate::default_build_shim_dir();
-            if build_gate_sock.exists() && build_shim_dir.is_dir() {
-                if let Some(clean_shim) = canonicalize_mount_path(&build_shim_dir)
-                    && !spec.read_paths.contains(&clean_shim)
-                {
-                    spec.read_paths.push(clean_shim);
-                }
-                if let Ok(target) = std::fs::read_link(build_shim_dir.join("cargo"))
-                    && let Some(parent) = target.parent()
-                    && let Some(clean_bin_dir) = canonicalize_mount_path(parent)
-                    && !spec.read_paths.contains(&clean_bin_dir)
-                {
-                    spec.read_paths.push(clean_bin_dir);
-                }
-                if let Some(clean_sock) = canonicalize_mount_path(&build_gate_sock) {
-                    if !spec.read_paths.contains(&clean_sock) {
-                        spec.read_paths.push(clean_sock.clone());
-                    }
-                    if !spec.write_paths.contains(&clean_sock) {
-                        spec.write_paths.push(clean_sock);
-                    }
-                }
-                for key in [
-                    build_gate::BUILD_GATE_SOCK_ENV,
-                    build_gate::BUILD_GATE_SHIM_DIR_ENV,
-                ] {
-                    if !spec.allow_env.iter().any(|e| e == key) {
-                        spec.allow_env.push(key.to_string());
-                    }
-                }
-            }
+            apply_build_gate_to_warden_spec(&mut spec);
             spec.sanitize_mount_paths();
             let (cmd, path) = runner.build_run_command_presanitized(run_id, &mut spec)?;
             (cmd, Some(path))
@@ -2058,22 +2025,7 @@ pub fn build_launch_command_with_masks(
     if let Some(dir) = &claude_config_dir {
         cmd.env("CLAUDE_CONFIG_DIR", dir);
     }
-    let build_gate_sock = build_gate::default_build_gate_socket_path();
-    let build_shim_dir = build_gate::default_build_shim_dir();
-    if build_gate_sock.exists() && build_shim_dir.is_dir() {
-        cmd.env(build_gate::BUILD_GATE_SOCK_ENV, &build_gate_sock)
-            .env(build_gate::BUILD_GATE_SHIM_DIR_ENV, &build_shim_dir);
-        let current_path = std::env::var_os("PATH").unwrap_or_default();
-        let mut paths = vec![build_shim_dir];
-        for p in std::env::split_paths(&current_path) {
-            if !paths.contains(&p) {
-                paths.push(p);
-            }
-        }
-        if let Ok(joined) = std::env::join_paths(paths) {
-            cmd.env("PATH", joined);
-        }
-    }
+    apply_build_gate_to_command(&mut cmd);
     cmd.env("NO_PROXY", "127.0.0.1,localhost,::1")
         .env("no_proxy", "127.0.0.1,localhost,::1");
     apply_protective_child_env(&mut cmd);
@@ -2092,6 +2044,82 @@ pub fn build_launch_command_with_masks(
         });
     }
     Ok((cmd, policy_path))
+}
+
+/// Expose the host `BuildGateDaemon` Unix socket and `$PATH` build shims inside a Warden policy
+/// when both are present, so both standalone and pooled CLI agents share the same admission gate.
+pub(crate) fn apply_build_gate_to_warden_spec(spec: &mut WardenPolicySpec) {
+    let build_gate_sock = build_gate::default_build_gate_socket_path();
+    let build_shim_dir = build_gate::default_build_shim_dir();
+    apply_build_gate_to_warden_spec_with_paths(spec, &build_gate_sock, &build_shim_dir);
+}
+
+pub(crate) fn apply_build_gate_to_warden_spec_with_paths(
+    spec: &mut WardenPolicySpec,
+    build_gate_sock: &Path,
+    build_shim_dir: &Path,
+) {
+    if !(build_gate_sock.exists() && build_shim_dir.is_dir()) {
+        return;
+    }
+    if let Some(clean_shim) = canonicalize_mount_path(build_shim_dir)
+        && !spec.read_paths.contains(&clean_shim)
+    {
+        spec.read_paths.push(clean_shim);
+    }
+    if let Ok(target) = std::fs::read_link(build_shim_dir.join("cargo"))
+        && let Some(parent) = target.parent()
+        && let Some(clean_bin_dir) = canonicalize_mount_path(parent)
+        && !spec.read_paths.contains(&clean_bin_dir)
+    {
+        spec.read_paths.push(clean_bin_dir);
+    }
+    if let Some(clean_sock) = canonicalize_mount_path(build_gate_sock) {
+        if !spec.read_paths.contains(&clean_sock) {
+            spec.read_paths.push(clean_sock.clone());
+        }
+        if !spec.write_paths.contains(&clean_sock) {
+            spec.write_paths.push(clean_sock);
+        }
+    }
+    for key in [
+        build_gate::BUILD_GATE_SOCK_ENV,
+        build_gate::BUILD_GATE_SHIM_DIR_ENV,
+    ] {
+        if !spec.allow_env.iter().any(|e| e == key) {
+            spec.allow_env.push(key.to_string());
+        }
+    }
+}
+
+/// Pass `BuildGateDaemon` environment variables and prepend the shim directory to `PATH`
+/// for both standalone and pooled CLI agent processes when active.
+pub(crate) fn apply_build_gate_to_command(cmd: &mut Command) {
+    let build_gate_sock = build_gate::default_build_gate_socket_path();
+    let build_shim_dir = build_gate::default_build_shim_dir();
+    apply_build_gate_to_command_with_paths(cmd, &build_gate_sock, &build_shim_dir);
+}
+
+pub(crate) fn apply_build_gate_to_command_with_paths(
+    cmd: &mut Command,
+    build_gate_sock: &Path,
+    build_shim_dir: &Path,
+) {
+    if !(build_gate_sock.exists() && build_shim_dir.is_dir()) {
+        return;
+    }
+    cmd.env(build_gate::BUILD_GATE_SOCK_ENV, build_gate_sock)
+        .env(build_gate::BUILD_GATE_SHIM_DIR_ENV, build_shim_dir);
+    let current_path = std::env::var_os("PATH").unwrap_or_default();
+    let mut paths = vec![build_shim_dir.to_path_buf()];
+    for p in std::env::split_paths(&current_path) {
+        if !paths.contains(&p) {
+            paths.push(p);
+        }
+    }
+    if let Ok(joined) = std::env::join_paths(paths) {
+        cmd.env("PATH", joined);
+    }
 }
 
 /// All sandboxed turns keep `~/.claude` read-only so a prompt-injected agent cannot plant
@@ -6184,5 +6212,94 @@ warden run: resource limit exceeded: memory (2048MB)"#;
         assert_eq!(card.options.len(), 2);
         assert_eq!(card.options[0], "SQLite — zero setup");
         assert_eq!(card.options[1], "Postgres");
+    }
+
+    #[test]
+    fn build_gate_helpers_mount_and_prepend_only_when_socket_and_shims_exist() {
+        let base = std::env::temp_dir().join(format!("quel-bg-wire-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let shim_dir = base.join("shims");
+        let bin_dir = base.join("bin");
+        let sock_path = base.join("gate.sock");
+        std::fs::create_dir_all(&shim_dir).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let bridge = bin_dir.join("quel-pool-bridge");
+        std::fs::write(&bridge, b"#!/bin/sh\n").unwrap();
+        build_gate::install_build_shims_into(&shim_dir, &bridge).unwrap();
+
+        // Missing socket: no mounts, no env.
+        let mut spec_absent = WardenPolicySpec::for_worktree(vec!["sh".into()], base.clone());
+        apply_build_gate_to_warden_spec_with_paths(&mut spec_absent, &sock_path, &shim_dir);
+        assert!(
+            !spec_absent
+                .allow_env
+                .iter()
+                .any(|e| e == build_gate::BUILD_GATE_SOCK_ENV)
+        );
+        let mut cmd_absent = Command::new("/bin/true");
+        apply_build_gate_to_command_with_paths(&mut cmd_absent, &sock_path, &shim_dir);
+        assert!(
+            !cmd_absent
+                .as_std()
+                .get_envs()
+                .any(|(k, _)| k == build_gate::BUILD_GATE_SOCK_ENV)
+        );
+
+        // Present socket + shim dir: mounts shim dir, bridge parent, socket rw, and prepends PATH.
+        let _listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+        let mut spec_present = WardenPolicySpec::for_worktree(vec!["sh".into()], base.clone());
+        apply_build_gate_to_warden_spec_with_paths(&mut spec_present, &sock_path, &shim_dir);
+        let canon_shim = canonicalize_mount_path(&shim_dir).unwrap();
+        let canon_bin = canonicalize_mount_path(&bin_dir).unwrap();
+        let canon_sock = canonicalize_mount_path(&sock_path).unwrap();
+        assert!(spec_present.read_paths.contains(&canon_shim));
+        assert!(spec_present.read_paths.contains(&canon_bin));
+        assert!(spec_present.read_paths.contains(&canon_sock));
+        assert!(spec_present.write_paths.contains(&canon_sock));
+        assert!(
+            spec_present
+                .allow_env
+                .iter()
+                .any(|e| e == build_gate::BUILD_GATE_SOCK_ENV)
+        );
+        assert!(
+            spec_present
+                .allow_env
+                .iter()
+                .any(|e| e == build_gate::BUILD_GATE_SHIM_DIR_ENV)
+        );
+
+        let mut cmd_present = Command::new("/bin/true");
+        apply_build_gate_to_command_with_paths(&mut cmd_present, &sock_path, &shim_dir);
+        let envs: Vec<(String, Option<String>)> = cmd_present
+            .as_std()
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|s| s.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert!(
+            envs.iter()
+                .any(|(k, v)| k == build_gate::BUILD_GATE_SOCK_ENV
+                    && v.as_deref() == Some(sock_path.to_str().unwrap()))
+        );
+        assert!(
+            envs.iter()
+                .any(|(k, v)| k == build_gate::BUILD_GATE_SHIM_DIR_ENV
+                    && v.as_deref() == Some(shim_dir.to_str().unwrap()))
+        );
+        let path_val = envs
+            .iter()
+            .find_map(|(k, v)| (k == "PATH").then(|| v.clone().unwrap_or_default()))
+            .unwrap();
+        assert_eq!(
+            std::env::split_paths(&path_val).next().unwrap(),
+            shim_dir,
+            "shim dir must be prepended to PATH"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

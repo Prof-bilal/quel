@@ -294,6 +294,69 @@ async fn request_slot(socket: &Path) -> Result<(UnixStream, usize)> {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn collect_owned_descendants(root_pid: u32) -> Vec<i32> {
+    use std::collections::{HashSet, VecDeque};
+    let mut visited = HashSet::new();
+    let mut queue = VecDeque::new();
+    let mut descendants = Vec::new();
+    visited.insert(root_pid);
+    queue.push_back(root_pid);
+    while let Some(pid) = queue.pop_front() {
+        let task_dir = PathBuf::from(format!("/proc/{pid}/task"));
+        let Ok(entries) = std::fs::read_dir(&task_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(raw) = std::fs::read_to_string(entry.path().join("children")) else {
+                continue;
+            };
+            for tok in raw.split_whitespace() {
+                if let Ok(child_pid) = tok.parse::<u32>()
+                    && visited.insert(child_pid)
+                {
+                    descendants.push(child_pid as i32);
+                    queue.push_back(child_pid);
+                }
+            }
+        }
+    }
+    descendants
+}
+
+#[cfg(target_os = "linux")]
+async fn kill_and_reap_owned_descendants() -> Result<()> {
+    let self_pid = std::process::id();
+    for _ in 0..200 {
+        let descendants = collect_owned_descendants(self_pid);
+        for &dpid in descendants.iter().rev() {
+            unsafe {
+                libc::kill(dpid, libc::SIGKILL);
+            }
+        }
+        let mut all_reaped = false;
+        loop {
+            let mut status: libc::c_int = 0;
+            let rc = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
+            if rc > 0 {
+                continue;
+            }
+            if rc == 0 {
+                break;
+            }
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD) {
+                all_reaped = true;
+            }
+            break;
+        }
+        if all_reaped && collect_owned_descendants(self_pid).is_empty() {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    anyhow::bail!("owned build descendants remained active after cleanup")
+}
+
 async fn run_admitted(mut cmd: tokio::process::Command, socket: &Path) -> Result<i32> {
     use std::os::unix::process::ExitStatusExt;
     use tokio::signal::unix::{SignalKind, signal};
@@ -301,6 +364,10 @@ async fn run_admitted(mut cmd: tokio::process::Command, socket: &Path) -> Result
     let mut term = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut hup = signal(SignalKind::hangup())?;
+    #[cfg(target_os = "linux")]
+    if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) } != 0 {
+        anyhow::bail!("failed to enable verified child subreaper containment");
+    }
     for key in [
         "CARGO_BUILD_JOBS",
         "RAYON_NUM_THREADS",
@@ -341,6 +408,8 @@ async fn run_admitted(mut cmd: tokio::process::Command, socket: &Path) -> Result
         _ = hup.recv() => None,
     };
     if let Some(status) = status {
+        #[cfg(target_os = "linux")]
+        kill_and_reap_owned_descendants().await?;
         let _ = lease.write_u8(1).await;
         return Ok(status
             .code()
@@ -350,7 +419,9 @@ async fn run_admitted(mut cmd: tokio::process::Command, socket: &Path) -> Result
     unsafe {
         libc::kill(-(pid as i32), libc::SIGKILL);
     }
-    child.kill().await?;
+    let _ = child.kill().await;
+    #[cfg(target_os = "linux")]
+    kill_and_reap_owned_descendants().await?;
     anyhow::bail!("build interrupted")
 }
 

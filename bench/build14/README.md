@@ -151,3 +151,77 @@ Cargo ran offline with one job. The test environment isolated temporary
 files and disabled user service bus access. External curl proxy variables
 pointed to a closed loopback port, with localhost exempted. The network
 canary therefore has different baseline connectivity from unrestricted CI.
+
+## Independent validation pass
+
+### Reliability fixes applied
+
+1. **Pooled CLI shim parity (`runtime/mod.rs`, `runtime/opencode_pool.rs`, `runtime/pool.rs`)**:
+   Extracted shared `apply_build_gate_to_warden_spec` and `apply_build_gate_to_command`
+   helpers and wired them into both `launch_opencode_daemon` and `launch_pooled_daemon`
+   (ACP and OpenAI-compat HTTP pools) so pooled CLI agents receive the same read-only
+   shim mount, socket mount, env allowlist, and prepended `PATH` as standalone CLI runs.
+   Unit test `build_gate_helpers_mount_and_prepend_only_when_socket_and_shims_exist`
+   verifies both present and absent states.
+2. **Verified owned descendant containment (`runtime/build_gate.rs`)**:
+   `run_admitted` now enables `PR_SET_CHILD_SUBREAPER` on Linux before spawning the build
+   tool (failing conservatively if unavailable) and drains all verified owned descendants
+   via `/proc/<self>/task/*/children` + `SIGKILL` + `waitpid(-1, WNOHANG)` until `ECHILD`
+   on cancellation, daemon disconnect/SIGKILL, and prior to lease release on exit.
+   Verified by `bench/build14/reliability.py` (active/queued cancel with `setsid()` and
+   `setpgid()` detached descendants, abrupt daemon `SIGKILL` + stale-socket restart,
+   stray detached descendant on normal exit, abrupt shim `SIGKILL` direct-child death,
+   unrelated canary untouched, 2 MiB binary stream + exit 17, failed launch 125).
+
+*Limitation*: when `unshare(CLONE_NEWUSER|CLONE_NEWPID)` and sub-cgroup creation are
+unavailable (e.g., nested inside a sandbox), an abrupt `SIGKILL` directly to the shim
+itself terminates the direct child via `PR_SET_PDEATHSIG(SIGKILL)` and releases the
+daemon permit on socket EOF, while any detached grandchild relies on the enclosing
+Warden sandbox namespace/cgroup for teardown.
+
+### Representative offline A/B (`bench/build14/ab_rep.py`, `ab_rep.jsonl`)
+
+Five alternating paired repetitions (`AB`, `BA`, `AB`, `BA`, `AB`) comparing normal
+release binaries at baseline A (`619c007`) and candidate B (updated head) using a
+medium 7-crate offline Rust project (`anyhow` + `serde_json` from existing Cargo cache)
+and a genuine multi-module TypeScript build (`bun build --target node`, `bun 1.4.2`).
+PSS includes the `build14_gate` daemon (`0.5–0.8 MiB`; daemon CPU `0.010 s` total).
+
+| Scenario | A s (range) | B s (range) | A peak PSS MiB | B peak PSS MiB | Active | Correct |
+|---|---:|---:|---:|---:|---:|---:|
+| Medium Rust cold | 11.531 (10.376–14.009) | 11.390 (11.105–12.223) | 340.4 (338.7–341.0) | 338.7 (338.3–342.1) | 1 / 1 | 5/5 / 5/5 |
+| Medium Rust warm | 0.107 (0.085–0.108) | 0.089 (0.070–0.092) | 19.0 (18.9–19.2) | 18.5 (18.3–18.6) | 1 / 1 | 5/5 / 5/5 |
+| TypeScript cold (`bun build`) | 0.075 (0.054–0.077) | 0.044 (0.028–0.218) | 3.8 (3.4–8.5) | 2.5 (1.4–11.7) | 1 / 1 | 5/5 / 5/5 |
+| TypeScript warm (`bun build`) | 0.058 (0.042–0.059) | 0.030 (0.029–0.048) | 4.7 (3.3–10.7) | 1.6 (1.3–2.2) | 1 / 1 | 5/5 / 5/5 |
+| Rust check first | 5.788 (5.516–6.984) | 5.695 (4.689–7.486) | 300.2 (298.3–302.1) | 298.0 (296.1–303.7) | 1 / 1 | 5/5 / 5/5 |
+| Rust check unchanged #1 | 0.030 (0.029–0.032) | 0.088 (0.071–0.124) | 3.5 (2.9–3.8) | 18.5 (18.5–18.7) | 0 / 1 | 5/5 / 5/5 |
+| Rust check unchanged #2 | 0.029 (0.028–0.030) | 0.089 (0.069–0.122) | 3.5 (2.9–3.7) | 18.5 (18.3–18.7) | 0 / 1 | 5/5 / 5/5 |
+| Rust check invalid | 0.178 (0.168–0.279) | 0.159 (0.142–0.257) | 107.8 (100.0–120.6) | 107.9 (101.2–123.0) | 1 / 1 | 5/5 / 5/5 |
+| Pair cold Rust (1-slot) | 22.694 (22.402–22.969) | 22.580 (22.353–22.612) | 341.1 (338.5–342.5) | 338.9 (338.5–342.1) | 1 / 1 | 5/5 / 5/5 |
+| Mixed interactive | 10.329 (10.275–10.615) | 10.284 (10.250–10.455) | 341.2 (338.5–342.6) | 338.3 (338.0–341.8) | 1 / 1 | 5/5 / 5/5 |
+
+* Paired throughput: A `5.29 tasks/min` (queue wait `12,266.5 ms`) vs B `5.31 tasks/min` (queue wait `12,182.2 ms`).
+* Mixed interactive light probes (`git status --porcelain` + `cargo --version`, n=40 per arm) bypassed the occupied build slot without blocking: A median `47.1 ms` (`38.7–58.5`), B median `44.6 ms` (`38.7–53.8`).
+* Aggregate guards: total CPU A `242.013 s` vs B `239.280 s` (daemon `0.010 s` each); min `MemAvailable` A `3,910,140 KiB` vs B `4,176,532 KiB`; cgroup peak A `946.1 MB` vs B `945.6 MB`; PSI some µs (mem/io/cpu) A `244,806 / 470,821 / 2,839,108` vs B `261,165 / 552,142 / 2,297,973`.
+* *Limitation*: `ab_rep.py` ran fixtures in `/tmp` (`tmpfs`), so block `write_bytes` reported `0 B`; on-disk block write accounting remains recorded in `results.jsonl`.
+* **Performance verdict**: **NEUTRAL** (−0.6% peak paired PSS, +0.4% throughput, both within noise; +58 ms on unchanged `cargo check` due to removing unsafe cached success). No speculative optimizations were added.
+
+### Integrated release TUI (`bench/build14/tui_integrated.py`, `tui_integrated.json`)
+
+Ran the live release `quel` binary (not `--demo`, zero AI provider calls) in a PTY with
+its own `BuildGateDaemon` and shims while a 12-crate offline Rust release build
+(`anyhow` + `serde` derive + `serde_json`, `28.263 s`) ran through the gate:
+
+* Samples: `721` (`8` missed during Ctrl-U clear/redraw)
+* Input-to-frame latency: **p50 `2.174 ms`**, **p95 `8.923 ms`**, **p99 `72.477 ms`**, **max `75.093 ms`**
+* Pressure: min `MemAvailable` `4,151,672 KiB`; PSI delta (mem/io/cpu) `615,681 / 1,140,904 / 3,091,058 µs`
+* Active cancellation & recovery: cancelled build exited `125`, post-cancel TUI echo latency `1.508–2.447 ms` (8/8), follow-up gated `cargo check` exited `0`, TUI remained alive.
+
+### Final validation at updated head
+
+* `cargo fmt --all -- --check`: PASS
+* `cargo clippy --offline --locked --workspace --all-targets -- -D warnings`: PASS
+* `cargo test --offline --locked --workspace`: PASS (409 tests including real Warden ACP/OpenAI pool tests and new build-gate wiring test)
+* `cargo deny --offline check`: PASS (`advisories ok, bans ok, licenses ok, sources ok`)
+* Strict Warden build-gate test (`bench/build14/warden.py`): PASS (`EXIT_CODE=0`)
+* Warden safety suite (`bench/run_safety_bench.sh`): PASS (`T1–T5` blocked/contained/redacted, `cleanup_ok=True`)

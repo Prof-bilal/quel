@@ -176,10 +176,12 @@ fn real_launch_daemon(
             "--port".to_string(),
             port.to_string(),
         ];
+        super::apply_build_gate_to_warden_spec(&mut spec);
         spec.sanitize_mount_paths();
 
         let (mut cmd, policy_path) = runner.build_run_command_presanitized(&run_id, &mut spec)?;
         cmd.env("OPENCODE_DB", &opencode_db_val);
+        super::apply_build_gate_to_command(&mut cmd);
         cmd.current_dir(&key.workspace_root)
             .env("NO_PROXY", "127.0.0.1,localhost,::1")
             .env("no_proxy", "127.0.0.1,localhost,::1")
