@@ -104,10 +104,10 @@ pub use runtime::budget_guard::{
     parse_retry_after_secs, should_trigger_handover_compaction,
 };
 pub use runtime::build_gate::{
-    BUILD_GATE_SHIM_DIR_ENV, BUILD_GATE_SOCK_ENV, BuildGateAcquireReq, BuildGateDaemon,
-    BuildGateDecision, BuildGateFinishReq, SHIMMED_BUILD_TOOLS, default_build_gate_socket_path,
-    default_build_shim_dir, harden_docker_build_args, install_build_shims_into,
-    is_cacheable_pure_check, maybe_run_build_gate_shim, resolve_real_tool_binary,
+    BUILD_GATE_SHIM_DIR_ENV, BUILD_GATE_SOCK_ENV, BuildGateDaemon, BuildGateDecision,
+    SHIMMED_BUILD_TOOLS, default_build_gate_socket_path, default_build_shim_dir,
+    harden_docker_build_args, install_build_shims_into, maybe_run_build_gate_shim,
+    resolve_real_tool_binary,
 };
 pub use runtime::cgroup_limits::{
     HostMemoryHealth, PerBotCgroupLimits, QUEL_AGENTS_SLICE_UNIT, QUEL_BUILDS_SLICE_UNIT,

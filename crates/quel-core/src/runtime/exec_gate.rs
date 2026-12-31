@@ -14,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 pub const HEAVY_EXEC_SLOTS_ENV: &str = "QUEL_HEAVY_EXEC_SLOTS";
 pub const DEFAULT_HEAVY_EXEC_SLOTS: usize = 1;
 
+const MAX_WAITERS: usize = 32;
 static NEXT_HOLDER_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Metadata for the bot currently holding a heavy-exec slot.
@@ -100,6 +101,8 @@ impl Drop for HeavyExecPermit {
 pub struct HeavyExecGate {
     sem: Arc<Semaphore>,
     max_slots: usize,
+    queue: Arc<Semaphore>,
+    interrupted: Arc<AtomicU64>,
     holders: Arc<StdMutex<Vec<HeavyExecHolder>>>,
 }
 
@@ -131,10 +134,12 @@ fn preview_command(command: &str) -> String {
 
 impl HeavyExecGate {
     pub fn new(max_slots: usize) -> Self {
-        let slots = max_slots.max(1);
+        let slots = max_slots.clamp(1, Semaphore::MAX_PERMITS);
         Self {
             sem: Arc::new(Semaphore::new(slots)),
             max_slots: slots,
+            queue: Arc::new(Semaphore::new(MAX_WAITERS)),
+            interrupted: Arc::new(AtomicU64::new(0)),
             holders: Arc::new(StdMutex::new(Vec::new())),
         }
     }
@@ -184,7 +189,7 @@ impl HeavyExecGate {
         bot_handle: &str,
         command: &str,
         cancel: &CancellationToken,
-        mut on_wait: F,
+        on_wait: F,
     ) -> Result<Option<HeavyExecPermit>, HeavyExecCancelled>
     where
         F: FnMut(HeavyExecWaiting),
@@ -192,6 +197,32 @@ impl HeavyExecGate {
         if !Self::is_heavy_command(command) {
             return Ok(None);
         }
+        self.acquire_heavy(bot_handle, command, cancel, on_wait)
+            .await
+            .map(Some)
+    }
+
+    pub fn status(&self) -> String {
+        format!(
+            "Builds {}/{} running · {} waiting · {} interrupted",
+            self.active_slots(),
+            self.max_slots,
+            MAX_WAITERS - self.queue.available_permits(),
+            self.interrupted.load(Ordering::Relaxed)
+        )
+    }
+
+    pub(crate) fn record_interruption(&self) {
+        self.interrupted.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) async fn acquire_heavy(
+        &self,
+        bot_handle: &str,
+        command: &str,
+        cancel: &CancellationToken,
+        mut on_wait: impl FnMut(HeavyExecWaiting),
+    ) -> Result<HeavyExecPermit, HeavyExecCancelled> {
         if cancel.is_cancelled() {
             return Err(HeavyExecCancelled);
         }
@@ -199,11 +230,13 @@ impl HeavyExecGate {
         let permit = match self.sem.clone().try_acquire_owned() {
             Ok(p) => p,
             Err(_) => {
+                let _queued = self.queue.try_acquire().map_err(|_| HeavyExecCancelled)?;
                 let waiting = self.build_waiting_snapshot();
                 on_wait(waiting);
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => return Err(HeavyExecCancelled),
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(300)) => return Err(HeavyExecCancelled),
                     res = self.sem.clone().acquire_owned() => {
                         match res {
                             Ok(p) => p,
@@ -232,12 +265,12 @@ impl HeavyExecGate {
             max_slots: self.max_slots,
         };
 
-        Ok(Some(HeavyExecPermit {
+        Ok(HeavyExecPermit {
             holder_id,
             holders: self.holders.clone(),
             _permit: permit,
             acquired,
-        }))
+        })
     }
 
     fn build_waiting_snapshot(&self) -> HeavyExecWaiting {
@@ -330,7 +363,7 @@ fn strip_leading_env_and_wrappers(segment: &str) -> Vec<&str> {
         }
         break;
     }
-    raw[idx..].to_vec()
+    raw.get(idx..).unwrap_or_default().to_vec()
 }
 
 fn base_command_name(tok: &str) -> &str {
@@ -356,9 +389,17 @@ fn matches_heavy_tokens(tokens: &[&str]) -> bool {
     }
 
     match bin {
-        "cargo" => matches!(
+        "cargo" => !matches!(
             second,
-            "build" | "test" | "check" | "clippy" | "bench" | "doc"
+            "" | "--version"
+                | "--help"
+                | "-h"
+                | "help"
+                | "version"
+                | "fmt"
+                | "metadata"
+                | "tree"
+                | "locate-project"
         ),
         "rustc" => !matches!(second, "--version" | "-V" | "--help" | "-h"),
         "npm" => {
@@ -396,6 +437,8 @@ mod tests {
     #[test]
     fn heavy_command_classifier_identifies_heavy_and_light_commands() {
         for heavy in [
+            "cargo +stable check",
+            "cargo --offline build",
             "cargo build",
             "cargo build --release",
             "CARGO_BUILD_JOBS=2 cargo test --workspace",
@@ -553,5 +596,39 @@ mod tests {
 
         drop(permit1);
         assert_eq!(gate.active_slots(), 0);
+    }
+
+    #[tokio::test]
+    async fn bounded_fifo_recovers_after_cancel_and_overflow() {
+        let gate = HeavyExecGate::new(1);
+        let token = CancellationToken::new();
+        let leader = gate
+            .acquire_heavy("owner", "build", &token, |_| {})
+            .await
+            .unwrap();
+        let mut waiters = Vec::new();
+        for i in 0..MAX_WAITERS {
+            let future = gate.acquire_heavy("waiter", "build", &token, |_| {});
+            let mut pending = Box::pin(future);
+            tokio::select! {biased; _ = &mut pending => panic!("double admission"), _ = std::future::ready(()) => {}}
+            waiters.push((i, pending));
+        }
+        assert!(
+            gate.acquire_heavy("overflow", "build", &token, |_| {})
+                .await
+                .is_err()
+        );
+        drop(waiters.remove(0));
+        drop(leader);
+        for (_, pending) in waiters {
+            drop(
+                tokio::time::timeout(Duration::from_secs(1), pending)
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            );
+        }
+        assert_eq!(gate.active_slots(), 0);
+        assert_eq!(gate.queue.available_permits(), MAX_WAITERS);
     }
 }

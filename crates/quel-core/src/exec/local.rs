@@ -60,20 +60,22 @@ impl WardenLocal {
         if !classified && !heavy_burst {
             return Ok(None);
         }
-        // `heavy_burst` jobs that the classifier misses still take the global slot.
-        let acquire_cmd = if classified {
-            cmd_str
-        } else {
-            "cargo build --release"
-        };
-        self.heavy_gate
-            .acquire_for_command("local-exec", acquire_cmd, cancel, |_| {})
+        let permit = self
+            .heavy_gate
+            .acquire_heavy("local-exec", cmd_str, cancel, |_| {})
             .await
-            .map_err(|HeavyExecCancelled| BackendError::ExecFailed("cancelled".into()))
+            .map_err(|HeavyExecCancelled| {
+                BackendError::ExecFailed("build admission cancelled, timed out or full".into())
+            })?;
+        if let crate::runtime::build_gate::BuildGateDecision::Preempted { reason, .. } =
+            crate::runtime::build_gate::host_admission()
+        {
+            return Err(BackendError::ExecFailed(reason));
+        }
+        Ok(Some(permit))
     }
 
-    /// Execute a command with immediate `CancellationToken` support, ensuring any acquired
-    /// heavy-exec permit is dropped and released immediately upon cancellation.
+    /// Hold the shared permit through Warden cancellation and child reaping.
     pub async fn execute_cancellable(
         &self,
         req: ExecRequest,
@@ -82,19 +84,25 @@ impl WardenLocal {
         let mut req = req;
         req.command = wrap_heavy_command_for_priority(req.command);
         let cmd_str = req.command.join(" ");
-        let _permit = self
+        let permit = self
             .acquire_heavy_slot(&cmd_str, req.heavy_burst, &cancel)
             .await?;
 
-        let spec = build_warden_policy(&req.command, &req.policy);
-
-        let res = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => {
-                return Err(BackendError::ExecFailed("cancelled".into()));
-            }
-            out = self.warden.run_sandboxed(&req.run_id, &spec) => out.map_err(map_warden_err)?,
-        };
+        let mut spec = build_warden_policy(&req.command, &req.policy);
+        if permit.is_some() {
+            spec.memory_mb = match spec.memory_mb {
+                0 => 1024,
+                limit => limit.min(1024),
+            };
+        }
+        let result = self
+            .warden
+            .run_sandboxed_cancellable(&req.run_id, &spec, &cancel)
+            .await;
+        if permit.is_some() && cancel.is_cancelled() {
+            self.heavy_gate.record_interruption();
+        }
+        let res = result.map_err(map_warden_err)?;
 
         Ok(ExecOutput {
             exit_code: res.exit_code,
@@ -150,35 +158,8 @@ impl ExecutionBackend for WardenLocal {
     }
 
     async fn execute(&self, req: ExecRequest) -> Result<ExecOutput, BackendError> {
-        let mut req = req;
-        req.command = wrap_heavy_command_for_priority(req.command);
-        let cmd_str = req.command.join(" ");
-        let cancel = CancellationToken::new();
-        let _permit = self
-            .acquire_heavy_slot(&cmd_str, req.heavy_burst, &cancel)
-            .await?;
-
-        let spec = build_warden_policy(&req.command, &req.policy);
-
-        let res = self
-            .warden
-            .run_sandboxed(&req.run_id, &spec)
+        self.execute_cancellable(req, CancellationToken::new())
             .await
-            .map_err(map_warden_err)?;
-
-        Ok(ExecOutput {
-            exit_code: res.exit_code,
-            stdout: crate::context::truncate_utf8_bytes(
-                &crate::context::redact_secrets(&res.stdout),
-                crate::context::MAX_CAPTURED_OUTPUT_BYTES,
-            ),
-            stderr: crate::context::truncate_utf8_bytes(
-                &crate::context::redact_secrets(&res.stderr),
-                crate::context::MAX_CAPTURED_OUTPUT_BYTES,
-            ),
-            duration: res.duration,
-            backend_id: self.id(),
-        })
     }
 
     async fn shutdown(&self) -> Result<(), BackendError> {

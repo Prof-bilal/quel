@@ -57,10 +57,7 @@ where
         ("OMP_NUM_THREADS", safe_jobs.clone()),
         ("UV_CONCURRENT_INSTALLS", safe_jobs),
         ("MAKEFLAGS", makeflags),
-        (
-            "NODE_OPTIONS",
-            "--max-old-space-size=512 --optimize-for-size".to_string(),
-        ),
+        ("NODE_OPTIONS", "--max-old-space-size=512".to_string()),
         ("MALLOC_ARENA_MAX", "2".to_string()),
         ("GOGC", "20".to_string()),
         ("OPENCODE_DISABLE_LSP_DOWNLOAD", "true".to_string()),
@@ -5769,8 +5766,9 @@ warden run: resource limit exceeded: memory (2048MB)"#;
         assert!(keys.contains(&"OPENCODE_DISABLE_LSP_DOWNLOAD"));
         assert!(keys.contains(&"OPENCODE_DISABLE_LSP"));
         assert!(
-            defaults.iter().any(|(k, v)| *k == "NODE_OPTIONS"
-                && v == "--max-old-space-size=512 --optimize-for-size")
+            defaults
+                .iter()
+                .any(|(k, v)| *k == "NODE_OPTIONS" && v == "--max-old-space-size=512")
         );
         assert!(
             defaults

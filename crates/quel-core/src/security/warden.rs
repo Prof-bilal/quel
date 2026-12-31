@@ -906,6 +906,16 @@ impl WardenRunner {
         run_id: &str,
         spec: &WardenPolicySpec,
     ) -> Result<WardenExecResult, WardenError> {
+        self.run_sandboxed_cancellable(run_id, spec, &tokio_util::sync::CancellationToken::new())
+            .await
+    }
+
+    pub(crate) async fn run_sandboxed_cancellable(
+        &self,
+        run_id: &str,
+        spec: &WardenPolicySpec,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<WardenExecResult, WardenError> {
         let mut sanitized = spec.clone();
         sanitized.sanitize_mount_paths();
         sanitized.read_paths.retain(|p| p.exists());
@@ -992,6 +1002,9 @@ impl WardenRunner {
         {
             cmd.current_dir(cwd);
         }
+        if cancel.is_cancelled() {
+            return Err(WardenError::ExecFailed("cancelled".into()));
+        }
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
@@ -1032,10 +1045,17 @@ impl WardenRunner {
         let out_task = tokio::spawn(read_bounded(stdout_pipe, cap));
         let err_task = tokio::spawn(read_bounded(stderr_pipe, cap));
 
-        let status = child
-            .wait()
-            .await
-            .map_err(|e| WardenError::ExecFailed(e.to_string()))?;
+        let status = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                drop(group_guard);
+                let _ = child.kill().await;
+                out_task.abort();
+                err_task.abort();
+                return Err(WardenError::ExecFailed("cancelled".into()));
+            }
+            status = child.wait() => status.map_err(|e| WardenError::ExecFailed(e.to_string()))?,
+        };
         group_guard.disarm();
         let (out_bytes, err_bytes) = tokio::join!(out_task, err_task);
 
