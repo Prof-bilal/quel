@@ -1,0 +1,9 @@
+{"case": "first", "exit": 0, "fresh": false}
+{"case": "same", "exit": 0, "fresh": true}
+{"case": "worktree", "exit": 0, "fresh": false}
+{"case": "lock", "exit": 101, "fresh": false}
+{"case": "config", "exit": 101, "fresh": false}
+{"case": "compiler", "exit": 101, "fresh": false}
+{"case": "test", "exit": 0, "fresh": false}
+{"case": "changed", "exit": 101, "fresh": false}
+{"case": "other-unchanged", "exit": 0, "fresh": true}

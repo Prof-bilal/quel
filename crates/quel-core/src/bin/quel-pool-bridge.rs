@@ -1,7 +1,7 @@
 //! Lightweight single-threaded helper binary for in-sandbox bridges:
 //! 1. `__opencode_pool_bridge`: Unix-socket -> loopback proxy for shared `opencode serve` daemons.
-//! 2. `__build_gate_shim` (or invoked via tool symlink `cargo`/`tsc`/`npm`/etc.): global build-gate
-//!    and build-coalescing `$PATH` shim.
+//! 2. `__build_gate_shim` (or invoked via tool symlink `cargo`/`tsc`/`npm`/etc.): shared build
+//!    admission via a `$PATH` shim.
 //!
 //! Uses `flavor = "current_thread"` (O5) to save 12+ OS threads and 2-4 MiB of stacks per daemon.
 
