@@ -1,0 +1,30 @@
+{
+  "pass": true,
+  "tui_alive": true,
+  "build_elapsed_s": 28.263,
+  "build_exit": 0,
+  "sample_count": 721,
+  "missed_samples": 8,
+  "p50_ms": 2.174,
+  "p95_ms": 8.923,
+  "p99_ms": 72.477,
+  "max_ms": 75.093,
+  "min_mem_available_kib": 4151672,
+  "psi_delta_us": [
+    615681,
+    1140904,
+    3091058
+  ],
+  "cancel_exit": 125,
+  "post_cancel_samples_ms": [
+    1.508,
+    1.741,
+    2.097,
+    2.133,
+    2.303,
+    2.447,
+    2.256,
+    2.248
+  ],
+  "followup_check_exit": 0
+}

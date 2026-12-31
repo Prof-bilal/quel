@@ -1,11 +1,5 @@
-//! Global `$PATH` build-gate shim + `BuildGateDaemon` with build coalescing,
-//! 60-second pure-check caching, single-slot heavy-build serialization, PSI throttling,
-//! and Docker build memory/CPU caps.
-//!
-//! External agent CLIs (`claude`, `codex`, `opencode`, `devin`) invoke `cargo`, `tsc`, `npm`,
-//! `pytest`, and `docker` inside their own shell loops. Prepending `$XDG_STATE_HOME/quel/shims`
-//! to `PATH` inside Warden routes heavy builds through this daemon so 15 concurrent agents
-//! cannot trigger overlapping compilers that hang an 8 GiB laptop.
+//! Cooperative admission for PATH shims. The daemon owns only the permit.
+//! Commands, compiler artifacts and byte streams stay in the caller's sandbox.
 
 use super::exec_gate::{HeavyExecGate, global_heavy_exec_gate};
 use super::psi_guard::{
@@ -13,13 +7,13 @@ use super::psi_guard::{
 };
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::broadcast;
+use tokio::sync::Semaphore;
+use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
 /// Tools symlinked into Quel's `$PATH` shim directory.
@@ -30,81 +24,348 @@ pub const SHIMMED_BUILD_TOOLS: &[&str] = &[
 
 pub const BUILD_GATE_SOCK_ENV: &str = "QUEL_BUILD_GATE_SOCK";
 pub const BUILD_GATE_SHIM_DIR_ENV: &str = "QUEL_BUILD_SHIM_DIR";
-const PURE_CHECK_CACHE_TTL: Duration = Duration::from_secs(60);
+const REQUEST: &[u8] = b"quel-build-v2\n";
+const ACK_CLEAN_EXIT: u8 = 1;
+const ACK_CLEAN_INTERRUPTED: u8 = 2;
+const CONNECTION_LIMIT: usize = 32;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BuildGateAcquireReq {
-    pub tool: String,
-    pub args: Vec<String>,
-    pub cwd: String,
-    pub git_head: String,
-    pub dirty_hash: String,
-    pub pid: u32,
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+enum PeerContainment {
+    /// Dedicated per-sandbox Warden cgroup v2 (`warden-*.scope`, distinct from daemon cgroup).
+    WardenCgroup(std::fs::File),
+    /// Dedicated PID namespace distinct from the daemon's PID namespace (e.g. Warden without systemd scope).
+    PidNamespace {
+        namespace: std::fs::File,
+        init: std::os::fd::OwnedFd,
+    },
+    /// No verified container boundary separates the peer from the host/daemon.
+    Uncontained,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg(target_os = "linux")]
+impl PeerContainment {
+    fn capture(stream: &UnixStream, peer_pid: Option<i32>) -> Self {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        let Some(pid) = peer_pid.filter(|&p| p > 0) else {
+            return Self::Uncontained;
+        };
+        let Some(scope) = Self::verified_scope(pid) else {
+            return Self::Uncontained;
+        };
+        // SO_PEERPIDFD (Linux 6.5+) names the socket's actual peer even
+        // if its numeric PID has since been reused. Require it still alive.
+        const SO_PEERPIDFD: libc::c_int = 77;
+        let mut fd: libc::c_int = -1;
+        let mut len = std::mem::size_of_val(&fd) as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                SO_PEERPIDFD,
+                (&raw mut fd).cast(),
+                &mut len,
+            )
+        };
+        if rc != 0 || fd < 0 {
+            return Self::Uncontained;
+        }
+        let peer = unsafe { OwnedFd::from_raw_fd(fd) };
+        let mut poll = libc::pollfd {
+            fd: peer.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        if unsafe { libc::poll(&mut poll, 1, 0) } == 0 {
+            scope
+        } else {
+            Self::Uncontained
+        }
+    }
+
+    fn verified_scope(pid: i32) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let uid = unsafe { libc::geteuid() };
+        let namespace = std::fs::File::open(format!("/proc/{pid}/ns/pid")).ok()?;
+        let daemon_ns = std::fs::metadata("/proc/self/ns/pid").ok()?.ino();
+        let peer_ns = namespace.metadata().ok()?.ino();
+        if peer_ns == daemon_ns || proc_euid(pid) != Some(uid) {
+            return None;
+        }
+        // A different namespace alone does not establish Warden ownership.
+        // Walk out through the sandbox init to the configured host runner.
+        let warden = super::find_in_path("warden")?.canonicalize().ok()?;
+        let mut ancestor = pid;
+        let mut init = None;
+        for _ in 0..64 {
+            let status = std::fs::read_to_string(format!("/proc/{ancestor}/status")).ok()?;
+            if status
+                .lines()
+                .find_map(|l| l.strip_prefix("NSpid:"))?
+                .split_whitespace()
+                .last()
+                == Some("1")
+            {
+                use std::os::fd::{FromRawFd, OwnedFd};
+                let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, ancestor, 0u32) } as i32;
+                if fd < 0 {
+                    return None;
+                }
+                let task = unsafe { OwnedFd::from_raw_fd(fd) };
+                if std::fs::metadata(format!("/proc/{ancestor}/ns/pid"))
+                    .ok()?
+                    .ino()
+                    == peer_ns
+                {
+                    init = Some(task);
+                }
+            }
+            ancestor = status
+                .lines()
+                .find_map(|l| l.strip_prefix("PPid:"))?
+                .trim()
+                .parse()
+                .ok()?;
+            if ancestor <= 1 || proc_euid(ancestor) != Some(uid) {
+                return None;
+            }
+            if std::fs::read_link(format!("/proc/{ancestor}/exe")).ok()? == warden
+                && std::fs::metadata(format!("/proc/{ancestor}/ns/pid"))
+                    .ok()?
+                    .ino()
+                    == daemon_ns
+            {
+                if let Some(dir) = Self::verified_warden_cgroup(pid, uid, ancestor) {
+                    return Some(Self::WardenCgroup(dir));
+                }
+                // Holding the namespace FD prevents inode recycling during cleanup.
+                return Some(Self::PidNamespace {
+                    namespace,
+                    init: init?,
+                });
+            }
+        }
+        None
+    }
+
+    fn verified_warden_cgroup(
+        peer_pid: i32,
+        expected_uid: u32,
+        runner: i32,
+    ) -> Option<std::fs::File> {
+        use std::os::unix::fs::MetadataExt;
+        let peer_raw = std::fs::read_to_string(format!("/proc/{peer_pid}/cgroup")).ok()?;
+        let self_raw = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+        let peer_rel = peer_raw.trim().strip_prefix("0::")?;
+        let self_rel = self_raw.trim().strip_prefix("0::")?;
+        if !peer_rel.starts_with('/')
+            || peer_rel.contains("..")
+            || Path::new(self_rel).starts_with(peer_rel)
+        {
+            return None;
+        }
+        let cg_dir = PathBuf::from(format!("/sys/fs/cgroup{peer_rel}"));
+        let name = cg_dir.file_name()?.to_str()?;
+        if !(name.starts_with(&format!("warden-{runner}-")) && name.ends_with(".scope")) {
+            return None;
+        }
+        let dir = std::fs::File::open(cg_dir).ok()?;
+        let kill_path = pinned_path(&dir).join("cgroup.kill");
+        let meta = std::fs::metadata(&kill_path).ok()?;
+        if meta.uid() != expected_uid {
+            return None;
+        }
+        Some(dir)
+    }
+
+    async fn terminate_and_verify_empty(&self) -> Result<()> {
+        match self {
+            Self::WardenCgroup(dir) => {
+                use std::os::unix::fs::MetadataExt;
+                // Never reopen a scope by name. A replacement at the same path is unrelated.
+                let scope = pinned_path(dir);
+                for _ in 0..250 {
+                    let result = (|| -> std::io::Result<bool> {
+                        std::fs::write(scope.join("cgroup.kill"), b"1\n")?;
+                        let events = std::fs::read_to_string(scope.join("cgroup.events"))?;
+                        let procs = std::fs::read_to_string(scope.join("cgroup.procs"))?;
+                        Ok(events.lines().any(|l| l.trim() == "populated 0")
+                            && procs.trim().is_empty())
+                    })();
+                    // A removed cgroup cannot still contain live tasks.
+                    if dir.metadata()?.nlink() == 0 || result? {
+                        return Ok(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                anyhow::bail!("Warden cgroup remained populated after cleanup")
+            }
+            Self::PidNamespace { namespace, init } => {
+                let target = std::fs::read_link(pinned_path(namespace))?;
+                anyhow::ensure!(
+                    target != std::fs::read_link("/proc/self/ns/pid")?,
+                    "refusing daemon namespace"
+                );
+                let target_ns = target.to_str().context("invalid PID namespace")?;
+                let expected_uid = unsafe { libc::geteuid() };
+                for _ in 0..250 {
+                    let matching =
+                        collect_pid_ns_members(Path::new("/proc"), target_ns, expected_uid)?;
+                    if matching.is_empty() {
+                        // Even a readable procfs may filter tasks. Require kernel
+                        // confirmation that this namespace's original init exited.
+                        use std::os::fd::AsRawFd;
+                        let mut poll = libc::pollfd {
+                            fd: init.as_raw_fd(),
+                            events: libc::POLLIN,
+                            revents: 0,
+                        };
+                        anyhow::ensure!(
+                            unsafe { libc::poll(&mut poll, 1, 0) } == 1
+                                && poll.revents & libc::POLLIN != 0,
+                            "namespace init exit unverified"
+                        );
+                        return Ok(());
+                    }
+                    for pid in matching {
+                        kill_verified_pid_ns_member(pid, target_ns, expected_uid);
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                anyhow::bail!("PID namespace {target_ns} remained populated after cleanup")
+            }
+            Self::Uncontained => {
+                anyhow::bail!(
+                    "abrupt shim death without verified containment; build slot quarantined"
+                )
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn proc_euid(pid: i32) -> Option<u32> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            // Fields: real, effective, saved, fs
+            return rest.split_whitespace().nth(1)?.parse::<u32>().ok();
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn pinned_path(file: &std::fs::File) -> PathBuf {
+    use std::os::fd::AsRawFd;
+    PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
+}
+
+#[cfg(target_os = "linux")]
+fn collect_pid_ns_members(root: &Path, target_ns: &str, expected_uid: u32) -> Result<Vec<i32>> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() else {
+            continue;
+        };
+        let dir = entry.path();
+        let status = match std::fs::read_to_string(dir.join("status")) {
+            Err(_) if !dir.try_exists()? => continue,
+            result => result?,
+        };
+        // Host tasks cannot belong to the nested namespace. Their ns links
+        // are normally inaccessible to an unprivileged observer.
+        let ids = status
+            .lines()
+            .find_map(|l| l.strip_prefix("NSpid:"))
+            .context("missing NSpid")?;
+        let mut ids = ids.split_whitespace();
+        anyhow::ensure!(
+            ids.next().and_then(|v| v.parse().ok()) == Some(pid),
+            "invalid NSpid"
+        );
+        if ids.next().is_none() {
+            continue;
+        }
+        let ns = match std::fs::read_link(dir.join("ns/pid")) {
+            Err(_) if !dir.try_exists()? => continue,
+            result => result?,
+        };
+        if ns == Path::new(target_ns) {
+            let uid = status
+                .lines()
+                .find_map(|l| l.strip_prefix("Uid:"))
+                .and_then(|v| v.split_whitespace().nth(1)?.parse().ok());
+            anyhow::ensure!(uid == Some(expected_uid), "unverified namespace member");
+            out.push(pid);
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(target_os = "linux")]
+fn kill_verified_pid_ns_member(pid: i32, target_ns: &str, expected_uid: u32) {
+    let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::c_int, 0u32) as i32 };
+    if pidfd < 0 {
+        return;
+    }
+    // Re-verify ownership and namespace membership after opening pidfd to close PID-reuse races.
+    let still_owned = std::fs::read_link(format!("/proc/{pid}/ns/pid"))
+        .ok()
+        .is_some_and(|ns| ns.to_string_lossy() == target_ns)
+        && proc_euid(pid) == Some(expected_uid);
+    if still_owned {
+        unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                pidfd,
+                libc::SIGKILL,
+                std::ptr::null::<libc::siginfo_t>(),
+                0u32,
+            );
+        }
+    }
+    unsafe {
+        libc::close(pidfd);
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum BuildGateDecision {
-    Run {
-        max_jobs: usize,
-        pressure: String,
-    },
-    Cached {
-        exit_code: i32,
-        stdout: String,
-        stderr: String,
-    },
-    Coalesced {
-        exit_code: i32,
-        stdout: String,
-        stderr: String,
-    },
-    Preempted {
-        exit_code: i32,
-        reason: String,
-    },
+    Run { max_jobs: usize, pressure: String },
+    Preempted { exit_code: i32, reason: String },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BuildGateFinishReq {
-    pub exit_code: i32,
-    pub stdout: String,
-    pub stderr: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct BuildCoalesceKey {
-    cwd: String,
-    git_head: String,
-    dirty_hash: String,
-    tool: String,
-    args: Vec<String>,
-}
-
-#[derive(Debug, Clone)]
-struct CachedCheckResult {
-    exit_code: i32,
-    stdout: String,
-    stderr: String,
-    recorded_at: Instant,
-}
-
-#[derive(Default)]
-struct DaemonState {
-    in_flight: HashMap<BuildCoalesceKey, broadcast::Sender<BuildGateFinishReq>>,
-    pure_check_cache: HashMap<BuildCoalesceKey, CachedCheckResult>,
-}
-
-/// Returns `true` when `(tool, args)` is a pure read-only check/lint/test command safe to cache
-/// for 60 seconds when `(cwd, git_head, dirty_hash)` is unchanged.
-pub fn is_cacheable_pure_check(tool: &str, args: &[String]) -> bool {
-    let first = args.first().map(String::as_str).unwrap_or("");
-    match tool {
-        "cargo" => matches!(first, "check" | "clippy"),
-        "tsc" => args.iter().any(|a| a == "--noEmit"),
-        "pytest" => true,
-        _ => false,
+pub(crate) fn admission(psi: PsiSnapshot, band: quel_mux::PressureBand) -> BuildGateDecision {
+    use quel_mux::PressureBand;
+    let level = psi.classify();
+    if level >= PressureLevel::Level2FreezeSpill || band == PressureBand::Critical {
+        return BuildGateDecision::Preempted {
+            exit_code: BUILD_PREEMPTED_EXIT_CODE,
+            reason: "build deferred under resource pressure".into(),
+        };
     }
+    let unknown = !psi.complete() || band == PressureBand::TelemetryUnknown;
+    let max_jobs = if unknown || band == PressureBand::Constrained {
+        1
+    } else {
+        recommended_build_jobs(level, super::safe_build_jobs(), psi.mem_total_kib / 1024)
+    };
+    BuildGateDecision::Run {
+        max_jobs,
+        pressure: if unknown { "unknown" } else { level.label() }.into(),
+    }
+}
+
+pub(crate) fn host_admission() -> BuildGateDecision {
+    admission(
+        PsiSnapshot::read_host(),
+        super::scheduler::global_agent_scheduler()
+            .snapshot()
+            .pressure_band,
+    )
 }
 
 /// Inject hard `--memory=2g --cpus=1.5` bounds on `docker build` / `docker compose build`
@@ -187,11 +448,9 @@ pub fn install_build_shims_into(shim_dir: &Path, bridge_bin: &Path) -> Result<Pa
     Ok(shim_dir.to_path_buf())
 }
 
-/// Shared Unix-socket Build Gate Daemon (coalesces identical in-flight builds, caches 60s
-/// pure checks, serializes distinct heavy builds behind `HeavyExecGate`, and applies PSI caps).
+/// One outstanding build per connection. No result or input cache.
 #[derive(Clone)]
 pub struct BuildGateDaemon {
-    state: Arc<Mutex<DaemonState>>,
     gate: HeavyExecGate,
 }
 
@@ -204,226 +463,157 @@ impl Default for BuildGateDaemon {
 impl BuildGateDaemon {
     pub fn new() -> Self {
         Self {
-            state: Arc::new(Mutex::new(DaemonState::default())),
             gate: global_heavy_exec_gate().clone(),
         }
     }
 
     pub fn with_gate(gate: HeavyExecGate) -> Self {
-        Self {
-            state: Arc::new(Mutex::new(DaemonState::default())),
-            gate,
-        }
+        Self { gate }
     }
 
     pub async fn bind_listener(socket_path: &Path) -> Result<UnixListener> {
         if let Some(parent) = socket_path.parent() {
-            std::fs::create_dir_all(parent)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-            }
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)?;
         }
         if let Ok(meta) = std::fs::symlink_metadata(socket_path) {
-            if meta.file_type().is_symlink() {
-                anyhow::bail!("refusing to follow symlink at {}", socket_path.display());
+            use std::os::unix::fs::FileTypeExt;
+            anyhow::ensure!(meta.file_type().is_socket(), "expected socket");
+            match UnixStream::connect(socket_path).await {
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+                    std::fs::remove_file(socket_path)?
+                }
+                _ => anyhow::bail!("build gate already active"),
             }
-            let _ = std::fs::remove_file(socket_path);
         }
         let listener = UnixListener::bind(socket_path)
             .with_context(|| format!("bind build-gate socket {}", socket_path.display()))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600));
+            std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))?;
         }
         Ok(listener)
     }
 
     pub async fn serve_listener(self, listener: UnixListener) -> Result<()> {
+        // Only the daemon writes these markers. Never infer clean shutdown
+        // from a stale socket, a missing peer PID or the passage of time.
+        let socket = listener.local_addr()?;
+        let pending = socket
+            .as_pathname()
+            .context("expected named build socket")?
+            .with_added_extension("pending");
+        let clean = std::fs::create_dir_all(&pending)
+            .and_then(|_| std::fs::read_dir(&pending))
+            .is_ok_and(|mut entries| entries.next().is_none());
+        if !clean {
+            self.gate.disable_after_restart();
+        }
+        let connections = Arc::new(Semaphore::new(CONNECTION_LIMIT));
+        let mut tasks = tokio::task::JoinSet::new();
         loop {
+            while tasks.try_join_next().is_some() {}
             let (stream, _) = listener.accept().await?;
             let daemon = self.clone();
-            tokio::spawn(async move {
+            let Ok(slot) = connections.clone().try_acquire_owned() else {
+                continue;
+            };
+            tasks.spawn(async move {
+                let _slot = slot;
                 let _ = daemon.serve_connection(stream).await;
             });
         }
     }
 
     pub async fn serve_connection(self, stream: UnixStream) -> Result<()> {
+        self.handle(stream, host_admission).await
+    }
+
+    async fn handle(
+        self,
+        stream: UnixStream,
+        decide: impl FnOnce() -> BuildGateDecision,
+    ) -> Result<()> {
         #[cfg(target_os = "linux")]
-        {
+        let containment = {
             let cred = stream.peer_cred()?;
-            let my_uid = current_euid();
-            if let Some(uid) = my_uid
-                && cred.uid() != uid
-            {
-                anyhow::bail!(
-                    "rejected build-gate peer uid {} (expected {})",
-                    cred.uid(),
-                    uid
-                );
-            }
-        }
-
-        let (reader, mut writer) = stream.into_split();
-        let mut lines = BufReader::new(reader).lines();
-        let Some(first_line) = lines.next_line().await? else {
-            return Ok(());
+            anyhow::ensure!(
+                cred.uid() == unsafe { libc::geteuid() },
+                "unexpected build peer"
+            );
+            PeerContainment::capture(&stream, cred.pid())
         };
-        if first_line.len() > 256 * 1024 {
-            return Ok(());
-        }
-        let req: BuildGateAcquireReq = serde_json::from_str(&first_line)?;
-        let key = BuildCoalesceKey {
-            cwd: req.cwd.clone(),
-            git_head: req.git_head.clone(),
-            dirty_hash: req.dirty_hash.clone(),
-            tool: req.tool.clone(),
-            args: req.args.clone(),
-        };
-        let cacheable = is_cacheable_pure_check(&req.tool, &req.args) && !req.git_head.is_empty();
+        let mut stream = stream;
+        let mut header = [0; REQUEST.len()];
+        timeout(Duration::from_secs(5), stream.read_exact(&mut header)).await??;
+        anyhow::ensure!(header == REQUEST, "unsupported build protocol");
 
-        // 1. Check 60s content-addressed pure-check cache + in-flight coalescing.
-        let mut cached_resp: Option<BuildGateDecision> = None;
-        let mut waiter_rx: Option<broadcast::Receiver<BuildGateFinishReq>> = None;
-        let mut leader_tx: Option<broadcast::Sender<BuildGateFinishReq>> = None;
-        {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if cacheable
-                && let Some(hit) = st.pure_check_cache.get(&key)
-                && hit.recorded_at.elapsed() < PURE_CHECK_CACHE_TTL
-            {
-                cached_resp = Some(BuildGateDecision::Cached {
-                    exit_code: hit.exit_code,
-                    stdout: hit.stdout.clone(),
-                    stderr: hit.stderr.clone(),
-                });
-            } else if !req.git_head.is_empty()
-                && let Some(tx) = st.in_flight.get(&key)
-            {
-                waiter_rx = Some(tx.subscribe());
-            } else {
-                let (tx, _rx) = broadcast::channel(1);
-                if !req.git_head.is_empty() {
-                    st.in_flight.insert(key.clone(), tx.clone());
-                }
-                leader_tx = Some(tx);
-            }
-        }
-
-        if let Some(resp) = cached_resp {
-            write_json_line(&mut writer, &resp).await?;
-            return Ok(());
-        }
-
-        // 2. Coalesced follower: wait for leader's completion instead of spawning a 2nd compiler!
-        if let Some(mut rx) = waiter_rx {
-            let decision = match rx.recv().await {
-                Ok(done) => BuildGateDecision::Coalesced {
-                    exit_code: done.exit_code,
-                    stdout: done.stdout,
-                    stderr: done.stderr,
-                },
-                Err(_) => BuildGateDecision::Run {
-                    max_jobs: 1,
-                    pressure: PressureLevel::Normal.label().into(),
-                },
-            };
-            write_json_line(&mut writer, &decision).await?;
-            return Ok(());
-        }
-
-        // 3. Leader path: check PSI pressure and acquire global 1-slot heavy-exec permit.
-        struct CleanupLeader {
-            state: Arc<Mutex<DaemonState>>,
-            key: BuildCoalesceKey,
-        }
-        impl Drop for CleanupLeader {
-            fn drop(&mut self) {
-                if let Ok(mut st) = self.state.lock() {
-                    st.in_flight.remove(&self.key);
-                }
-            }
-        }
-        let _cleanup = CleanupLeader {
-            state: self.state.clone(),
-            key: key.clone(),
-        };
-
-        let psi = PsiSnapshot::read_host();
-        let level = psi.classify();
-        if level == PressureLevel::Level3Preempt {
-            let resp = BuildGateDecision::Preempted {
+        if self.gate.disabled() {
+            let reason = "build admission disabled: previous cleanup unverified";
+            let mut frame = serde_json::to_vec(&BuildGateDecision::Preempted {
                 exit_code: BUILD_PREEMPTED_EXIT_CODE,
-                reason: format!(
-                    "Host under PSI Level 3 memory pressure ({:.1}% avail); build deferred to protect desktop",
-                    psi.mem_avail_pct()
-                ),
-            };
-            write_json_line(&mut writer, &resp).await?;
+                reason: reason.into(),
+            })?;
+            frame.push(b'\n');
+            stream.write_all(&frame).await?;
             return Ok(());
         }
-
-        let cmd_str = format!("{} {}", req.tool, req.args.join(" "));
         let cancel = CancellationToken::new();
-        let _permit = self
-            .gate
-            .acquire_for_command("build-shim", &cmd_str, &cancel, |_| {})
-            .await;
-
-        let total_ram_mib = psi.mem_total_kib / 1024;
-        let max_jobs = recommended_build_jobs(level, super::safe_build_jobs(), total_ram_mib);
-        let run_resp = BuildGateDecision::Run {
-            max_jobs,
-            pressure: level.label().into(),
+        let permit = tokio::select! {
+            biased;
+            _ = stream.read_u8() => return Ok(()),
+            result = self.gate.acquire_heavy("build-shim","sandbox build",&cancel, |_| {}) => result?,
         };
-        write_json_line(&mut writer, &run_resp).await?;
-
-        // 4. Wait for the leader shim to report completion so followers & cache receive it.
-        if let Ok(Some(done_line)) = lines.next_line().await
-            && let Ok(done) = serde_json::from_str::<BuildGateFinishReq>(&done_line)
-        {
-            if cacheable && let Ok(mut st) = self.state.lock() {
-                st.pure_check_cache.insert(
-                    key.clone(),
-                    CachedCheckResult {
-                        exit_code: done.exit_code,
-                        stdout: done.stdout.clone(),
-                        stderr: done.stderr.clone(),
-                        recorded_at: Instant::now(),
-                    },
-                );
+        // Pressure can change during a long queue wait.
+        let decision = decide();
+        let mut frame = serde_json::to_vec(&decision)?;
+        frame.push(b'\n');
+        if !matches!(decision, BuildGateDecision::Run { .. }) {
+            stream.write_all(&frame).await?;
+            return Ok(());
+        }
+        // Record before granting, including the crash window before EOF.
+        // Unnamed socket pairs are only used by in-process tests.
+        let marker = stream.local_addr()?.as_pathname().map(|path| {
+            path.with_added_extension("pending")
+                .join(uuid::Uuid::new_v4().to_string())
+        });
+        if let Some(path) = &marker {
+            std::fs::File::create_new(path)?;
+        }
+        if let Err(error) = stream.write_all(&frame).await {
+            // The protocol requires the final newline before the shim can run.
+            if let Some(path) = marker {
+                std::fs::remove_file(path)?;
             }
-            if let Some(tx) = leader_tx {
-                let _ = tx.send(done);
+            return Err(error.into());
+        }
+        // 1 = clean exit (descendants verified gone), 2 = clean interrupt (descendants verified gone).
+        // Raw EOF / error = abrupt shim death; retain permit until containment cleanup is confirmed.
+        match stream.read_u8().await {
+            Ok(ACK_CLEAN_EXIT) => {}
+            Ok(ACK_CLEAN_INTERRUPTED) => {
+                self.gate.record_interruption();
+            }
+            _ => {
+                self.gate.record_interruption();
+                #[cfg(target_os = "linux")]
+                if let Err(err) = containment.terminate_and_verify_empty().await {
+                    self.gate.quarantine_permit(permit);
+                    return Err(err);
+                }
             }
         }
+        if let Some(path) = marker {
+            std::fs::remove_file(path)?;
+        }
+        drop(permit);
         Ok(())
     }
-}
-
-async fn write_json_line<T: Serialize>(
-    writer: &mut tokio::net::unix::OwnedWriteHalf,
-    val: &T,
-) -> Result<()> {
-    let mut line = serde_json::to_string(val)?;
-    line.push('\n');
-    writer.write_all(line.as_bytes()).await?;
-    writer.flush().await?;
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
-fn current_euid() -> Option<u32> {
-    let status = std::fs::read_to_string("/proc/self/status").ok()?;
-    for line in status.lines() {
-        if let Some(rest) = line.strip_prefix("Uid:") {
-            return rest.split_whitespace().nth(1)?.parse::<u32>().ok();
-        }
-    }
-    None
 }
 
 /// Resolve the real binary for `tool` in `PATH`, skipping `shim_dir` so the shim never recurses.
@@ -450,31 +640,161 @@ pub fn resolve_real_tool_binary(
     None
 }
 
-fn quick_git_state(cwd: &Path) -> (String, String) {
-    let head = crate::security::safe_git_command()
-        .args(["rev-parse", "--short", "HEAD"])
-        .current_dir(cwd)
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_default();
-    if head.is_empty() {
-        return (String::new(), String::new());
+async fn request_slot(socket: &Path) -> Result<(UnixStream, usize)> {
+    let mut stream = UnixStream::connect(socket).await?;
+    stream.write_all(REQUEST).await?;
+    let mut frame = Vec::new();
+    loop {
+        let b = stream.read_u8().await?;
+        if b == b'\n' {
+            break;
+        }
+        anyhow::ensure!(frame.len() < 512, "oversized gate response");
+        frame.push(b);
     }
-    let status = crate::security::safe_git_command()
-        .args(["status", "--porcelain"])
-        .current_dir(cwd)
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| {
-            use sha2::{Digest, Sha256};
-            let digest = Sha256::digest(&o.stdout);
-            format!("{:x}", digest)[..12].to_string()
-        })
-        .unwrap_or_default();
-    (head, status)
+    match serde_json::from_slice(&frame)? {
+        BuildGateDecision::Run { max_jobs, .. } => Ok((stream, max_jobs.max(1))),
+        BuildGateDecision::Preempted { reason, .. } => anyhow::bail!("{reason}"),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn collect_owned_descendants(root_pid: u32) -> Vec<i32> {
+    use std::collections::{HashSet, VecDeque};
+    let mut visited = HashSet::new();
+    let mut queue = VecDeque::new();
+    let mut descendants = Vec::new();
+    visited.insert(root_pid);
+    queue.push_back(root_pid);
+    while let Some(pid) = queue.pop_front() {
+        let task_dir = PathBuf::from(format!("/proc/{pid}/task"));
+        let Ok(entries) = std::fs::read_dir(&task_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(raw) = std::fs::read_to_string(entry.path().join("children")) else {
+                continue;
+            };
+            for tok in raw.split_whitespace() {
+                if let Ok(child_pid) = tok.parse::<u32>()
+                    && visited.insert(child_pid)
+                {
+                    descendants.push(child_pid as i32);
+                    queue.push_back(child_pid);
+                }
+            }
+        }
+    }
+    descendants
+}
+
+#[cfg(target_os = "linux")]
+async fn kill_and_reap_owned_descendants() -> Result<()> {
+    let self_pid = std::process::id();
+    for _ in 0..200 {
+        let descendants = collect_owned_descendants(self_pid);
+        for &dpid in descendants.iter().rev() {
+            unsafe {
+                libc::kill(dpid, libc::SIGKILL);
+            }
+        }
+        let mut all_reaped = false;
+        loop {
+            let mut status: libc::c_int = 0;
+            let rc = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
+            if rc > 0 {
+                continue;
+            }
+            if rc == 0 {
+                break;
+            }
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD) {
+                all_reaped = true;
+            }
+            break;
+        }
+        if all_reaped && collect_owned_descendants(self_pid).is_empty() {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    anyhow::bail!("owned build descendants remained active after cleanup")
+}
+
+async fn run_admitted(mut cmd: tokio::process::Command, socket: &Path) -> Result<i32> {
+    use std::os::unix::process::ExitStatusExt;
+    use tokio::signal::unix::{SignalKind, signal};
+    let (mut lease, jobs) = timeout(Duration::from_secs(310), request_slot(socket)).await??;
+    let mut term = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut hup = signal(SignalKind::hangup())?;
+    #[cfg(target_os = "linux")]
+    if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) } != 0 {
+        anyhow::bail!("failed to enable verified child subreaper containment");
+    }
+    for key in [
+        "CARGO_BUILD_JOBS",
+        "RAYON_NUM_THREADS",
+        "GOMAXPROCS",
+        "OMP_NUM_THREADS",
+        "UV_CONCURRENT_INSTALLS",
+    ] {
+        cmd.env(key, jobs.to_string());
+    }
+    if std::env::var_os("MAKEFLAGS").is_none() {
+        cmd.env("MAKEFLAGS", format!("-j{jobs}"));
+    }
+    if std::env::var_os("NODE_OPTIONS").is_none() {
+        cmd.env("NODE_OPTIONS", "--max-old-space-size=512");
+    }
+    cmd.process_group(0).kill_on_drop(true);
+    #[cfg(target_os = "linux")]
+    unsafe {
+        // Close the fork/parent-death race before exec. No peer-supplied PID is signalled.
+        let parent = libc::getpid();
+        cmd.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 || libc::getppid() != parent
+            {
+                return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
+            }
+            Ok(())
+        });
+    }
+    // Inherited descriptors preserve binary output, backpressure and ordering.
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            // Nothing launched and no descendants exist.
+            let _ = lease.write_u8(ACK_CLEAN_INTERRUPTED).await;
+            return Err(error.into());
+        }
+    };
+    let pid = child.id().context("missing child pid")?;
+    let status = tokio::select! {
+        biased;
+        status = child.wait() => Some(status?),
+        _ = lease.read_u8() => None,
+        _ = term.recv() => None,
+        _ = interrupt.recv() => None,
+        _ = hup.recv() => None,
+    };
+    if let Some(status) = status {
+        #[cfg(target_os = "linux")]
+        kill_and_reap_owned_descendants().await?;
+        let _ = lease.write_u8(ACK_CLEAN_EXIT).await;
+        return Ok(status
+            .code()
+            .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)));
+    }
+    // The group leader is our unreaped child, so its PID cannot have been recycled.
+    unsafe {
+        libc::kill(-(pid as i32), libc::SIGKILL);
+    }
+    let _ = child.kill().await;
+    #[cfg(target_os = "linux")]
+    kill_and_reap_owned_descendants().await?;
+    let _ = lease.write_u8(ACK_CLEAN_INTERRUPTED).await;
+    anyhow::bail!("build interrupted")
 }
 
 /// Entry point for `quel-pool-bridge` (or `quel`) when invoked via a build-tool symlink
@@ -521,97 +841,21 @@ pub async fn maybe_run_build_gate_shim() -> Option<i32> {
         return Some(status.ok().and_then(|s| s.code()).unwrap_or(1));
     }
 
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let sock_path = std::env::var_os(BUILD_GATE_SOCK_ENV)
+    let socket = std::env::var_os(BUILD_GATE_SOCK_ENV)
         .map(PathBuf::from)
         .unwrap_or_else(default_build_gate_socket_path);
-
-    let mut max_jobs = super::safe_build_jobs().min(2);
-    let mut daemon_writer: Option<tokio::net::unix::OwnedWriteHalf> = None;
-
-    if let Ok(stream) = UnixStream::connect(&sock_path).await {
-        let (git_head, dirty_hash) = quick_git_state(&cwd);
-        let req = BuildGateAcquireReq {
-            tool: tool.clone(),
-            args: effective_args.clone(),
-            cwd: cwd.to_string_lossy().into_owned(),
-            git_head,
-            dirty_hash,
-            pid: std::process::id(),
-        };
-        let (reader, mut writer) = stream.into_split();
-        if write_json_line(&mut writer, &req).await.is_ok() {
-            let mut lines = BufReader::new(reader).lines();
-            if let Ok(Some(resp_line)) = lines.next_line().await
-                && let Ok(decision) = serde_json::from_str::<BuildGateDecision>(&resp_line)
-            {
-                match decision {
-                    BuildGateDecision::Cached {
-                        exit_code,
-                        stdout,
-                        stderr,
-                    }
-                    | BuildGateDecision::Coalesced {
-                        exit_code,
-                        stdout,
-                        stderr,
-                    } => {
-                        print!("{stdout}");
-                        eprint!("{stderr}");
-                        return Some(exit_code);
-                    }
-                    BuildGateDecision::Preempted { exit_code, reason } => {
-                        eprintln!("quel-build-shim: {reason}");
-                        return Some(exit_code);
-                    }
-                    BuildGateDecision::Run { max_jobs: mj, .. } => {
-                        max_jobs = mj.max(1);
-                        daemon_writer = Some(writer);
-                    }
-                }
-            }
-        }
-    }
-
-    let jobs_str = max_jobs.to_string();
-    let mut cmd = tokio::process::Command::new(&real_bin);
-    cmd.args(&effective_args)
-        .env("CARGO_BUILD_JOBS", &jobs_str)
-        .env("RAYON_NUM_THREADS", &jobs_str)
-        .env("GOMAXPROCS", &jobs_str)
-        .env("OMP_NUM_THREADS", &jobs_str)
-        .env("UV_CONCURRENT_INSTALLS", &jobs_str)
-        .env("MAKEFLAGS", format!("-j{max_jobs}"));
-    if std::env::var_os("NODE_OPTIONS").is_none() {
-        cmd.env(
-            "NODE_OPTIONS",
-            "--max-old-space-size=512 --optimize-for-size",
-        );
-    }
-
-    let out = cmd.output().await;
-    match out {
-        Ok(o) => {
-            let code = o.status.code().unwrap_or(1);
-            let stdout = String::from_utf8_lossy(&o.stdout).into_owned();
-            let stderr = String::from_utf8_lossy(&o.stderr).into_owned();
-            print!("{stdout}");
-            eprint!("{stderr}");
-            if let Some(mut w) = daemon_writer {
-                let done = BuildGateFinishReq {
-                    exit_code: code,
-                    stdout: stdout.chars().take(16 * 1024).collect(),
-                    stderr: stderr.chars().take(16 * 1024).collect(),
-                };
-                let _ = write_json_line(&mut w, &done).await;
-            }
-            Some(code)
-        }
-        Err(e) => {
-            eprintln!("quel-build-shim: exec `{}` failed: {e}", real_bin.display());
-            Some(1)
-        }
-    }
+    // Descendant compilers are covered by this slot. Do not recursively queue
+    // rustc under cargo or make under npm behind their own parent.
+    let shim = shim_dir.and_then(|d| d.canonicalize().ok());
+    let paths = std::env::split_paths(&path_env)
+        .filter(|p| shim.is_none() || p.canonicalize().ok() != shim);
+    let mut cmd = tokio::process::Command::new(real_bin);
+    cmd.args(effective_args)
+        .env("PATH", std::env::join_paths(paths).ok()?);
+    Some(run_admitted(cmd, &socket).await.unwrap_or_else(|error| {
+        eprintln!("quel-build-shim: {error}");
+        BUILD_PREEMPTED_EXIT_CODE
+    }))
 }
 
 #[cfg(test)]
@@ -636,74 +880,125 @@ mod tests {
         assert_eq!(non_build, vec!["ps".to_string()]);
     }
 
-    #[tokio::test]
-    async fn build_gate_daemon_coalesces_identical_check_and_serves_60s_cache() {
-        let sock = std::env::temp_dir().join(format!("quel-bg-{}.sock", uuid::Uuid::new_v4()));
-        let daemon = BuildGateDaemon::with_gate(HeavyExecGate::new(1));
-        let listener = BuildGateDaemon::bind_listener(&sock).await.unwrap();
-        let srv = tokio::spawn(daemon.serve_listener(listener));
-
-        let req = BuildGateAcquireReq {
-            tool: "cargo".into(),
-            args: vec!["check".into(), "--offline".into()],
-            cwd: "/tmp/demo".into(),
-            git_head: "abc1234".into(),
-            dirty_hash: "000000000000".into(),
-            pid: 1001,
+    #[test]
+    fn unknown_is_single_job_and_critical_defers() {
+        use quel_mux::PressureBand;
+        let missing = PsiSnapshot::read_from_proc(Path::new("/nonexistent"));
+        assert!(
+            matches!(admission(missing, PressureBand::Normal), BuildGateDecision::Run {max_jobs:1,pressure} if pressure=="unknown")
+        );
+        assert!(matches!(
+            admission(missing, PressureBand::Critical),
+            BuildGateDecision::Preempted { .. }
+        ));
+        let low = PsiSnapshot {
+            mem_total_kib: 100,
+            mem_avail_kib: 4,
+            ..missing
         };
+        assert!(matches!(
+            admission(low, PressureBand::Normal),
+            BuildGateDecision::Preempted { .. }
+        ));
+    }
 
-        // 1. Leader acquires Run slot.
-        let s1 = UnixStream::connect(&sock).await.unwrap();
-        let (r1, mut w1) = s1.into_split();
-        let mut l1 = BufReader::new(r1).lines();
-        write_json_line(&mut w1, &req).await.unwrap();
-        let d1: BuildGateDecision =
-            serde_json::from_str(&l1.next_line().await.unwrap().unwrap()).unwrap();
-        assert!(matches!(d1, BuildGateDecision::Run { .. }));
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn namespace_scan_distinguishes_empty_unknown_and_foreign_members() {
+        use std::fs;
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let scan = || collect_pid_ns_members(&root, "pid:[123]", 42);
+        assert!(scan().is_err());
+        fs::create_dir(&root).unwrap();
+        assert!(scan().unwrap().is_empty());
+        let member = root.join("45");
+        fs::create_dir_all(member.join("ns")).unwrap();
+        assert!(scan().is_err());
+        let status = member.join("status");
+        fs::write(&status, "NSpid: 45 1\nUid: 42 42 42 42\n").unwrap();
+        assert!(scan().is_err());
+        let link = member.join("ns/pid");
+        std::os::unix::fs::symlink("pid:[321]", &link).unwrap();
+        assert!(scan().unwrap().is_empty());
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink("pid:[123]", &link).unwrap();
+        assert_eq!(scan().unwrap(), [45]);
+        fs::write(&status, "NSpid: 45 1\nUid: 42 99 42 42\n").unwrap();
+        assert!(scan().is_err());
+        fs::write(&status, "NSpid: 45 1\n").unwrap();
+        assert!(scan().is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
 
-        // 2. Follower with identical key coalesces onto leader!
-        let sock2 = sock.clone();
-        let req2 = req.clone();
-        let follower = tokio::spawn(async move {
-            let s2 = UnixStream::connect(&sock2).await.unwrap();
-            let (r2, mut w2) = s2.into_split();
-            let mut l2 = BufReader::new(r2).lines();
-            write_json_line(&mut w2, &req2).await.unwrap();
-            serde_json::from_str::<BuildGateDecision>(&l2.next_line().await.unwrap().unwrap())
-                .unwrap()
-        });
-        tokio::time::sleep(Duration::from_millis(40)).await;
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn pinned_scope_never_targets_replacement() {
+        use std::fs;
+        assert!(PeerContainment::verified_scope(std::process::id() as i32).is_none());
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let path = root.join("warden-test.scope");
+        fs::create_dir_all(&path).unwrap();
+        let scope = PeerContainment::WardenCgroup(fs::File::open(&path).unwrap());
+        fs::rename(&path, root.join("old")).unwrap();
+        fs::create_dir(&path).unwrap();
+        let canary = path.join("cgroup.kill");
+        fs::write(&canary, "unchanged").unwrap();
+        assert!(scope.terminate_and_verify_empty().await.is_err());
+        assert_eq!(fs::read_to_string(canary).unwrap(), "unchanged");
+        fs::remove_dir_all(root).unwrap();
+    }
 
-        // Leader finishes -> follower immediately receives Coalesced result!
-        write_json_line(
-            &mut w1,
-            &BuildGateFinishReq {
-                exit_code: 0,
-                stdout: "check ok".into(),
-                stderr: String::new(),
-            },
-        )
-        .await
-        .unwrap();
-        let d2 = follower.await.unwrap();
-        assert!(
-            matches!(d2, BuildGateDecision::Coalesced { exit_code: 0, ref stdout, .. } if stdout == "check ok"),
-            "expected Coalesced, got {d2:?}"
-        );
+    #[tokio::test]
+    async fn disconnect_cancels_queue_and_releases_live_lease() {
+        let gate = HeavyExecGate::new(1);
+        let daemon = BuildGateDaemon::with_gate(gate.clone());
+        let connect = || {
+            let (client, server) = UnixStream::pair().unwrap();
+            let task = tokio::spawn(daemon.clone().handle(server, || BuildGateDecision::Run {
+                max_jobs: 1,
+                pressure: "unknown".into(),
+            }));
+            (client, task)
+        };
+        let (mut first, handler) = connect();
+        first.write_all(REQUEST).await.unwrap();
+        assert_eq!(first.read_u8().await.unwrap(), b'{');
+        assert_eq!(gate.active_slots(), 1);
+        let (mut second, queued) = connect();
+        second.write_all(REQUEST).await.unwrap();
+        drop(second);
+        timeout(Duration::from_secs(1), queued)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(gate.active_slots(), 1);
+        // Clean verified interruption (ACK_CLEAN_INTERRUPTED) releases the live lease.
+        first.write_u8(ACK_CLEAN_INTERRUPTED).await.unwrap();
+        handler.await.unwrap().unwrap();
+        assert_eq!(gate.active_slots(), 0);
+        let (mut third, next) = connect();
+        third.write_all(REQUEST).await.unwrap();
+        third.read_u8().await.unwrap();
+        third.write_u8(ACK_CLEAN_EXIT).await.unwrap();
+        next.await.unwrap().unwrap();
+        assert_eq!(gate.active_slots(), 0);
 
-        // 3. Subsequent identical check hits the 60s pure-check cache with 0 compilers spawned!
-        let s3 = UnixStream::connect(&sock).await.unwrap();
-        let (r3, mut w3) = s3.into_split();
-        let mut l3 = BufReader::new(r3).lines();
-        write_json_line(&mut w3, &req).await.unwrap();
-        let d3: BuildGateDecision =
-            serde_json::from_str(&l3.next_line().await.unwrap().unwrap()).unwrap();
-        assert!(
-            matches!(d3, BuildGateDecision::Cached { exit_code: 0, ref stdout, .. } if stdout == "check ok"),
-            "expected Cached, got {d3:?}"
-        );
-
-        srv.abort();
-        let _ = std::fs::remove_file(&sock);
+        // Abrupt uncontained disconnect (raw EOF without 1 or 2) fails closed and quarantines the slot.
+        let (mut fourth, abrupt) = connect();
+        fourth.write_all(REQUEST).await.unwrap();
+        fourth.read_u8().await.unwrap();
+        drop(fourth);
+        let res = abrupt.await.unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            assert!(res.is_err());
+            assert_eq!(gate.active_slots(), 1);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            res.unwrap();
+            assert_eq!(gate.active_slots(), 0);
+        }
     }
 }

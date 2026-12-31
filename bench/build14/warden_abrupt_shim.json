@@ -1,0 +1,28 @@
+[
+  {
+    "case": "warden_cgroup_scope",
+    "pass": true,
+    "peer_cgroup": "0::/user.slice/user-1000.slice/user@1000.service/app.slice/warden-104810-7021bdd162355ffb.scope",
+    "peer_pid_ns": "pid:[4026533056]",
+    "host_pids_in_ns_before": 7,
+    "host_pids_in_ns_after": 0,
+    "cleanup_ms": 6.74,
+    "admit_after_cleanup_ms": 71.7,
+    "next_build_rc": 0,
+    "host_canary_alive": true,
+    "sibling_warden_canary_alive": true
+  },
+  {
+    "case": "warden_pid_ns_fallback",
+    "pass": true,
+    "peer_cgroup": "0::/user.slice/user-1000.slice/user@1000.service/agent.slice/agent-pool.slice/run-p48656-i11895.scope",
+    "peer_pid_ns": "pid:[4026533114]",
+    "host_pids_in_ns_before": 7,
+    "host_pids_in_ns_after": 0,
+    "cleanup_ms": 13.4,
+    "admit_after_cleanup_ms": 67.32,
+    "next_build_rc": 0,
+    "host_canary_alive": true,
+    "sibling_warden_canary_alive": true
+  }
+]

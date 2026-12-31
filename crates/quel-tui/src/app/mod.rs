@@ -4608,9 +4608,9 @@ impl App {
                     .collect::<Vec<_>>()
                     .join(" · ")
             };
-            let heavy = quel_core::configured_heavy_exec_slots();
+            let heavy = quel_core::global_heavy_exec_gate().status();
             self.state.status_toast = Some(format!(
-                "{summary} · max {} concurrency · HeavyExecGate slots {heavy}",
+                "{summary} · max {} concurrency · {heavy}",
                 quel_core::max_parallel_bots()
             ));
         }

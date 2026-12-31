@@ -52,9 +52,22 @@ pub struct PsiSnapshot {
 }
 
 impl PsiSnapshot {
+    pub fn complete(&self) -> bool {
+        self.mem_total_kib > 0
+            && [
+                self.mem_some_avg10,
+                self.mem_full_avg10,
+                self.io_some_avg10,
+                self.io_full_avg10,
+                self.cpu_some_avg10,
+            ]
+            .iter()
+            .all(|v| v.is_finite())
+    }
+
     pub fn mem_avail_pct(&self) -> f32 {
         if self.mem_total_kib == 0 {
-            return 100.0;
+            return f32::NAN;
         }
         (self.mem_avail_kib as f32 / self.mem_total_kib as f32) * 100.0
     }
@@ -76,19 +89,18 @@ impl PsiSnapshot {
         PressureLevel::Normal
     }
 
-    /// Read live `/proc/pressure/{memory,io,cpu}` + `/proc/meminfo` (gracefully returns zeroed
-    /// `Normal` snapshot on non-Linux or when PSI is unavailable).
+    /// Missing PSI fields are NaN. Check complete() before increasing concurrency.
     pub fn read_host() -> Self {
         Self::read_from_proc(Path::new("/proc"))
     }
 
     pub fn read_from_proc(proc_root: &Path) -> Self {
         let (mem_some_avg10, mem_full_avg10) =
-            parse_psi_file(&proc_root.join("pressure/memory")).unwrap_or((0.0, 0.0));
+            parse_psi_file(&proc_root.join("pressure/memory")).unwrap_or((f32::NAN, f32::NAN));
         let (io_some_avg10, io_full_avg10) =
-            parse_psi_file(&proc_root.join("pressure/io")).unwrap_or((0.0, 0.0));
+            parse_psi_file(&proc_root.join("pressure/io")).unwrap_or((f32::NAN, f32::NAN));
         let (cpu_some_avg10, _) =
-            parse_psi_file(&proc_root.join("pressure/cpu")).unwrap_or((0.0, 0.0));
+            parse_psi_file(&proc_root.join("pressure/cpu")).unwrap_or((f32::NAN, f32::NAN));
         let (mem_total_kib, mem_avail_kib) =
             parse_meminfo(&proc_root.join("meminfo")).unwrap_or((0, 0));
         Self {
@@ -125,15 +137,16 @@ fn parse_psi_file(path: &Path) -> Option<(f32, f32)> {
 }
 
 pub fn parse_psi_str(raw: &str) -> Option<(f32, f32)> {
-    let mut some = 0.0f32;
-    let mut full = 0.0f32;
+    let mut some = f32::NAN;
+    let mut full = f32::NAN;
     for line in raw.lines() {
         let mut parts = line.split_whitespace();
         let kind = parts.next().unwrap_or("");
         let avg10 = parts
             .find_map(|tok| tok.strip_prefix("avg10="))
             .and_then(|v| v.parse::<f32>().ok())
-            .unwrap_or(0.0);
+            .filter(|v| (0.0..=100.0).contains(v))
+            .unwrap_or(f32::NAN);
         match kind {
             "some" => some = avg10,
             "full" => full = avg10,
@@ -146,7 +159,7 @@ pub fn parse_psi_str(raw: &str) -> Option<(f32, f32)> {
 fn parse_meminfo(path: &Path) -> Option<(u64, u64)> {
     let raw = std::fs::read_to_string(path).ok()?;
     let mut total = 0u64;
-    let mut avail = 0u64;
+    let mut avail = None;
     for line in raw.lines() {
         if let Some(rest) = line.strip_prefix("MemTotal:") {
             total = rest
@@ -158,11 +171,10 @@ fn parse_meminfo(path: &Path) -> Option<(u64, u64)> {
             avail = rest
                 .split_whitespace()
                 .next()
-                .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(0);
+                .and_then(|v| v.parse::<u64>().ok());
         }
     }
-    Some((total, avail))
+    Some((total, avail?))
 }
 
 #[derive(Debug, Clone)]

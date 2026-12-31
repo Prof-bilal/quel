@@ -1,0 +1,3 @@
+{"version": "A", "queued_exit": -15, "leader_cancel": false, "leader_exit": 0, "recovery_ms": 1959.9609320000582}
+{"version": "B", "queued_exit": -15, "leader_cancel": true, "leader_exit": 125, "recovery_ms": 51.258275000009235}
+{"version": "B", "binary_bytes": 2097152, "exit": 17, "restart": true, "failed_launch": true, "disconnect": true}
