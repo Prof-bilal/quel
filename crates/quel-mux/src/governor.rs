@@ -93,43 +93,96 @@ impl CgroupCaps {
     }
 }
 
-/// Snapshot of Linux PSI `/proc/pressure/memory` + `/proc/meminfo`.
+/// Snapshot of Linux PSI `/proc/pressure/memory` + `/proc/meminfo` (including swap).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MemoryPressure {
     pub some_avg10: f32,
     pub full_avg10: f32,
     pub mem_available_pct: f32,
     pub mem_available_mib: u64,
+    #[serde(default)]
+    pub mem_total_mib: u64,
+    #[serde(default)]
+    pub swap_total_mib: u64,
+    #[serde(default)]
+    pub swap_free_mib: u64,
+    #[serde(default)]
+    pub meminfo_available: bool,
+    #[serde(default)]
+    pub psi_available: bool,
 }
 
 impl MemoryPressure {
     pub fn read_host() -> Self {
+        Self::read_from_proc(Path::new("/proc"))
+    }
+
+    /// Read memory, swap, and PSI telemetry from a `/proc`-compatible root directory.
+    /// Explicitly records `meminfo_available` and `psi_available` so missing or unreadable
+    /// telemetry is never misread as zero pressure.
+    pub fn read_from_proc(proc_root: &Path) -> Self {
         let mut p = Self::default();
-        if let Ok(psi) = std::fs::read_to_string("/proc/pressure/memory") {
+        if let Ok(psi) = std::fs::read_to_string(proc_root.join("pressure/memory")) {
+            let mut saw_some = false;
+            let mut saw_full = false;
             for line in psi.lines() {
                 if line.starts_with("some ") {
-                    p.some_avg10 = parse_psi_avg10(line).unwrap_or(0.0);
-                } else if line.starts_with("full ") {
-                    p.full_avg10 = parse_psi_avg10(line).unwrap_or(0.0);
+                    if let Some(v) = parse_psi_avg10(line) {
+                        p.some_avg10 = v;
+                        saw_some = true;
+                    }
+                } else if line.starts_with("full ")
+                    && let Some(v) = parse_psi_avg10(line)
+                {
+                    p.full_avg10 = v;
+                    saw_full = true;
                 }
             }
+            p.psi_available = saw_some || saw_full;
         }
-        if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
+        if let Ok(meminfo) = std::fs::read_to_string(proc_root.join("meminfo")) {
             let mut total_kib = 0u64;
             let mut avail_kib = 0u64;
+            let mut saw_avail = false;
+            let mut swap_total_kib = 0u64;
+            let mut swap_free_kib = 0u64;
             for line in meminfo.lines() {
                 if let Some(rest) = line.strip_prefix("MemTotal:") {
                     total_kib = parse_kib(rest);
                 } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
                     avail_kib = parse_kib(rest);
+                    saw_avail = true;
+                } else if let Some(rest) = line.strip_prefix("SwapTotal:") {
+                    swap_total_kib = parse_kib(rest);
+                } else if let Some(rest) = line.strip_prefix("SwapFree:") {
+                    swap_free_kib = parse_kib(rest);
                 }
             }
+            p.mem_total_mib = total_kib / 1024;
             p.mem_available_mib = avail_kib / 1024;
-            if total_kib > 0 {
+            p.swap_total_mib = swap_total_kib / 1024;
+            p.swap_free_mib = swap_free_kib / 1024;
+            if total_kib > 0 && saw_avail {
                 p.mem_available_pct = (avail_kib as f32 / total_kib as f32) * 100.0;
+                p.meminfo_available = true;
             }
         }
         p
+    }
+
+    /// Fraction of configured swap currently used (`0.0..=100.0`), or `None` if no swap is
+    /// configured or `/proc/meminfo` was unavailable.
+    pub fn swap_used_pct(&self) -> Option<f32> {
+        if !self.meminfo_available || self.swap_total_mib == 0 {
+            return None;
+        }
+        let used = self.swap_total_mib.saturating_sub(self.swap_free_mib);
+        Some((used as f32 / self.swap_total_mib as f32) * 100.0)
+    }
+
+    /// True when host `/proc/meminfo` was readable with a non-zero `MemTotal`.
+    pub fn is_telemetry_available(&self) -> bool {
+        self.meminfo_available && self.mem_total_mib > 0
     }
 
     /// Returns true if host memory is under pressure and Quel should evict or offload.
@@ -137,6 +190,173 @@ impl MemoryPressure {
         self.some_avg10 > 12.0
             || self.full_avg10 > 2.0
             || (self.mem_available_pct > 0.0 && self.mem_available_pct < 15.0)
+            || self.swap_used_pct().is_some_and(|pct| pct > 80.0)
+    }
+}
+
+/// Hysteresis-stabilized memory pressure band used for admission control.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PressureBand {
+    /// Ample RAM/swap headroom and low PSI stalls.
+    Normal,
+    /// Tight RAM/swap or elevated PSI `some` stalls — cap admission conservatively.
+    Constrained,
+    /// Severe RAM/swap or PSI `full` stalls — deny new local agent starts until recovery.
+    Critical,
+    /// Host memory telemetry is missing or stale — fail conservative (never treat as 0 pressure).
+    TelemetryUnknown,
+}
+
+/// Enter/exit thresholds and minimum dwell for [`PressureHysteresis`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PressureHysteresisConfig {
+    pub constrained_enter_avail_mib: u64,
+    pub constrained_exit_avail_mib: u64,
+    pub constrained_enter_avail_pct: f32,
+    pub constrained_exit_avail_pct: f32,
+    pub constrained_enter_psi_some: f32,
+    pub constrained_exit_psi_some: f32,
+    pub constrained_enter_swap_pct: f32,
+    pub constrained_exit_swap_pct: f32,
+    pub critical_enter_avail_mib: u64,
+    pub critical_exit_avail_mib: u64,
+    pub critical_enter_avail_pct: f32,
+    pub critical_exit_avail_pct: f32,
+    pub critical_enter_psi_full: f32,
+    pub critical_exit_psi_full: f32,
+    pub critical_enter_swap_pct: f32,
+    pub critical_exit_swap_pct: f32,
+    pub recovery_dwell: Duration,
+}
+
+impl Default for PressureHysteresisConfig {
+    fn default() -> Self {
+        // Conservative defaults for ordinary 8 GiB Linux laptops.
+        Self {
+            constrained_enter_avail_mib: 1024,
+            constrained_exit_avail_mib: 1280,
+            constrained_enter_avail_pct: 16.0,
+            constrained_exit_avail_pct: 20.0,
+            constrained_enter_psi_some: 12.0,
+            constrained_exit_psi_some: 6.0,
+            constrained_enter_swap_pct: 70.0,
+            constrained_exit_swap_pct: 60.0,
+            critical_enter_avail_mib: 512,
+            critical_exit_avail_mib: 768,
+            critical_enter_avail_pct: 8.0,
+            critical_exit_avail_pct: 12.0,
+            critical_enter_psi_full: 3.0,
+            critical_exit_psi_full: 1.0,
+            critical_enter_swap_pct: 85.0,
+            critical_exit_swap_pct: 75.0,
+            recovery_dwell: Duration::from_secs(5),
+        }
+    }
+}
+
+/// Stateful hysteresis filter that escalates immediately on pressure spikes and requires
+/// both exit-threshold clearance and a minimum dwell window before recovering.
+#[derive(Debug, Clone)]
+pub struct PressureHysteresis {
+    cfg: PressureHysteresisConfig,
+    band: PressureBand,
+    recovery_candidate_since: Option<std::time::Instant>,
+}
+
+impl PressureHysteresis {
+    pub fn new(cfg: PressureHysteresisConfig) -> Self {
+        Self {
+            cfg,
+            band: PressureBand::Normal,
+            recovery_candidate_since: None,
+        }
+    }
+
+    pub fn band(&self) -> PressureBand {
+        self.band
+    }
+
+    pub fn config(&self) -> PressureHysteresisConfig {
+        self.cfg
+    }
+
+    pub fn update(&mut self, pressure: &MemoryPressure, now: std::time::Instant) -> PressureBand {
+        if !pressure.is_telemetry_available() {
+            self.band = PressureBand::TelemetryUnknown;
+            self.recovery_candidate_since = None;
+            return self.band;
+        }
+        let swap_pct = pressure.swap_used_pct().unwrap_or(0.0);
+        let enters_critical = pressure.mem_available_mib < self.cfg.critical_enter_avail_mib
+            || pressure.mem_available_pct < self.cfg.critical_enter_avail_pct
+            || (pressure.psi_available && pressure.full_avg10 > self.cfg.critical_enter_psi_full)
+            || swap_pct > self.cfg.critical_enter_swap_pct;
+        let clears_critical = pressure.mem_available_mib >= self.cfg.critical_exit_avail_mib
+            && pressure.mem_available_pct >= self.cfg.critical_exit_avail_pct
+            && (!pressure.psi_available || pressure.full_avg10 <= self.cfg.critical_exit_psi_full)
+            && swap_pct <= self.cfg.critical_exit_swap_pct;
+
+        let enters_constrained = pressure.mem_available_mib < self.cfg.constrained_enter_avail_mib
+            || pressure.mem_available_pct < self.cfg.constrained_enter_avail_pct
+            || (pressure.psi_available
+                && pressure.some_avg10 > self.cfg.constrained_enter_psi_some)
+            || swap_pct > self.cfg.constrained_enter_swap_pct;
+        let clears_constrained = pressure.mem_available_mib >= self.cfg.constrained_exit_avail_mib
+            && pressure.mem_available_pct >= self.cfg.constrained_exit_avail_pct
+            && (!pressure.psi_available
+                || pressure.some_avg10 <= self.cfg.constrained_exit_psi_some)
+            && swap_pct <= self.cfg.constrained_exit_swap_pct;
+
+        // Escalations happen immediately.
+        if enters_critical {
+            self.band = PressureBand::Critical;
+            self.recovery_candidate_since = None;
+            return self.band;
+        }
+
+        match self.band {
+            PressureBand::TelemetryUnknown => {
+                self.band = if enters_constrained {
+                    PressureBand::Constrained
+                } else {
+                    PressureBand::Normal
+                };
+                self.recovery_candidate_since = None;
+            }
+            PressureBand::Normal => {
+                if enters_constrained {
+                    self.band = PressureBand::Constrained;
+                }
+                self.recovery_candidate_since = None;
+            }
+            PressureBand::Constrained => {
+                if clears_constrained {
+                    let since = *self.recovery_candidate_since.get_or_insert(now);
+                    if now.saturating_duration_since(since) >= self.cfg.recovery_dwell {
+                        self.band = PressureBand::Normal;
+                        self.recovery_candidate_since = None;
+                    }
+                } else {
+                    self.recovery_candidate_since = None;
+                }
+            }
+            PressureBand::Critical => {
+                if clears_critical {
+                    let since = *self.recovery_candidate_since.get_or_insert(now);
+                    if now.saturating_duration_since(since) >= self.cfg.recovery_dwell {
+                        self.band = if clears_constrained {
+                            PressureBand::Normal
+                        } else {
+                            PressureBand::Constrained
+                        };
+                        self.recovery_candidate_since = None;
+                    }
+                } else {
+                    self.recovery_candidate_since = None;
+                }
+            }
+        }
+        self.band
     }
 }
 
@@ -1315,5 +1535,93 @@ mod tests {
         assert!(gate.is_in_flight());
         drop(permit2);
         assert!(!gate.is_in_flight());
+    }
+
+    #[test]
+    fn memory_pressure_reads_swap_and_marks_missing_telemetry_unknown() {
+        let missing = temp_proc_dir("missing-meminfo");
+        let p_missing = MemoryPressure::read_from_proc(&missing);
+        assert!(!p_missing.is_telemetry_available());
+        assert!(!p_missing.psi_available);
+        assert_eq!(p_missing.swap_used_pct(), None);
+
+        std::fs::write(
+            missing.join("meminfo"),
+            "MemTotal:        8388608 kB\nMemAvailable:    2097152 kB\nSwapTotal:       4194304 kB\nSwapFree:        1048576 kB\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(missing.join("pressure")).unwrap();
+        std::fs::write(
+            missing.join("pressure/memory"),
+            "some avg10=14.50 avg60=4.00 avg300=1.00 total=100\nfull avg10=1.25 avg60=0.50 avg300=0.10 total=10\n",
+        )
+        .unwrap();
+        let p_ok = MemoryPressure::read_from_proc(&missing);
+        assert!(p_ok.is_telemetry_available());
+        assert!(p_ok.psi_available);
+        assert_eq!(p_ok.mem_total_mib, 8192);
+        assert_eq!(p_ok.mem_available_mib, 2048);
+        assert!((p_ok.swap_used_pct().unwrap() - 75.0).abs() < 0.1);
+        assert!((p_ok.some_avg10 - 14.5).abs() < 0.01);
+        assert!((p_ok.full_avg10 - 1.25).abs() < 0.01);
+
+        let _ = std::fs::remove_dir_all(&missing);
+    }
+
+    #[test]
+    fn pressure_hysteresis_transitions_and_prevents_flapping() {
+        let t0 = std::time::Instant::now();
+        let cfg = PressureHysteresisConfig {
+            recovery_dwell: Duration::from_secs(5),
+            ..PressureHysteresisConfig::default()
+        };
+        let mut h = PressureHysteresis::new(cfg);
+
+        assert_eq!(
+            h.update(&MemoryPressure::default(), t0),
+            PressureBand::TelemetryUnknown
+        );
+
+        let normal = MemoryPressure {
+            mem_total_mib: 8192,
+            mem_available_mib: 4096,
+            mem_available_pct: 50.0,
+            swap_total_mib: 8192,
+            swap_free_mib: 7600,
+            some_avg10: 1.0,
+            full_avg10: 0.0,
+            meminfo_available: true,
+            psi_available: true,
+        };
+        assert_eq!(h.update(&normal, t0), PressureBand::Normal);
+
+        let constrained = MemoryPressure {
+            mem_available_mib: 900,
+            mem_available_pct: 11.0,
+            ..normal.clone()
+        };
+        assert_eq!(
+            h.update(&constrained, t0 + Duration::from_secs(1)),
+            PressureBand::Constrained
+        );
+
+        let middle = MemoryPressure {
+            mem_available_mib: 1150,
+            mem_available_pct: 18.0,
+            ..normal.clone()
+        };
+        assert_eq!(
+            h.update(&middle, t0 + Duration::from_secs(20)),
+            PressureBand::Constrained
+        );
+
+        assert_eq!(
+            h.update(&normal, t0 + Duration::from_secs(21)),
+            PressureBand::Constrained
+        );
+        assert_eq!(
+            h.update(&normal, t0 + Duration::from_secs(27)),
+            PressureBand::Normal
+        );
     }
 }

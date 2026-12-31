@@ -27,6 +27,7 @@ pub struct PoolTracker {
     caps: CgroupCaps,
     pids: HashMap<String, TrackedPid>,
     mem_readings: HashMap<String, ProcessTreeMemory>,
+    last_pressure: Option<MemoryPressure>,
     next_sample_epoch: u64,
     last_applied_epoch: u64,
 }
@@ -39,9 +40,14 @@ impl PoolTracker {
             caps,
             pids: HashMap::new(),
             mem_readings: HashMap::new(),
+            last_pressure: None,
             next_sample_epoch: 0,
             last_applied_epoch: 0,
         }
+    }
+
+    pub fn update_host_pressure(&mut self, pressure: MemoryPressure) {
+        self.last_pressure = Some(pressure);
     }
 
     pub fn caps(&self) -> &CgroupCaps {
@@ -215,9 +221,11 @@ impl PoolTracker {
         changed
     }
 
-    /// Demote idle workers (Warm -> Cold on idle threshold or RAM pressure). Returns handles moved to Cold.
+    /// Demote idle workers (Warm -> Cold on idle threshold or cached RAM pressure).
+    /// Never performs blocking `/proc` I/O on the TUI thread; uses the latest off-thread
+    /// `MemoryPressure` snapshot updated via [`Self::update_host_pressure`].
     pub fn sweep(&mut self, now: Instant) -> Vec<String> {
-        let pressure = MemoryPressure::read_host();
+        let pressure = self.last_pressure.clone().unwrap_or_default();
         self.pool.sweep(now, &pressure).1
     }
 
@@ -280,40 +288,21 @@ impl PoolTracker {
     }
 }
 
-/// Best-effort cgroup-v2 `memory.reclaim` of Quel's own scope (zram-aware via `CgroupCaps`).
-/// Always returns a human-readable status; never panics or errors on non-Linux / non-delegated hosts.
+/// Human-readable status when idle workers transition to Cold/Parked.
+/// Never reclaims Quel's own/shared TUI cgroup (`self_cgroup_dir`) and never reports
+/// fabricated reclaimed bytes: per-daemon cgroup v2 reclaim is performed only on verified
+/// Quel-owned child scopes by `quel_core::MemoryGovernor`.
 pub async fn reclaim_status(caps: CgroupCaps, cold_handles: Vec<String>) -> String {
     let label = cold_handles.join(", ");
     if !cfg!(target_os = "linux") {
-        return format!("{label} → cold (memory reclaim skipped: non-Linux host)");
+        return format!("{label} → parked (memory reclaim skipped: non-Linux host)");
     }
     if !caps.memory {
         return format!(
-            "{label} → cold (reclaim skipped: cgroup v2 `memory` controller not delegated)"
+            "{label} → parked (reclaim skipped: cgroup v2 `memory` controller not delegated)"
         );
     }
-    let Some(dir) = self_cgroup_dir() else {
-        return format!("{label} → cold (reclaim skipped: own cgroup scope not found)");
-    };
-    let freed = quel_mux::reclaim_scope_memory(&caps, dir, 64 * 1024 * 1024).await;
-    let mode = if caps.has_zram { "zram" } else { "page-cache" };
-    format!(
-        "{label} → cold · {mode} reclaim freed {:.1} MiB",
-        freed as f64 / (1024.0 * 1024.0)
-    )
-}
-
-#[cfg(target_os = "linux")]
-fn self_cgroup_dir() -> Option<std::path::PathBuf> {
-    let text = std::fs::read_to_string("/proc/self/cgroup").ok()?;
-    let rel = text.lines().find_map(|l| l.strip_prefix("0::"))?;
-    let dir = std::path::Path::new("/sys/fs/cgroup").join(rel.trim_start_matches('/'));
-    dir.join("memory.reclaim").exists().then_some(dir)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn self_cgroup_dir() -> Option<std::path::PathBuf> {
-    None
+    format!("{label} → parked (idle agent reclaim delegated to per-scope MemoryGovernor)")
 }
 
 #[cfg(test)]

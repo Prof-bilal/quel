@@ -9,12 +9,13 @@ use std::io::{self, Write};
 
 pub use acp::{AcpCapabilities, AcpClient, AcpMcpServer, TransportKind, resolve_cli_transport};
 pub use governor::{
-    CgroupCaps, HeavyCmdSemaphore, MemoryPressure, MemorySnapshot, MemorySource, ProcessTreeMemory,
-    ProcessTreesAccounting, SamplingGate, SamplingPermit, SleepInhibitor, kill_process_group,
-    process_tree_accounting, process_tree_mem_mib, process_trees_accounting, process_trees_mem_mib,
-    read_pid_start_time, read_self_and_children_rss, reclaim_scope_memory, terminate_process_group,
+    CgroupCaps, HeavyCmdSemaphore, MemoryPressure, MemorySnapshot, MemorySource, PressureBand,
+    PressureHysteresis, PressureHysteresisConfig, ProcessTreeMemory, ProcessTreesAccounting,
+    SamplingGate, SamplingPermit, SleepInhibitor, kill_process_group, process_tree_accounting,
+    process_tree_mem_mib, process_trees_accounting, process_trees_mem_mib, read_pid_start_time,
+    read_self_and_children_rss, reclaim_scope_memory, terminate_process_group,
 };
-pub use pool::{PoolSnapshot, WorkerEntry, WorkerPool, WorkerTier};
+pub use pool::{HotAcquireResult, PoolSnapshot, WorkerEntry, WorkerPool, WorkerTier};
 pub use ringbuf::{MAX_RING_BYTES, RingBuf64K};
 pub use status::OmarchyStatus;
 

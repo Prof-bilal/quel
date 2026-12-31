@@ -570,6 +570,7 @@ pub fn format_studio_footer_ticker(
 /// from buffers alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LiveRunPhase {
+    Queued,
     #[default]
     Starting,
     LaunchingWarden,
@@ -590,6 +591,8 @@ pub struct ThreadRunState {
     pub started_at: std::time::Instant,
     pub runtime_label: String,
     pub phase: LiveRunPhase,
+    pub queued_position: Option<usize>,
+    pub queued_reason: Option<String>,
     pub thinking_buffer: String,
     pub stream_buffer: String,
     pub tool_calls: Vec<ToolCallRecord>,
@@ -682,6 +685,8 @@ impl ThreadRunState {
             started_at: std::time::Instant::now(),
             runtime_label,
             phase: LiveRunPhase::Starting,
+            queued_position: None,
+            queued_reason: None,
             thinking_buffer: String::new(),
             stream_buffer: String::new(),
             tool_calls: Vec::new(),
@@ -969,12 +974,18 @@ pub fn risk_card_for_pending(card: &PendingActionApproval) -> ApprovalRiskCard {
 
 fn live_phase_board_label(run: &ThreadRunState) -> String {
     match run.phase {
+        LiveRunPhase::Queued => match (run.queued_position, run.queued_reason.as_deref()) {
+            (Some(pos), Some(reason)) => format!("Queued #{pos} ({reason})"),
+            (Some(pos), None) => format!("Queued #{pos}"),
+            (None, Some(reason)) => format!("Queued ({reason})"),
+            (None, None) => "Queued".into(),
+        },
         LiveRunPhase::Thinking | LiveRunPhase::Reasoning | LiveRunPhase::WaitingForModel => {
             "Thinking".into()
         }
         LiveRunPhase::Writing | LiveRunPhase::Tool => "Editing".into(),
         LiveRunPhase::AwaitingWardenApproval => "Waiting Warden approval".into(),
-        LiveRunPhase::LaunchingWarden | LiveRunPhase::Starting => "Waiting build slot 1/1".into(),
+        LiveRunPhase::LaunchingWarden | LiveRunPhase::Starting => "Starting".into(),
     }
 }
 
@@ -2385,9 +2396,13 @@ impl App {
     }
 
     /// Bot handles currently running a turn (in either their `direct:<handle>` or a shared thread).
+    /// Handles of bots with an actively running (non-queued) turn right now.
     pub fn running_bot_handles(&self) -> std::collections::HashSet<String> {
         let mut out = std::collections::HashSet::new();
         for run in self.thread_runs.values() {
+            if run.phase == LiveRunPhase::Queued {
+                continue;
+            }
             if !run.bot_handle.is_empty() {
                 out.insert(run.bot_handle.clone());
             }
@@ -2396,6 +2411,76 @@ impl App {
             }
         }
         out
+    }
+
+    /// If `handle` currently has a queued turn, return `(queue_position, reason)`.
+    pub fn queued_bot_status(&self, handle: &str) -> Option<(usize, &str)> {
+        self.thread_runs.values().find_map(|run| {
+            if run.phase == LiveRunPhase::Queued && run.bot_handle.eq_ignore_ascii_case(handle) {
+                Some((
+                    run.queued_position.unwrap_or(1),
+                    run.queued_reason.as_deref().unwrap_or("waiting for slot"),
+                ))
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Mark an in-flight turn as `Queued` with explicit position and admission reason.
+    pub fn mark_turn_queued(
+        &mut self,
+        turn_id: u64,
+        thread_id: &str,
+        position: usize,
+        reason: String,
+    ) {
+        let resolved_id = if self.thread_runs.contains_key(&turn_id) {
+            Some(turn_id)
+        } else {
+            self.latest_turn_id_for_thread(thread_id)
+        };
+        if let Some(id) = resolved_id
+            && let Some(run) = self.thread_runs.get_mut(&id)
+        {
+            run.phase = LiveRunPhase::Queued;
+            run.queued_position = Some(position);
+            run.queued_reason = Some(reason.clone());
+            self.state.status_toast = Some(format!(
+                "⏳ Queued {} (#{position} · {reason}) · Esc cancels",
+                run.bot_handle
+            ));
+        }
+    }
+
+    /// Mark a queued turn as admitted and starting execution.
+    pub fn mark_turn_admitted(&mut self, turn_id: u64, thread_id: &str) {
+        let allow_unsandboxed = self.allow_unsandboxed;
+        let resolved_id = if self.thread_runs.contains_key(&turn_id) {
+            Some(turn_id)
+        } else {
+            self.latest_turn_id_for_thread(thread_id)
+        };
+        if let Some(id) = resolved_id
+            && let Some(run) = self.thread_runs.get_mut(&id)
+        {
+            run.queued_position = None;
+            run.queued_reason = None;
+            if run.phase == LiveRunPhase::Queued {
+                run.phase = if allow_unsandboxed {
+                    LiveRunPhase::Starting
+                } else {
+                    LiveRunPhase::LaunchingWarden
+                };
+            }
+        }
+    }
+
+    /// Update cached host pressure from an off-thread sample without blocking the TUI loop.
+    pub fn update_pool_host_pressure(&mut self, pressure: quel_mux::MemoryPressure) {
+        if let Some(pool) = self.pool.as_mut() {
+            pool.update_host_pressure(pressure);
+        }
     }
 
     /// Reconcile `quel-mux` Hot/Warm/Cold tiers with real running threads and copy them (plus
