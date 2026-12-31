@@ -173,12 +173,6 @@ canary therefore has different baseline connectivity from unrestricted CI.
    stray detached descendant on normal exit, abrupt shim `SIGKILL` direct-child death,
    unrelated canary untouched, 2 MiB binary stream + exit 17, failed launch 125).
 
-*Limitation*: when `unshare(CLONE_NEWUSER|CLONE_NEWPID)` and sub-cgroup creation are
-unavailable (e.g., nested inside a sandbox), an abrupt `SIGKILL` directly to the shim
-itself terminates the direct child via `PR_SET_PDEATHSIG(SIGKILL)` and releases the
-daemon permit on socket EOF, while any detached grandchild relies on the enclosing
-Warden sandbox namespace/cgroup for teardown.
-
 3. **Abrupt shim `SIGKILL` containment & fail-closed quarantine (`runtime/build_gate.rs`, `runtime/exec_gate.rs`)**:
    - The shim now sends `ACK_CLEAN_EXIT (1)` or `ACK_CLEAN_INTERRUPTED (2)` **only after**
      `kill_and_reap_owned_descendants()` confirms `ECHILD`.
@@ -186,14 +180,16 @@ Warden sandbox namespace/cgroup for teardown.
      1. **Tier 1 (`WardenCgroup`)**: dedicated `warden-*.scope` cgroup v2 distinct from the
         daemon's cgroup and owned by `geteuid()` -> on raw EOF (abrupt shim death), retains the
         permit, writes `1` to `cgroup.kill`, and polls until `populated 0` and `cgroup.procs`
-        is empty (or `ENOENT`) before releasing the permit.
+        is empty, or the pinned scope directory is removed. A replacement at the same path is never targeted.
      2. **Tier 2 (`PidNamespace`)**: dedicated PID namespace distinct from the daemon's
         `/proc/self/ns/pid` (when systemd user scope is unavailable) -> retains the permit,
         opens `pidfd_open`, re-verifies `/proc/<pid>/ns/pid` and effective UID to close PID-reuse
         races, sends `SIGKILL` via `pidfd_send_signal`, and polls until zero members remain
-        before releasing the permit.
+        and the pinned namespace init pidfd confirms exit. Incomplete procfs observations
+        leave the permit quarantined. Both tiers require a live socket peer and a verified
+        Warden ancestor. Missing identity support falls back to quarantine on abrupt loss.
      3. **Tier 3 (`Uncontained`)**: same cgroup and same PID namespace -> fails closed by
-        quarantining the permit (`HeavyExecGate::quarantine_permit`) until daemon restart so no
+        quarantining the permit (`HeavyExecGate::quarantine_permit`) across daemon restart so no
         second build is admitted while detached host descendants remain unconfirmed.
    - **Verified inside real strict Warden (`bench/build14/warden_abrupt_shim.py`, `warden_abrupt_shim.json`)**:
      - `warden_cgroup_scope`: 7 -> 0 PIDs in `6.74 ms`, next build admitted `+71.7 ms` *after*
@@ -203,7 +199,23 @@ Warden sandbox namespace/cgroup for teardown.
        `13.4 ms`, next build admitted `+67.32 ms` *after* all descendants exited (`next_build_rc=0`),
        host & sibling Warden canaries alive.
      - `reliability.py` uncontained host shim `SIGKILL`: direct child killed via `PR_SET_PDEATHSIG`,
-       slot quarantined fail-closed, recovered after daemon restart.
+       both detached descendants alive across restart, new admission refused and canary untouched.
+
+### Recovery after an unverified exit
+
+Before granting a build the daemon creates an empty, uniquely named file in
+`<socket>.pending/` beside its socket. The file is removed after a clean
+acknowledgment or verified containment cleanup. A restart with outstanding
+markers or unreadable state disables heavy admission. The default socket
+and its state directory must remain private to the coordinator.
+
+There is no timeout-based reset. Stop the coordinator and independently
+verify that all previous work is gone before retiring outstanding markers
+and restarting. If ownership is uncertain, leave admission disabled.
+The disposable test knows every child and uses a private finish file to
+let its orphans exit. It only removes its own marker after verifying exit.
+This mechanism covers process restarts at the same state path. It does
+not protect against deletion of coordinator state or storage failure.
 
 ### Representative offline A/B (`bench/build14/ab_rep.py`, `ab_rep.jsonl`)
 

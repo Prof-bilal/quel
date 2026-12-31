@@ -204,7 +204,18 @@ impl HeavyExecGate {
             .map(Some)
     }
 
+    pub(crate) fn disable_after_restart(&self) {
+        self.sem.close();
+    }
+
+    pub(crate) fn disabled(&self) -> bool {
+        self.sem.is_closed()
+    }
+
     pub fn status(&self) -> String {
+        if self.disabled() {
+            return "Builds disabled: previous cleanup unverified".into();
+        }
         format!(
             "Builds {}/{} running · {} waiting · {} interrupted",
             self.active_slots(),

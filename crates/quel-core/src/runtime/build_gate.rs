@@ -30,100 +30,201 @@ const ACK_CLEAN_INTERRUPTED: u8 = 2;
 const CONNECTION_LIMIT: usize = 32;
 
 #[cfg(target_os = "linux")]
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 enum PeerContainment {
     /// Dedicated per-sandbox Warden cgroup v2 (`warden-*.scope`, distinct from daemon cgroup).
-    WardenCgroup(PathBuf),
+    WardenCgroup(std::fs::File),
     /// Dedicated PID namespace distinct from the daemon's PID namespace (e.g. Warden without systemd scope).
-    PidNamespace(String),
+    PidNamespace {
+        namespace: std::fs::File,
+        init: std::os::fd::OwnedFd,
+    },
     /// No verified container boundary separates the peer from the host/daemon.
     Uncontained,
 }
 
 #[cfg(target_os = "linux")]
 impl PeerContainment {
-    fn capture(peer_pid: Option<i32>) -> Self {
+    fn capture(stream: &UnixStream, peer_pid: Option<i32>) -> Self {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
         let Some(pid) = peer_pid.filter(|&p| p > 0) else {
             return Self::Uncontained;
         };
-        let self_uid = unsafe { libc::geteuid() };
-        if let Some(cg_dir) = Self::verified_warden_cgroup(pid, self_uid) {
-            return Self::WardenCgroup(cg_dir);
+        let Some(scope) = Self::verified_scope(pid) else {
+            return Self::Uncontained;
+        };
+        // SO_PEERPIDFD (Linux 6.5+) names the socket's actual peer even
+        // if its numeric PID has since been reused. Require it still alive.
+        const SO_PEERPIDFD: libc::c_int = 77;
+        let mut fd: libc::c_int = -1;
+        let mut len = std::mem::size_of_val(&fd) as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                SO_PEERPIDFD,
+                (&raw mut fd).cast(),
+                &mut len,
+            )
+        };
+        if rc != 0 || fd < 0 {
+            return Self::Uncontained;
         }
-        if let (Ok(peer_ns), Ok(self_ns)) = (
-            std::fs::read_link(format!("/proc/{pid}/ns/pid")),
-            std::fs::read_link("/proc/self/ns/pid"),
-        ) && peer_ns != self_ns
-        {
-            return Self::PidNamespace(peer_ns.to_string_lossy().into_owned());
+        let peer = unsafe { OwnedFd::from_raw_fd(fd) };
+        let mut poll = libc::pollfd {
+            fd: peer.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        if unsafe { libc::poll(&mut poll, 1, 0) } == 0 {
+            scope
+        } else {
+            Self::Uncontained
         }
-        Self::Uncontained
     }
 
-    fn verified_warden_cgroup(peer_pid: i32, expected_uid: u32) -> Option<PathBuf> {
+    fn verified_scope(pid: i32) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let uid = unsafe { libc::geteuid() };
+        let namespace = std::fs::File::open(format!("/proc/{pid}/ns/pid")).ok()?;
+        let daemon_ns = std::fs::metadata("/proc/self/ns/pid").ok()?.ino();
+        let peer_ns = namespace.metadata().ok()?.ino();
+        if peer_ns == daemon_ns || proc_euid(pid) != Some(uid) {
+            return None;
+        }
+        // A different namespace alone does not establish Warden ownership.
+        // Walk out through the sandbox init to the configured host runner.
+        let warden = super::find_in_path("warden")?.canonicalize().ok()?;
+        let mut ancestor = pid;
+        let mut init = None;
+        for _ in 0..64 {
+            let status = std::fs::read_to_string(format!("/proc/{ancestor}/status")).ok()?;
+            if status
+                .lines()
+                .find_map(|l| l.strip_prefix("NSpid:"))?
+                .split_whitespace()
+                .last()
+                == Some("1")
+            {
+                use std::os::fd::{FromRawFd, OwnedFd};
+                let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, ancestor, 0u32) } as i32;
+                if fd < 0 {
+                    return None;
+                }
+                let task = unsafe { OwnedFd::from_raw_fd(fd) };
+                if std::fs::metadata(format!("/proc/{ancestor}/ns/pid"))
+                    .ok()?
+                    .ino()
+                    == peer_ns
+                {
+                    init = Some(task);
+                }
+            }
+            ancestor = status
+                .lines()
+                .find_map(|l| l.strip_prefix("PPid:"))?
+                .trim()
+                .parse()
+                .ok()?;
+            if ancestor <= 1 || proc_euid(ancestor) != Some(uid) {
+                return None;
+            }
+            if std::fs::read_link(format!("/proc/{ancestor}/exe")).ok()? == warden
+                && std::fs::metadata(format!("/proc/{ancestor}/ns/pid"))
+                    .ok()?
+                    .ino()
+                    == daemon_ns
+            {
+                if let Some(dir) = Self::verified_warden_cgroup(pid, uid, ancestor) {
+                    return Some(Self::WardenCgroup(dir));
+                }
+                // Holding the namespace FD prevents inode recycling during cleanup.
+                return Some(Self::PidNamespace {
+                    namespace,
+                    init: init?,
+                });
+            }
+        }
+        None
+    }
+
+    fn verified_warden_cgroup(
+        peer_pid: i32,
+        expected_uid: u32,
+        runner: i32,
+    ) -> Option<std::fs::File> {
         use std::os::unix::fs::MetadataExt;
         let peer_raw = std::fs::read_to_string(format!("/proc/{peer_pid}/cgroup")).ok()?;
         let self_raw = std::fs::read_to_string("/proc/self/cgroup").ok()?;
-        let peer_rel = peer_raw.trim().rsplit("::").next()?;
-        let self_rel = self_raw.trim().rsplit("::").next()?;
-        if peer_rel.is_empty() || peer_rel == self_rel {
+        let peer_rel = peer_raw.trim().strip_prefix("0::")?;
+        let self_rel = self_raw.trim().strip_prefix("0::")?;
+        if !peer_rel.starts_with('/')
+            || peer_rel.contains("..")
+            || Path::new(self_rel).starts_with(peer_rel)
+        {
             return None;
         }
         let cg_dir = PathBuf::from(format!("/sys/fs/cgroup{peer_rel}"));
         let name = cg_dir.file_name()?.to_str()?;
-        if !(name.starts_with("warden-") && name.ends_with(".scope")) {
+        if !(name.starts_with(&format!("warden-{runner}-")) && name.ends_with(".scope")) {
             return None;
         }
-        let kill_path = cg_dir.join("cgroup.kill");
+        let dir = std::fs::File::open(cg_dir).ok()?;
+        let kill_path = pinned_path(&dir).join("cgroup.kill");
         let meta = std::fs::metadata(&kill_path).ok()?;
         if meta.uid() != expected_uid {
             return None;
         }
-        Some(cg_dir)
+        Some(dir)
     }
 
     async fn terminate_and_verify_empty(&self) -> Result<()> {
         match self {
-            Self::WardenCgroup(cg_dir) => {
-                let kill_path = cg_dir.join("cgroup.kill");
-                let events_path = cg_dir.join("cgroup.events");
-                let procs_path = cg_dir.join("cgroup.procs");
+            Self::WardenCgroup(dir) => {
+                use std::os::unix::fs::MetadataExt;
+                // Never reopen a scope by name. A replacement at the same path is unrelated.
+                let scope = pinned_path(dir);
                 for _ in 0..250 {
-                    match std::fs::write(&kill_path, b"1\n") {
-                        Ok(()) => {}
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-                        Err(e) => {
-                            return Err(anyhow::anyhow!(
-                                "failed to kill Warden cgroup {}: {e}",
-                                cg_dir.display()
-                            ));
-                        }
-                    }
-                    let populated_zero = match std::fs::read_to_string(&events_path) {
-                        Ok(raw) => raw.lines().any(|l| l.trim() == "populated 0"),
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-                        Err(_) => false,
-                    };
-                    let procs_empty = match std::fs::read_to_string(&procs_path) {
-                        Ok(raw) => raw.trim().is_empty(),
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-                        Err(_) => false,
-                    };
-                    if populated_zero && procs_empty {
+                    let result = (|| -> std::io::Result<bool> {
+                        std::fs::write(scope.join("cgroup.kill"), b"1\n")?;
+                        let events = std::fs::read_to_string(scope.join("cgroup.events"))?;
+                        let procs = std::fs::read_to_string(scope.join("cgroup.procs"))?;
+                        Ok(events.lines().any(|l| l.trim() == "populated 0")
+                            && procs.trim().is_empty())
+                    })();
+                    // A removed cgroup cannot still contain live tasks.
+                    if dir.metadata()?.nlink() == 0 || result? {
                         return Ok(());
                     }
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
-                anyhow::bail!(
-                    "Warden cgroup {} remained populated after cleanup",
-                    cg_dir.display()
-                )
+                anyhow::bail!("Warden cgroup remained populated after cleanup")
             }
-            Self::PidNamespace(target_ns) => {
+            Self::PidNamespace { namespace, init } => {
+                let target = std::fs::read_link(pinned_path(namespace))?;
+                anyhow::ensure!(
+                    target != std::fs::read_link("/proc/self/ns/pid")?,
+                    "refusing daemon namespace"
+                );
+                let target_ns = target.to_str().context("invalid PID namespace")?;
                 let expected_uid = unsafe { libc::geteuid() };
                 for _ in 0..250 {
-                    let matching = collect_pid_ns_members(target_ns, expected_uid);
+                    let matching =
+                        collect_pid_ns_members(Path::new("/proc"), target_ns, expected_uid)?;
                     if matching.is_empty() {
+                        // Even a readable procfs may filter tasks. Require kernel
+                        // confirmation that this namespace's original init exited.
+                        use std::os::fd::AsRawFd;
+                        let mut poll = libc::pollfd {
+                            fd: init.as_raw_fd(),
+                            events: libc::POLLIN,
+                            revents: 0,
+                        };
+                        anyhow::ensure!(
+                            unsafe { libc::poll(&mut poll, 1, 0) } == 1
+                                && poll.revents & libc::POLLIN != 0,
+                            "namespace init exit unverified"
+                        );
                         return Ok(());
                     }
                     for pid in matching {
@@ -155,29 +256,52 @@ fn proc_euid(pid: i32) -> Option<u32> {
 }
 
 #[cfg(target_os = "linux")]
-fn collect_pid_ns_members(target_ns: &str, expected_uid: u32) -> Vec<i32> {
+fn pinned_path(file: &std::fs::File) -> PathBuf {
+    use std::os::fd::AsRawFd;
+    PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
+}
+
+#[cfg(target_os = "linux")]
+fn collect_pid_ns_members(root: &Path, target_ns: &str, expected_uid: u32) -> Result<Vec<i32>> {
     let mut out = Vec::new();
-    let Ok(entries) = std::fs::read_dir("/proc") else {
-        return out;
-    };
-    for entry in entries.flatten() {
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() else {
             continue;
         };
-        let Ok(pid) = name.parse::<i32>() else {
-            continue;
+        let dir = entry.path();
+        let status = match std::fs::read_to_string(dir.join("status")) {
+            Err(_) if !dir.try_exists()? => continue,
+            result => result?,
         };
-        if pid <= 0 {
+        // Host tasks cannot belong to the nested namespace. Their ns links
+        // are normally inaccessible to an unprivileged observer.
+        let ids = status
+            .lines()
+            .find_map(|l| l.strip_prefix("NSpid:"))
+            .context("missing NSpid")?;
+        let mut ids = ids.split_whitespace();
+        anyhow::ensure!(
+            ids.next().and_then(|v| v.parse().ok()) == Some(pid),
+            "invalid NSpid"
+        );
+        if ids.next().is_none() {
             continue;
         }
-        if let Ok(ns) = std::fs::read_link(format!("/proc/{pid}/ns/pid"))
-            && ns.to_string_lossy() == target_ns
-            && proc_euid(pid) == Some(expected_uid)
-        {
+        let ns = match std::fs::read_link(dir.join("ns/pid")) {
+            Err(_) if !dir.try_exists()? => continue,
+            result => result?,
+        };
+        if ns == Path::new(target_ns) {
+            let uid = status
+                .lines()
+                .find_map(|l| l.strip_prefix("Uid:"))
+                .and_then(|v| v.split_whitespace().nth(1)?.parse().ok());
+            anyhow::ensure!(uid == Some(expected_uid), "unverified namespace member");
             out.push(pid);
         }
     }
-    out
+    Ok(out)
 }
 
 #[cfg(target_os = "linux")]
@@ -376,6 +500,19 @@ impl BuildGateDaemon {
     }
 
     pub async fn serve_listener(self, listener: UnixListener) -> Result<()> {
+        // Only the daemon writes these markers. Never infer clean shutdown
+        // from a stale socket, a missing peer PID or the passage of time.
+        let socket = listener.local_addr()?;
+        let pending = socket
+            .as_pathname()
+            .context("expected named build socket")?
+            .with_added_extension("pending");
+        let clean = std::fs::create_dir_all(&pending)
+            .and_then(|_| std::fs::read_dir(&pending))
+            .is_ok_and(|mut entries| entries.next().is_none());
+        if !clean {
+            self.gate.disable_after_restart();
+        }
         let connections = Arc::new(Semaphore::new(CONNECTION_LIMIT));
         let mut tasks = tokio::task::JoinSet::new();
         loop {
@@ -408,13 +545,23 @@ impl BuildGateDaemon {
                 cred.uid() == unsafe { libc::geteuid() },
                 "unexpected build peer"
             );
-            PeerContainment::capture(cred.pid())
+            PeerContainment::capture(&stream, cred.pid())
         };
         let mut stream = stream;
         let mut header = [0; REQUEST.len()];
         timeout(Duration::from_secs(5), stream.read_exact(&mut header)).await??;
         anyhow::ensure!(header == REQUEST, "unsupported build protocol");
 
+        if self.gate.disabled() {
+            let reason = "build admission disabled: previous cleanup unverified";
+            let mut frame = serde_json::to_vec(&BuildGateDecision::Preempted {
+                exit_code: BUILD_PREEMPTED_EXIT_CODE,
+                reason: reason.into(),
+            })?;
+            frame.push(b'\n');
+            stream.write_all(&frame).await?;
+            return Ok(());
+        }
         let cancel = CancellationToken::new();
         let permit = tokio::select! {
             biased;
@@ -425,24 +572,44 @@ impl BuildGateDaemon {
         let decision = decide();
         let mut frame = serde_json::to_vec(&decision)?;
         frame.push(b'\n');
-        stream.write_all(&frame).await?;
-        if matches!(decision, BuildGateDecision::Run { .. }) {
-            // 1 = clean exit (descendants verified gone), 2 = clean interrupt (descendants verified gone).
-            // Raw EOF / error = abrupt shim death; retain permit until containment cleanup is confirmed.
-            match stream.read_u8().await {
-                Ok(ACK_CLEAN_EXIT) => {}
-                Ok(ACK_CLEAN_INTERRUPTED) => {
-                    self.gate.record_interruption();
-                }
-                _ => {
-                    self.gate.record_interruption();
-                    #[cfg(target_os = "linux")]
-                    if let Err(err) = containment.terminate_and_verify_empty().await {
-                        self.gate.quarantine_permit(permit);
-                        return Err(err);
-                    }
+        if !matches!(decision, BuildGateDecision::Run { .. }) {
+            stream.write_all(&frame).await?;
+            return Ok(());
+        }
+        // Record before granting, including the crash window before EOF.
+        // Unnamed socket pairs are only used by in-process tests.
+        let marker = stream.local_addr()?.as_pathname().map(|path| {
+            path.with_added_extension("pending")
+                .join(uuid::Uuid::new_v4().to_string())
+        });
+        if let Some(path) = &marker {
+            std::fs::File::create_new(path)?;
+        }
+        if let Err(error) = stream.write_all(&frame).await {
+            // The protocol requires the final newline before the shim can run.
+            if let Some(path) = marker {
+                std::fs::remove_file(path)?;
+            }
+            return Err(error.into());
+        }
+        // 1 = clean exit (descendants verified gone), 2 = clean interrupt (descendants verified gone).
+        // Raw EOF / error = abrupt shim death; retain permit until containment cleanup is confirmed.
+        match stream.read_u8().await {
+            Ok(ACK_CLEAN_EXIT) => {}
+            Ok(ACK_CLEAN_INTERRUPTED) => {
+                self.gate.record_interruption();
+            }
+            _ => {
+                self.gate.record_interruption();
+                #[cfg(target_os = "linux")]
+                if let Err(err) = containment.terminate_and_verify_empty().await {
+                    self.gate.quarantine_permit(permit);
+                    return Err(err);
                 }
             }
+        }
+        if let Some(path) = marker {
+            std::fs::remove_file(path)?;
         }
         drop(permit);
         Ok(())
@@ -594,7 +761,14 @@ async fn run_admitted(mut cmd: tokio::process::Command, socket: &Path) -> Result
         });
     }
     // Inherited descriptors preserve binary output, backpressure and ordering.
-    let mut child = cmd.spawn()?;
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            // Nothing launched and no descendants exist.
+            let _ = lease.write_u8(ACK_CLEAN_INTERRUPTED).await;
+            return Err(error.into());
+        }
+    };
     let pid = child.id().context("missing child pid")?;
     let status = tokio::select! {
         biased;
@@ -726,6 +900,52 @@ mod tests {
             admission(low, PressureBand::Normal),
             BuildGateDecision::Preempted { .. }
         ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn namespace_scan_distinguishes_empty_unknown_and_foreign_members() {
+        use std::fs;
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let scan = || collect_pid_ns_members(&root, "pid:[123]", 42);
+        assert!(scan().is_err());
+        fs::create_dir(&root).unwrap();
+        assert!(scan().unwrap().is_empty());
+        let member = root.join("45");
+        fs::create_dir_all(member.join("ns")).unwrap();
+        assert!(scan().is_err());
+        let status = member.join("status");
+        fs::write(&status, "NSpid: 45 1\nUid: 42 42 42 42\n").unwrap();
+        assert!(scan().is_err());
+        let link = member.join("ns/pid");
+        std::os::unix::fs::symlink("pid:[321]", &link).unwrap();
+        assert!(scan().unwrap().is_empty());
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink("pid:[123]", &link).unwrap();
+        assert_eq!(scan().unwrap(), [45]);
+        fs::write(&status, "NSpid: 45 1\nUid: 42 99 42 42\n").unwrap();
+        assert!(scan().is_err());
+        fs::write(&status, "NSpid: 45 1\n").unwrap();
+        assert!(scan().is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn pinned_scope_never_targets_replacement() {
+        use std::fs;
+        assert!(PeerContainment::verified_scope(std::process::id() as i32).is_none());
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let path = root.join("warden-test.scope");
+        fs::create_dir_all(&path).unwrap();
+        let scope = PeerContainment::WardenCgroup(fs::File::open(&path).unwrap());
+        fs::rename(&path, root.join("old")).unwrap();
+        fs::create_dir(&path).unwrap();
+        let canary = path.join("cgroup.kill");
+        fs::write(&canary, "unchanged").unwrap();
+        assert!(scope.terminate_and_verify_empty().await.is_err());
+        assert_eq!(fs::read_to_string(canary).unwrap(), "unchanged");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]

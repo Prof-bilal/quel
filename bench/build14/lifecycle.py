@@ -96,10 +96,12 @@ else:
         assert live.wait(3) == 125
         assert request('offline').wait(3) == 125
         daemon = start()
-        assert request('restart').wait(3) == 0
-        assert (root/'runs').read_text().splitlines() == ['recovered','one','two','one','two','restart']
+        denied = request('restart')
+        _, message = denied.communicate(timeout=3)
+        assert denied.returncode == 125 and b'previous cleanup unverified' in message
+        assert (root/'runs').read_text().splitlines() == ['recovered','one','two','one','two']
         print(json.dumps(dict(version=version, binary_bytes=2097152, exit=17,
-                              restart=True, failed_launch=True, disconnect=True)))
+                              restart_disabled=True, failed_launch=True, disconnect=True)))
     finally:
         daemon.terminate()
         daemon.wait(3)

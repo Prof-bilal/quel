@@ -7,7 +7,7 @@ Tests on disposable fixtures with zero unrelated process impact:
 3. Abrupt supervisor loss (SIGKILL to build14_gate daemon) with detached owned descendants,
    followed by stale-socket cleanup & daemon restart.
 4. Stray detached owned descendant left behind on normal tool exit (cleaned before lease release).
-5. Abrupt shim loss (SIGKILL to shim) -> direct child killed via PR_SET_PDEATHSIG, permit released.
+5. Abrupt shim loss (SIGKILL to shim) -> direct child killed via PR_SET_PDEATHSIG, detached grandchildren keep admission disabled across restart.
 6. Binary 2 MiB stdout/stderr streaming + exit 17, failed launch (125), offline daemon (125).
 """
 import json
@@ -57,7 +57,10 @@ def spawn_detached(tag, use_setsid):
     code = f'''
 import os, pathlib, time
 pathlib.Path({str(root)!r}, {tag!r}).write_text(str(os.getpid()))
-time.sleep(30)
+for _ in range(3000):
+    if pathlib.Path({str(root)!r}, 'finish').exists():
+        break
+    time.sleep(.01)
 '''
     if use_setsid:
         subprocess.Popen([sys.executable, '-c', code], start_new_session=True,
@@ -78,9 +81,6 @@ elif mode == 'exit-with-detached':
             break
         time.sleep(0.01)
     print('exiting-with-stray')
-elif mode == 'hold-direct':
-    (root / 'direct.pid').write_text(str(os.getpid()))
-    time.sleep(30)
 elif mode == 'output':
     sys.stdout.buffer.write(bytes(range(256)) * 8192)
     sys.stderr.buffer.write(b'end')
@@ -124,9 +124,23 @@ else:
             s.close()
 
     def start_daemon():
-        p = sp.Popen([binaries / "build14_gate", sock], env=env)
+        gate = binaries / "build14_gate"
+        if not gate.exists():
+            gate = binaries / "examples/build14_gate"
+        p = sp.Popen([gate, sock], env=env)
         await_ready(sock_connectable, label="daemon socket connectable")
         return p
+
+    def check_disabled():
+        denied = req("must-not-run")
+        _, err = denied.communicate(timeout=3)
+        assert denied.returncode == 125 and b"previous cleanup unverified" in err, err
+
+    def retire_verified_fixture():
+        # Only after accounting for every known fixture process with the daemon stopped.
+        markers = list((root / "gate.sock.pending").iterdir())
+        assert len(markers) == 1
+        markers[0].unlink()
 
     # Start an unrelated sibling process that must NEVER be affected by shim cleanup.
     canary = sp.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
@@ -202,6 +216,11 @@ else:
         assert live_rc == 125, f"expected 125 on abrupt daemon SIGKILL, got {live_rc}"
         assert req("while-offline").wait(timeout=3) == 125, "offline daemon must fail closed (125)"
         daemon = start_daemon()
+        check_disabled()
+        daemon.terminate()
+        daemon.wait(timeout=3)
+        retire_verified_fixture()
+        daemon = start_daemon()
         post_restart = req("after-daemon-sigkill")
         out, err = post_restart.communicate(timeout=5)
         assert post_restart.returncode == 0 and out.strip() == b"ok:after-daemon-sigkill", (post_restart.returncode, out, err)
@@ -228,32 +247,45 @@ else:
             "stray_killed_before_release": not pid_alive(stray_pid),
         }
 
-        # 4. Abrupt shim loss (SIGKILL to uncontained host shim) -> direct child killed via
-        #    PR_SET_PDEATHSIG, daemon fails closed and quarantines the slot until restart.
-        (root / "direct.pid").unlink(missing_ok=True)
-        shim_proc = req("hold-direct")
-        await_ready(lambda: (root / "direct.pid").exists() and (root / "direct.pid").stat().st_size > 0,
-                    label="direct child")
-        direct_pid = int((root / "direct.pid").read_text())
-        os.kill(shim_proc.pid, signal.SIGKILL)
+        # 4. Neither EOF nor restart accounts for detached orphan processes.
+        files = [root / f for f in ("leader.pid", "detached-setsid.pid", "detached-setpgid.pid")]
+        for f in files:
+            f.unlink(missing_ok=True)
+        shim_proc = req("hold-detached")
+        await_ready(lambda: all(f.exists() and f.stat().st_size for f in files),
+                    label="uncontained direct and detached children")
+        direct, sid, group = [int(f.read_text()) for f in files]
+        assert os.getsid(sid) == sid and os.getpgid(group) == group
+        shim_proc.kill()
         shim_proc.wait(timeout=3)
-        await_ready(lambda: not pid_alive(direct_pid), timeout_s=3.0, label="PR_SET_PDEATHSIG direct child death")
-        quarantined_waiter = req("blocked-by-quarantine")
-        time.sleep(0.25)
-        assert quarantined_waiter.poll() is None, "uncontained abrupt shim death must fail closed and retain slot!"
-        quarantined_waiter.terminate()
-        quarantined_waiter.wait(timeout=3)
+        await_ready(lambda: not pid_alive(direct), label="direct child death")
+        assert pid_alive(sid) and pid_alive(group)
+        waiter = req("blocked-by-quarantine")
+        time.sleep(.25)
+        assert waiter.poll() is None
+        waiter.terminate()
+        waiter.wait(timeout=3)
         daemon.terminate()
         daemon.wait(timeout=3)
         daemon = start_daemon()
-        after_shim_kill = req("after-shim-sigkill")
-        out, err = after_shim_kill.communicate(timeout=5)
-        assert after_shim_kill.returncode == 0 and out.strip() == b"ok:after-shim-sigkill"
+        check_disabled()
+        assert pid_alive(sid) and pid_alive(group)
+        assert canary.poll() is None
+        # Cooperatively retire just the two disposable orphans. Never signal a PID from disk.
+        (root / "finish").touch()
+        await_ready(lambda: not pid_alive(sid) and not pid_alive(group), label="fixture exit")
+        check_disabled()
+        daemon.terminate()
+        daemon.wait(timeout=3)
+        retire_verified_fixture()
+        daemon = start_daemon()
+        assert req("after-shim-sigkill").wait(timeout=5) == 0
+        assert canary.poll() is None
         results["abrupt_shim_sigkill_uncontained_fail_closed"] = {
             "pass": True,
-            "direct_child_killed": not pid_alive(direct_pid),
-            "slot_quarantined_fail_closed": True,
-            "recovered_after_restart": True,
+            "detached_survivors_at_restart": 2,
+            "automatic_recovery": False,
+            "canary_untouched": True,
         }
 
         # 5. 2 MiB binary output stream + exit 17 + bad launch (125)
@@ -276,6 +308,7 @@ else:
         results["all_passed"] = True
         print(json.dumps(results, indent=2), flush=True)
     finally:
+        (root / "finish").touch()
         canary.terminate()
         canary.wait(timeout=3)
         if daemon.poll() is None:
