@@ -724,7 +724,7 @@ fn print_cli_help() {
 Usage: quel [OPTIONS]\n\n\
 Options:\n  \
   --demo                 Start with demo workspace data\n  \
-  --allow-unsandboxed    Allow turns without Warden sandboxing\n  \
+  --allow-unsandboxed    Deprecated (CLI turns require Warden)\n  \
   --render-check         Headless TUI render check\n  \
   --run-job <id>         Run one scheduled job and exit\n  \
   quel preflight --cargo-check   Offline Rust snapshot in Warden (requires running Quel build gate)\n  \
@@ -831,8 +831,11 @@ async fn async_main(args: Vec<String>) -> Result<()> {
     }
 
     let demo_mode = args.iter().any(|a| a == "--demo");
-    let allow_unsandboxed = args.iter().any(|a| a == "--allow-unsandboxed")
-        || std::env::var("QUEL_ALLOW_UNSANDBOXED").is_ok_and(|v| v == "1");
+    if args.iter().any(|a| a == "--allow-unsandboxed")
+        || std::env::var("QUEL_ALLOW_UNSANDBOXED").is_ok_and(|v| v == "1")
+    {
+        eprintln!("CLI turns require Warden. Ignoring legacy unsandboxed setting.");
+    }
 
     // Install panic hook so terminal raw mode / alt-screen / paste mode are always restored on panic
     let prev_hook = std::panic::take_hook();
@@ -978,7 +981,7 @@ async fn async_main(args: Vec<String>) -> Result<()> {
         }
     }
 
-    app.allow_unsandboxed = allow_unsandboxed;
+    app.allow_unsandboxed = false;
     quel_core::protect_tui_oom_score();
     let mem_health = quel_core::detect_host_memory_health();
     if !demo_mode

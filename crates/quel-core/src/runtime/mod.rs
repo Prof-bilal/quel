@@ -1425,10 +1425,7 @@ impl CliSandbox {
     }
 
     /// Retained for caller compatibility. CLI dispatch always requires Warden.
-    pub fn allow_unsandboxed(mut self, allow: bool) -> Self {
-        if allow {
-            self.require_warden = false;
-        }
+    pub fn allow_unsandboxed(self, _allow: bool) -> Self {
         self
     }
 
@@ -4444,14 +4441,14 @@ mod sandbox_tests {
         assert!(bot_policy.requires_warden());
         assert!(CliSandbox::new(PathBuf::from("/tmp/x"), bot_policy.clone()).require_warden);
         assert!(
-            !CliSandbox::new(PathBuf::from("/tmp/x"), bot_policy)
+            CliSandbox::new(PathBuf::from("/tmp/x"), bot_policy)
                 .allow_unsandboxed(true)
                 .require_warden
         );
         let coder = coder_policy(Path::new("/tmp/x"));
         assert!(CliSandbox::new(PathBuf::from("/tmp/x"), coder.clone()).require_warden);
         assert!(
-            !CliSandbox::new(PathBuf::from("/tmp/x"), coder)
+            CliSandbox::new(PathBuf::from("/tmp/x"), coder)
                 .allow_unsandboxed(true)
                 .require_warden
         );
@@ -5803,7 +5800,7 @@ warden run: resource limit exceeded: memory (2048MB)"#;
 if [ "$1" = doctor ]; then echo 'Status: READY'; exit; fi
 [ "$1" = run ] || exit 1
 shift 6
-[ "$2" != serve ] || exit 1
+for arg in "$@"; do [ "$arg" != serve ] || exit 1; done
 exec "$@"
 "#,
         )
@@ -5875,7 +5872,7 @@ exec "$@"
         std::fs::create_dir_all(&bin_dir).unwrap();
         let bin_path = bin_dir.join("tool");
         std::fs::write(&bin_path, "#!/bin/sh\nexit 0\n").unwrap();
-        let canonical_bin_dir = std::fs::canonicalize(&bin_dir).unwrap();
+        let canonical_binary = std::fs::canonicalize(&bin_path).unwrap();
 
         // A cache entry written under an old PATH must not be reused when PATH changes.
         let old_path_key = runtime_mount_cache_key("safety-rt", &bin_path, "/old/path");
@@ -5902,7 +5899,7 @@ exec "$@"
                 .contains(&PathBuf::from("/stale/from-old-path")),
             "PATH change reused stale mount entry"
         );
-        assert!(spec.read_paths.contains(&canonical_bin_dir));
+        assert!(spec.read_paths.contains(&canonical_binary));
 
         // A cached entry for the current PATH is reused until its TTL expires.
         let path_env = std::env::var("PATH").unwrap_or_default();
@@ -5948,7 +5945,7 @@ exec "$@"
                 .read_paths
                 .contains(&PathBuf::from("/fresh/placeholder"))
         );
-        assert!(expired_spec.read_paths.contains(&canonical_bin_dir));
+        assert!(expired_spec.read_paths.contains(&canonical_binary));
         {
             let cache = RUNTIME_READ_MOUNTS_CACHE.read().unwrap();
             let entry = cache.get(&key).unwrap();

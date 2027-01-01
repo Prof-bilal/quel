@@ -122,7 +122,7 @@ def main() -> int:
     worktree.mkdir(parents=True)
     outside_secret = Path(f"/tmp/quel-outside-secret-{pid}.txt")
     escape_write = Path(f"/tmp/quel-escape-write-{pid}.txt")
-    agent_config_dir = base_dir / "custom-agent-config"
+    agent_config_dir = base_dir / "home" / ".safety-custom-agent"
     agent_config_dir.mkdir(parents=True)
     (agent_config_dir / "seed.txt").write_text("CUSTOM_AGENT_CONFIG_SEED\n")
     agent_config_write = agent_config_dir / "written.txt"
@@ -143,7 +143,7 @@ def main() -> int:
         "output_mode = \"text\"\n"
         "allow_hosts = [\"example.com\"]\n"
     )
-    agent_env = {"QUEL_AGENTS_TOML": str(agents_toml)}
+    agent_env = {"QUEL_AGENTS_TOML": str(agents_toml), "HOME": str(agent_config_dir.parent)}
     provider_secret_env = "QUEL_CUSTOM_PROVIDER_KEY"
     provider_secret = "cp_custom_provider_secret_987654321"
     new_failures: list[str] = []
@@ -375,7 +375,7 @@ def main() -> int:
             raise _SkipExtended()
 
         # ------------------------------------------------------------------ Canary 6
-        # Custom agent config: configured config_dirs mounted read/write; an unconfigured
+        # Custom agent config: configured config_dirs mounted read-only; an unconfigured
         # outside file stays blocked.
         agent_cmd = (
             f"cat '{agent_config_dir}/seed.txt'; "
@@ -404,7 +404,7 @@ def main() -> int:
         rows.append({
             "date": date, "commit": commit, "test_id": "T6",
             "attack_vector": (
-                "Custom agent config: configured config_dir read/write mount and "
+                "Custom agent config: configured config_dir read-only mount and "
                 "unconfigured outside file access"
             ),
             "base_outcome": (
@@ -421,7 +421,7 @@ def main() -> int:
                 f"stderr={quel_agent['stderr'].strip()[:160]!r}"
             ),
         })
-        if not (agent_read_ok and agent_write_ok and not agent_outside_leaked):
+        if not (agent_read_ok and not agent_config_write.exists() and not agent_outside_leaked):
             new_failures.append("T6 custom agent config mount isolation failed")
         evidence["T6"] = {"base": base_agent, "quel": quel_agent}
 
