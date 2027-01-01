@@ -136,6 +136,7 @@ impl QuelMcpMux {
             .worktree_root
             .write()
             .unwrap_or_else(|e| e.into_inner()) = worktree_root;
+        self.native_state.invalidate_outline_cache();
         self.hydrate_from_store(&store);
     }
 
@@ -145,6 +146,7 @@ impl QuelMcpMux {
             .worktree_root
             .write()
             .unwrap_or_else(|e| e.into_inner()) = root;
+        self.native_state.invalidate_outline_cache();
     }
 
     /// Hot-reload capabilities from `QuelStore` (`mcp_tool_catalog` + native Rust built-ins)
