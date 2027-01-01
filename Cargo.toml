@@ -20,7 +20,7 @@ base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 crossterm = "0.29"
 dirs = "7"
-keyring = { version = "3.6", features = ["sync-secret-service", "crypto-rust", "apple-native", "windows-native"] }
+keyring = "4.2"
 libc = "0.2"
 rand = "0.8"
 ratatui = "0.30.2"

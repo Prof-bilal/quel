@@ -21,13 +21,15 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libdbus-1-dev pkg-config ffmpeg
+          sudo apt-get install -y libdbus-1-dev pkg-config ffmpeg dbus-daemon gnome-keyring libsecret-tools libglib2.0-bin
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test
         run: cargo test --workspace
+      - name: Test disposable Linux keyring
+        run: cargo test --locked -p quel-core --test linux_keyring -- --ignored --exact disposable_keyring
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check
