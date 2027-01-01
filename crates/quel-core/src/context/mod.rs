@@ -16,4 +16,6 @@ pub use prompt_compiler::{
     compile_cache_safe_prompt, compile_thread_prelude, extract_quel_create_bot_actions,
     extract_quel_image_gen_blocks, summarize_messages_deterministic,
 };
-pub use repospine::{RepoSpineReader, SkeletonReport, SymbolOutline};
+pub use repospine::{
+    OutlineStats, RepoSpineLimits, RepoSpineReader, SkeletonReport, SymbolOutline,
+};

@@ -35,13 +35,78 @@ fn scan_project_readonly_inner(worktree: &str, include_outline: bool) -> Project
     let mut detected_stack = Vec::new();
     let mut readme_excerpt = None;
 
+    #[cfg(unix)]
+    if let Ok(confined) = crate::abilities::source::ConfinedRoot::open(path)
+        && let Ok(dir_fd) = confined.dup_dir()
+        && let Ok(rd) = rustix::fs::Dir::read_from(&dir_fd)
+    {
+        for entry in rd.take(40).flatten() {
+            let Ok(name_str) = entry.file_name().to_str() else {
+                continue;
+            };
+            if name_str == "." || name_str == ".." {
+                continue;
+            }
+            let Some(ft) = crate::abilities::source::entry_file_type_nofollow(
+                confined.dir(),
+                name_str,
+                entry.file_type(),
+            ) else {
+                continue;
+            };
+            if !matches!(
+                ft,
+                rustix::fs::FileType::RegularFile | rustix::fs::FileType::Directory
+            ) {
+                continue;
+            }
+            let name = name_str.to_string();
+            // Never inspect or surface secrets
+            if crate::abilities::source::is_sensitive_name(&name) {
+                continue;
+            }
+            if !name.starts_with('.') {
+                top_entries.push(crate::context::redact_secrets(&name));
+            }
+            match name.as_str() {
+                "Cargo.toml" => detected_stack.push("Rust".into()),
+                "package.json" => detected_stack.push("Node/JS".into()),
+                "pyproject.toml" | "requirements.txt" => detected_stack.push("Python".into()),
+                "go.mod" => detected_stack.push("Go".into()),
+                "PHASES.md" => detected_stack.push("Quel Roadmap".into()),
+                _ => {}
+            }
+            if readme_excerpt.is_none()
+                && ft == rustix::fs::FileType::RegularFile
+                && (name.eq_ignore_ascii_case("README.md") || name.eq_ignore_ascii_case("README"))
+                && let Ok(bytes) = crate::abilities::source::read_file(confined.dir(), &name, 8192)
+                && let Ok(raw) = String::from_utf8(bytes)
+            {
+                let excerpt = raw
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .take(2)
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                if !excerpt.is_empty() {
+                    readme_excerpt = Some(
+                        crate::context::redact_secrets(&excerpt)
+                            .chars()
+                            .take(160)
+                            .collect(),
+                    );
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
     if let Ok(rd) = std::fs::read_dir(path) {
         for entry in rd.take(40).flatten() {
             if !entry.file_type().is_ok_and(|t| t.is_file() || t.is_dir()) {
                 continue;
             }
             let name = entry.file_name().to_string_lossy().to_string();
-            // Never inspect or surface secrets
             let lower = name.to_lowercase();
             if lower.starts_with(".env")
                 || lower.ends_with(".pem")
@@ -62,29 +127,6 @@ fn scan_project_readonly_inner(worktree: &str, include_outline: bool) -> Project
                 "go.mod" => detected_stack.push("Go".into()),
                 "PHASES.md" => detected_stack.push("Quel Roadmap".into()),
                 _ => {}
-            }
-            #[cfg(unix)]
-            if readme_excerpt.is_none()
-                && (name.eq_ignore_ascii_case("README.md") || name.eq_ignore_ascii_case("README"))
-                && let Ok(dir) = crate::abilities::source::open_root(path)
-                && let Ok(bytes) = crate::abilities::source::read_file(&dir, &name, 8192)
-                && let Ok(raw) = String::from_utf8(bytes)
-            {
-                let excerpt = raw
-                    .lines()
-                    .map(str::trim)
-                    .filter(|l| !l.is_empty())
-                    .take(2)
-                    .collect::<Vec<_>>()
-                    .join(" · ");
-                if !excerpt.is_empty() {
-                    readme_excerpt = Some(
-                        crate::context::redact_secrets(&excerpt)
-                            .chars()
-                            .take(160)
-                            .collect(),
-                    );
-                }
             }
         }
     }

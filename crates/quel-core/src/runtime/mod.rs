@@ -3253,6 +3253,21 @@ pub fn guard_tool_call_for_bot(
         };
     }
 
+    if matches!(
+        lower.as_str(),
+        "repo_outline" | "repo-spine.outline" | "repo-spine"
+    ) && !bot.powers.read_repo
+    {
+        return ToolGuardDecision::PermissionDenied {
+            tool: tool_name.to_string(),
+            reason: format!(
+                "Role `{}` ({}) does not have `read_repo` permission for `{tool_name}`",
+                bot.role.label(),
+                bot.handle
+            ),
+        };
+    }
+
     if lower == "imagegen" && !bot.powers.imagegen {
         return ToolGuardDecision::PermissionDenied {
             tool: tool_name.to_string(),

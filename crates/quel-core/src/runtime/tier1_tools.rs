@@ -485,6 +485,13 @@ where
             }
         }
         "repo_outline" => {
+            if !bot.powers.read_repo {
+                return Tier1ToolOutput {
+                    ok: false,
+                    output: "Bot lacks `read_repo` power".into(),
+                    blocked_by_approval: true,
+                };
+            }
             let filter = call
                 .arguments
                 .get("filter")
@@ -497,27 +504,14 @@ where
                 .unwrap_or(60)
                 .clamp(10, 200) as usize;
             match RepoSpineReader::new(&policy.worktree_root).query_skeleton(filter, limit) {
-                Ok(rep) => {
-                    let body = rep
-                        .symbols
-                        .iter()
-                        .map(|s| {
-                            format!(
-                                "{}:{}-{} {} {}",
-                                s.file_path, s.start_line, s.end_line, s.kind, s.name
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    Tier1ToolOutput {
-                        ok: true,
-                        output: body,
-                        blocked_by_approval: false,
-                    }
-                }
+                Ok(rep) => Tier1ToolOutput {
+                    ok: true,
+                    output: redact_secrets(&rep.format_outline()),
+                    blocked_by_approval: false,
+                },
                 Err(e) => Tier1ToolOutput {
                     ok: false,
-                    output: e.to_string(),
+                    output: redact_secrets(&e.to_string()),
                     blocked_by_approval: false,
                 },
             }

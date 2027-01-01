@@ -4,7 +4,7 @@
 //! `memory`, `sequential-thinking`, `repo-spine`) with in-process Rust handlers scoped to
 //! the active worktree and protected by Warden path containment + SSRF egress checks.
 
-use crate::context::RepoSpineReader;
+use crate::context::{OutlineStats, RepoSpineReader, redact_secrets};
 use crate::mcp_mux::CapabilityMeta;
 use crate::security::{is_valid_egress_host, safe_git_command};
 use crate::store::QuelStore;
@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 const MAX_FILE_READ_BYTES: usize = 64 * 1024;
 const MAX_FETCH_BYTES: usize = 64 * 1024;
 const REPO_SPINE_CACHE_TTL: Duration = Duration::from_secs(30);
+const MAX_OUTLINE_CACHE_ENTRIES: usize = 32;
 
 /// Built-in server IDs executed directly in-process in Rust (0 MiB subprocesses).
 pub const NATIVE_RUST_MCP_IDS: &[&str] = &[
@@ -34,10 +35,30 @@ pub fn is_native_rust_mcp(server_id: &str) -> bool {
         .any(|id| id.eq_ignore_ascii_case(server_id.trim()))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct OutlineCacheKey {
+    #[cfg(unix)]
+    workspace_id: crate::abilities::source::WorkspaceIdentity,
+    #[cfg(not(unix))]
+    workspace_root: PathBuf,
+    max_entries: usize,
+    filter: String,
+}
+
 #[derive(Debug, Clone)]
 struct CachedOutline {
     body: String,
+    index_status: String,
+    partial: bool,
+    limit_reason: Option<String>,
+    stats: OutlineStats,
     recorded_at: Instant,
+    #[cfg(unix)]
+    root_stamp: crate::abilities::source::FileStamp,
+    #[cfg(unix)]
+    db_stamp: Option<crate::abilities::source::FileStamp>,
+    #[cfg(unix)]
+    file_stamps: Vec<(String, crate::abilities::source::FileStamp)>,
 }
 
 /// Shared in-process state for Tier-0 native Rust MCPs (`memory`, `sequential-thinking`, `repo-spine`).
@@ -45,12 +66,19 @@ struct CachedOutline {
 pub struct NativeMcpState {
     memory_fallback: RwLock<HashMap<String, String>>,
     thoughts: Mutex<Vec<Value>>,
-    outline_cache: Mutex<HashMap<(PathBuf, usize), CachedOutline>>,
+    outline_cache: Mutex<HashMap<OutlineCacheKey, CachedOutline>>,
 }
 
 impl NativeMcpState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Clear all cached RepoSpine outlines (e.g. on workspace switch or permission change).
+    pub fn invalidate_outline_cache(&self) {
+        if let Ok(mut guard) = self.outline_cache.lock() {
+            guard.clear();
+        }
     }
 }
 
@@ -404,51 +432,157 @@ pub fn execute_native_sync(
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .trim();
-            let cache_key = (worktree_root.to_path_buf(), max_entries);
-            if filter.is_empty()
-                && let Ok(guard) = state.outline_cache.lock()
-                && let Some(hit) = guard.get(&cache_key)
-                && hit.recorded_at.elapsed() < REPO_SPINE_CACHE_TTL
-            {
-                return Some(json!({
-                    "ok": true,
-                    "runtime": "native_rust",
-                    "cached": true,
-                    "outline": hit.body
-                }));
-            }
-            let report = RepoSpineReader::new(worktree_root)
-                .query_skeleton(filter, max_entries)
-                .ok();
-            let body = match report {
-                Some(rep) => rep
-                    .symbols
-                    .iter()
-                    .map(|s| {
-                        format!(
-                            "{}:{}-{} {} {}",
-                            s.file_path, s.start_line, s.end_line, s.kind, s.name
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-                None => String::new(),
+
+            #[cfg(unix)]
+            let (confined, cache_key) =
+                match crate::abilities::source::ConfinedRoot::open(worktree_root) {
+                    Ok(confined) => {
+                        let key = OutlineCacheKey {
+                            workspace_id: confined.identity(),
+                            max_entries,
+                            filter: filter.to_ascii_lowercase(),
+                        };
+                        (confined, key)
+                    }
+                    Err(e) => {
+                        return Some(json!({
+                            "ok": false,
+                            "runtime": "native_rust",
+                            "error": "invalid_workspace",
+                            "message": redact_secrets(&e.to_string())
+                        }));
+                    }
+                };
+            #[cfg(not(unix))]
+            let cache_key = OutlineCacheKey {
+                workspace_root: worktree_root.to_path_buf(),
+                max_entries,
+                filter: filter.to_ascii_lowercase(),
             };
+
             if filter.is_empty()
                 && let Ok(mut guard) = state.outline_cache.lock()
             {
-                guard.insert(
-                    cache_key,
-                    CachedOutline {
-                        body: body.clone(),
-                        recorded_at: Instant::now(),
-                    },
-                );
+                let cached_hit = guard.get(&cache_key).cloned();
+                if let Some(hit) = cached_hit {
+                    #[cfg(unix)]
+                    let still_valid = hit.recorded_at.elapsed() < REPO_SPINE_CACHE_TTL
+                        && confined.root_stamp().ok() == Some(hit.root_stamp)
+                        && confined.stat_codeatlas_db() == hit.db_stamp
+                        && hit.file_stamps.iter().all(|(rel, stamp)| {
+                            confined.stat_relative_regular_file(rel, 6) == Some(*stamp)
+                        });
+                    #[cfg(not(unix))]
+                    let still_valid = hit.recorded_at.elapsed() < REPO_SPINE_CACHE_TTL;
+
+                    if still_valid {
+                        return Some(json!({
+                            "ok": true,
+                            "runtime": "native_rust",
+                            "cached": true,
+                            "index_status": hit.index_status,
+                            "partial": hit.partial,
+                            "limit_reason": hit.limit_reason,
+                            "stats": hit.stats,
+                            "outline": hit.body
+                        }));
+                    }
+                    guard.remove(&cache_key);
+                }
+            }
+
+            #[cfg(unix)]
+            let rep = match RepoSpineReader::new(worktree_root).query_skeleton_in_root(
+                &confined,
+                filter,
+                max_entries,
+                None,
+            ) {
+                Ok(rep) => rep,
+                Err(e) => {
+                    return Some(json!({
+                        "ok": false,
+                        "runtime": "native_rust",
+                        "error": "outline_failed",
+                        "message": redact_secrets(&e.to_string())
+                    }));
+                }
+            };
+            #[cfg(not(unix))]
+            let rep = match RepoSpineReader::new(worktree_root).query_skeleton(filter, max_entries)
+            {
+                Ok(rep) => rep,
+                Err(e) => {
+                    return Some(json!({
+                        "ok": false,
+                        "runtime": "native_rust",
+                        "error": "outline_failed",
+                        "message": redact_secrets(&e.to_string())
+                    }));
+                }
+            };
+            let body = rep.format_outline();
+            let cacheable = filter.is_empty() && rep.limit_reason.as_deref() != Some("cancelled");
+            if cacheable {
+                #[cfg(unix)]
+                let validation = (|| {
+                    let root_stamp = confined.root_stamp().ok()?;
+                    let db_stamp = confined.stat_codeatlas_db();
+                    let mut seen = std::collections::HashSet::new();
+                    let mut file_stamps = Vec::new();
+                    for sym in &rep.symbols {
+                        if seen.insert(sym.file_path.as_str()) {
+                            let stamp = confined.stat_relative_regular_file(&sym.file_path, 6)?;
+                            file_stamps.push((sym.file_path.clone(), stamp));
+                        }
+                    }
+                    Some((root_stamp, db_stamp, file_stamps))
+                })();
+
+                #[cfg(unix)]
+                let can_insert = validation.is_some();
+                #[cfg(not(unix))]
+                let can_insert = true;
+
+                if can_insert && let Ok(mut guard) = state.outline_cache.lock() {
+                    guard.retain(|_, v| v.recorded_at.elapsed() < REPO_SPINE_CACHE_TTL);
+                    if guard.len() >= MAX_OUTLINE_CACHE_ENTRIES
+                        && let Some(oldest_key) = guard
+                            .iter()
+                            .min_by_key(|(_, v)| v.recorded_at)
+                            .map(|(k, _)| k.clone())
+                    {
+                        guard.remove(&oldest_key);
+                    }
+                    #[cfg(unix)]
+                    let (root_stamp, db_stamp, file_stamps) = validation.unwrap();
+                    guard.insert(
+                        cache_key,
+                        CachedOutline {
+                            body: body.clone(),
+                            index_status: rep.index_status.clone(),
+                            partial: rep.partial,
+                            limit_reason: rep.limit_reason.clone(),
+                            stats: rep.stats.clone(),
+                            recorded_at: Instant::now(),
+                            #[cfg(unix)]
+                            root_stamp,
+                            #[cfg(unix)]
+                            db_stamp,
+                            #[cfg(unix)]
+                            file_stamps,
+                        },
+                    );
+                }
             }
             Some(json!({
                 "ok": true,
                 "runtime": "native_rust",
                 "cached": false,
+                "index_status": rep.index_status,
+                "partial": rep.partial,
+                "limit_reason": rep.limit_reason,
+                "stats": rep.stats,
                 "outline": body
             }))
         }
