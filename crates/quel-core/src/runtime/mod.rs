@@ -1565,6 +1565,21 @@ fn apply_runtime_profile(
             if let Ok(resolved) = target.canonicalize()
                 && resolved.is_file()
             {
+                // Versioned Python installations need both the python3 symlink and
+                // their standard library. Never mount the tool manager or its parent.
+                if let Some(bin) = resolved.parent().filter(|p| p.ends_with("bin"))
+                    && let Some(prefix) = bin.parent()
+                    && prefix
+                        .parent()
+                        .is_some_and(|p| p.ends_with("mise/installs/python"))
+                    && resolved
+                        .file_name()
+                        .is_some_and(|n| n.as_encoded_bytes().starts_with(b"python3"))
+                    && prefix.join("lib").canonicalize().ok() == Some(prefix.join("lib"))
+                {
+                    readable.extend([bin.to_owned(), prefix.join("lib")]);
+                    continue;
+                }
                 let package = resolved.ancestors().skip(1).find(|p| {
                     p.parent().is_some_and(|parent| {
                         parent.ends_with("node_modules")

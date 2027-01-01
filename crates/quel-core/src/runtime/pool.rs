@@ -237,7 +237,43 @@ impl PoolKey {
             identity,
             super::custom_registry::custom_agent_config(&self.runtime_id)
         );
-        self.policy_fingerprint = format!("{:x}", Sha256::digest(scope));
+        let mut digest = Sha256::new();
+        digest.update(scope);
+        // A refreshed account or a replaced config mount must miss a live daemon
+        // even when the workspace and YAML capabilities are unchanged.
+        if let Some(profile) = runtime_descriptor(&self.runtime_id) {
+            for name in profile.allow_env.iter().copied().chain(["HOME", "PATH"]) {
+                digest.update(name.as_bytes());
+                if let Some(value) = std::env::var_os(name) {
+                    digest.update(value.as_encoded_bytes());
+                }
+                digest.update([0]);
+            }
+            for dir in profile.home_dirs {
+                let path = super::custom_registry::resolve_config_dir(dir);
+                for file in [
+                    "",
+                    "auth.json",
+                    ".credentials.json",
+                    "oauth_creds.json",
+                    "subscription_credentials.json",
+                    "settings.json",
+                    "config.toml",
+                ] {
+                    let input = if file.is_empty() {
+                        path.clone()
+                    } else {
+                        path.join(file)
+                    };
+                    let stamp = input
+                        .symlink_metadata()
+                        .ok()
+                        .map(|m| (m.dev(), m.ino(), m.uid(), m.ctime(), m.ctime_nsec()));
+                    digest.update(format!("{stamp:?}"));
+                }
+            }
+        }
+        self.policy_fingerprint = format!("{:x}", digest.finalize());
         self
     }
 
