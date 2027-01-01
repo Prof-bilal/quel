@@ -1391,6 +1391,7 @@ pub struct CliSandbox {
     /// Legacy preference. Runtime launches always require Warden.
     pub require_warden: bool,
     pub pool_owner: String,
+    workspace_identity: Option<(u64, u64, u32)>,
     /// Outbound network mode (`Dev` default vs `Strict` allowlist-only).
     pub network_mode: SandboxNetworkMode,
 }
@@ -1400,6 +1401,7 @@ impl CliSandbox {
     pub fn new(worktree: PathBuf, policy: WardenPolicySpec) -> Self {
         let require_warden = policy.requires_warden();
         Self {
+            workspace_identity: Self::identity(&worktree),
             worktree,
             policy,
             require_warden,
@@ -1408,19 +1410,38 @@ impl CliSandbox {
         }
     }
 
+    fn identity(path: &Path) -> Option<(u64, u64, u32)> {
+        use std::os::unix::fs::MetadataExt;
+        path.symlink_metadata()
+            .ok()
+            .filter(|m| m.is_dir())
+            .map(|m| (m.dev(), m.ino(), m.uid()))
+    }
+
+    fn verify_workspace(&self) -> Result<(), WardenError> {
+        if self.workspace_identity.is_none()
+            || Self::identity(&self.worktree) != self.workspace_identity
+        {
+            return Err(WardenError::SandboxUnavailable(
+                "workspace was replaced or is inaccessible".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn for_mode(&self, requested: PermissionMode) -> (Self, PermissionMode) {
         let mut scoped = self.clone();
-        let mode = if self.policy.write_paths.is_empty() && !self.policy.run_shell {
+        if matches!(requested, PermissionMode::Plan | PermissionMode::Manual) {
+            scoped.policy.write_paths.clear();
+        }
+        scoped.policy.run_shell &= requested == PermissionMode::FullAccess;
+        let mode = if scoped.policy.write_paths.is_empty() && !scoped.policy.run_shell {
             PermissionMode::Plan
-        } else if requested == PermissionMode::FullAccess && !self.policy.run_shell {
+        } else if requested == PermissionMode::FullAccess && !scoped.policy.run_shell {
             PermissionMode::AutoAcceptEdits
         } else {
             requested
         };
-        if matches!(mode, PermissionMode::Plan | PermissionMode::Manual) {
-            scoped.policy.write_paths.clear();
-        }
-        scoped.policy.run_shell &= mode == PermissionMode::FullAccess;
         (scoped, mode)
     }
 
@@ -2349,6 +2370,23 @@ async fn dispatch_cli_turn_once(
     let Some(desc) = runtime_descriptor(&rt_lower).filter(|d| d.dispatchable) else {
         anyhow::bail!("Unsupported CLI runtime `{rt_lower}`");
     };
+    // ACP can reject individual tool requests. Falling back to a plain CLI
+    // without a native plan mode would discard that enforcement.
+    if !sandbox.policy.run_shell
+        && sandbox.policy.write_paths.is_empty()
+        && desc.id != "opencode"
+        && !matches!(
+            desc.permission_style,
+            PermissionFlagStyle::Claude
+                | PermissionFlagStyle::Gemini
+                | PermissionFlagStyle::Agy
+                | PermissionFlagStyle::Cline
+        )
+    {
+        anyhow::bail!(
+            "Unsupported read-only CLI turn for `{rt_lower}`: requires a planning adapter or ACP permission checks"
+        );
+    }
     let json_stream_mode = desc.stream_mode == StreamMode::JsonLines;
     let bins = desc.binaries;
     let custom_agent = custom_registry::custom_agent_config(&rt_lower);
@@ -4420,6 +4458,33 @@ mod sandbox_tests {
                 .allow_unsandboxed(true)
                 .require_warden
         );
+    }
+
+    #[tokio::test]
+    async fn runtime_scope_no_unmediated_plan_fallback() {
+        let wt = tmp_worktree();
+        let sb = CliSandbox::new(wt.clone(), coder_policy(&wt))
+            .for_mode(PermissionMode::Plan)
+            .0;
+        let runner = WardenRunner::new("/nonexistent/warden-missing", &wt);
+        let (tx, _rx) = mpsc::channel(8);
+        let err = dispatch_cli_turn_once(
+            &runner,
+            "devin",
+            "default",
+            "low",
+            "",
+            "probe",
+            &sb,
+            PermissionMode::Plan,
+            None,
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("Unsupported read-only CLI turn"));
+        std::fs::remove_dir_all(wt).unwrap();
     }
 
     #[tokio::test]

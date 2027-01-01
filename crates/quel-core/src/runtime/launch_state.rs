@@ -32,7 +32,7 @@ pub(super) struct LaunchState(tempfile::TempDir);
 
 impl LaunchState {
     pub(super) fn new(runtime: &str) -> Result<Self, WardenError> {
-        if runtime_descriptor(runtime).is_none() {
+        if !runtime_descriptor(runtime).is_some_and(|d| d.dispatchable) {
             return Err(blocked("unknown runtime"));
         }
         if let Some(cfg) = custom_registry::custom_agent_config(runtime)
@@ -150,6 +150,7 @@ impl LaunchState {
         spec: &mut WardenPolicySpec,
         runtime: &str,
     ) -> Result<(), WardenError> {
+        sandbox.verify_workspace()?;
         let original = &sandbox.policy;
         let workspace = sandbox.worktree.canonicalize().map_err(blocked)?;
         // Warden binds by path. Never reinterpret a swapped worktree symlink as a new root.
@@ -296,5 +297,20 @@ mod tests {
                 .any(|v| v == build_gate::BUILD_GATE_SOCK_ENV)
         );
         assert!(!custom_config_allowed("fixture", d.path()));
+        let moved = d.path().join("moved");
+        fs::rename(&sb.worktree, &moved).unwrap();
+        fs::create_dir(&sb.worktree).unwrap();
+        assert!(
+            state
+                .finish(&sb, &mut sb.policy.clone(), "opencode")
+                .is_err()
+        );
+        fs::remove_dir(&sb.worktree).unwrap();
+        std::os::unix::fs::symlink(moved, &sb.worktree).unwrap();
+        assert!(
+            state
+                .finish(&sb, &mut sb.policy.clone(), "opencode")
+                .is_err()
+        );
     }
 }

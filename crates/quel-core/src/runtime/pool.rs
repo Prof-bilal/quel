@@ -446,6 +446,7 @@ impl WorkspaceDaemonPool {
         sandbox: &CliSandbox,
         runner: &WardenRunner,
     ) -> anyhow::Result<Arc<PooledDaemon>> {
+        sandbox.verify_workspace()?;
         let key = &key.clone().scoped(sandbox);
         let slot = {
             let mut map = self
