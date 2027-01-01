@@ -1207,6 +1207,15 @@ fn launch_generic_protocol_daemon_with_args(
     args_override: Option<Vec<String>>,
 ) -> std::pin::Pin<Box<dyn Future<Output = anyhow::Result<Arc<PooledDaemon>>> + Send>> {
     Box::pin(async move {
+        if protocol == DaemonProtocol::OpenAiCompatHttp
+            && !sandbox.policy.run_shell
+            && sandbox.policy.write_paths.is_empty()
+        {
+            anyhow::bail!(
+                "Unsupported read-only HTTP daemon launch for `{}`: requires a planning adapter or ACP permission checks",
+                key.runtime_id
+            );
+        }
         runner
             .preflight()
             .await
@@ -2290,6 +2299,12 @@ pub async fn dispatch_openai_compat_pooled_with_pool(
     tx: mpsc::Sender<TurnEvent>,
     cancel: CancellationToken,
 ) -> anyhow::Result<PoolDispatchOutcome> {
+    if !sandbox.policy.run_shell && sandbox.policy.write_paths.is_empty() {
+        anyhow::bail!(
+            "Unsupported read-only HTTP daemon turn for `{}`: requires a planning adapter or ACP permission checks",
+            runtime.trim().to_ascii_lowercase()
+        );
+    }
     let canonical_cwd =
         std::fs::canonicalize(&sandbox.worktree).unwrap_or_else(|_| sandbox.worktree.clone());
     if cancel.is_cancelled() {
@@ -3040,6 +3055,104 @@ done
         let _ = std::fs::remove_dir_all(&ws);
     }
 
+    #[tokio::test]
+    async fn openai_compat_read_only_fails_closed_before_launch_and_allows_builder() {
+        let ws = tmp_ws("openai-readonly-guard");
+        let (sb, runner) = test_sandbox(&ws);
+        let (port, requests) = spawn_fake_openai_server().await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let pool = WorkspaceDaemonPool::with_launcher(openai_fake_launcher(port, calls.clone()));
+
+        for mode in [
+            crate::models::PermissionMode::Plan,
+            crate::models::PermissionMode::Manual,
+        ] {
+            let (readonly_sb, _) = sb.for_mode(mode);
+            assert!(readonly_sb.policy.write_paths.is_empty() && !readonly_sb.policy.run_shell);
+            let (tx, _rx) = mpsc::channel(16);
+            let err = dispatch_openai_compat_pooled_with_pool(
+                &pool,
+                &runner,
+                "amp",
+                "default",
+                "",
+                "probe",
+                &readonly_sb,
+                tx,
+                CancellationToken::new(),
+            )
+            .await
+            .err()
+            .expect("read-only HTTP pool path must fail closed");
+            assert!(
+                err.to_string()
+                    .contains("Unsupported read-only HTTP daemon turn"),
+                "unexpected error: {err}"
+            );
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(pool.spawn_count(), 0);
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+
+        // Direct daemon launch must also fail closed for read-only OpenAiCompatHttp.
+        let direct_pool =
+            WorkspaceDaemonPool::with_launcher(Arc::new(|key, sandbox, runner, run_id| {
+                launch_generic_protocol_daemon_with_args(
+                    key,
+                    sandbox,
+                    runner,
+                    run_id,
+                    DaemonProtocol::OpenAiCompatHttp,
+                    Some(vec!["--port".to_string(), "{port}".to_string()]),
+                )
+            }));
+        let (readonly_sb, _) = sb.for_mode(crate::models::PermissionMode::Plan);
+        let key = PoolKey::for_runtime("amp", &ws, readonly_sb.network_mode, &readonly_sb.policy);
+        let err = direct_pool
+            .get_or_start(&key, &readonly_sb, &runner)
+            .await
+            .err()
+            .expect("read-only HTTP pool path must fail closed");
+        assert!(
+            err.to_string()
+                .contains("Unsupported read-only HTTP daemon launch"),
+            "unexpected launch error: {err}"
+        );
+        assert_eq!(direct_pool.spawn_count(), 0);
+
+        // Positive control: authorized Builder (FullAccess and AutoAcceptEdits) still succeeds.
+        for mode in [
+            crate::models::PermissionMode::FullAccess,
+            crate::models::PermissionMode::AutoAcceptEdits,
+        ] {
+            let (builder_sb, _) = sb.for_mode(mode);
+            assert!(!builder_sb.policy.write_paths.is_empty());
+            let (tx, _rx) = mpsc::channel(16);
+            let out = dispatch_openai_compat_pooled_with_pool(
+                &pool,
+                &runner,
+                "amp",
+                "default",
+                "",
+                "build",
+                &builder_sb,
+                tx,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+            match out {
+                PoolDispatchOutcome::Done(text) => assert_eq!(text, "hello from http pool"),
+                PoolDispatchOutcome::Unavailable(reason) => {
+                    panic!("authorized builder unexpectedly unavailable: {reason}");
+                }
+            }
+        }
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        pool.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
     #[test]
     fn opencode_pool_key_protocol_and_isolation_remain_unchanged() {
         let ws = tmp_ws("opencode-contract");
@@ -3322,6 +3435,33 @@ ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
                 Some(vec!["--port".to_string(), "{port}".to_string()]),
             )
         }));
+
+        let (readonly_sb, _) = sb.for_mode(crate::models::PermissionMode::Plan);
+        let (tx, _rx) = mpsc::channel(16);
+        let err = dispatch_openai_compat_pooled_with_pool(
+            &pool,
+            &runner,
+            &runtime,
+            "real-model",
+            "be brief",
+            "plan probe",
+            &readonly_sb,
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .err()
+        .expect("read-only real Warden HTTP pool must fail closed");
+        assert!(
+            err.to_string()
+                .contains("Unsupported read-only HTTP daemon turn"),
+            "read-only real Warden HTTP pool must fail closed: {err}"
+        );
+        assert_eq!(
+            pool.spawn_count(),
+            0,
+            "denied read-only HTTP turn must not spawn a daemon"
+        );
 
         for turn in 0..2 {
             let (tx, mut rx) = mpsc::channel(64);

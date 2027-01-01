@@ -4488,6 +4488,65 @@ mod sandbox_tests {
     }
 
     #[tokio::test]
+    async fn runtime_scope_http_pool_read_only_fails_closed_without_fallback() {
+        struct EnvGuard {
+            key: &'static str,
+            prev: Option<std::ffi::OsString>,
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    if let Some(val) = &self.prev {
+                        std::env::set_var(self.key, val);
+                    } else {
+                        std::env::remove_var(self.key);
+                    }
+                }
+            }
+        }
+        let key = "QUEL_DAEMON_PROTOCOL_AMP";
+        let _guard = EnvGuard {
+            key,
+            prev: std::env::var_os(key),
+        };
+        unsafe {
+            std::env::set_var(key, "openai-compat-http");
+        }
+        let wt = tmp_worktree();
+        let sb = CliSandbox::new(wt.clone(), coder_policy(&wt));
+        let runner = WardenRunner::new("/nonexistent/warden-missing", &wt);
+        // First turn with a stale resume session and a second retry turn must both fail closed
+        // at the HTTP daemon boundary without falling back to an unmediated standalone launch.
+        for (mode, resume) in [
+            (PermissionMode::Plan, Some("stale-session")),
+            (PermissionMode::Manual, None),
+        ] {
+            let (tx, _rx) = mpsc::channel(8);
+            let err = dispatch_cli_turn_with_runner_and_session(
+                &runner,
+                "amp",
+                "default",
+                "low",
+                "",
+                "probe",
+                &sb,
+                mode,
+                resume,
+                tx,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("Unsupported read-only HTTP daemon turn"),
+                "expected fail-closed HTTP guard error for {mode:?}, got: {err}"
+            );
+        }
+        std::fs::remove_dir_all(wt).unwrap();
+    }
+
+    #[tokio::test]
     async fn dispatch_fails_closed_when_warden_missing_and_required() {
         let wt = tmp_worktree();
         let sb = CliSandbox::new(wt.clone(), coder_policy(&wt));
