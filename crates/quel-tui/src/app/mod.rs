@@ -5676,6 +5676,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn runtime_scope_unknown_and_reviewer_never_inherit_builder_grants() {
+        let app = App::new_demo();
+        let cwd = std::env::temp_dir().join("synthetic-workspace");
+        for (handle, mode) in [
+            ("@missing-fixture", PermissionMode::FullAccess),
+            ("@reviewer", PermissionMode::FullAccess),
+            ("@builder", PermissionMode::Plan),
+        ] {
+            let (_, policy) = app.sandbox_inputs_for(handle, &cwd, "fixture", mode, &[]);
+            assert!(policy.read_paths.contains(&cwd));
+            assert!(policy.write_paths.is_empty() && !policy.run_shell);
+        }
+    }
+
+    #[test]
     fn reviewer_effective_permission_is_plan_even_with_global_full_access() {
         let mut app = App::new_demo();
         app.set_permission_mode(PermissionMode::FullAccess);

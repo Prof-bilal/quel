@@ -207,7 +207,7 @@ fn policy_fingerprint(policy: &WardenPolicySpec) -> String {
     use sha2::{Digest, Sha256};
     let mut clone = policy.clone();
     clone.command.clear();
-    let yaml = clone.to_yaml();
+    let yaml = format!("{}:{}", policy.run_shell, clone.to_yaml());
     format!("{:x}", Sha256::digest(yaml.as_bytes()))
 }
 
@@ -221,6 +221,62 @@ pub struct PoolKey {
 }
 
 impl PoolKey {
+    pub(super) fn scoped(mut self, sandbox: &CliSandbox) -> Self {
+        use sha2::{Digest, Sha256};
+        use std::os::unix::fs::MetadataExt;
+        let identity = self
+            .workspace_root
+            .metadata()
+            .ok()
+            .map(|m| (m.dev(), m.ino(), m.uid()));
+        let scope = format!(
+            "{}:{}:{:?}:{:?}:{:?}",
+            policy_fingerprint(&sandbox.policy),
+            self.policy_fingerprint,
+            sandbox.pool_owner,
+            identity,
+            super::custom_registry::custom_agent_config(&self.runtime_id)
+        );
+        let mut digest = Sha256::new();
+        digest.update(scope);
+        // A refreshed account or a replaced config mount must miss a live daemon
+        // even when the workspace and YAML capabilities are unchanged.
+        if let Some(profile) = runtime_descriptor(&self.runtime_id) {
+            for name in profile.allow_env.iter().copied().chain(["HOME", "PATH"]) {
+                digest.update(name.as_bytes());
+                if let Some(value) = std::env::var_os(name) {
+                    digest.update(value.as_encoded_bytes());
+                }
+                digest.update([0]);
+            }
+            for dir in profile.home_dirs {
+                let path = super::custom_registry::resolve_config_dir(dir);
+                for file in [
+                    "",
+                    "auth.json",
+                    ".credentials.json",
+                    "oauth_creds.json",
+                    "subscription_credentials.json",
+                    "settings.json",
+                    "config.toml",
+                ] {
+                    let input = if file.is_empty() {
+                        path.clone()
+                    } else {
+                        path.join(file)
+                    };
+                    let stamp = input
+                        .symlink_metadata()
+                        .ok()
+                        .map(|m| (m.dev(), m.ino(), m.uid(), m.ctime(), m.ctime_nsec()));
+                    digest.update(format!("{stamp:?}"));
+                }
+            }
+        }
+        self.policy_fingerprint = format!("{:x}", digest.finalize());
+        self
+    }
+
     /// OpenCode-compatible constructor (runtime_id = `"opencode"`).
     pub fn new(
         workspace_root: &Path,
@@ -390,6 +446,8 @@ impl WorkspaceDaemonPool {
         sandbox: &CliSandbox,
         runner: &WardenRunner,
     ) -> anyhow::Result<Arc<PooledDaemon>> {
+        sandbox.verify_workspace()?;
+        let key = &key.clone().scoped(sandbox);
         let slot = {
             let mut map = self
                 .inner
@@ -685,6 +743,7 @@ pub struct PooledDaemon {
     acp_bridge: StdMutex<Option<Arc<AcpBridge>>>,
     child: StdMutex<Option<tokio::process::Child>>,
     sse_task: StdMutex<Option<tokio::task::JoinHandle<()>>>,
+    pub(super) launch_state: std::sync::OnceLock<super::LaunchState>,
     policy_path: StdMutex<Option<PathBuf>>,
     stopped: AtomicBool,
 }
@@ -730,6 +789,7 @@ impl PooledDaemon {
             acp_bridge: StdMutex::new(None),
             child: StdMutex::new(child),
             sse_task: StdMutex::new(sse_task),
+            launch_state: Default::default(),
             policy_path: StdMutex::new(None),
             stopped: AtomicBool::new(false),
         })
@@ -979,6 +1039,7 @@ impl PooledDaemon {
             acp_bridge: StdMutex::new(None),
             child: StdMutex::new(None),
             sse_task: StdMutex::new(None),
+            launch_state: Default::default(),
             policy_path: StdMutex::new(None),
             stopped: AtomicBool::new(false),
         })
@@ -1009,6 +1070,7 @@ impl PooledDaemon {
             acp_bridge: StdMutex::new(None),
             child: StdMutex::new(None),
             sse_task: StdMutex::new(None),
+            launch_state: Default::default(),
             policy_path: StdMutex::new(None),
             stopped: AtomicBool::new(false),
         })
@@ -1102,36 +1164,6 @@ fn random_password() -> String {
         .collect()
 }
 
-/// Short, private directory for the in-sandbox Unix bridge socket. Unix socket paths must stay
-/// under `SUN_LEN` (~108 bytes), so never place them under the (possibly long) workspace path.
-fn generic_pool_socket_dir() -> anyhow::Result<PathBuf> {
-    let base = dirs::runtime_dir()
-        .or_else(|| dirs::cache_dir().map(|d| d.join("quel")))
-        .unwrap_or_else(std::env::temp_dir);
-    let dir = base.join("quel-pool");
-    std::fs::create_dir_all(&dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-    }
-    Ok(std::fs::canonicalize(&dir).unwrap_or(dir))
-}
-
-/// Devin's configured hooks call `~/.local/bin/agent-status`, which writes JSON under
-/// `$XDG_STATE_HOME/agent-status`. Mount that dedicated directory read-write so pre/post-tool
-/// hooks succeed inside Warden instead of failing with a read-only filesystem exit 1.
-fn add_devin_hook_state_mount(spec: &mut WardenPolicySpec, state_root: &Path) {
-    let agent_status_dir = state_root.join("agent-status");
-    let _ = std::fs::create_dir_all(&agent_status_dir);
-    if let Some(clean) = canonicalize_mount_path(&agent_status_dir) {
-        spec.read_paths.retain(|p| p != &clean);
-        if !spec.write_paths.contains(&clean) {
-            spec.write_paths.push(clean);
-        }
-    }
-}
-
 /// `apply_runtime_profile` mounts runtime state under `$HOME/.local/share`, `$HOME/.config`,
 /// `$HOME/.cache`, and `$HOME/.local/state`. Point the sandboxed child at those same paths even
 /// when the host process launched with custom XDG_* overrides; otherwise runtimes look in an
@@ -1175,6 +1207,15 @@ fn launch_generic_protocol_daemon_with_args(
     args_override: Option<Vec<String>>,
 ) -> std::pin::Pin<Box<dyn Future<Output = anyhow::Result<Arc<PooledDaemon>>> + Send>> {
     Box::pin(async move {
+        if protocol == DaemonProtocol::OpenAiCompatHttp
+            && !sandbox.policy.run_shell
+            && sandbox.policy.write_paths.is_empty()
+        {
+            anyhow::bail!(
+                "Unsupported read-only HTTP daemon launch for `{}`: requires a planning adapter or ACP permission checks",
+                key.runtime_id
+            );
+        }
         runner
             .preflight()
             .await
@@ -1223,28 +1264,9 @@ fn launch_generic_protocol_daemon_with_args(
                 }
             }
         }
-        let read_only_devin =
-            key.runtime_id == "devin" && spec.write_paths.is_empty() && !spec.run_shell;
+        let state = super::LaunchState::new(&key.runtime_id)?;
         let real_bin = std::fs::canonicalize(&bin).unwrap_or_else(|_| bin.clone());
         super::apply_runtime_profile(&key.runtime_id, &real_bin, sandbox.network_mode, &mut spec);
-        if key.runtime_id == "devin" {
-            let state_root = dirs::home_dir()
-                .map(|h| h.join(".local/state"))
-                .unwrap_or_else(|| key.workspace_root.join(".quel/state"));
-            add_devin_hook_state_mount(&mut spec, &state_root);
-        }
-        let devin_sessions_dir = if read_only_devin {
-            dirs::home_dir().map(|home| {
-                let dir = home.join(".local/state/devin/sessions");
-                let _ = std::fs::create_dir_all(&dir);
-                dir
-            })
-        } else {
-            None
-        };
-        if read_only_devin && !spec.allow_env.iter().any(|e| e == "DEVIN_SESSIONS_DIR") {
-            spec.allow_env.push("DEVIN_SESSIONS_DIR".to_string());
-        }
         for env_key in ["CARGO_BUILD_JOBS", "NODE_OPTIONS"] {
             if !spec.allow_env.iter().any(|e| e == env_key) {
                 spec.allow_env.push(env_key.to_string());
@@ -1265,17 +1287,7 @@ fn launch_generic_protocol_daemon_with_args(
             }
             // Keep the bridge socket in a short private directory and mount only that
             // directory into Warden; custom runtimes do not get OpenCode's cache mount.
-            let socket_dir = generic_pool_socket_dir()?;
-            if let Some(clean) = canonicalize_mount_path(&socket_dir) {
-                if !spec.read_paths.contains(&clean) {
-                    spec.read_paths.push(clean.clone());
-                }
-                if !spec.write_paths.contains(&clean) {
-                    spec.write_paths.push(clean);
-                }
-            }
-            let socket_path = socket_dir.join(format!("q-pool-{run_id}.sock"));
-            let _ = std::fs::remove_file(&socket_path);
+            let socket_path = state.path().join("bridge.sock");
             spec.command = vec![
                 real_bridge.to_string_lossy().into_owned(),
                 "__opencode_pool_bridge".to_string(),
@@ -1296,10 +1308,9 @@ fn launch_generic_protocol_daemon_with_args(
                 .collect();
             None
         };
-        super::apply_build_gate_to_warden_spec(&mut spec);
-        spec.sanitize_mount_paths();
+        state.finish(&sandbox, &mut spec, &key.runtime_id)?;
         let (mut cmd, policy_path) = runner.build_run_command_presanitized(&run_id, &mut spec)?;
-        super::apply_build_gate_to_command(&mut cmd);
+
         cmd.current_dir(&key.workspace_root)
             .env("NO_PROXY", "127.0.0.1,localhost,::1")
             .env("no_proxy", "127.0.0.1,localhost,::1")
@@ -1307,9 +1318,7 @@ fn launch_generic_protocol_daemon_with_args(
             .stderr(Stdio::piped())
             .kill_on_drop(true);
         apply_home_xdg_env(&mut cmd);
-        if let Some(dir) = &devin_sessions_dir {
-            cmd.env("DEVIN_SESSIONS_DIR", dir);
-        }
+        state.configure(&mut cmd, &key.runtime_id, &sandbox.policy);
         if protocol == DaemonProtocol::AcpJsonRpc {
             // Keep stdin open via the child handle so the ACP process stays alive while idle.
             cmd.stdin(Stdio::piped());
@@ -1475,6 +1484,7 @@ fn launch_generic_protocol_daemon_with_args(
             let bridge = AcpBridge::new(stdin, stdout, events_tx, daemon.alive_flag());
             daemon.set_acp_bridge(Arc::new(bridge));
         }
+        let _ = daemon.launch_state.set(state);
         daemon.set_policy_path(policy_path);
         Ok(daemon)
     })
@@ -1606,57 +1616,58 @@ impl AcpBridge {
     }
 }
 
-fn resolve_acp_worktree_path(
-    worktree: &Path,
-    raw: &str,
-    for_write: bool,
-) -> Result<PathBuf, String> {
-    if worktree.as_os_str().is_empty() {
-        return Err("no active worktree configured".into());
-    }
-    let root = std::fs::canonicalize(worktree).map_err(|e| format!("invalid worktree: {e}"))?;
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("empty path".into());
-    }
-    let candidate = {
-        let p = Path::new(trimmed);
-        if p.is_absolute() {
-            p.to_path_buf()
-        } else {
-            root.join(p)
-        }
-    };
-    if for_write {
-        let mut ancestor = candidate.as_path();
-        let mut suffix = Vec::new();
-        while !ancestor.exists() {
-            if let Some(name) = ancestor.file_name() {
-                suffix.push(name.to_os_string());
-            } else {
-                return Err("cannot resolve write path".into());
-            }
-            ancestor = ancestor
-                .parent()
-                .ok_or_else(|| "cannot resolve write path".to_string())?;
-        }
-        let mut resolved = std::fs::canonicalize(ancestor)
-            .map_err(|e| format!("cannot canonicalize parent: {e}"))?;
-        for part in suffix.into_iter().rev() {
-            resolved.push(part);
-        }
-        if !resolved.starts_with(&root) {
-            return Err("path escapes worktree".into());
-        }
-        Ok(resolved)
+// ACP callbacks execute in the host process. Pin each directory before opening
+// the next component and check the file before truncating any existing content.
+fn open_acp_file(worktree: &Path, raw: &str, write: bool) -> std::io::Result<std::fs::File> {
+    use rustix::fs::{Mode, OFlags, mkdirat, openat};
+    use std::io::ErrorKind::PermissionDenied;
+    use std::os::unix::fs::MetadataExt;
+    let path = Path::new(raw.trim());
+    let relative = if path.is_absolute() {
+        path.strip_prefix(worktree).map_err(|_| PermissionDenied)?
     } else {
-        let resolved =
-            std::fs::canonicalize(&candidate).map_err(|e| format!("cannot read path: {e}"))?;
-        if !resolved.starts_with(&root) {
-            return Err("path escapes worktree".into());
-        }
-        Ok(resolved)
+        path
+    };
+    if worktree.as_os_str().is_empty()
+        || relative.starts_with(".quel/abilities")
+        || relative.starts_with(".git")
+    {
+        return Err(PermissionDenied.into());
     }
+    let mut dir = std::fs::File::open(worktree)?;
+    let mut components = relative.components().peekable();
+    while let Some(component) = components.next() {
+        let std::path::Component::Normal(name) = component else {
+            return Err(PermissionDenied.into());
+        };
+        if crate::security::warden::is_sensitive_filename(&name.to_string_lossy()) {
+            return Err(PermissionDenied.into());
+        }
+        let flags = OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+        if components.peek().is_some() {
+            if write
+                && let Err(e) = mkdirat(&dir, name, Mode::RWXU)
+                && e != rustix::io::Errno::EXIST
+            {
+                return Err(e.into());
+            }
+            dir = openat(&dir, name, flags | OFlags::DIRECTORY, Mode::empty())?.into();
+        } else {
+            let access = if write {
+                OFlags::WRONLY | OFlags::CREATE
+            } else {
+                OFlags::RDONLY
+            };
+            let file =
+                std::fs::File::from(openat(&dir, name, flags | access, Mode::RUSR | Mode::WUSR)?);
+            let meta = file.metadata()?;
+            if !meta.is_file() || meta.nlink() != 1 {
+                return Err(PermissionDenied.into());
+            }
+            return Ok(file);
+        }
+    }
+    Err(PermissionDenied.into())
 }
 
 fn handle_acp_client_request(
@@ -1668,8 +1679,9 @@ fn handle_acp_client_request(
     match method {
         "fs/read_text_file" => {
             let path = params.get("path").and_then(|v| v.as_str()).unwrap_or("");
-            match resolve_acp_worktree_path(&policy.worktree, path, false)
-                .and_then(|p| std::fs::read_to_string(&p).map_err(|e| format!("read failed: {e}")))
+            match open_acp_file(&policy.worktree, path, false)
+                .and_then(std::io::read_to_string)
+                .map_err(|e| format!("read failed: {e}"))
             {
                 Ok(mut content) => {
                     let line = params.get("line").and_then(|v| v.as_u64());
@@ -1711,12 +1723,14 @@ fn handle_acp_client_request(
             }
             let path = params.get("path").and_then(|v| v.as_str()).unwrap_or("");
             let content = params.get("content").and_then(|v| v.as_str()).unwrap_or("");
-            match resolve_acp_worktree_path(&policy.worktree, path, true).and_then(|p| {
-                if let Some(parent) = p.parent() {
-                    std::fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {e}"))?;
-                }
-                std::fs::write(&p, content).map_err(|e| format!("write failed: {e}"))
-            }) {
+            match open_acp_file(&policy.worktree, path, true)
+                .and_then(|mut file| {
+                    use std::io::Write;
+                    file.set_len(0)?;
+                    file.write_all(content.as_bytes())
+                })
+                .map_err(|e| format!("write failed: {e}"))
+            {
                 Ok(()) => json!({
                     "jsonrpc": "2.0",
                     "id": req_id,
@@ -2029,6 +2043,8 @@ pub async fn dispatch_acp_pooled_with_permission(
     tx: mpsc::Sender<TurnEvent>,
     cancel: CancellationToken,
 ) -> anyhow::Result<PoolDispatchOutcome> {
+    let (scoped, permission_mode) = sandbox.for_mode(permission_mode);
+    let sandbox = &scoped;
     let canonical_cwd =
         std::fs::canonicalize(&sandbox.worktree).unwrap_or_else(|_| sandbox.worktree.clone());
     if cancel.is_cancelled() {
@@ -2057,7 +2073,7 @@ pub async fn dispatch_acp_pooled_with_permission(
     let allow_write = !matches!(
         permission_mode,
         crate::models::PermissionMode::Plan | crate::models::PermissionMode::Manual
-    ) && !sandbox.policy.write_paths.is_empty();
+    ) && sandbox.policy.write_paths.contains(&canonical_cwd);
     let allow_shell = matches!(permission_mode, crate::models::PermissionMode::FullAccess)
         && sandbox.policy.run_shell;
     bridge.set_client_policy(canonical_cwd.clone(), allow_write, allow_shell);
@@ -2283,6 +2299,12 @@ pub async fn dispatch_openai_compat_pooled_with_pool(
     tx: mpsc::Sender<TurnEvent>,
     cancel: CancellationToken,
 ) -> anyhow::Result<PoolDispatchOutcome> {
+    if !sandbox.policy.run_shell && sandbox.policy.write_paths.is_empty() {
+        anyhow::bail!(
+            "Unsupported read-only HTTP daemon turn for `{}`: requires a planning adapter or ACP permission checks",
+            runtime.trim().to_ascii_lowercase()
+        );
+    }
     let canonical_cwd =
         std::fs::canonicalize(&sandbox.worktree).unwrap_or_else(|_| sandbox.worktree.clone());
     if cancel.is_cancelled() {
@@ -2865,7 +2887,11 @@ done
             SandboxNetworkMode::Dev,
             &sb.policy,
         );
-        let daemon = pool.get_or_start(&key, &sb, &runner).await.unwrap();
+        let scoped = sb
+            .for_mode(crate::models::PermissionMode::AutoAcceptEdits)
+            .0;
+        let key = PoolKey::for_runtime(&key.runtime_id, &ws, key.network_mode, &scoped.policy);
+        let daemon = pool.get_or_start(&key, &scoped, &runner).await.unwrap();
         assert!(daemon.is_alive());
         pool.shutdown_all().await;
         assert!(!daemon.is_alive());
@@ -2944,19 +2970,43 @@ done
         );
     }
 
+    #[tokio::test]
+    async fn runtime_scope_downgrade_never_reuses_a_writer() {
+        let ws = tmp_ws("pool-scope");
+        let (sb, runner) = test_sandbox(&ws);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let pool = WorkspaceDaemonPool::with_launcher(acp_fake_launcher(calls));
+        let key = PoolKey::for_runtime("gemini", &ws, sb.network_mode, &sb.policy);
+        let first = pool.get_or_start(&key, &sb, &runner).await.unwrap();
+        let mut restricted = sb.clone();
+        restricted.policy.run_shell = false;
+        let second = pool.get_or_start(&key, &restricted, &runner).await.unwrap();
+        assert!(!Arc::ptr_eq(&first, &second));
+        restricted.policy.write_paths.clear();
+        let third = pool.get_or_start(&key, &restricted, &runner).await.unwrap();
+        assert!(!Arc::ptr_eq(&second, &third));
+        restricted.pool_owner.push_str("-other");
+        let fourth = pool.get_or_start(&key, &restricted, &runner).await.unwrap();
+        assert!(!Arc::ptr_eq(&third, &fourth));
+        pool.shutdown_all().await;
+        std::fs::remove_dir_all(ws).unwrap();
+    }
+
     #[test]
     fn devin_policy_mounts_agent_status_state_dir_writable() {
         let ws = tmp_ws("devin-hook");
-        let state_root = ws.join("state");
+        let state = super::super::LaunchState::new("devin").unwrap();
         let mut spec = WardenPolicySpec::for_worktree(Vec::new(), ws.clone());
-        add_devin_hook_state_mount(&mut spec, &state_root);
-        let expected = std::fs::canonicalize(state_root.join("agent-status")).unwrap();
-        assert!(
-            spec.write_paths.contains(&expected),
-            "agent-status state dir must be writable: {:?}",
-            spec.write_paths
-        );
+        let sb = CliSandbox::new(ws.clone(), spec.clone());
+        state.finish(&sb, &mut spec, "devin").unwrap();
+        let expected = state.path().join("agent-status");
+        assert!(expected.is_dir() && spec.is_write_path_allowed(&expected));
         assert!(!spec.read_paths.contains(&expected));
+        assert!(
+            !spec
+                .write_paths
+                .contains(&state.path().parent().unwrap().to_owned())
+        );
         let _ = std::fs::remove_dir_all(&ws);
     }
 
@@ -3002,6 +3052,104 @@ done
         assert_eq!(requests.load(Ordering::SeqCst), 2);
         pool.shutdown_all().await;
         assert_eq!(pool.active_daemon_count(), 0);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn openai_compat_read_only_fails_closed_before_launch_and_allows_builder() {
+        let ws = tmp_ws("openai-readonly-guard");
+        let (sb, runner) = test_sandbox(&ws);
+        let (port, requests) = spawn_fake_openai_server().await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let pool = WorkspaceDaemonPool::with_launcher(openai_fake_launcher(port, calls.clone()));
+
+        for mode in [
+            crate::models::PermissionMode::Plan,
+            crate::models::PermissionMode::Manual,
+        ] {
+            let (readonly_sb, _) = sb.for_mode(mode);
+            assert!(readonly_sb.policy.write_paths.is_empty() && !readonly_sb.policy.run_shell);
+            let (tx, _rx) = mpsc::channel(16);
+            let err = dispatch_openai_compat_pooled_with_pool(
+                &pool,
+                &runner,
+                "amp",
+                "default",
+                "",
+                "probe",
+                &readonly_sb,
+                tx,
+                CancellationToken::new(),
+            )
+            .await
+            .err()
+            .expect("read-only HTTP pool path must fail closed");
+            assert!(
+                err.to_string()
+                    .contains("Unsupported read-only HTTP daemon turn"),
+                "unexpected error: {err}"
+            );
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(pool.spawn_count(), 0);
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+
+        // Direct daemon launch must also fail closed for read-only OpenAiCompatHttp.
+        let direct_pool =
+            WorkspaceDaemonPool::with_launcher(Arc::new(|key, sandbox, runner, run_id| {
+                launch_generic_protocol_daemon_with_args(
+                    key,
+                    sandbox,
+                    runner,
+                    run_id,
+                    DaemonProtocol::OpenAiCompatHttp,
+                    Some(vec!["--port".to_string(), "{port}".to_string()]),
+                )
+            }));
+        let (readonly_sb, _) = sb.for_mode(crate::models::PermissionMode::Plan);
+        let key = PoolKey::for_runtime("amp", &ws, readonly_sb.network_mode, &readonly_sb.policy);
+        let err = direct_pool
+            .get_or_start(&key, &readonly_sb, &runner)
+            .await
+            .err()
+            .expect("read-only HTTP pool path must fail closed");
+        assert!(
+            err.to_string()
+                .contains("Unsupported read-only HTTP daemon launch"),
+            "unexpected launch error: {err}"
+        );
+        assert_eq!(direct_pool.spawn_count(), 0);
+
+        // Positive control: authorized Builder (FullAccess and AutoAcceptEdits) still succeeds.
+        for mode in [
+            crate::models::PermissionMode::FullAccess,
+            crate::models::PermissionMode::AutoAcceptEdits,
+        ] {
+            let (builder_sb, _) = sb.for_mode(mode);
+            assert!(!builder_sb.policy.write_paths.is_empty());
+            let (tx, _rx) = mpsc::channel(16);
+            let out = dispatch_openai_compat_pooled_with_pool(
+                &pool,
+                &runner,
+                "amp",
+                "default",
+                "",
+                "build",
+                &builder_sb,
+                tx,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+            match out {
+                PoolDispatchOutcome::Done(text) => assert_eq!(text, "hello from http pool"),
+                PoolDispatchOutcome::Unavailable(reason) => {
+                    panic!("authorized builder unexpectedly unavailable: {reason}");
+                }
+            }
+        }
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        pool.shutdown_all().await;
         let _ = std::fs::remove_dir_all(&ws);
     }
 
@@ -3133,10 +3281,7 @@ for raw in sys.stdin:
         send({"jsonrpc": "2.0", "id": mid, "result": {}})
 "#;
         let script = write_python_script(&ws, "fake_acp_daemon.py", acp_script);
-        let runtime = format!(
-            "warden-acp-{}",
-            &uuid::Uuid::new_v4().simple().to_string()[..8]
-        );
+        let runtime = "goose".to_string();
         let _override_guard = TestBinOverrideGuard::insert(runtime.clone(), script);
         let pool = WorkspaceDaemonPool::with_launcher(Arc::new(|key, sandbox, runner, run_id| {
             launch_generic_protocol_daemon_with_args(
@@ -3189,7 +3334,11 @@ for raw in sys.stdin:
             "second turn must reuse the real ACP daemon"
         );
         let key = PoolKey::for_runtime(&runtime, &ws, SandboxNetworkMode::Dev, &policy);
-        let daemon = pool.get_or_start(&key, &sb, &runner).await.unwrap();
+        let scoped = sb
+            .for_mode(crate::models::PermissionMode::AutoAcceptEdits)
+            .0;
+        let key = PoolKey::for_runtime(&key.runtime_id, &ws, key.network_mode, &scoped.policy);
+        let daemon = pool.get_or_start(&key, &scoped, &runner).await.unwrap();
         let pid = daemon.pid;
         assert!(pid > 0);
         assert!(daemon.is_alive());
@@ -3274,10 +3423,7 @@ class Handler(BaseHTTPRequestHandler):
 ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
 "#;
         let script = write_python_script(&ws, "fake_openai_daemon.py", http_script);
-        let runtime = format!(
-            "warden-openai-{}",
-            &uuid::Uuid::new_v4().simple().to_string()[..8]
-        );
+        let runtime = "amp".to_string();
         let _override_guard = TestBinOverrideGuard::insert(runtime.clone(), script);
         let pool = WorkspaceDaemonPool::with_launcher(Arc::new(|key, sandbox, runner, run_id| {
             launch_generic_protocol_daemon_with_args(
@@ -3289,6 +3435,33 @@ ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
                 Some(vec!["--port".to_string(), "{port}".to_string()]),
             )
         }));
+
+        let (readonly_sb, _) = sb.for_mode(crate::models::PermissionMode::Plan);
+        let (tx, _rx) = mpsc::channel(16);
+        let err = dispatch_openai_compat_pooled_with_pool(
+            &pool,
+            &runner,
+            &runtime,
+            "real-model",
+            "be brief",
+            "plan probe",
+            &readonly_sb,
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .err()
+        .expect("read-only real Warden HTTP pool must fail closed");
+        assert!(
+            err.to_string()
+                .contains("Unsupported read-only HTTP daemon turn"),
+            "read-only real Warden HTTP pool must fail closed: {err}"
+        );
+        assert_eq!(
+            pool.spawn_count(),
+            0,
+            "denied read-only HTTP turn must not spawn a daemon"
+        );
 
         for turn in 0..2 {
             let (tx, mut rx) = mpsc::channel(64);
@@ -3412,6 +3585,11 @@ ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
         );
         assert!(escape.get("error").is_some());
 
+        let missing = ws.with_extension("unrelated");
+        std::os::unix::fs::symlink(&missing, ws.join("link")).unwrap();
+        assert!(open_acp_file(&ws, "link", true).is_err());
+        assert!(!missing.exists());
+        assert!(open_acp_file(&ws, ".env", true).is_err());
         // session/request_permission honors allow_write vs allow_shell.
         let shell_req = json!({
             "toolCall": { "kind": "execute", "title": "cargo test" },
