@@ -1528,7 +1528,7 @@ fn apply_runtime_profile(
     let home = dirs::home_dir();
 
     // Cache static runtime mount profiles per `(runtime, bin_path, PATH)` so per-turn launches don't
-    // repeatedly probe PATH + canonicalize dozens of toolchain/interpreter ancestors, while a PATH
+    // repeatedly probe PATH and resolve executable mounts, while a PATH
     // change immediately misses the cache instead of reusing stale interpreter mounts.
     let path_env = std::env::var("PATH").unwrap_or_default();
     let cache_key = runtime_mount_cache_key(rt_lower, bin_path, &path_env);
@@ -1538,8 +1538,7 @@ fn apply_runtime_profile(
     {
         cached.paths.clone()
     } else {
-        // Binary + its install prefix (mise / nvm / bun / pnpm / ~/.local) + runtime interpreters
-        // (node / bun / python3) must be readable; `$HOME` itself and secret dirs never are.
+        // Keep the system paths needed by the loader and TLS stack.
         let mut readable: Vec<PathBuf> = [
             "/bin",
             "/sbin",
@@ -1556,76 +1555,28 @@ fn apply_runtime_profile(
         })
         .collect();
 
-        let push_canonical_ancestors = |target: &Path, out: &mut Vec<PathBuf>| {
-            let resolved = std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
-            if resolved.starts_with("/tmp") || resolved.starts_with("/var/tmp") {
-                out.push(resolved);
-                return;
-            }
-            for anc in resolved.ancestors().skip(1).take(5) {
-                if anc.parent().is_none()
-                    || anc == Path::new("/tmp")
-                    || anc == Path::new("/var/tmp")
-                    || matches!(
-                        anc.to_str(),
-                        Some("/home" | "/Users" | "/opt" | "/var" | "/srv")
-                    )
-                {
-                    break;
-                }
-                // Never over-mount `$HOME` or broad XDG roots (`~/.local`, `~/.local/share`, `~/.config`, `~/.cache`)
-                // which could expose unrelated user secrets such as `~/.local/share/keyrings`.
-                if let Some(ref h) = home
-                    && (anc == h.as_path()
-                        || anc == h.join(".local").as_path()
-                        || anc == h.join(".local/share").as_path()
-                        || anc == h.join(".config").as_path()
-                        || anc == h.join(".cache").as_path())
-                {
-                    break;
-                }
-                if anc.exists()
-                    && let Some(clean) = canonicalize_mount_path(anc)
-                {
-                    out.push(clean);
-                }
-            }
-        };
-
-        // Only mount canonicalized existing ancestors of `real_bin` (never raw symlinked paths, `/` or `$HOME`).
-        push_canonical_ancestors(bin_path, &mut readable);
-
-        // Mount common user toolchain prefixes read-only (never `$HOME` itself, never secret dirs)
-        // so `#!/usr/bin/env node`, `bun`, `mise` shims, `nvm`, and `cargo` binaries work inside bwrap.
-        if let Some(ref h) = home {
-            for rel in [
-                ".local/share/mise",
-                ".config/mise",
-                ".cache/mise",
-                ".config/nvm",
-                ".nvm",
-                ".bun",
-                ".local/bin",
-                ".local/share/pnpm",
-                ".npm-global",
-                ".cargo/bin",
-                ".fnm",
-                ".volta",
-                ".asdf",
-            ] {
-                let p = h.join(rel);
-                if p.exists()
-                    && let Some(clean) = canonicalize_mount_path(&p)
-                {
-                    readable.push(clean);
-                }
-            }
-        }
-
-        // Also include canonicalized install prefixes of core script interpreters found on PATH
-        for interp in ["node", "bun", "python3"] {
-            if let Some(interp_bin) = find_in_path(interp) {
-                push_canonical_ancestors(&interp_bin, &mut readable);
+        // PATH may refer to a different account's installation. A binary does not
+        // authorize its parent directories. Include its own npm package for JS entrypoints.
+        for target in std::iter::once(bin_path.to_owned()).chain(
+            ["node", "bun", "python3"]
+                .into_iter()
+                .filter_map(find_in_path),
+        ) {
+            if let Ok(resolved) = target.canonicalize()
+                && resolved.is_file()
+            {
+                let package = resolved.ancestors().skip(1).find(|p| {
+                    p.parent().is_some_and(|parent| {
+                        parent.ends_with("node_modules")
+                            || (parent
+                                .file_name()
+                                .is_some_and(|n| n.as_encoded_bytes().starts_with(b"@"))
+                                && parent
+                                    .parent()
+                                    .is_some_and(|root| root.ends_with("node_modules")))
+                    }) && p.join("package.json").is_file()
+                });
+                readable.push(package.unwrap_or(&resolved).to_owned());
             }
         }
 
@@ -1651,7 +1602,9 @@ fn apply_runtime_profile(
     };
 
     for clean in static_readable {
-        if !spec.read_paths.contains(&clean) {
+        if (!clean.exists() || canonicalize_mount_path(&clean).as_ref() == Some(&clean))
+            && !spec.read_paths.contains(&clean)
+        {
             spec.read_paths.push(clean);
         }
     }
@@ -5900,6 +5853,9 @@ exec "$@"
             "PATH change reused stale mount entry"
         );
         assert!(spec.read_paths.contains(&canonical_binary));
+        assert!(!spec.read_paths.contains(&bin_dir));
+        assert!(!spec.read_paths.contains(&base.join("toolchain")));
+        assert!(!spec.read_paths.contains(&PathBuf::from("/tmp")));
 
         // A cached entry for the current PATH is reused until its TTL expires.
         let path_env = std::env::var("PATH").unwrap_or_default();
