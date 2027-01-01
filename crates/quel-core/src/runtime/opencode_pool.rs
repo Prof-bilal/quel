@@ -83,39 +83,9 @@ fn real_launch_daemon(
         let port = pick_free_port()?;
         let password = random_password();
 
-        // Place the bridge socket in a dedicated per-run 0700 directory under Quel's state home
-        // (never in shared `~/.cache/opencode` where sibling sandboxes could see or tamper with it, N4).
-        let state_base = std::env::var_os("XDG_STATE_HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| dirs::home_dir().map(|h| h.join(".local/state")))
-            .unwrap_or_else(|| std::env::temp_dir().join("quel-state"));
-        let socket_dir = state_base.join("quel").join("pool-sockets").join(&run_id);
-        std::fs::create_dir_all(&socket_dir)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&socket_dir, std::fs::Permissions::from_mode(0o700));
-        }
-        let socket_path = socket_dir.join("bridge.sock");
-        if let Ok(meta) = std::fs::symlink_metadata(&socket_path) {
-            if meta.file_type().is_symlink() {
-                anyhow::bail!("refusing to follow symlink at {}", socket_path.display());
-            }
-            let _ = std::fs::remove_file(&socket_path);
-        }
-
+        let state = super::LaunchState::new("opencode")?;
+        let socket_path = state.path().join("bridge.sock");
         let mut spec = sandbox.policy.clone();
-        // Host `~/.local/share/opencode` is always mounted read-only (F2); give read-only turns
-        // an in-memory DB and writable turns an isolated DB under `~/.local/state/opencode`.
-        let read_only_turn = spec.write_paths.is_empty() && !spec.run_shell;
-        let opencode_db_val = if read_only_turn {
-            ":memory:".to_string()
-        } else {
-            let db_dir = state_base.join("opencode");
-            let _ = std::fs::create_dir_all(&db_dir);
-            db_dir.join("opencode.db").to_string_lossy().into_owned()
-        };
         spec.mask_secrets = true;
         for mask in WardenRunner::collect_worktree_secret_masks(&key.workspace_root) {
             if !spec.mask_paths.contains(&mask) {
@@ -133,14 +103,6 @@ fn real_launch_daemon(
             std::fs::canonicalize(&opencode_bin).unwrap_or_else(|_| opencode_bin.clone());
         // Apply the exact same opencode runtime mount/egress/env profile as a normal turn.
         super::apply_runtime_profile("opencode", &real_opencode, sandbox.network_mode, &mut spec);
-        if let Some(clean_sock_dir) = canonicalize_mount_path(&socket_dir) {
-            if !spec.read_paths.contains(&clean_sock_dir) {
-                spec.read_paths.push(clean_sock_dir.clone());
-            }
-            if !spec.write_paths.contains(&clean_sock_dir) {
-                spec.write_paths.push(clean_sock_dir);
-            }
-        }
         if !spec.allow_env.iter().any(|e| e == "OPENCODE_DB") {
             spec.allow_env.push("OPENCODE_DB".to_string());
         }
@@ -176,12 +138,9 @@ fn real_launch_daemon(
             "--port".to_string(),
             port.to_string(),
         ];
-        super::apply_build_gate_to_warden_spec(&mut spec);
-        spec.sanitize_mount_paths();
-
+        state.finish(&sandbox, &mut spec, "opencode")?;
         let (mut cmd, policy_path) = runner.build_run_command_presanitized(&run_id, &mut spec)?;
-        cmd.env("OPENCODE_DB", &opencode_db_val);
-        super::apply_build_gate_to_command(&mut cmd);
+        state.configure(&mut cmd, "opencode", &sandbox.policy);
         cmd.current_dir(&key.workspace_root)
             .env("NO_PROXY", "127.0.0.1,localhost,::1")
             .env("no_proxy", "127.0.0.1,localhost,::1")
@@ -328,6 +287,7 @@ fn real_launch_daemon(
             Some(child),
             None,
         );
+        let _ = daemon.launch_state.set(state);
         let alive = daemon.alive_flag();
         let (ready_tx, ready_rx) = oneshot::channel::<()>();
         let sse_task = tokio::spawn(sse_loop(
@@ -896,6 +856,8 @@ pub async fn dispatch_opencode_pooled(
     tx: mpsc::Sender<TurnEvent>,
     cancel: CancellationToken,
 ) -> Result<PoolDispatchOutcome> {
+    let (scoped, permission_mode) = sandbox.for_mode(permission_mode);
+    let sandbox = &scoped;
     let canonical_cwd =
         std::fs::canonicalize(&sandbox.worktree).unwrap_or_else(|_| sandbox.worktree.clone());
     if cancel.is_cancelled() {

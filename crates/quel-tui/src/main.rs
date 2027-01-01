@@ -2013,9 +2013,10 @@ async fn async_main(args: Vec<String>) -> Result<()> {
                                 }
                             }
                         } else {
-                            let sandbox = CliSandbox::new(worktree, warden_policy)
+                            let mut sandbox = CliSandbox::new(worktree, warden_policy)
                                 .allow_unsandboxed(allow_unsandboxed)
                                 .with_network_mode(sandbox_network_mode);
+                            sandbox.pool_owner = format!("{thread_id:?}:{bot_handle:?}");
                             match dispatch_cli_turn_with_mode_and_session(
                                 &runtime,
                                 &model,
