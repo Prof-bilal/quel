@@ -1981,7 +1981,11 @@ impl App {
                     }
                 }
                 KeyCode::Char('y') => {
-                    if self.pending_action_approval.is_some() {
+                    if self
+                        .pending_action_approval
+                        .as_ref()
+                        .is_some_and(|c| c.state.is_blocking_gate())
+                    {
                         self.resolve_inline_action_approval(1);
                     } else {
                         let has_pending = self
@@ -1997,7 +2001,11 @@ impl App {
                     }
                 }
                 KeyCode::Char('a') if matches!(self.state.screen, Screen::Approve) => {
-                    if self.pending_action_approval.is_some() {
+                    if self
+                        .pending_action_approval
+                        .as_ref()
+                        .is_some_and(|c| c.state.is_blocking_gate())
+                    {
                         self.resolve_inline_action_approval(2);
                     }
                 }
@@ -2008,7 +2016,11 @@ impl App {
                     self.copy_full_thread_markdown();
                 }
                 KeyCode::Char('n') => {
-                    if self.pending_action_approval.is_some() {
+                    if self
+                        .pending_action_approval
+                        .as_ref()
+                        .is_some_and(|c| c.state.is_blocking_gate())
+                    {
                         self.begin_reject_with_reason();
                     } else {
                         self.resolve_selected_approval(ApprovalStatus::Rejected);

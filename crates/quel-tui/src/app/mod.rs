@@ -5238,7 +5238,11 @@ impl App {
     }
 
     pub fn begin_reject_with_reason(&mut self) {
-        if self.pending_action_approval.is_some() {
+        if self
+            .pending_action_approval
+            .as_ref()
+            .is_some_and(|c| c.state.is_blocking_gate())
+        {
             self.approval_reject_reason = Some(String::new());
             self.state.status_toast =
                 Some("Reject reason (optional) · Enter to send · n again to skip".into());
@@ -10213,6 +10217,50 @@ mod tests {
         assert!(restarted.pending_action_approval.is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sandbox_inputs_for_enforces_manual_auto_and_full_access_ceilings() {
+        let app = App::new_demo();
+        let cwd = std::env::temp_dir().join("synthetic-manual-ceiling");
+
+        let (_, plan_pol) =
+            app.sandbox_inputs_for("@builder", &cwd, "claude", PermissionMode::Plan, &[]);
+        assert!(plan_pol.write_paths.is_empty() && !plan_pol.run_shell);
+
+        let (_, manual_pol) =
+            app.sandbox_inputs_for("@builder", &cwd, "claude", PermissionMode::Manual, &[]);
+        assert!(
+            manual_pol.write_paths.is_empty() && !manual_pol.run_shell,
+            "Manual mode must never silently grant write or shell powers on external CLIs"
+        );
+
+        let (_, auto_pol) = app.sandbox_inputs_for(
+            "@builder",
+            &cwd,
+            "claude",
+            PermissionMode::AutoAcceptEdits,
+            &[],
+        );
+        assert!(auto_pol.write_paths.contains(&cwd) && !auto_pol.run_shell);
+
+        let (_, full_pol) =
+            app.sandbox_inputs_for("@builder", &cwd, "claude", PermissionMode::FullAccess, &[]);
+        assert!(full_pol.write_paths.contains(&cwd) && full_pol.run_shell);
+
+        // Non-blocking card cannot enter reject-reason input mode.
+        let mut app = App::new_demo();
+        app.pending_action_approval = Some(PendingActionApproval {
+            thread_id: "direct:@builder".into(),
+            bot_handle: "@builder".into(),
+            kind: PendingActionKind::ShellCommand {
+                command: "echo test".into(),
+            },
+            state: quel_core::ApprovalExecutionState::Running,
+            selected: 0,
+        });
+        app.begin_reject_with_reason();
+        assert!(app.approval_reject_reason.is_none());
     }
 
     fn uuid_like() -> String {

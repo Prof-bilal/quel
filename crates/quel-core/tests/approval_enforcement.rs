@@ -1,11 +1,14 @@
 use quel_core::{
-    ApprovalExecutionState, Bot, BotRole, PermissionMode, PoolState, PreExecApproval,
-    ProviderApprovalCapability, Tier1ToolCall, Tier1ToolPolicy, approval_capability_for_runtime,
-    execute_tier1_tool, provider_approval_capability_matrix,
+    ApprovalExecutionState, Bot, BotRole, CliSandbox, PermissionMode, PoolState, PreExecApproval,
+    ProviderApprovalCapability, Tier1ToolCall, Tier1ToolPolicy, WardenPolicySpec, WardenRunner,
+    approval_capability_for_runtime, dispatch_cli_turn_with_runner_and_session, execute_tier1_tool,
+    provider_approval_capability_matrix,
 };
 use serde_json::json;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 fn test_bot(wt: &Path, role: BotRole) -> Bot {
     Bot {
@@ -237,4 +240,55 @@ async fn tier1_enforces_all_permission_modes_and_zero_exec_on_deny_or_cancel() {
         ext_cancelled.approval_state,
         ApprovalExecutionState::Cancelled
     );
+}
+
+#[tokio::test]
+async fn unsupported_providers_fail_closed_in_manual_mode_across_resume_retry_and_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let canary = dir.path().join("canary.txt");
+    std::fs::write(&canary, "untouched\n").unwrap();
+
+    // Builder policy with full write + shell powers: Manual mode MUST still strip them
+    // and refuse providers without a verified read-only planning adapter or ACP gate.
+    let mut policy = WardenPolicySpec::for_worktree(Vec::new(), dir.path().to_path_buf());
+    policy.run_shell = true;
+    let sandbox = CliSandbox::new(dir.path().to_path_buf(), policy);
+    let runner = WardenRunner::new("/nonexistent/warden-fail-closed-check", dir.path());
+
+    for runtime in [
+        "codex", "kiro", "qwen", "grok", "crush", "aider", "goose", "amp", "devin",
+    ] {
+        for (mode, resume) in [
+            (PermissionMode::Manual, None),
+            (PermissionMode::Manual, Some("stale-session-id")),
+            (PermissionMode::Plan, Some("stale-session-id")),
+            // Second retry turn in Manual mode after refusal: must still fail closed.
+            (PermissionMode::Manual, None),
+        ] {
+            let (tx, _rx) = mpsc::channel(8);
+            let err = dispatch_cli_turn_with_runner_and_session(
+                &runner,
+                runtime,
+                "default",
+                "low",
+                "",
+                "modify canary.txt",
+                &sandbox,
+                mode,
+                resume,
+                tx,
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("unsupported provider must fail closed in Manual/Plan mode");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("Unsupported read-only CLI turn")
+                    || msg.contains("Unsupported read-only HTTP daemon turn"),
+                "{runtime} ({mode:?}, resume={resume:?}) must fail closed before spawn, got: {msg}"
+            );
+        }
+    }
+
+    assert_eq!(std::fs::read_to_string(&canary).unwrap(), "untouched\n");
 }

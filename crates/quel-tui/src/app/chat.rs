@@ -1818,8 +1818,10 @@ impl App {
                 p
             }
         };
-        if mode == PermissionMode::Plan {
+        if matches!(mode, PermissionMode::Plan | PermissionMode::Manual) {
             policy.write_paths.clear();
+            policy.run_shell = false;
+        } else if mode == PermissionMode::AutoAcceptEdits {
             policy.run_shell = false;
         }
         let proj_key = cwd.to_string_lossy().into_owned();

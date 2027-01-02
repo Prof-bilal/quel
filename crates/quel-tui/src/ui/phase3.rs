@@ -175,15 +175,14 @@ pub fn render_approve(frame: &mut Frame, app: &App, area: Rect, focused: bool) {
         chunks[1],
     );
 
-    let has_blocking_gate = app
-        .pending_action_approval
-        .as_ref()
-        .is_some_and(|c| c.state.is_blocking_gate())
-        || app
-            .state
+    let has_blocking_gate = if let Some(card) = &app.pending_action_approval {
+        card.state.is_blocking_gate()
+    } else {
+        app.state
             .approvals
             .get(app.state.selected_approval)
-            .is_some_and(|a| a.status == ApprovalStatus::Pending);
+            .is_some_and(|a| a.status == ApprovalStatus::Pending)
+    };
     let actions = if has_blocking_gate {
         Line::from(vec![
             Span::styled(
