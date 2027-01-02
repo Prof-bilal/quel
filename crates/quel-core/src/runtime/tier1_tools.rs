@@ -609,6 +609,70 @@ where
     }
 }
 
+/// Execute one Tier-1 native Rust tool call against a durable `QuelStore` approval ledger.
+/// Atomically claims matching `Once` or `ScopedPersistent` grants bound to `(operation, target,
+/// workspace_root, thread_id, bot.handle, policy.permission_mode, policy_digest)` BEFORE any
+/// mutating or boundary-crossing tool executes. Fails closed on missing/expired/revoked/consumed/
+/// mismatched grants or store errors.
+pub async fn execute_tier1_tool_with_store(
+    store: &crate::store::QuelStore,
+    thread_id: &str,
+    bot: &Bot,
+    policy: &mut Tier1ToolPolicy,
+    call: &Tier1ToolCall,
+    now_unix: i64,
+) -> Tier1ToolOutput {
+    let permission_mode = policy.permission_mode;
+    let ws = crate::security::normalize_approval_workspace(&policy.worktree_root.to_string_lossy());
+    let policy_digest = crate::security::approval_policy_digest(
+        &policy.worktree_root,
+        &bot.handle,
+        permission_mode,
+        policy.allow_edits,
+        policy.allow_shell,
+        &[],
+    );
+    execute_tier1_tool(bot, policy, call, |tool_label, summary| {
+        let (operation, target) = if tool_label.starts_with("read_file") {
+            let path = summary
+                .strip_prefix("External read outside worktree: ")
+                .unwrap_or(summary)
+                .trim()
+                .to_string();
+            (crate::security::ApprovalOperation::ExternalRead, path)
+        } else if tool_label == "edit_patch" {
+            let path = summary
+                .strip_prefix("Edit ")
+                .unwrap_or(summary)
+                .trim()
+                .to_string();
+            (crate::security::ApprovalOperation::FileEdit, path)
+        } else if tool_label == "run_shell" {
+            (
+                crate::security::ApprovalOperation::ShellCommand,
+                summary.trim().to_string(),
+            )
+        } else {
+            return PreExecApproval::Deny(format!("unsupported gated tool `{tool_label}`"));
+        };
+        let ctx = crate::security::ApprovalScopeContext {
+            operation,
+            normalized_target: target,
+            workspace_root: ws.clone(),
+            thread_id: thread_id.to_string(),
+            bot_handle: bot.handle.clone(),
+            permission_mode,
+            policy_digest: policy_digest.clone(),
+        };
+        match crate::security::claim_thread_approval_grant(store, &ctx, now_unix) {
+            Ok(crate::security::GrantCheckOutcome::Authorized { .. }) => PreExecApproval::Allow,
+            Ok(other) => PreExecApproval::Deny(format!("durable approval required ({other:?})")),
+            Err(err) => PreExecApproval::Deny(format!("approval store unavailable: {err}")),
+        }
+    })
+    .await
+}
+
 fn walk_worktree(root: &Path, dir: &Path, visit: &mut impl FnMut(&str)) {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;

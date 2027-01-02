@@ -1806,32 +1806,570 @@ pub(crate) fn is_sensitive_filename(name: &str) -> bool {
         || lower.starts_with("id_ed25519")
 }
 
+/// Schema version for durable typed approval grants.
+/// Legacy records (`schema_version < APPROVAL_POLICY_SCHEMA_VERSION`) are invalidated on load
+/// rather than silently acquiring new privileges without explicit scope bindings.
+pub const APPROVAL_POLICY_SCHEMA_VERSION: u32 = 2;
+
+/// Default TTL (8 hours) for explicit thread-scoped persistent approval grants.
+pub const DEFAULT_SCOPED_GRANT_TTL_SECS: i64 = 8 * 60 * 60;
+
+/// Default TTL (5 minutes) for single-use (`Once`) approval grants.
+pub const DEFAULT_ONCE_GRANT_TTL_SECS: i64 = 5 * 60;
+
+/// Current wall-clock UNIX timestamp in seconds.
+pub fn approval_now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Whether an approval grant is single-use or explicitly persisted for a narrow scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalGrantKind {
+    Once,
+    ScopedPersistent,
+}
+
+/// Typed operation identity bound into every durable approval grant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalOperation {
+    ShellCommand,
+    FileEdit,
+    EgressHost,
+    ExternalRead,
+    CreatePrivilegedBot,
+}
+
+impl ApprovalOperation {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ShellCommand => "shell_command",
+            Self::FileEdit => "file_edit",
+            Self::EgressHost => "egress_host",
+            Self::ExternalRead => "external_read",
+            Self::CreatePrivilegedBot => "create_privileged_bot",
+        }
+    }
+}
+
+/// Explicit, normalized execution context evaluated immediately before allowing an action.
+/// Never derived from LLM summaries, raw prompts, or fuzzy string matches.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalScopeContext {
+    pub operation: ApprovalOperation,
+    pub normalized_target: String,
+    pub workspace_root: String,
+    pub thread_id: String,
+    pub bot_handle: String,
+    pub permission_mode: crate::models::PermissionMode,
+    pub policy_digest: String,
+}
+
+/// Compute a deterministic SHA-256 policy digest binding effective workspace, bot role/powers,
+/// permission mode, and base network policy. Any policy or role change invalidates prior grants.
+pub fn approval_policy_digest(
+    workspace_root: &Path,
+    bot_handle: &str,
+    mode: crate::models::PermissionMode,
+    allow_edits: bool,
+    allow_shell: bool,
+    allow_hosts: &[String],
+) -> String {
+    use sha2::{Digest, Sha256};
+
+    let canon_ws =
+        std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    let mut hosts: Vec<String> = allow_hosts
+        .iter()
+        .map(|h| normalize_egress_domain(h))
+        .filter(|h| !h.is_empty())
+        .collect();
+    hosts.sort();
+    hosts.dedup();
+
+    let mut hasher = Sha256::new();
+    hasher.update(format!("v{APPROVAL_POLICY_SCHEMA_VERSION}\0").as_bytes());
+    hasher.update(canon_ws.to_string_lossy().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(
+        display_bot_handle(bot_handle)
+            .to_ascii_lowercase()
+            .as_bytes(),
+    );
+    hasher.update(b"\0");
+    hasher.update(mode.label().as_bytes());
+    hasher.update(format!("\0edits={allow_edits}\0shell={allow_shell}\0").as_bytes());
+    for h in hosts {
+        hasher.update(h.as_bytes());
+        hasher.update(b",");
+    }
+    format!("{:x}", hasher.finalize())
+}
+
+/// Durable, narrowly scoped approval grant stored in local SQLite (`kv_settings`).
+/// Never stores secrets or raw prompts; `reason` is redacted before storage.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DurableApprovalGrant {
+    pub approval_id: String,
+    pub schema_version: u32,
+    pub kind: ApprovalGrantKind,
+    pub operation: ApprovalOperation,
+    pub normalized_target: String,
+    pub workspace_root: String,
+    pub thread_id: String,
+    pub bot_handle: String,
+    pub permission_mode: crate::models::PermissionMode,
+    pub policy_version: u32,
+    pub policy_digest: String,
+    pub created_at_unix: i64,
+    pub expires_at_unix: i64,
+    pub consumed: bool,
+    pub revoked: bool,
+    pub reason: String,
+}
+
+/// Explicit outcome of checking or atomically claiming a durable approval grant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GrantCheckOutcome {
+    Authorized {
+        approval_id: String,
+        kind: ApprovalGrantKind,
+    },
+    NoMatchingGrant,
+    Expired,
+    Revoked,
+    AlreadyConsumed,
+    PolicyChanged,
+    ScopeMismatch,
+    PermissionCeilingDenied,
+}
+
+impl GrantCheckOutcome {
+    pub fn is_authorized(&self) -> bool {
+        matches!(self, Self::Authorized { .. })
+    }
+}
+
+/// Normalize a workspace root path string consistently for scope comparisons.
+pub fn normalize_approval_workspace(workspace_root: &str) -> String {
+    let trimmed = workspace_root.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    std::fs::canonicalize(trimmed)
+        .unwrap_or_else(|_| PathBuf::from(trimmed))
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn normalize_grant_target(
+    operation: ApprovalOperation,
+    kind: ApprovalGrantKind,
+    raw: &str,
+) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("approval target must not be empty".into());
+    }
+    match operation {
+        ApprovalOperation::ShellCommand => {
+            if command_has_shell_injection(trimmed) {
+                return Err(
+                    "chained or injected shell commands cannot be persisted as scoped grants"
+                        .into(),
+                );
+            }
+            match kind {
+                ApprovalGrantKind::ScopedPersistent => {
+                    safe_command_prefix(trimmed).ok_or_else(|| {
+                        "command is not eligible for persistent prefix allowlisting".to_string()
+                    })
+                }
+                ApprovalGrantKind::Once => Ok(trimmed.to_string()),
+            }
+        }
+        ApprovalOperation::EgressHost => {
+            let host = normalize_egress_domain(trimmed);
+            if host.is_empty() || !is_valid_egress_host(&host) {
+                return Err(format!("invalid egress host `{trimmed}`"));
+            }
+            Ok(host)
+        }
+        ApprovalOperation::FileEdit | ApprovalOperation::ExternalRead => {
+            Ok(std::fs::canonicalize(trimmed)
+                .unwrap_or_else(|_| PathBuf::from(trimmed))
+                .to_string_lossy()
+                .into_owned())
+        }
+        ApprovalOperation::CreatePrivilegedBot => {
+            if kind == ApprovalGrantKind::ScopedPersistent {
+                return Err("privileged bot creation can only be approved once".into());
+            }
+            Ok(display_bot_handle(trimmed).to_ascii_lowercase())
+        }
+    }
+}
+
+fn grant_target_matches(grant: &DurableApprovalGrant, requested_target: &str) -> bool {
+    let req = requested_target.trim();
+    if req.is_empty() {
+        return false;
+    }
+    match grant.operation {
+        ApprovalOperation::ShellCommand => match grant.kind {
+            ApprovalGrantKind::ScopedPersistent => {
+                command_matches_prefix(req, &grant.normalized_target)
+            }
+            ApprovalGrantKind::Once => {
+                !command_has_shell_injection(req) && req == grant.normalized_target
+            }
+        },
+        ApprovalOperation::EgressHost => host_matches_domain(req, &grant.normalized_target),
+        ApprovalOperation::FileEdit | ApprovalOperation::ExternalRead => {
+            let req_norm = std::fs::canonicalize(req)
+                .unwrap_or_else(|_| PathBuf::from(req))
+                .to_string_lossy()
+                .into_owned();
+            req_norm == grant.normalized_target
+        }
+        ApprovalOperation::CreatePrivilegedBot => {
+            display_bot_handle(req).to_ascii_lowercase() == grant.normalized_target
+        }
+    }
+}
+
+fn operation_allowed_by_permission_ceiling(
+    op: ApprovalOperation,
+    mode: crate::models::PermissionMode,
+) -> bool {
+    use crate::models::PermissionMode;
+    match op {
+        ApprovalOperation::ShellCommand | ApprovalOperation::FileEdit => {
+            !matches!(mode, PermissionMode::Plan)
+        }
+        ApprovalOperation::EgressHost
+        | ApprovalOperation::ExternalRead
+        | ApprovalOperation::CreatePrivilegedBot => true,
+    }
+}
+
+fn validate_durable_grant(grant: &DurableApprovalGrant) -> bool {
+    if grant.schema_version != APPROVAL_POLICY_SCHEMA_VERSION
+        || grant.policy_version != APPROVAL_POLICY_SCHEMA_VERSION
+    {
+        return false;
+    }
+    if grant.approval_id.trim().is_empty()
+        || grant.workspace_root.trim().is_empty()
+        || grant.thread_id.trim().is_empty()
+        || grant.bot_handle.trim().is_empty()
+        || grant.policy_digest.trim().is_empty()
+        || grant.normalized_target.trim().is_empty()
+    {
+        return false;
+    }
+    if grant.expires_at_unix <= grant.created_at_unix {
+        return false;
+    }
+    match grant.operation {
+        ApprovalOperation::ShellCommand => match grant.kind {
+            ApprovalGrantKind::ScopedPersistent => {
+                safe_command_prefix(&grant.normalized_target).as_deref()
+                    == Some(grant.normalized_target.as_str())
+            }
+            ApprovalGrantKind::Once => !command_has_shell_injection(&grant.normalized_target),
+        },
+        ApprovalOperation::EgressHost => is_valid_egress_host(&grant.normalized_target),
+        ApprovalOperation::CreatePrivilegedBot => grant.kind == ApprovalGrantKind::Once,
+        ApprovalOperation::FileEdit | ApprovalOperation::ExternalRead => true,
+    }
+}
+
 /// SQLite `kv_settings` key for a thread-scoped Warden allowlist. Never a global policy key.
 pub fn thread_approval_allowlist_kv_key(thread_id: &str) -> String {
     format!("thread_approval_allowlist:{}", thread_id.trim())
 }
 
-/// One scoped auto-approve rule for a single workspace thread.
+/// One legacy scoped auto-approve rule for a single workspace thread.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ThreadAllowRule {
     CommandPrefix { prefix: String },
     EgressDomain { domain: String },
 }
 
-/// In-memory per-thread Warden allowlist. Optionally persisted in `kv_settings` keyed by
-/// `thread_id`. Auto-cleared when the thread is reset or closed. Never mutates global policy.
+/// Per-thread durable Warden approval allowlist persisted in `kv_settings` keyed by `thread_id`.
+/// Binds every durable grant to operation, normalized target, workspace, thread, bot, permission
+/// mode, policy digest, expiry, and single-use consumption/revocation state.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadApprovalAllowlist {
+    #[serde(default)]
+    pub schema_version: u32,
     pub thread_id: String,
+    #[serde(default)]
     pub rules: Vec<ThreadAllowRule>,
+    #[serde(default)]
+    pub grants: Vec<DurableApprovalGrant>,
 }
 
 impl ThreadApprovalAllowlist {
     pub fn new(thread_id: impl Into<String>) -> Self {
         Self {
+            schema_version: APPROVAL_POLICY_SCHEMA_VERSION,
             thread_id: thread_id.into(),
             rules: Vec::new(),
+            grants: Vec::new(),
         }
+    }
+
+    /// Mint and store a narrowly scoped persistent grant for `ctx`.
+    pub fn grant_scoped(
+        &mut self,
+        ctx: &ApprovalScopeContext,
+        reason: &str,
+        ttl_secs: i64,
+        now_unix: i64,
+    ) -> std::result::Result<DurableApprovalGrant, String> {
+        self.insert_grant(
+            ApprovalGrantKind::ScopedPersistent,
+            ctx,
+            reason,
+            ttl_secs,
+            now_unix,
+        )
+    }
+
+    /// Mint and store a single-use (`Once`) grant for `ctx`.
+    pub fn grant_once(
+        &mut self,
+        ctx: &ApprovalScopeContext,
+        reason: &str,
+        ttl_secs: i64,
+        now_unix: i64,
+    ) -> std::result::Result<DurableApprovalGrant, String> {
+        self.insert_grant(ApprovalGrantKind::Once, ctx, reason, ttl_secs, now_unix)
+    }
+
+    fn insert_grant(
+        &mut self,
+        kind: ApprovalGrantKind,
+        ctx: &ApprovalScopeContext,
+        reason: &str,
+        ttl_secs: i64,
+        now_unix: i64,
+    ) -> std::result::Result<DurableApprovalGrant, String> {
+        if ctx.thread_id.trim() != self.thread_id.trim() {
+            return Err("approval grant thread_id does not match allowlist thread".into());
+        }
+        if !operation_allowed_by_permission_ceiling(ctx.operation, ctx.permission_mode) {
+            return Err(format!(
+                "{} cannot be granted in {} mode",
+                ctx.operation.label(),
+                ctx.permission_mode.label()
+            ));
+        }
+        let ws = normalize_approval_workspace(&ctx.workspace_root);
+        if ws.is_empty() {
+            return Err("approval grant requires a canonical workspace_root".into());
+        }
+        let bot = display_bot_handle(&ctx.bot_handle).to_ascii_lowercase();
+        let digest = ctx.policy_digest.trim().to_string();
+        if digest.is_empty() {
+            return Err("approval grant requires a non-empty policy_digest".into());
+        }
+        let normalized_target =
+            normalize_grant_target(ctx.operation, kind, &ctx.normalized_target)?;
+        let ttl = ttl_secs.max(1);
+        let safe_reason = crate::context::redact_secrets(reason.trim())
+            .chars()
+            .take(160)
+            .collect::<String>();
+
+        self.schema_version = APPROVAL_POLICY_SCHEMA_VERSION;
+        // Deduplicate active identical ScopedPersistent grants by refreshing expiry instead of duplicating.
+        if kind == ApprovalGrantKind::ScopedPersistent
+            && let Some(existing) = self.grants.iter_mut().find(|g| {
+                g.kind == ApprovalGrantKind::ScopedPersistent
+                    && !g.revoked
+                    && g.operation == ctx.operation
+                    && g.normalized_target == normalized_target
+                    && g.workspace_root == ws
+                    && g.thread_id == self.thread_id
+                    && g.bot_handle == bot
+                    && g.permission_mode == ctx.permission_mode
+                    && g.policy_digest == digest
+            })
+        {
+            existing.expires_at_unix = now_unix.saturating_add(ttl);
+            if !safe_reason.is_empty() {
+                existing.reason = safe_reason;
+            }
+            return Ok(existing.clone());
+        }
+
+        let grant = DurableApprovalGrant {
+            approval_id: uuid::Uuid::now_v7().to_string(),
+            schema_version: APPROVAL_POLICY_SCHEMA_VERSION,
+            kind,
+            operation: ctx.operation,
+            normalized_target,
+            workspace_root: ws,
+            thread_id: self.thread_id.clone(),
+            bot_handle: bot,
+            permission_mode: ctx.permission_mode,
+            policy_version: APPROVAL_POLICY_SCHEMA_VERSION,
+            policy_digest: digest,
+            created_at_unix: now_unix,
+            expires_at_unix: now_unix.saturating_add(ttl),
+            consumed: false,
+            revoked: false,
+            reason: safe_reason,
+        };
+        self.grants.push(grant.clone());
+        Ok(grant)
+    }
+
+    /// Evaluate whether an active, non-expired, unrevoked grant authorizes `ctx` without consuming.
+    pub fn check_grant(&self, ctx: &ApprovalScopeContext, now_unix: i64) -> GrantCheckOutcome {
+        self.evaluate_grant(ctx, now_unix).0
+    }
+
+    /// Evaluate and (for `ApprovalGrantKind::Once`) atomically mark the matching grant consumed.
+    pub fn claim_grant(&mut self, ctx: &ApprovalScopeContext, now_unix: i64) -> GrantCheckOutcome {
+        let (outcome, matched_idx) = self.evaluate_grant(ctx, now_unix);
+        if let Some(idx) = matched_idx
+            && let Some(grant) = self.grants.get_mut(idx)
+            && grant.kind == ApprovalGrantKind::Once
+        {
+            grant.consumed = true;
+        }
+        outcome
+    }
+
+    fn evaluate_grant(
+        &self,
+        ctx: &ApprovalScopeContext,
+        now_unix: i64,
+    ) -> (GrantCheckOutcome, Option<usize>) {
+        if !operation_allowed_by_permission_ceiling(ctx.operation, ctx.permission_mode) {
+            return (GrantCheckOutcome::PermissionCeilingDenied, None);
+        }
+        if ctx.thread_id.trim() != self.thread_id.trim() {
+            return (GrantCheckOutcome::ScopeMismatch, None);
+        }
+        let ws = normalize_approval_workspace(&ctx.workspace_root);
+        let bot = display_bot_handle(&ctx.bot_handle).to_ascii_lowercase();
+        let digest = ctx.policy_digest.trim();
+        if ws.is_empty() || digest.is_empty() {
+            return (GrantCheckOutcome::ScopeMismatch, None);
+        }
+
+        let mut best_denial = GrantCheckOutcome::NoMatchingGrant;
+        // Prefer ScopedPersistent before Once so persistent grants don't burn a Once token.
+        for preferred_kind in [ApprovalGrantKind::ScopedPersistent, ApprovalGrantKind::Once] {
+            for (idx, grant) in self.grants.iter().enumerate() {
+                if grant.kind != preferred_kind || grant.operation != ctx.operation {
+                    continue;
+                }
+                if !validate_durable_grant(grant) {
+                    continue;
+                }
+                if !grant_target_matches(grant, &ctx.normalized_target) {
+                    continue;
+                }
+                if grant.workspace_root != ws
+                    || grant.thread_id != self.thread_id
+                    || grant.bot_handle != bot
+                    || grant.permission_mode != ctx.permission_mode
+                {
+                    if best_denial == GrantCheckOutcome::NoMatchingGrant {
+                        best_denial = GrantCheckOutcome::ScopeMismatch;
+                    }
+                    continue;
+                }
+                if grant.policy_digest != digest {
+                    best_denial = GrantCheckOutcome::PolicyChanged;
+                    continue;
+                }
+                if grant.revoked {
+                    best_denial = GrantCheckOutcome::Revoked;
+                    continue;
+                }
+                if grant.consumed {
+                    best_denial = GrantCheckOutcome::AlreadyConsumed;
+                    continue;
+                }
+                if now_unix >= grant.expires_at_unix {
+                    best_denial = GrantCheckOutcome::Expired;
+                    continue;
+                }
+                return (
+                    GrantCheckOutcome::Authorized {
+                        approval_id: grant.approval_id.clone(),
+                        kind: grant.kind,
+                    },
+                    Some(idx),
+                );
+            }
+        }
+        (best_denial, None)
+    }
+
+    /// Revoke a specific grant by `approval_id`. Returns `true` if found and revoked.
+    pub fn revoke_grant(&mut self, approval_id: &str) -> bool {
+        if let Some(g) = self
+            .grants
+            .iter_mut()
+            .find(|g| g.approval_id == approval_id)
+        {
+            g.revoked = true;
+            return true;
+        }
+        false
+    }
+
+    /// Revoke every durable grant in this thread allowlist.
+    pub fn revoke_all(&mut self) {
+        for g in &mut self.grants {
+            g.revoked = true;
+        }
+        self.rules.clear();
+    }
+
+    /// Return active, non-expired, scope-matched egress domains for the exact workspace/bot/mode/policy.
+    pub fn active_egress_domains(
+        &self,
+        workspace_root: &str,
+        bot_handle: &str,
+        mode: crate::models::PermissionMode,
+        policy_digest: &str,
+        now_unix: i64,
+    ) -> Vec<String> {
+        let ws = normalize_approval_workspace(workspace_root);
+        let bot = display_bot_handle(bot_handle).to_ascii_lowercase();
+        let digest = policy_digest.trim();
+        let mut out = Vec::new();
+        for g in &self.grants {
+            if g.operation == ApprovalOperation::EgressHost
+                && g.kind == ApprovalGrantKind::ScopedPersistent
+                && validate_durable_grant(g)
+                && !g.revoked
+                && !g.consumed
+                && now_unix < g.expires_at_unix
+                && g.workspace_root == ws
+                && g.thread_id == self.thread_id
+                && g.bot_handle == bot
+                && g.permission_mode == mode
+                && g.policy_digest == digest
+                && !out.contains(&g.normalized_target)
+            {
+                out.push(g.normalized_target.clone());
+            }
+        }
+        out
     }
 
     pub fn add_command_prefix(&mut self, prefix: &str) -> bool {
@@ -1871,6 +2409,19 @@ impl ThreadApprovalAllowlist {
         if command_has_shell_injection(cmd) {
             return false;
         }
+        let now = approval_now_unix();
+        let grant_hit = self.grants.iter().any(|g| {
+            g.operation == ApprovalOperation::ShellCommand
+                && g.kind == ApprovalGrantKind::ScopedPersistent
+                && validate_durable_grant(g)
+                && !g.revoked
+                && !g.consumed
+                && now < g.expires_at_unix
+                && grant_target_matches(g, cmd)
+        });
+        if grant_hit {
+            return true;
+        }
         self.rules.iter().any(|rule| match rule {
             ThreadAllowRule::CommandPrefix { prefix } => command_matches_prefix(cmd, prefix),
             ThreadAllowRule::EgressDomain { .. } => false,
@@ -1882,6 +2433,19 @@ impl ThreadApprovalAllowlist {
         let host = normalize_egress_domain(domain);
         if host.is_empty() {
             return false;
+        }
+        let now = approval_now_unix();
+        let grant_hit = self.grants.iter().any(|g| {
+            g.operation == ApprovalOperation::EgressHost
+                && g.kind == ApprovalGrantKind::ScopedPersistent
+                && validate_durable_grant(g)
+                && !g.revoked
+                && !g.consumed
+                && now < g.expires_at_unix
+                && host_matches_domain(&host, &g.normalized_target)
+        });
+        if grant_hit {
+            return true;
         }
         self.rules.iter().any(|rule| match rule {
             ThreadAllowRule::EgressDomain { domain } => host_matches_domain(&host, domain),
@@ -2175,7 +2739,10 @@ fn classify_exec_blast_radius(cmd: &str) -> BlastRadius {
     BlastRadius::ReadOnly
 }
 
-/// Load a persisted thread allowlist from `kv_settings`. Missing/invalid data yields an empty list.
+/// Load a persisted thread allowlist from `kv_settings`.
+/// Conservative migration: malformed JSON or legacy records (`schema_version < 2`) fail closed
+/// and return an empty v2 allowlist so incomplete/unscoped legacy entries never silently grant
+/// privileges after upgrade.
 pub fn load_thread_approval_allowlist(
     store: &crate::store::QuelStore,
     thread_id: &str,
@@ -2184,8 +2751,17 @@ pub fn load_thread_approval_allowlist(
     let Ok(Some(raw)) = store.get_setting(&key) else {
         return ThreadApprovalAllowlist::new(thread_id);
     };
-    match serde_json::from_str::<ThreadApprovalAllowlist>(&raw) {
+    parse_thread_approval_allowlist(thread_id, &raw)
+}
+
+fn parse_thread_approval_allowlist(thread_id: &str, raw: &str) -> ThreadApprovalAllowlist {
+    match serde_json::from_str::<ThreadApprovalAllowlist>(raw) {
         Ok(mut list) => {
+            if list.schema_version < APPROVAL_POLICY_SCHEMA_VERSION {
+                // Conservative migration: do not upgrade untyped/unscoped legacy rules.
+                return ThreadApprovalAllowlist::new(thread_id);
+            }
+            list.schema_version = APPROVAL_POLICY_SCHEMA_VERSION;
             list.thread_id = thread_id.to_string();
             list.rules.retain(|rule| match rule {
                 ThreadAllowRule::CommandPrefix { prefix } => {
@@ -2193,6 +2769,8 @@ pub fn load_thread_approval_allowlist(
                 }
                 ThreadAllowRule::EgressDomain { domain } => is_valid_egress_host(domain),
             });
+            list.grants
+                .retain(|g| g.thread_id == thread_id && validate_durable_grant(g));
             list
         }
         Err(_) => ThreadApprovalAllowlist::new(thread_id),
@@ -2204,9 +2782,42 @@ pub fn save_thread_approval_allowlist(
     store: &crate::store::QuelStore,
     list: &ThreadApprovalAllowlist,
 ) -> Result<()> {
-    let key = thread_approval_allowlist_kv_key(&list.thread_id);
-    let serialized = serde_json::to_string(list)?;
+    let mut to_save = list.clone();
+    to_save.schema_version = APPROVAL_POLICY_SCHEMA_VERSION;
+    let key = thread_approval_allowlist_kv_key(&to_save.thread_id);
+    let serialized = serde_json::to_string(&to_save)?;
     store.set_setting(&key, &serialized)
+}
+
+/// Atomically evaluate and (for `ApprovalGrantKind::Once`) consume a durable grant inside a
+/// SQLite `BEGIN IMMEDIATE` transaction so concurrent duplicate requests cannot double-consume.
+pub fn claim_thread_approval_grant(
+    store: &crate::store::QuelStore,
+    ctx: &ApprovalScopeContext,
+    now_unix: i64,
+) -> Result<GrantCheckOutcome> {
+    let key = thread_approval_allowlist_kv_key(&ctx.thread_id);
+    store.update_setting_atomic(&key, |raw| {
+        let Some(raw) = raw else {
+            let empty = ThreadApprovalAllowlist::new(&ctx.thread_id);
+            return Ok((None, empty.check_grant(ctx, now_unix)));
+        };
+        let mut list = parse_thread_approval_allowlist(&ctx.thread_id, &raw);
+        let outcome = list.claim_grant(ctx, now_unix);
+        let should_persist = matches!(
+            outcome,
+            GrantCheckOutcome::Authorized {
+                kind: ApprovalGrantKind::Once,
+                ..
+            }
+        );
+        let next_raw = if should_persist {
+            Some(serde_json::to_string(&list)?)
+        } else {
+            None
+        };
+        Ok((next_raw, outcome))
+    })
 }
 
 /// Drop a thread allowlist from memory-facing callers and `kv_settings`.

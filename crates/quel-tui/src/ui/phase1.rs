@@ -1686,6 +1686,18 @@ fn push_inline_action_approval_card<'a>(
             Style::default().fg(theme::PRIMARY),
         )));
     }
+    let scope_ws = app
+        .active_project_dir()
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "workspace".into());
+    lines.push(Line::from(Span::styled(
+        format!(
+            "  Scope: {} · {} · [a] expires in 8h",
+            card.thread_id, scope_ws
+        ),
+        theme::muted_style(),
+    )));
     if app.approval_diff_open {
         lines.push(Line::from(Span::styled(
             "  Unified diff",
