@@ -5014,7 +5014,13 @@ impl App {
         bot_handle: &str,
         mode: PermissionMode,
     ) -> Vec<String> {
-        let Some(list) = self.thread_allowlists.get(thread_id) else {
+        let loaded_from_store;
+        let list = if let Some(cached) = self.thread_allowlists.get(thread_id) {
+            cached
+        } else if let Some(store) = &self.store {
+            loaded_from_store = store.load_thread_approval_allowlist(thread_id);
+            &loaded_from_store
+        } else {
             return Vec::new();
         };
         let (allow_edits, allow_shell) = self.bot_powers_for_handle(bot_handle);
@@ -10524,6 +10530,22 @@ mod tests {
             test_bot("@bot1", BotRole::CodingBuilder),
             test_bot("@bot2", BotRole::CodingBuilder),
         ];
+        // Verify persisted egress grant is loaded directly from SQLite before any in-memory lookup.
+        assert!(
+            restarted
+                .active_thread_egress_hosts(&tid1, &ws_a, "@bot1", PermissionMode::Manual)
+                .contains(&"docs.rs".to_string())
+        );
+        assert!(
+            restarted
+                .active_thread_egress_hosts("direct:@bot2", &ws_a, "@bot2", PermissionMode::Manual)
+                .is_empty()
+        );
+        assert!(
+            restarted
+                .active_thread_egress_hosts(&tid1, &ws_b, "@bot1", PermissionMode::Manual)
+                .is_empty()
+        );
         let probe_kind = PendingActionKind::ShellCommand {
             command: "cargo test -p quel-tui".into(),
         };
