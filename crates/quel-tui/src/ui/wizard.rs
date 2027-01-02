@@ -7,16 +7,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph, Wrap};
 
-const STEP_LABELS: &[&str] = &[
-    "1. Role",
-    "2. Identity",
-    "3. Rules",
-    "4. Brain",
-    "5. Skills",
-    "6. Warden",
-    "7. Avatar",
-    "8. Spawn",
-];
+const STEP_LABELS: &[&str] = &["1. Name", "2. Avatar", "3. Warden"];
 
 pub fn render_create_bot_modal(
     frame: &mut Frame,
@@ -110,27 +101,21 @@ pub fn render_create_bot_modal(
     }
 
     match w.step {
-        0 => render_step_role(frame, w, chunks[1]),
-        1 => render_step_identity(frame, w, chunks[1], btn_browse),
-        2 => render_step_rules(frame, w, chunks[1]),
-        3 => render_step_brain(frame, w, chunks[1]),
-        4 => render_step_skills(frame, w, chunks[1]),
-        5 => render_step_warden(frame, w, chunks[1]),
-        6 => render_step_avatar(frame, w, chunks[1]),
-        _ => render_step_confirm(frame, w, chunks[1]),
+        0 => render_step_identity(frame, w, chunks[1], btn_browse),
+        1 => render_step_avatar(frame, w, chunks[1]),
+        _ => render_step_warden(frame, w, chunks[1]),
     }
 
     let footer = match w.step {
-        3 => " ↑↓ Provider · ←→ Model · e Effort · Enter/Tab Next · Shift+Tab Back · Esc Cancel",
-        4 => {
-            " ↑↓ Move · Space Toggle Skill ($skill) · Enter/Tab Next · Shift+Tab Back · Esc Cancel"
+        0 => {
+            " Type Name (auto @handle) · ↑↓ Optional @Handle/Worktree · Enter/Tab Next · Esc Cancel"
         }
-        5 => " ↑↓ Move · Space Toggle Permission · Enter/Tab Next · Shift+Tab Back · Esc Cancel",
-        6 => {
+        1 => {
             " ↑↓/←→ Pick Avatar · Type Custom Glyph · Enter/Tab Next · Shift+Tab Back · Esc Cancel"
         }
-        7 => " Enter / y: Confirm & Spawn Bot · Shift+Tab Back · Esc Cancel",
-        _ => " ↑↓ / Type to edit · Enter / Tab Next · Shift+Tab Back · Esc Cancel",
+        _ => {
+            " ↑↓ Move · Space Toggle Permission · r Role Preset · c Compute · Enter/y Spawn · Shift+Tab Back · Esc Cancel"
+        }
     };
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(footer, theme::muted_style()))),
@@ -138,6 +123,7 @@ pub fn render_create_bot_modal(
     );
 }
 
+#[allow(dead_code)]
 fn render_step_role(frame: &mut Frame, w: &CreateBotWizard, area: Rect) {
     let mut lines = vec![
         Line::from(Span::styled(
@@ -235,6 +221,7 @@ fn render_step_identity(
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
 }
 
+#[allow(dead_code)]
 fn render_step_rules(frame: &mut Frame, w: &CreateBotWizard, area: Rect) {
     let mut lines = vec![
         Line::from(Span::styled(
@@ -257,6 +244,7 @@ fn render_step_rules(frame: &mut Frame, w: &CreateBotWizard, area: Rect) {
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
 }
 
+#[allow(dead_code)]
 fn render_step_brain(frame: &mut Frame, w: &CreateBotWizard, area: Rect) {
     let mut lines = vec![
         Line::from(Span::styled(
@@ -317,6 +305,7 @@ fn render_step_brain(frame: &mut Frame, w: &CreateBotWizard, area: Rect) {
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
 }
 
+#[allow(dead_code)]
 fn render_step_skills(frame: &mut Frame, w: &CreateBotWizard, area: Rect) {
     let mut lines = vec![
         Line::from(Span::styled(
@@ -504,6 +493,7 @@ fn render_step_avatar(frame: &mut Frame, w: &CreateBotWizard, area: Rect) {
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
 }
 
+#[allow(dead_code)]
 fn render_step_confirm(frame: &mut Frame, w: &CreateBotWizard, area: Rect) {
     let preview_glyph = if w.avatar.trim().is_empty() {
         w.role().default_avatar_for_bot(&w.handle)

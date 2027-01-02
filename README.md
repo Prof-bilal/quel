@@ -56,7 +56,7 @@ Some secondary screens are early versions of planned modules. See [Roadmap](#und
 
 ### Warden sandbox
 
-Quel refuses to launch CLI agent turns without Warden unless the user explicitly opts out with `--allow-unsandboxed` or `QUEL_ALLOW_UNSANDBOXED=1`.
+Quel refuses to launch CLI agent turns without Warden.
 
 - **Fail-closed by default:** missing or unready Warden blocks agent launch.
 - **Allowlist filesystem policy:** mounts and write paths are canonicalized and sanitized. Parent traversal, sensitive filenames, and symlinks to secret targets are rejected.
@@ -65,7 +65,7 @@ Quel refuses to launch CLI agent turns without Warden unless the user explicitly
 - **Network modes:** `Dev` is the default and allows standard package registries, VCS, and common LLM/media HTTPS hosts while keeping filesystem isolation strict. `Strict` is opt-in with `/sandbox strict` and allows only the active runtime's hosts plus saved workspace overrides.
 - **Workspace egress controls:** `/sandbox hosts` lists saved hosts. `/sandbox clear` removes them.
 - **Limits:** default per-turn timeout is 3600 seconds; per-policy memory limits default to 2048 MB (3072 MB for video-enabled bots).
-- **No stealth bypass:** unsandboxed mode shows a clear warning in the UI.
+- **Runtime state** lives in a private directory for the lifetime of each command or pooled daemon.
 
 ### Local and cloud providers
 
@@ -120,7 +120,7 @@ default_model = "claude-sonnet-4-6"
 models = ["claude-sonnet-4-6"]
 ```
 
-`agents.toml` schema: `id` (required), `name` (optional), `binary` (required path or name on `PATH`), `args` (optional; defaults to `["{{prompt}}"]`), `resume_args` (optional; used when resuming a session), `models_cmd` (optional argv for live model sync), `output_mode` (optional: `text`, `ndjson`, or `acp`; defaults to `text`), `allow_hosts` (optional host/wildcard list added to the Warden allowlist), and `config_dirs` (optional list of paths such as `~/.aider`, mounted read/write inside Warden). Placeholders `{{prompt}}`, `{{model}}`, `{{cwd}}`, and `{{session_id}}` are replaced literally inside each argv element; no shell is used. Custom agents receive no extra environment variables, and Warden still blocks `~/.ssh`, `~/.gnupg`, `~/.aws`, and `.env` files.
+`agents.toml` schema: `id` (required), `name` (optional), `binary` (required path or name on `PATH`), `args` (optional; defaults to `["{{prompt}}"]`), `resume_args` (optional; used when resuming a session), `models_cmd` (optional argv for live model sync), `output_mode` (optional: `text`, `ndjson`, or `acp`; defaults to `text`), `allow_hosts` (optional host/wildcard list added to the Warden allowlist), and `config_dirs` (optional read-only directories `~/.<id>` and `~/.config/<id>`, such as `~/.aider`). Placeholders `{{prompt}}`, `{{model}}`, `{{cwd}}`, and `{{session_id}}` are replaced literally inside each argv element; no shell is used. Custom agents receive no extra environment variables, and Warden still blocks `~/.ssh`, `~/.gnupg`, `~/.aws`, and `.env` files.
 
 <!-- docs:agents.toml -->
 ```toml
@@ -230,7 +230,7 @@ cargo run -p quel-tui -- box cloud-init          # Oracle/VPS cloud-init helper
 cargo run -p quel-tui -- --run-job <job-id>      # one-shot scheduled job runner
 ```
 
-`--allow-unsandboxed` and `QUEL_ALLOW_UNSANDBOXED=1` exist only as explicit escape hatches when Warden is unavailable. Do not use them for normal work.
+Legacy `--allow-unsandboxed` and `QUEL_ALLOW_UNSANDBOXED=1` settings cannot bypass Warden for CLI turns.
 
 ### Useful controls
 

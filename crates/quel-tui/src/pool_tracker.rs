@@ -9,14 +9,27 @@
 //! No polling: the only timer is a one-shot deadline for the next Warm -> Cold transition.
 
 use quel_core::{Bot, PoolState};
-use quel_mux::{CgroupCaps, MemoryPressure, WorkerEntry, WorkerPool, WorkerTier};
+use quel_mux::{
+    CgroupCaps, MemoryPressure, MemorySource, ProcessTreeMemory, WorkerEntry, WorkerPool,
+    WorkerTier,
+};
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TrackedPid {
+    pid: u32,
+    start_time: Option<u64>,
+}
 
 pub struct PoolTracker {
     pool: WorkerPool,
     caps: CgroupCaps,
-    pids: HashMap<String, u32>,
+    pids: HashMap<String, TrackedPid>,
+    mem_readings: HashMap<String, ProcessTreeMemory>,
+    last_pressure: Option<MemoryPressure>,
+    next_sample_epoch: u64,
+    last_applied_epoch: u64,
 }
 
 impl PoolTracker {
@@ -26,7 +39,15 @@ impl PoolTracker {
             pool: WorkerPool::new(&caps),
             caps,
             pids: HashMap::new(),
+            mem_readings: HashMap::new(),
+            last_pressure: None,
+            next_sample_epoch: 0,
+            last_applied_epoch: 0,
         }
+    }
+
+    pub fn update_host_pressure(&mut self, pressure: MemoryPressure) {
+        self.last_pressure = Some(pressure);
     }
 
     pub fn caps(&self) -> &CgroupCaps {
@@ -34,7 +55,17 @@ impl PoolTracker {
     }
 
     pub fn set_pid(&mut self, handle: &str, pid: u32) {
-        self.pids.insert(handle.to_string(), pid);
+        self.set_pid_with_start_time(handle, pid, quel_mux::read_pid_start_time(pid));
+    }
+
+    pub fn set_pid_with_start_time(&mut self, handle: &str, pid: u32, start_time: Option<u64>) {
+        let next = TrackedPid { pid, start_time };
+        let changed = self.pids.insert(handle.to_string(), next) != Some(next);
+        if changed {
+            // Clear any stale memory reading from an earlier PID / process instance on this handle.
+            self.mem_readings.remove(handle);
+            self.pool.set_rss(handle, 0.0);
+        }
     }
 
     fn ensure_registered(&mut self, bot: &Bot, now: Instant) {
@@ -72,6 +103,7 @@ impl PoolTracker {
             } else if !is_running && in_flight {
                 self.pool.mark_idle(&bot.handle, now);
                 self.pids.remove(&bot.handle);
+                self.mem_readings.remove(&bot.handle);
             }
         }
         self.snapshot_tiers(bots) != before
@@ -83,30 +115,98 @@ impl PoolTracker {
         self.pids
             .iter()
             .filter(|(h, _)| self.pool.is_in_flight(h))
-            .map(|(h, p)| (h.clone(), *p))
+            .map(|(h, tracked)| (h.clone(), tracked.pid))
             .collect()
     }
 
-    /// Apply pre-sampled `(bot_handle, mib)` RSS readings back into the pool. Returns `true` if changed.
-    pub fn apply_rss_samples(&mut self, samples: &[(String, f32)]) -> bool {
+    /// Start a new off-thread sampling epoch. Returns `None` if no in-flight workers have a PID.
+    pub fn begin_sample_batch(&mut self) -> Option<(u64, Vec<(String, u32)>)> {
+        let pids = self.in_flight_pids();
+        if pids.is_empty() {
+            return None;
+        }
+        self.next_sample_epoch = self.next_sample_epoch.saturating_add(1);
+        Some((self.next_sample_epoch, pids))
+    }
+
+    /// Apply pre-sampled `(bot_handle, sampled_pid, ProcessTreeMemory)` readings back into the pool.
+    /// Discards stale epochs, non-in-flight handles, mismatched PIDs, and same-numeric-PID reuse
+    /// (detected via `/proc/<pid>/stat` start time). Clears stale MiB and labels memory unknown
+    /// when a reading becomes `MemorySource::Unknown`.
+    /// Returns `true` if any visible memory reading changed.
+    pub fn apply_accounting_samples(
+        &mut self,
+        epoch: u64,
+        samples: &[(String, u32, ProcessTreeMemory)],
+    ) -> bool {
+        if epoch < self.last_applied_epoch {
+            return false;
+        }
+        self.last_applied_epoch = epoch;
+
         let mut changed = false;
-        for (handle, mib) in samples {
+        for (handle, sampled_pid, reading) in samples {
             if !self.pool.is_in_flight(handle) {
                 continue;
             }
-            if (mib - self.pool.rss_of(handle)).abs() > 0.05 {
+            let Some(&tracked) = self.pids.get(handle) else {
+                continue;
+            };
+            if tracked.pid != *sampled_pid {
+                continue;
+            }
+            // Reject same-numeric-PID reuse when start time mismatches or cannot be verified on a live sample.
+            if let Some(expected_st) = tracked.start_time {
+                match reading.root_start_time {
+                    Some(actual_st) if actual_st != expected_st => continue,
+                    None if reading.source != MemorySource::Unknown => continue,
+                    _ => {}
+                }
+            }
+            let next_mib = if reading.source == MemorySource::Unknown {
+                0.0
+            } else {
+                reading.mem_mib
+            };
+            if (next_mib - self.pool.rss_of(handle)).abs() > 0.05
+                || self.mem_readings.get(handle).map(|r| r.source) != Some(reading.source)
+            {
                 changed = true;
             }
-            self.pool.set_rss(handle, *mib);
+            self.pool.set_rss(handle, next_mib);
+            self.mem_readings.insert(handle.clone(), *reading);
         }
         changed
+    }
+
+    /// Latest explicit process-tree accounting reading for `handle`, if sampled while in-flight.
+    #[cfg(test)]
+    pub fn memory_of(&self, handle: &str) -> Option<ProcessTreeMemory> {
+        self.mem_readings.get(handle).copied()
+    }
+
+    /// Compact memory badge for the sidebar (e.g. `42 MiB`, `42 MiB rss`, `42 MiB mix`,
+    /// `42 MiB part`, or `RAM ?` when unknown while in-flight).
+    pub fn format_memory_badge(&self, handle: &str) -> Option<String> {
+        if !self.pool.is_in_flight(handle) {
+            return None;
+        }
+        let reading = self.mem_readings.get(handle)?;
+        if reading.source == MemorySource::Unknown {
+            return Some(reading.format_badge());
+        }
+        (reading.mem_mib > 0.0).then(|| reading.format_badge())
     }
 
     /// Sample real RSS/PSS for every in-flight bot with a known pid. Returns `true` if any changed.
     #[cfg(test)]
     pub fn sample_rss(&mut self) -> bool {
         let mut changed = false;
-        let live: Vec<(String, u32)> = self.pids.iter().map(|(h, p)| (h.clone(), *p)).collect();
+        let live: Vec<(String, u32)> = self
+            .pids
+            .iter()
+            .map(|(h, tracked)| (h.clone(), tracked.pid))
+            .collect();
         for (handle, pid) in live {
             if !self.pool.is_in_flight(&handle) {
                 continue;
@@ -121,9 +221,11 @@ impl PoolTracker {
         changed
     }
 
-    /// Demote idle workers (Warm -> Cold on idle threshold or RAM pressure). Returns handles moved to Cold.
+    /// Demote idle workers (Warm -> Cold on idle threshold or cached RAM pressure).
+    /// Never performs blocking `/proc` I/O on the TUI thread; uses the latest off-thread
+    /// `MemoryPressure` snapshot updated via [`Self::update_host_pressure`].
     pub fn sweep(&mut self, now: Instant) -> Vec<String> {
-        let pressure = MemoryPressure::read_host();
+        let pressure = self.last_pressure.clone().unwrap_or_default();
         self.pool.sweep(now, &pressure).1
     }
 
@@ -150,9 +252,11 @@ impl PoolTracker {
         self.pool.rss_of(handle)
     }
 
-    /// `(hot, warm, cold, total_rss_mib)`.
+    /// `(hot, warm, cold, total_rss_mib)` with duplicate-PID deduplication so shared roots
+    /// are never double-counted in the aggregate total.
     pub fn summary(&self, bots: &[Bot]) -> (usize, usize, usize, f32) {
         let (mut h, mut w, mut c, mut rss) = (0, 0, 0, 0.0);
+        let mut seen_pids: HashSet<u32> = HashSet::new();
         for b in bots {
             match self.state_of(b) {
                 PoolState::Hot => h += 1,
@@ -160,7 +264,13 @@ impl PoolTracker {
                 PoolState::Cold => c += 1,
                 PoolState::Tier1 => {}
             }
-            rss += self.rss_of(&b.handle);
+            if let Some(tracked) = self.pids.get(&b.handle) {
+                if seen_pids.insert(tracked.pid) {
+                    rss += self.rss_of(&b.handle);
+                }
+            } else {
+                rss += self.rss_of(&b.handle);
+            }
         }
         (h, w, c, rss)
     }
@@ -178,40 +288,21 @@ impl PoolTracker {
     }
 }
 
-/// Best-effort cgroup-v2 `memory.reclaim` of Quel's own scope (zram-aware via `CgroupCaps`).
-/// Always returns a human-readable status; never panics or errors on non-Linux / non-delegated hosts.
+/// Human-readable status when idle workers transition to Cold/Parked.
+/// Never reclaims Quel's own/shared TUI cgroup (`self_cgroup_dir`) and never reports
+/// fabricated reclaimed bytes: per-daemon cgroup v2 reclaim is performed only on verified
+/// Quel-owned child scopes by `quel_core::MemoryGovernor`.
 pub async fn reclaim_status(caps: CgroupCaps, cold_handles: Vec<String>) -> String {
     let label = cold_handles.join(", ");
     if !cfg!(target_os = "linux") {
-        return format!("{label} → cold (memory reclaim skipped: non-Linux host)");
+        return format!("{label} → parked (memory reclaim skipped: non-Linux host)");
     }
     if !caps.memory {
         return format!(
-            "{label} → cold (reclaim skipped: cgroup v2 `memory` controller not delegated)"
+            "{label} → parked (reclaim skipped: cgroup v2 `memory` controller not delegated)"
         );
     }
-    let Some(dir) = self_cgroup_dir() else {
-        return format!("{label} → cold (reclaim skipped: own cgroup scope not found)");
-    };
-    let freed = quel_mux::reclaim_scope_memory(&caps, dir, 64 * 1024 * 1024).await;
-    let mode = if caps.has_zram { "zram" } else { "page-cache" };
-    format!(
-        "{label} → cold · {mode} reclaim freed {:.1} MiB",
-        freed as f64 / (1024.0 * 1024.0)
-    )
-}
-
-#[cfg(target_os = "linux")]
-fn self_cgroup_dir() -> Option<std::path::PathBuf> {
-    let text = std::fs::read_to_string("/proc/self/cgroup").ok()?;
-    let rel = text.lines().find_map(|l| l.strip_prefix("0::"))?;
-    let dir = std::path::Path::new("/sys/fs/cgroup").join(rel.trim_start_matches('/'));
-    dir.join("memory.reclaim").exists().then_some(dir)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn self_cgroup_dir() -> Option<std::path::PathBuf> {
-    None
+    format!("{label} → parked (idle agent reclaim delegated to per-scope MemoryGovernor)")
 }
 
 #[cfg(test)]
@@ -267,5 +358,114 @@ mod tests {
         assert_eq!(bots[0].pool, PoolState::Warm);
         assert_eq!(bots[0].rss_mib, 0.0);
         assert!(t.next_deadline().is_some());
+    }
+
+    #[test]
+    fn rejects_stale_pid_and_out_of_order_epochs_and_clears_unknown() {
+        let mut t = PoolTracker::new();
+        let bots = vec![bot("@a", "claude"), bot("@b", "codex")];
+        let now = Instant::now();
+        let running: HashSet<String> = ["@a".to_string(), "@b".to_string()].into();
+        t.reconcile(&bots, &running, now);
+
+        t.set_pid_with_start_time("@a", 1001, Some(50_000));
+        let (ep1, batch1) = t.begin_sample_batch().expect("batch 1");
+        assert_eq!(ep1, 1);
+        assert_eq!(batch1, vec![("@a".to_string(), 1001)]);
+
+        let pss_42 = ProcessTreeMemory {
+            mem_mib: 42.0,
+            source: MemorySource::Pss,
+            process_count: 2,
+            pss_count: 2,
+            rss_fallback_count: 0,
+            unreadable_count: 0,
+            root_start_time: Some(50_000),
+        };
+        assert!(t.apply_accounting_samples(ep1, &[("@a".into(), 1001, pss_42)]));
+        assert_eq!(t.rss_of("@a"), 42.0);
+        assert_eq!(t.memory_of("@a"), Some(pss_42));
+        assert_eq!(t.format_memory_badge("@a").as_deref(), Some("42 MiB"));
+
+        // New turn/PID on @a clears stale 42.0 MiB immediately.
+        t.set_pid_with_start_time("@a", 2002, Some(60_000));
+        assert_eq!(t.rss_of("@a"), 0.0);
+        assert_eq!(t.memory_of("@a"), None);
+
+        let (ep2, _) = t.begin_sample_batch().expect("batch 2");
+        assert_eq!(ep2, 2);
+
+        // Stale PID 1001 arriving under epoch 2 is rejected.
+        assert!(!t.apply_accounting_samples(ep2, &[("@a".into(), 1001, pss_42)]));
+        assert_eq!(t.rss_of("@a"), 0.0);
+
+        // Same numeric PID 2002 but different start_time (kernel PID reuse!) is rejected.
+        let recycled_pid_sample = ProcessTreeMemory {
+            mem_mib: 99.0,
+            source: MemorySource::Pss,
+            process_count: 1,
+            pss_count: 1,
+            rss_fallback_count: 0,
+            unreadable_count: 0,
+            root_start_time: Some(77_777),
+        };
+        assert!(!t.apply_accounting_samples(ep2, &[("@a".into(), 2002, recycled_pid_sample)]));
+        assert_eq!(t.rss_of("@a"), 0.0);
+
+        // Live sample with missing start_time when tracked start_time is known is also rejected.
+        let unverified_sample = ProcessTreeMemory {
+            root_start_time: None,
+            ..recycled_pid_sample
+        };
+        assert!(!t.apply_accounting_samples(ep2, &[("@a".into(), 2002, unverified_sample)]));
+        assert_eq!(t.rss_of("@a"), 0.0);
+
+        // Valid PID 2002 + matching start_time reading is applied.
+        let rss_18 = ProcessTreeMemory {
+            mem_mib: 18.0,
+            source: MemorySource::RssFallback,
+            process_count: 1,
+            pss_count: 0,
+            rss_fallback_count: 1,
+            unreadable_count: 0,
+            root_start_time: Some(60_000),
+        };
+        assert!(t.apply_accounting_samples(ep2, &[("@a".into(), 2002, rss_18)]));
+        assert_eq!(t.rss_of("@a"), 18.0);
+        assert_eq!(
+            t.memory_of("@a").map(|m| m.source),
+            Some(MemorySource::RssFallback)
+        );
+        assert_eq!(t.format_memory_badge("@a").as_deref(), Some("18 MiB rss"));
+
+        // Out-of-order older epoch 1 for current PID 2002 is rejected.
+        let pss_42_same_st = ProcessTreeMemory {
+            root_start_time: Some(60_000),
+            ..pss_42
+        };
+        assert!(!t.apply_accounting_samples(ep1, &[("@a".into(), 2002, pss_42_same_st)]));
+        assert_eq!(t.rss_of("@a"), 18.0);
+
+        // Duplicate root PID across @a and @b must not double-count in summary().
+        t.set_pid_with_start_time("@b", 2002, Some(60_000));
+        let (ep3, _) = t.begin_sample_batch().expect("batch 3");
+        t.apply_accounting_samples(
+            ep3,
+            &[("@a".into(), 2002, rss_18), ("@b".into(), 2002, rss_18)],
+        );
+        let (_, _, _, total_mib) = t.summary(&bots);
+        assert_eq!(total_mib, 18.0);
+
+        // Unknown reading clears stale MiB and labels memory unknown ("RAM ?"), never "0 MiB".
+        let (ep4, _) = t.begin_sample_batch().expect("batch 4");
+        assert!(
+            t.apply_accounting_samples(ep4, &[("@a".into(), 2002, ProcessTreeMemory::unknown())],)
+        );
+        assert_eq!(t.rss_of("@a"), 0.0);
+        assert_eq!(
+            t.memory_of("@a").map(|m| m.source),
+            Some(MemorySource::Unknown)
+        );
+        assert_eq!(t.format_memory_badge("@a").as_deref(), Some("RAM ?"));
     }
 }

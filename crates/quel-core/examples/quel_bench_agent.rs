@@ -10,12 +10,15 @@
 //! share ONE sandboxed `opencode serve` daemon (the pool key is workspace + policy).
 //! Text deltas are written to stdout as they arrive. Diagnostics go to stderr.
 
-use quel_core::{TurnEvent, WardenPolicySpec, dispatch_cli_turn};
+use quel_core::{
+    AdmissionRequest, TurnEvent, WardenPolicySpec, dispatch_cli_turn, global_agent_scheduler,
+};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 fn arg(args: &[String], name: &str) -> Option<String> {
     args.iter()
@@ -32,6 +35,34 @@ async fn run_agent(
     worktree: PathBuf,
     timeout_s: u64,
 ) -> (usize, bool, Option<String>) {
+    let cancel = CancellationToken::new();
+    let req = AdmissionRequest::new(
+        format!("bench-{idx}"),
+        format!("bench-thread-{idx}"),
+        format!("@bench-{idx}"),
+        runtime.clone(),
+    );
+    let q_start = std::time::Instant::now();
+    let _permit = match global_agent_scheduler()
+        .acquire_or_queue(req, &cancel, move |ticket| {
+            eprintln!(
+                "QUEUE_TICKET[{idx}] pos={} reason={}",
+                ticket.position,
+                ticket.reason.short_label()
+            );
+        })
+        .await
+    {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!("AGENT_ERROR[{idx}]: admission failed: {err}");
+            eprintln!("QUEL_AGENT_RESULT index={idx} ok=0 first_output_ms=-1 duration_ms=0");
+            return (idx, false, Some(err.to_string()));
+        }
+    };
+    let queue_wait_ms = q_start.elapsed().as_millis();
+    eprintln!("QUEUE_WAIT_MS[{idx}]={queue_wait_ms}");
+
     let policy = WardenPolicySpec::for_worktree(Vec::new(), worktree.clone());
     let (tx, mut rx) = mpsc::channel::<TurnEvent>(512);
     let task = tokio::spawn(async move {
@@ -142,6 +173,7 @@ async fn main() {
     let linger_s: u64 = arg(&args, "--linger-s")
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
+    let resume_after_linger = args.iter().any(|a| a == "--resume-after-linger");
 
     let worktree = PathBuf::from(worktree);
     let model = Arc::new(model);
@@ -178,19 +210,56 @@ async fn main() {
         }
     }
 
-    // Optional linger so the idle-reclaim reaper can run before shutdown (benchmark conditions G/DV-E).
+    // Optional linger so the idle-reclaim reaper (30s) and warm parking (45s) can run before shutdown.
     if linger_s > 0 {
+        let daemon_pids = quel_core::global_workspace_pool().pids();
+        let before_acc = quel_mux::process_trees_accounting(&daemon_pids);
+        for &pid in &daemon_pids {
+            let cg = std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            eprintln!("DAEMON_CGROUP pid={pid} cgroup={cg}");
+        }
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs_f64())
             .unwrap_or(0.0);
-        eprintln!("POOL_LINGER_START ts={now:.3}");
+        eprintln!(
+            "POOL_LINGER_START ts={now:.3} before_pss_mib={:.2} source={:?}",
+            before_acc.total_mem_mib, before_acc.source
+        );
         tokio::time::sleep(Duration::from_secs(linger_s)).await;
+        let after_acc = quel_mux::process_trees_accounting(&daemon_pids);
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs_f64())
             .unwrap_or(0.0);
-        eprintln!("POOL_LINGER_END ts={now:.3}");
+        eprintln!(
+            "POOL_LINGER_END ts={now:.3} after_pss_mib={:.2} source={:?}",
+            after_acc.total_mem_mib, after_acc.source
+        );
+
+        if resume_after_linger {
+            let t_res = std::time::Instant::now();
+            let (_, res_ok, res_err) = run_agent(
+                agent_count + 1,
+                runtime.as_ref().clone(),
+                model.as_ref().clone(),
+                prompt.as_ref().clone(),
+                worktree.clone(),
+                timeout_s,
+            )
+            .await;
+            let resume_ms = t_res.elapsed().as_millis();
+            eprintln!(
+                "POOL_RESUME ok={} resume_turn_ms={} err={:?}",
+                if res_ok { 1 } else { 0 },
+                resume_ms,
+                res_err
+            );
+            all_ok &= res_ok;
+        }
     }
     let stats = quel_core::global_workspace_pool().reclaim_stats();
     for (pid, freed_bytes, active) in stats {

@@ -1,0 +1,11 @@
+[Slice]
+Description=Quel TUI, multiplexer, and build-gate daemon (protected from OOM/starvation)
+MemoryAccounting=yes
+CPUAccounting=yes
+IOAccounting=yes
+TasksAccounting=yes
+MemoryMin=128M
+MemoryLow=256M
+CPUWeight=1000
+IOWeight=1000
+OOMPolicy=continue

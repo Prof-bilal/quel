@@ -83,19 +83,9 @@ fn real_launch_daemon(
         let port = pick_free_port()?;
         let password = random_password();
 
-        // The Unix socket must live in a directory bind-mounted into the sandbox at the same
-        // path. `~/.cache/opencode` is writable inside Warden for opencode turns.
-        let socket_dir = dirs::home_dir()
-            .map(|h| h.join(".cache/opencode"))
-            .filter(|d| std::fs::create_dir_all(d).is_ok())
-            .unwrap_or_else(|| key.workspace_root.clone());
-        let socket_path = socket_dir.join(format!("quel-pool-{run_id}.sock"));
-        let _ = std::fs::remove_file(&socket_path);
-
+        let state = super::LaunchState::new("opencode")?;
+        let socket_path = state.path().join("bridge.sock");
         let mut spec = sandbox.policy.clone();
-        // Read-only turns keep the shared OpenCode state dir read-only; give the pooled daemon an
-        // ephemeral in-memory DB so startup does not write/chmod `~/.local/share/opencode/opencode.db`.
-        let read_only_turn = spec.write_paths.is_empty() && !spec.run_shell;
         spec.mask_secrets = true;
         for mask in WardenRunner::collect_worktree_secret_masks(&key.workspace_root) {
             if !spec.mask_paths.contains(&mask) {
@@ -113,7 +103,7 @@ fn real_launch_daemon(
             std::fs::canonicalize(&opencode_bin).unwrap_or_else(|_| opencode_bin.clone());
         // Apply the exact same opencode runtime mount/egress/env profile as a normal turn.
         super::apply_runtime_profile("opencode", &real_opencode, sandbox.network_mode, &mut spec);
-        if read_only_turn && !spec.allow_env.iter().any(|e| e == "OPENCODE_DB") {
+        if !spec.allow_env.iter().any(|e| e == "OPENCODE_DB") {
             spec.allow_env.push("OPENCODE_DB".to_string());
         }
         for env_key in [
@@ -148,12 +138,9 @@ fn real_launch_daemon(
             "--port".to_string(),
             port.to_string(),
         ];
-        spec.sanitize_mount_paths();
-
+        state.finish(&sandbox, &mut spec, "opencode")?;
         let (mut cmd, policy_path) = runner.build_run_command_presanitized(&run_id, &mut spec)?;
-        if read_only_turn {
-            cmd.env("OPENCODE_DB", ":memory:");
-        }
+        state.configure(&mut cmd, "opencode", &sandbox.policy);
         cmd.current_dir(&key.workspace_root)
             .env("NO_PROXY", "127.0.0.1,localhost,::1")
             .env("no_proxy", "127.0.0.1,localhost,::1")
@@ -300,6 +287,7 @@ fn real_launch_daemon(
             Some(child),
             None,
         );
+        let _ = daemon.launch_state.set(state);
         let alive = daemon.alive_flag();
         let (ready_tx, ready_rx) = oneshot::channel::<()>();
         let sse_task = tokio::spawn(sse_loop(
@@ -373,9 +361,26 @@ pub async fn run_pool_bridge(socket: &Path, port: u16, command: &[String]) -> i3
             return 1;
         }
     };
-    let _ = std::fs::remove_file(socket);
+    if let Ok(meta) = std::fs::symlink_metadata(socket) {
+        if meta.file_type().is_symlink() {
+            super::pool::pool_log(format!(
+                "[pool-bridge] refusing to follow symlink at {}",
+                socket.display()
+            ));
+            let _ = child.kill().await;
+            return 1;
+        }
+        let _ = std::fs::remove_file(socket);
+    }
     let listener = match tokio::net::UnixListener::bind(socket) {
-        Ok(l) => l,
+        Ok(l) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600));
+            }
+            l
+        }
         Err(e) => {
             super::pool::pool_log(format!(
                 "[pool-bridge] bind {} failed: {e}",
@@ -702,6 +707,32 @@ fn split_model(model: &str) -> Option<(String, String)> {
     Some(("opencode".to_string(), stripped.to_string()))
 }
 
+/// Resolve a git worktree to its shared repo common root so sibling worktrees sharing the
+/// same security policy & network mode can multiplex over ONE `opencode serve` daemon using
+/// the `x-opencode-directory` request header (cuts 15-agent RAM from ~4.5 GiB to <1.2 GiB).
+pub fn resolve_git_common_root(workspace: &Path) -> PathBuf {
+    if let Ok(out) = crate::security::safe_git_command()
+        .args(["rev-parse", "--git-common-dir"])
+        .current_dir(workspace)
+        .output()
+        && out.status.success()
+    {
+        let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !raw.is_empty() {
+            let p = PathBuf::from(raw);
+            let abs = if p.is_absolute() {
+                p
+            } else {
+                workspace.join(p)
+            };
+            if let Ok(canon) = std::fs::canonicalize(&abs) {
+                return canon.parent().map(Path::to_path_buf).unwrap_or(canon);
+            }
+        }
+    }
+    std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf())
+}
+
 async fn create_session(
     client: &reqwest::Client,
     base: &str,
@@ -727,6 +758,7 @@ async fn create_session(
     let resp = client
         .post(format!("{base}/api/session"))
         .basic_auth("opencode", Some(password))
+        .header("x-opencode-directory", workspace.to_string_lossy().as_ref())
         .timeout(Duration::from_secs(30))
         .json(&body)
         .send()
@@ -824,6 +856,8 @@ pub async fn dispatch_opencode_pooled(
     tx: mpsc::Sender<TurnEvent>,
     cancel: CancellationToken,
 ) -> Result<PoolDispatchOutcome> {
+    let (scoped, permission_mode) = sandbox.for_mode(permission_mode);
+    let sandbox = &scoped;
     let canonical_cwd =
         std::fs::canonicalize(&sandbox.worktree).unwrap_or_else(|_| sandbox.worktree.clone());
     if cancel.is_cancelled() {
@@ -843,6 +877,25 @@ pub async fn dispatch_opencode_pooled(
     let _ = tx.send(TurnEvent::Spawned { pid: daemon.pid }).await;
 
     let _turn_guard = daemon.begin_turn();
+    // F2: Guard git hooks & config (including linked worktrees) across every pooled turn.
+    struct PooledGitHookGuard {
+        worktree: PathBuf,
+        snap: crate::security::GitHookSnapshot,
+    }
+    impl Drop for PooledGitHookGuard {
+        fn drop(&mut self) {
+            let tampered = self.snap.verify_and_restore(&self.worktree);
+            if !tampered.is_empty() {
+                super::pool::pool_log(format!(
+                    "[security] restored tampered git hooks/config after pooled turn: {tampered:?}"
+                ));
+            }
+        }
+    }
+    let _git_hook_guard = PooledGitHookGuard {
+        worktree: canonical_cwd.clone(),
+        snap: crate::security::GitHookSnapshot::capture(&canonical_cwd),
+    };
     let client = daemon.http().clone();
     let base = daemon.base_url();
     let password = daemon.password.clone();
@@ -900,6 +953,10 @@ pub async fn dispatch_opencode_pooled(
     let prompt_resp = client
         .post(format!("{base}/api/session/{sid}/prompt"))
         .basic_auth("opencode", Some(&password))
+        .header(
+            "x-opencode-directory",
+            canonical_cwd.to_string_lossy().as_ref(),
+        )
         .timeout(Duration::from_secs(30))
         .json(&json!({ "text": combined_prompt }))
         .send()
@@ -927,7 +984,7 @@ pub async fn dispatch_opencode_pooled(
             biased;
             _ = cancel.cancelled() => {
                 interrupt_session(&client, &base, &password, &sid).await;
-                let partial = full_text.trim_end().to_string();
+                let partial = crate::context::output_compressor::redact_secrets(full_text.trim_end());
                 let _ = tx.send(TurnEvent::Cancelled { partial_text: partial.clone() }).await;
                 return Ok(PoolDispatchOutcome::Done(partial));
             }
@@ -939,16 +996,17 @@ pub async fn dispatch_opencode_pooled(
                             continue;
                         }
                         for ev in events {
+                            let ev = crate::security::redact_turn_event(ev);
                             if let TurnEvent::Delta(ref d) = ev {
                                 full_text.push_str(d);
                             }
                             let _ = tx.send(ev).await;
                         }
                         if let Some(err) = state.failed.clone() {
-                            anyhow::bail!("opencode execution failed: {err}");
+                            anyhow::bail!("opencode execution failed: {}", crate::context::output_compressor::redact_secrets(&err));
                         }
                         if state.interrupted {
-                            let partial = full_text.trim_end().to_string();
+                            let partial = crate::context::output_compressor::redact_secrets(full_text.trim_end());
                             let _ = tx.send(TurnEvent::Cancelled { partial_text: partial.clone() }).await;
                             return Ok(PoolDispatchOutcome::Done(partial));
                         }
@@ -976,7 +1034,7 @@ pub async fn dispatch_opencode_pooled(
     if full_text.trim().is_empty() {
         full_text = fetch_assistant_text(&client, &base, &password, &sid).await;
     }
-    let trimmed = full_text.trim_end().to_string();
+    let trimmed = crate::context::output_compressor::redact_secrets(full_text.trim_end());
     let _ = tx
         .send(TurnEvent::ToolFinished {
             name: "opencode-pool".into(),

@@ -5,14 +5,12 @@
 
 use crate::models::Mission;
 use crate::orchestrator::mission::{MissionMode, build_repo_pulse};
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::Path;
 
 const MAX_SCAN_FILES: usize = 40;
 const MAX_SCAN_BYTES: usize = 256 * 1024;
 const MAX_STATIC_FINDINGS: usize = 16;
 const MAX_TEST_GAPS: usize = 10;
-const MAX_CHECK_CHARS: usize = 700;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AbilityKind {
@@ -102,7 +100,7 @@ impl PreflightDossier {
             }
         }
         if !self.check_summary.is_empty() {
-            out.push_str("\nBaseline compiler check:\n");
+            out.push_str("\nPreflight status:\n");
             out.push_str(&self.check_summary);
             out.push('\n');
         }
@@ -119,20 +117,13 @@ pub fn run_ability_preflight(project_path: &str, kind: AbilityKind) -> Preflight
         repo_pulse,
         static_findings: Vec::new(),
         test_coverage_gaps: Vec::new(),
-        check_summary: String::new(),
+        check_summary: "Static inspection only. No project code executed.".into(),
     };
 
     if matches!(kind, AbilityKind::DeepReview | AbilityKind::FixVerify) {
         let (findings, gaps) = scan_corner_cases(Path::new(project_path));
         dossier.static_findings = findings;
         dossier.test_coverage_gaps = gaps;
-    }
-
-    if matches!(
-        kind,
-        AbilityKind::DeepReview | AbilityKind::FixVerify | AbilityKind::ScopedBuild
-    ) {
-        dossier.check_summary = run_fast_baseline_check(Path::new(project_path));
     }
 
     dossier
@@ -235,25 +226,55 @@ pub fn compile_ability_prompt(mission: &Mission, dossier: &PreflightDossier) -> 
     out
 }
 
-fn scan_corner_cases(root: &Path) -> (Vec<String>, Vec<String>) {
-    let mut files = Vec::new();
-    collect_source_files(root, root, &mut files);
+fn static_sources(root: &Path) -> Vec<(std::path::PathBuf, String)> {
+    let mut files: Vec<(std::path::PathBuf, String)> = Vec::new();
+    #[cfg(unix)]
+    {
+        let mut remaining = MAX_SCAN_BYTES;
+        let _ = super::source::visit(root, &mut 512, |dir, name, rel| {
+            if matches!(
+                rel.extension().and_then(|s| s.to_str()),
+                Some("rs" | "ts" | "tsx" | "js" | "py" | "go")
+            ) {
+                let bytes = super::source::read_file(dir, name, remaining.min(65536))?;
+                remaining -= bytes.len();
+                files.push((rel.to_owned(), String::from_utf8_lossy(&bytes).into_owned()));
+            }
+            Ok(files.len() < MAX_SCAN_FILES && remaining > 0)
+        });
+    }
     files.sort();
+    files
+}
 
+// Onboarding must not open a project-supplied SQLite index or its unbounded fallback.
+pub(crate) fn public_outline(root: &Path) -> Option<String> {
+    let mut names = Vec::new();
+    for (_, content) in static_sources(root) {
+        for name in content
+            .lines()
+            .filter_map(|line| extract_pub_fn_name(line.trim()))
+        {
+            names.push(crate::context::redact_secrets(&name));
+            if names.len() == 10 {
+                return Some(names.join(", "));
+            }
+        }
+    }
+    (!names.is_empty()).then(|| names.join(", "))
+}
+
+fn scan_corner_cases(root: &Path) -> (Vec<String>, Vec<String>) {
+    let files = static_sources(root);
     let mut findings = Vec::new();
     let mut gaps = Vec::new();
-    let mut total_bytes = 0usize;
-
-    for rel in files.into_iter().take(MAX_SCAN_FILES) {
-        let full = root.join(&rel);
-        let Ok(content) = std::fs::read_to_string(&full) else {
-            continue;
-        };
-        total_bytes += content.len();
-        if total_bytes > MAX_SCAN_BYTES {
-            break;
-        }
-        let rel_str = rel.to_string_lossy();
+    for (rel, content) in files {
+        let rel_str: String = rel
+            .to_string_lossy()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(160)
+            .collect();
         let mut in_test_mod = false;
         let mut pub_fns: Vec<(usize, String)> = Vec::new();
         let mut test_body = String::new();
@@ -315,6 +336,10 @@ fn scan_corner_cases(root: &Path) -> (Vec<String>, Vec<String>) {
         }
     }
 
+    findings.truncate(MAX_STATIC_FINDINGS);
+    for text in findings.iter_mut().chain(&mut gaps) {
+        *text = crate::context::redact_secrets(text);
+    }
     (findings, gaps)
 }
 
@@ -324,73 +349,10 @@ fn extract_pub_fn_name(trimmed: &str) -> Option<String> {
         .or_else(|| trimmed.strip_prefix("pub async fn "))?;
     let name: String = rest
         .chars()
+        .take(80)
         .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
         .collect();
     if name.is_empty() { None } else { Some(name) }
-}
-
-fn collect_source_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
-    if out.len() >= MAX_SCAN_FILES {
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if path.is_dir() {
-            if matches!(
-                name_str.as_ref(),
-                ".git" | "target" | "node_modules" | ".quel" | "dist" | "build" | "__pycache__"
-            ) {
-                continue;
-            }
-            collect_source_files(root, &path, out);
-        } else if let Some(ext) = path.extension().and_then(|e| e.to_str())
-            && matches!(ext, "rs" | "ts" | "tsx" | "js" | "py" | "go")
-            && let Ok(rel) = path.strip_prefix(root)
-        {
-            out.push(rel.to_path_buf());
-            if out.len() >= MAX_SCAN_FILES {
-                return;
-            }
-        }
-    }
-}
-
-fn run_fast_baseline_check(root: &Path) -> String {
-    if !root.join("Cargo.toml").exists() {
-        return String::new();
-    }
-    let output = Command::new("cargo")
-        .args(["check", "--offline", "--message-format=short"])
-        .current_dir(root)
-        .output();
-    match output {
-        Ok(out) if out.status.success() => {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let warnings: Vec<&str> = stderr
-                .lines()
-                .filter(|l| l.contains("warning:"))
-                .take(6)
-                .collect();
-            if warnings.is_empty() {
-                "cargo check --offline: OK (0 warnings)".into()
-            } else {
-                let joined = warnings.join("\n");
-                let clipped: String = joined.chars().take(MAX_CHECK_CHARS).collect();
-                format!("cargo check --offline: OK with warnings:\n{clipped}")
-            }
-        }
-        Ok(out) => {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let clipped: String = stderr.trim().chars().take(MAX_CHECK_CHARS).collect();
-            format!("cargo check --offline: FAILED:\n{clipped}")
-        }
-        Err(_) => String::new(),
-    }
 }
 
 #[cfg(test)]
@@ -398,6 +360,57 @@ mod tests {
     use super::*;
     use crate::orchestrator::mission::{MissionMode, MissionRunner};
     use crate::store::QuelStore;
+
+    #[cfg(unix)]
+    #[test]
+    fn every_mode_and_retry_is_static_and_bounded() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("project");
+        fs::create_dir(&root).unwrap();
+        let path = root.to_str().unwrap();
+        let canary = fixture.path().join("executed");
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname='fixture'\nversion='0.1.0'\n",
+        )
+        .unwrap();
+        fs::create_dir(root.join("src")).unwrap();
+        fs::write(root.join("src/main.rs"), "fn main(){}").unwrap();
+        fs::write(
+            root.join("build.rs"),
+            format!(r#"fn main(){{std::fs::write({canary:?}, "dummy").unwrap();}}"#),
+        )
+        .unwrap();
+        let outside = fixture.path().join("outside.rs");
+        fs::write(&outside, "pub fn private_canary() { unsafe {} }").unwrap();
+        symlink(&outside, root.join("README")).unwrap();
+        symlink(&outside, root.join("linked.rs")).unwrap();
+        symlink(fixture.path(), root.join("cycle")).unwrap();
+        fs::write(
+            root.join("big.rs"),
+            " ".repeat(70000) + "pub fn beyond_limit() {}",
+        )
+        .unwrap();
+        let opened = crate::orchestrator::scan_project_readonly(path);
+        assert!(opened.detected_stack.iter().any(|s| s == "Rust"));
+        assert!(opened.readme_excerpt.is_none() && opened.repospine_summary.is_none());
+        for mode in MissionMode::ALL {
+            for _ in 0..2 {
+                let result = run_ability_preflight(path, mode.ability()).render_compact();
+                assert!(result.contains("Rust") && result.contains("Static inspection only"));
+                assert!(!result.contains("private_canary") && !result.contains("beyond_limit"));
+                assert!(!canary.exists() && !root.join("Cargo.lock").exists());
+            }
+        }
+        fs::remove_file(root.join("Cargo.toml")).unwrap();
+        fs::write(root.join("package.json"), "{}").unwrap();
+        fs::write(root.join("README.md"), "ghp_DUMMY_CANARY_1234567890").unwrap();
+        let dossier = run_ability_preflight(path, AbilityKind::ScopedBuild);
+        assert!(dossier.repo_pulse.contains("Node/JS"));
+        assert!(!dossier.repo_pulse.contains("DUMMY_CANARY"));
+    }
 
     #[test]
     fn deep_review_preflight_detects_off_by_one_and_panic_vectors() {

@@ -94,6 +94,24 @@ enum CoreEvent {
         thread_id: String,
         pid: u32,
     },
+    TurnQueued {
+        turn_id: u64,
+        thread_id: String,
+        position: usize,
+        reason: String,
+    },
+    TurnAdmitted {
+        turn_id: u64,
+        thread_id: String,
+    },
+    TurnUsage {
+        thread_id: String,
+        input_tokens: u64,
+        output_tokens: u64,
+        cache_read_tokens: u64,
+        cache_write_tokens: u64,
+        cost_usd: f64,
+    },
     WardenEgressBlocked {
         turn_id: u64,
         thread_id: String,
@@ -120,6 +138,23 @@ enum CoreEvent {
         source_summary: String,
     },
     TailscaleDiscovered(Vec<TailscalePeer>),
+    McpOAuthFinished {
+        server_id: String,
+        connected: bool,
+        tools_cached: usize,
+        message: String,
+    },
+    RemoteBoxTested {
+        box_id: String,
+        ssh_target: String,
+        ssh_key_path: String,
+        warden_ready: bool,
+        message: String,
+    },
+    QuelSshKeyReady {
+        pub_key: String,
+        path: String,
+    },
     OpenRouterHeadlessRequired {
         auth_url: String,
         verifier: String,
@@ -130,7 +165,11 @@ enum CoreEvent {
     ClipboardImage(std::path::PathBuf),
     ClipboardText(String),
     MediaInboxImported(Vec<String>),
-    PoolRssSampled(Vec<(String, f32)>),
+    PoolRssSampled {
+        epoch: u64,
+        samples: Vec<(String, u32, quel_mux::ProcessTreeMemory)>,
+        host_pressure: quel_mux::MemoryPressure,
+    },
     StatusToast(String),
     AgentLoginUpdate {
         agent: String,
@@ -402,8 +441,10 @@ fn spawn_agent_login(
     Some(input_tx)
 }
 
-/// `BackendDispatch::CancelTurn`: abort the thread's job and confirm with `CoreEvent::TurnCancelled`.
+/// `BackendDispatch::CancelTurn`: abort the thread's job (including any queued request)
+/// and confirm with `CoreEvent::TurnCancelled`.
 fn handle_cancel_turn(jobs: &mut ActiveJobs, thread_id: String, tx: &mpsc::Sender<CoreEvent>) {
+    quel_core::global_agent_scheduler().cancel_queued_for_thread(&thread_id);
     jobs.cancel(&thread_id);
     let _ = tx.try_send(CoreEvent::TurnCancelled { thread_id });
 }
@@ -683,9 +724,10 @@ fn print_cli_help() {
 Usage: quel [OPTIONS]\n\n\
 Options:\n  \
   --demo                 Start with demo workspace data\n  \
-  --allow-unsandboxed    Allow turns without Warden sandboxing\n  \
+  --allow-unsandboxed    Deprecated (CLI turns require Warden)\n  \
   --render-check         Headless TUI render check\n  \
   --run-job <id>         Run one scheduled job and exit\n  \
+  quel preflight --cargo-check   Offline Rust snapshot in Warden (requires running Quel build gate)\n  \
   status --json          Print Omarchy/Waybar status JSON\n  \
   box cloud-init         Print Oracle Cloud init script\n  \
   -h, --help             Show this help\n  \
@@ -723,9 +765,29 @@ fn main() -> Result<()> {
 }
 
 async fn async_main(args: Vec<String>) -> Result<()> {
-    // Hidden mode: in-sandbox Unix-socket bridge for the shared `opencode serve` daemon pool.
+    // Hidden mode 0: stdio-to-Unix-socket MCP bridge (`quel mcp-bridge --bot <handle>`).
+    if let Some(code) = quel_core::maybe_run_mcp_bridge().await {
+        std::process::exit(code);
+    }
+
+    // Hidden mode 1: `$PATH` heavy-build gate shim (when invoked via cargo/tsc/npm/docker symlink).
+    if let Some(code) = quel_core::maybe_run_build_gate_shim().await {
+        std::process::exit(code);
+    }
+
+    // Hidden mode 2: in-sandbox Unix-socket bridge for the shared `opencode serve` daemon pool.
     if let Some(code) = quel_core::maybe_run_pool_bridge().await {
         std::process::exit(code);
+    }
+
+    if args.get(1).is_some_and(|a| a == "preflight") {
+        if args[2..] != ["--cargo-check"] {
+            anyhow::bail!("usage: quel preflight --cargo-check");
+        }
+        #[cfg(target_os = "linux")]
+        std::process::exit(quel_core::abilities::cargo_check::run_cli().await);
+        #[cfg(not(target_os = "linux"))]
+        anyhow::bail!("Sandboxed check blocked. Linux Warden required.");
     }
 
     // Headless video CLI (`quel video modes|render|capture`) via lazy quel-studio MCP.
@@ -769,8 +831,11 @@ async fn async_main(args: Vec<String>) -> Result<()> {
     }
 
     let demo_mode = args.iter().any(|a| a == "--demo");
-    let allow_unsandboxed = args.iter().any(|a| a == "--allow-unsandboxed")
-        || std::env::var("QUEL_ALLOW_UNSANDBOXED").is_ok_and(|v| v == "1");
+    if args.iter().any(|a| a == "--allow-unsandboxed")
+        || std::env::var("QUEL_ALLOW_UNSANDBOXED").is_ok_and(|v| v == "1")
+    {
+        eprintln!("CLI turns require Warden. Ignoring legacy unsandboxed setting.");
+    }
 
     // Install panic hook so terminal raw mode / alt-screen / paste mode are always restored on panic
     let prev_hook = std::panic::take_hook();
@@ -804,26 +869,19 @@ async fn async_main(args: Vec<String>) -> Result<()> {
     let (core_tx, mut core_rx) = mpsc::channel::<CoreEvent>(256);
     let (dispatch_tx, mut dispatch_rx) = mpsc::channel::<BackendDispatch>(128);
 
-    // Shared Unix-socket MCP multiplexer for catalog servers.
-    // quel-studio is never registered here; QuelStudioClient spawns it only
-    // when /videogen, /imggen, or a studio tool is invoked.
-    if !demo_mode {
-        let mux_sock = quel_core::QuelMcpMux::default_socket_path();
-        let mux = quel_core::QuelMcpMux::new();
-        tokio::spawn(async move {
-            if let Ok(listener) = quel_core::QuelMcpMux::bind_listener(&mux_sock).await {
-                let idle_ttl =
-                    std::time::Duration::from_secs(quel_core::mcp_mux::DEFAULT_MCP_IDLE_TTL_SECS);
-                let _ = mux.serve_listener(listener, idle_ttl).await;
-            }
-        });
-    }
+    // Shared Zero-Idle Unix-socket MCP multiplexer (Tier-0 Native Rust + HTTP + Lazy Stdio).
+    let shared_mcp_mux = quel_core::QuelMcpMux::new();
+    let secret_store_shared = std::sync::Arc::new(quel_core::KeychainSecretStore::new());
 
     let mut app = if demo_mode {
         App::new_demo()
     } else {
         match QuelStore::open_default() {
-            Ok(store) => App::new_live(store, dispatch_tx),
+            Ok(store) => {
+                let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+                shared_mcp_mux.attach_runtime(store.clone(), secret_store_shared.clone(), cwd);
+                App::new_live(store, dispatch_tx)
+            }
             Err(err) => {
                 let mut fallback = App::new_demo();
                 fallback.state.status_toast = Some(format!("SQLite fallback (demo): {err}"));
@@ -831,6 +889,52 @@ async fn async_main(args: Vec<String>) -> Result<()> {
             }
         }
     };
+
+    // Start shared Unix-socket MCP multiplexer + Build Gate Daemon + PSI guard.
+    // quel-studio is never registered here; QuelStudioClient spawns it only
+    // when /videogen, /imggen, or a studio tool is invoked.
+    if !demo_mode {
+        let mux_sock = quel_core::QuelMcpMux::default_socket_path();
+        let mux = shared_mcp_mux.clone();
+        tokio::spawn(async move {
+            if let Ok(listener) = quel_core::QuelMcpMux::bind_listener(&mux_sock).await {
+                let idle_ttl =
+                    std::time::Duration::from_secs(quel_core::mcp_mux::DEFAULT_MCP_IDLE_TTL_SECS);
+                let _ = mux.serve_listener(listener, idle_ttl).await;
+            }
+        });
+
+        let build_sock = quel_core::default_build_gate_socket_path();
+        let shim_dir = quel_core::default_build_shim_dir();
+        if let Some(bridge_bin) = quel_core::find_bridge_bin() {
+            let _ = quel_core::install_build_shims_into(&shim_dir, &bridge_bin);
+        }
+        let build_gate = quel_core::BuildGateDaemon::new();
+        tokio::spawn(async move {
+            if let Ok(listener) = quel_core::BuildGateDaemon::bind_listener(&build_sock).await {
+                let _ = build_gate.serve_listener(listener).await;
+            }
+        });
+
+        // Reactive 3-level Linux PSI guard (L1 throttle, L2 freeze/spill, L3 preempt) at calm 2s cadence.
+        // When agents are active or queued, also refreshes the scheduler's off-thread pressure telemetry
+        // so queued turns wake promptly on recovery without polling from the TUI thread.
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                let snap = quel_core::PsiSnapshot::read_host();
+                let _ = quel_core::global_psi_guard().enforce_snapshot(snap);
+                let sched = quel_core::global_agent_scheduler();
+                let s = sched.snapshot();
+                if s.active_local > 0 || s.queued_count > 0 {
+                    let host = quel_mux::MemoryPressure::read_host();
+                    sched.update_telemetry(host, None, std::time::Instant::now());
+                }
+            }
+        });
+    }
 
     // Auto-import watcher for local drop folders (.quel/media_inbox/ and shots/).
     // $0 Manual Shots users download media, drop it in the folder, and Quel
@@ -851,15 +955,24 @@ async fn async_main(args: Vec<String>) -> Result<()> {
         if !watch_dirs.is_empty() {
             let tx_inbox = core_tx.clone();
             tokio::spawn(async move {
-                let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
+                // O2: Run synchronous inbox FS scan inside `spawn_blocking` at a calm 15s cadence
+                // (never blocking Tokio worker threads every 2s).
+                let mut interval = tokio::time::interval(std::time::Duration::from_secs(15));
+                interval.tick().await; // skip immediate duplicate scan on startup
                 loop {
                     interval.tick().await;
-                    let mut imported = Vec::new();
-                    for dir in &watch_dirs {
-                        for item in quel_core::import_media_inbox(dir) {
-                            imported.push(item.destination.to_string_lossy().to_string());
+                    let dirs_clone = watch_dirs.clone();
+                    let imported = tokio::task::spawn_blocking(move || {
+                        let mut out = Vec::new();
+                        for dir in &dirs_clone {
+                            for item in quel_core::import_media_inbox(dir) {
+                                out.push(item.destination.to_string_lossy().to_string());
+                            }
                         }
-                    }
+                        out
+                    })
+                    .await
+                    .unwrap_or_default();
                     if !imported.is_empty() {
                         let _ = tx_inbox.send(CoreEvent::MediaInboxImported(imported)).await;
                     }
@@ -868,7 +981,18 @@ async fn async_main(args: Vec<String>) -> Result<()> {
         }
     }
 
-    app.allow_unsandboxed = allow_unsandboxed;
+    app.allow_unsandboxed = false;
+    quel_core::protect_tui_oom_score();
+    let mem_health = quel_core::detect_host_memory_health();
+    if !demo_mode
+        && !mem_health.zram_present
+        && mem_health.total_ram_mib > 0
+        && mem_health.total_ram_mib <= 9000
+    {
+        let _ = core_tx.try_send(CoreEvent::StatusToast(
+            "Tip: enable zram (zstd, swappiness=180) for 2.5x agent RAM headroom on <=8 GiB".into(),
+        ));
+    }
     match install_quel_slice() {
         Ok(report) => {
             if report.degraded {
@@ -906,9 +1030,10 @@ async fn async_main(args: Vec<String>) -> Result<()> {
 
     // Spawn async backend dispatcher for real CLI + Tier-1 Ollama turns & model syncing
     let worker_core_tx = core_tx.clone();
+    let worker_mcp_mux = shared_mcp_mux.clone();
+    let secret_store = secret_store_shared.clone();
     tokio::spawn(async move {
         let ollama = Tier1OllamaClient::localhost();
-        let secret_store = std::sync::Arc::new(quel_core::KeychainSecretStore::new());
         let mut active_jobs = ActiveJobs::default();
         let mut agent_login_jobs: HashMap<String, AgentLoginJob> = HashMap::new();
         while let Some(cmd) = dispatch_rx.recv().await {
@@ -958,6 +1083,146 @@ async fn async_main(args: Vec<String>) -> Result<()> {
                     tokio::spawn(async move {
                         let peers = discover_tailscale_linux_peers().await;
                         let _ = tx_out.try_send(CoreEvent::TailscaleDiscovered(peers));
+                    });
+                }
+                BackendDispatch::StartMcpOAuth {
+                    server_id,
+                    endpoint_url,
+                    cancel,
+                } => {
+                    let ks = secret_store.clone();
+                    let tx_out = worker_core_tx.clone();
+                    let mux = worker_mcp_mux.clone();
+                    tokio::spawn(async move {
+                        match quel_core::run_mcp_oauth_flow(
+                            &server_id,
+                            endpoint_url.as_deref(),
+                            ks.as_ref(),
+                            cancel,
+                        )
+                        .await
+                        {
+                            Ok((
+                                quel_core::McpOAuthOutcome::Connected {
+                                    server_id: sid,
+                                    tools_cached,
+                                    via,
+                                },
+                                tools,
+                            )) => {
+                                mux.register_lazy_server(&sid);
+                                if !tools.is_empty() {
+                                    mux.cache_server_tools(&sid, &tools);
+                                }
+                                let _ = tx_out.try_send(CoreEvent::McpOAuthFinished {
+                                    server_id: sid.clone(),
+                                    connected: true,
+                                    tools_cached,
+                                    message: format!(
+                                        "✓ Connected `{sid}` via {via} ({tools_cached} tools cached · OS Keychain)"
+                                    ),
+                                });
+                            }
+                            Ok((
+                                quel_core::McpOAuthOutcome::OpenedTokenPage {
+                                    server_id: sid,
+                                    reason,
+                                    ..
+                                },
+                                _,
+                            )) => {
+                                let _ = tx_out.try_send(CoreEvent::McpOAuthFinished {
+                                    server_id: sid,
+                                    connected: false,
+                                    tools_cached: 0,
+                                    message: reason,
+                                });
+                            }
+                            Ok((
+                                quel_core::McpOAuthOutcome::HeadlessFallback {
+                                    server_id: sid,
+                                    auth_url,
+                                    ..
+                                },
+                                _,
+                            )) => {
+                                let _ = tx_out.try_send(CoreEvent::McpOAuthFinished {
+                                    server_id: sid,
+                                    connected: false,
+                                    tools_cached: 0,
+                                    message: format!("SSH headless OAuth URL: {auth_url}"),
+                                });
+                            }
+                            Ok((quel_core::McpOAuthOutcome::Cancelled, _)) => {
+                                let _ = tx_out.try_send(CoreEvent::StatusToast(
+                                    "Cancelled MCP OAuth flow".into(),
+                                ));
+                            }
+                            Err(e) => {
+                                let _ = tx_out.try_send(CoreEvent::McpOAuthFinished {
+                                    server_id,
+                                    connected: false,
+                                    tools_cached: 0,
+                                    message: format!("MCP OAuth failed: {e}"),
+                                });
+                            }
+                        }
+                    });
+                }
+                BackendDispatch::TestRemoteBoxWarden {
+                    box_id,
+                    ssh_target,
+                    key_path,
+                } => {
+                    let tx_out = worker_core_tx.clone();
+                    tokio::spawn(async move {
+                        use quel_core::CoreExecutionBackend;
+                        let ssh_box = quel_core::SshQuelBox::new(ssh_target.clone());
+                        let ssh_key_path = key_path.unwrap_or_default();
+                        match ssh_box.preflight().await {
+                            Ok(()) => {
+                                let _ = tx_out.try_send(CoreEvent::RemoteBoxTested {
+                                    box_id,
+                                    ssh_target: ssh_target.clone(),
+                                    ssh_key_path,
+                                    warden_ready: true,
+                                    message: format!("✓ Warden READY on {ssh_target}"),
+                                });
+                            }
+                            Err(e) => {
+                                let _ = tx_out.try_send(CoreEvent::RemoteBoxTested {
+                                    box_id,
+                                    ssh_target,
+                                    ssh_key_path,
+                                    warden_ready: false,
+                                    message: format!("Remote Warden preflight failed: {e}"),
+                                });
+                            }
+                        }
+                    });
+                }
+                BackendDispatch::EnsureQuelSshKey => {
+                    let tx_out = worker_core_tx.clone();
+                    tokio::spawn(async move {
+                        let res = tokio::task::spawn_blocking(quel_core::ensure_quel_ssh_key).await;
+                        match res {
+                            Ok(Ok((path, pub_key))) => {
+                                let _ = tx_out.try_send(CoreEvent::QuelSshKeyReady {
+                                    pub_key,
+                                    path: path.to_string_lossy().into_owned(),
+                                });
+                            }
+                            Ok(Err(e)) => {
+                                let _ = tx_out.try_send(CoreEvent::StatusToast(format!(
+                                    "Ed25519 keygen failed: {e}"
+                                )));
+                            }
+                            Err(e) => {
+                                let _ = tx_out.try_send(CoreEvent::StatusToast(format!(
+                                    "Ed25519 keygen task failed: {e}"
+                                )));
+                            }
+                        }
                     });
                 }
                 BackendDispatch::SaveSecret { alias, value } => {
@@ -1526,6 +1791,49 @@ async fn async_main(args: Vec<String>) -> Result<()> {
                     let ks = secret_store.clone();
                     let job_thread_id = thread_id.clone();
                     let job = tokio::spawn(async move {
+                        // Single bounded admission gate (Issue #10): acquire a race-safe RAII
+                        // permit BEFORE spawning any local CLI or pooled daemon turn.
+                        let run_id = format!("turn-{turn_id}");
+                        let admission_req = quel_core::AdmissionRequest::new(
+                            run_id,
+                            thread_id.clone(),
+                            bot_handle.clone(),
+                            runtime.clone(),
+                        );
+                        let tx_queue = tx_out.clone();
+                        let tid_queue = thread_id.clone();
+                        let _admission_permit = match quel_core::global_agent_scheduler()
+                            .acquire_or_queue(admission_req, &cancel, move |ticket| {
+                                let _ = tx_queue.try_send(CoreEvent::TurnQueued {
+                                    turn_id,
+                                    thread_id: tid_queue,
+                                    position: ticket.position,
+                                    reason: ticket.reason.short_label(),
+                                });
+                            })
+                            .await
+                        {
+                            Ok(permit) => {
+                                let _ = tx_out.try_send(CoreEvent::TurnAdmitted {
+                                    turn_id,
+                                    thread_id: thread_id.clone(),
+                                });
+                                permit
+                            }
+                            Err(quel_core::AdmissionError::Cancelled) => {
+                                let _ = tx_out.try_send(CoreEvent::TurnCancelled { thread_id });
+                                return;
+                            }
+                            Err(err) => {
+                                let _ = tx_out.try_send(CoreEvent::TurnFailed {
+                                    turn_id,
+                                    thread_id,
+                                    error: format!("[{bot_handle}] {err}"),
+                                });
+                                return;
+                            }
+                        };
+
                         let (turn_tx, mut turn_rx) = mpsc::channel::<TurnEvent>(64);
                         let tid_stream = thread_id.clone();
                         let tx_stream = tx_out.clone();
@@ -1603,6 +1911,20 @@ async fn async_main(args: Vec<String>) -> Result<()> {
                                     TurnEvent::OomKilled { pid } => CoreEvent::StatusToast(
                                         format!("NeedsYou · OOM killed pid {pid}"),
                                     ),
+                                    TurnEvent::Usage {
+                                        input_tokens,
+                                        output_tokens,
+                                        cache_read_tokens,
+                                        cache_write_tokens,
+                                        cost_usd,
+                                    } => CoreEvent::TurnUsage {
+                                        thread_id: tid_stream.clone(),
+                                        input_tokens,
+                                        output_tokens,
+                                        cache_read_tokens,
+                                        cache_write_tokens,
+                                        cost_usd,
+                                    },
                                 };
                                 let _ = tx_stream.send(core_ev).await;
                             }
@@ -1694,9 +2016,10 @@ async fn async_main(args: Vec<String>) -> Result<()> {
                                 }
                             }
                         } else {
-                            let sandbox = CliSandbox::new(worktree, warden_policy)
+                            let mut sandbox = CliSandbox::new(worktree, warden_policy)
                                 .allow_unsandboxed(allow_unsandboxed)
                                 .with_network_mode(sandbox_network_mode);
+                            sandbox.pool_owner = format!("{thread_id:?}:{bot_handle:?}");
                             match dispatch_cli_turn_with_mode_and_session(
                                 &runtime,
                                 &model,
@@ -1761,12 +2084,15 @@ async fn async_main(args: Vec<String>) -> Result<()> {
     // 30 FPS streaming redraw throttle state (key/mouse/tool/finish events still redraw immediately)
     let mut stream_dirty = false;
     let mut next_stream_draw: Option<tokio::time::Instant> = None;
+    // Single-flight gate preventing overlapping `/proc` sampling jobs on slow hosts.
+    let rss_sampling_gate = quel_mux::SamplingGate::new();
 
     // Strictly event-driven tokio::select! loop:
     // Sleeps at 0.0% CPU when idle; arms a 100ms spinner tick ONLY while a bot turn is actively running,
     // or a one-shot timer when a timed status toast (e.g. 2s "Copied to clipboard") is active.
     loop {
         let busy = app.is_busy();
+        let drag_edge_scroll = app.drag_edge_scroll_active();
         let toast_wait = app
             .toast_expires_at
             .map(|dl| dl.saturating_duration_since(std::time::Instant::now()));
@@ -1814,7 +2140,30 @@ async fn async_main(args: Vec<String>) -> Result<()> {
                             }
                         }
                         MouseEventKind::Drag(MouseButton::Left) => {
-                            if app.handle_mouse_drag(mouse.column, mouse.row) {
+                            let mut changed = app.handle_mouse_drag(mouse.column, mouse.row);
+                            // Coalesce burst drag events queued in `term_rx` before redrawing once.
+                            while let Ok(next_ev) = term_rx.try_recv() {
+                                match next_ev {
+                                    Event::Mouse(m)
+                                        if matches!(m.kind, MouseEventKind::Drag(MouseButton::Left)) =>
+                                    {
+                                        changed |= app.handle_mouse_drag(m.column, m.row);
+                                    }
+                                    Event::Mouse(m)
+                                        if matches!(m.kind, MouseEventKind::Up(MouseButton::Left)) =>
+                                    {
+                                        if app.handle_mouse_up(m.column, m.row) {
+                                            if let Some(clip) = app.pending_clipboard_copy.take() {
+                                                clipboard::copy_to_clipboard(&clip);
+                                            }
+                                            changed = true;
+                                        }
+                                        break;
+                                    }
+                                    _ => break,
+                                }
+                            }
+                            if changed {
                                 terminal.draw(|f| ui::render(f, &app))?;
                             }
                         }
@@ -1985,6 +2334,29 @@ async fn async_main(args: Vec<String>) -> Result<()> {
                         }
                         CoreEvent::TurnFailed { turn_id, thread_id, error } => {
                             if app.is_turn_active(turn_id) {
+                                // Graceful Checkpoint-on-429: preserve in-flight progress in SQLite
+                                // instead of losing multi-agent work on opaque rate limits.
+                                if quel_core::is_rate_limit_error(&error)
+                                    && let Some(store) = &app.store
+                                {
+                                    let now_unix = std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .map(|d| d.as_secs() as i64)
+                                        .unwrap_or(0);
+                                    let cp = quel_core::build_rate_limit_checkpoint(
+                                        &thread_id,
+                                        "",
+                                        &error,
+                                        "",
+                                        now_unix,
+                                    );
+                                    let _ = store.save_mission_checkpoint(&cp);
+                                    app.state.status_toast = Some(format!(
+                                        "⏸ Rate-limited (429) — saved checkpoint `{}` (retry in {}s)",
+                                        cp.id,
+                                        quel_core::parse_retry_after_secs(&error)
+                                    ));
+                                }
                                 app.complete_turn_id(turn_id);
                                 app.clear_pending_video_plan(&thread_id);
                                 app.fail_thread_turn_for_turn(turn_id, &thread_id, &error);
@@ -1993,6 +2365,67 @@ async fn async_main(args: Vec<String>) -> Result<()> {
                         CoreEvent::TurnSpawned { turn_id, thread_id, pid } => {
                             if app.is_turn_active(turn_id) {
                                 app.record_turn_pid(turn_id, &thread_id, pid);
+                            }
+                        }
+                        CoreEvent::TurnQueued { turn_id, thread_id, position, reason } => {
+                            if app.is_turn_active(turn_id) {
+                                app.mark_turn_queued(turn_id, &thread_id, position, reason);
+                            }
+                        }
+                        CoreEvent::TurnAdmitted { turn_id, thread_id } => {
+                            if app.is_turn_active(turn_id) {
+                                app.mark_turn_admitted(turn_id, &thread_id);
+                            }
+                        }
+                        CoreEvent::TurnUsage {
+                            thread_id,
+                            input_tokens,
+                            output_tokens,
+                            cache_read_tokens,
+                            cache_write_tokens,
+                            cost_usd,
+                        } => {
+                            let usage = quel_core::TokenUsage {
+                                input_tokens,
+                                output_tokens,
+                                cache_read_tokens,
+                                cache_write_tokens,
+                                cost_usd,
+                            };
+                            app.session_tokens_used =
+                                app.session_tokens_used.saturating_add(usage.total_tokens());
+                            app.session_cost_usd += cost_usd;
+                            if let Some(pct) = usage.cache_hit_pct() {
+                                app.cache_hit_pct = Some(pct);
+                            }
+                            let verdict = app.budget_guard.check_and_record(&usage, "");
+                            match verdict {
+                                quel_core::BudgetVerdict::Warning { message, .. } => {
+                                    app.state.status_toast = Some(format!("⚠ {message}"));
+                                }
+                                quel_core::BudgetVerdict::Exceeded { reason } => {
+                                    app.state.status_toast = Some(format!("⛔ {reason}"));
+                                }
+                                quel_core::BudgetVerdict::Allow => {}
+                            }
+                            if let Some(store) = &app.store {
+                                let now_unix = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map(|d| d.as_secs() as i64)
+                                    .unwrap_or(0);
+                                let _ = store.record_usage(&quel_core::UsageLedgerEntry {
+                                    id: format!("u-{}-{}", now_unix, app.session_tokens_used),
+                                    thread_id,
+                                    bot_handle: String::new(),
+                                    provider: String::new(),
+                                    model: String::new(),
+                                    input_tokens,
+                                    output_tokens,
+                                    cache_read_tokens,
+                                    cache_write_tokens,
+                                    cost_usd,
+                                    created_at: now_unix,
+                                });
                             }
                         }
                         CoreEvent::SessionId {
@@ -2024,8 +2457,88 @@ async fn async_main(args: Vec<String>) -> Result<()> {
                             let n = peers.len();
                             app.connect.tailscale_peers = peers;
                             if n > 0 {
-                                app.state.status_toast = Some(format!("Discovered {n} Tailscale Linux peer(s)"));
+                                app.state.status_toast =
+                                    Some(format!("Discovered {n} Tailscale Linux peer(s)"));
                             }
+                        }
+                        CoreEvent::McpOAuthFinished {
+                            server_id,
+                            connected,
+                            tools_cached,
+                            message,
+                        } => {
+                            if connected {
+                                if let Some(entry) = quel_core::find_mcp_catalog_entry(&server_id) {
+                                    if let Some(store) = &app.store {
+                                        let alias = quel_core::mcp_oauth_keychain_alias(&server_id);
+                                        let _ = store.upsert_mcp_server(
+                                            entry.id,
+                                            entry.name,
+                                            entry.transport,
+                                            entry.command_or_url,
+                                            Some(&alias),
+                                            true,
+                                        );
+                                    }
+                                    if !app.connect.connected_mcps.iter().any(|id| id == entry.id) {
+                                        app.connect.connected_mcps.push(entry.id.to_string());
+                                    }
+                                    if let Some(p) =
+                                        app.state.plugins.iter_mut().find(|p| p.name == entry.name)
+                                    {
+                                        p.enabled = true;
+                                        p.memory_mib = 0.0;
+                                        if tools_cached > 0 {
+                                            p.tools_count = tools_cached;
+                                        }
+                                    }
+                                }
+                                app.mcp_connect_modal = None;
+                            }
+                            app.state.status_toast = Some(message);
+                        }
+                        CoreEvent::RemoteBoxTested {
+                            box_id,
+                            ssh_target,
+                            ssh_key_path,
+                            warden_ready,
+                            message,
+                        } => {
+                            let now_unix = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_secs() as i64)
+                                .unwrap_or(0);
+                            let rec = quel_core::RemoteBoxRecord {
+                                id: box_id.clone(),
+                                name: box_id.clone(),
+                                provider_id: "ssh".into(),
+                                kind: "vps".into(),
+                                ssh_target,
+                                tailscale_ip: String::new(),
+                                ssh_key_path,
+                                ollama_url: String::new(),
+                                warden_ready,
+                                last_checked_at: now_unix,
+                            };
+                            if let Some(store) = &app.store {
+                                let _ = store.upsert_remote_box(&rec);
+                            }
+                            if let Some(existing) =
+                                app.connect.remote_boxes.iter_mut().find(|b| b.id == box_id)
+                            {
+                                existing.warden_ready = warden_ready;
+                                existing.last_checked_at = rec.last_checked_at;
+                            } else {
+                                app.connect.remote_boxes.push(rec);
+                            }
+                            app.state.status_toast = Some(message);
+                        }
+                        CoreEvent::QuelSshKeyReady { pub_key, path } => {
+                            clipboard::copy_to_clipboard(&pub_key);
+                            app.connect.quel_ssh_pubkey = Some(pub_key);
+                            app.state.status_toast = Some(format!(
+                                "✓ Dedicated Ed25519 key ready ({path}) & public key copied!"
+                            ));
                         }
                         CoreEvent::OpenRouterHeadlessRequired { auth_url, verifier } => {
                             app.provider_auth_prompt = Some(app::ProviderAuthPrompt {
@@ -2081,8 +2594,9 @@ async fn async_main(args: Vec<String>) -> Result<()> {
                                 ));
                             }
                         }
-                        CoreEvent::PoolRssSampled(samples) => {
-                            app.apply_pool_rss_samples(&samples);
+                        CoreEvent::PoolRssSampled { epoch, samples, host_pressure } => {
+                            app.update_pool_host_pressure(host_pressure);
+                            app.apply_pool_rss_samples(epoch, &samples);
                         }
                         CoreEvent::StatusToast(msg) => {
                             if msg.contains("OOM") {
@@ -2160,25 +2674,47 @@ async fn async_main(args: Vec<String>) -> Result<()> {
                 next_stream_draw = None;
                 terminal.draw(|f| ui::render(f, &app))?;
             }
+            _ = tokio::time::sleep(std::time::Duration::from_millis(60)), if drag_edge_scroll => {
+                if app.tick_drag_auto_scroll() {
+                    terminal.draw(|f| ui::render(f, &app))?;
+                }
+            }
             _ = tokio::time::sleep(std::time::Duration::from_millis(100)), if busy => {
                 app.advance_spinner();
-                // ~1 Hz off-thread `/proc` RSS/PSS sampling, ONLY while a turn is running (no idle cost)
-                if app.spinner_tick % 8 == 0 {
-                    let pids = app.in_flight_pool_pids();
-                    if !pids.is_empty() {
-                        let tx_rss = core_tx.clone();
-                        tokio::task::spawn_blocking(move || {
-                            let samples: Vec<(String, f32)> = pids
-                                .into_iter()
-                                .filter_map(|(h, pid)| {
-                                    quel_mux::process_tree_mem_mib(pid).map(|mib| (h, mib))
-                                })
-                                .collect();
-                            if !samples.is_empty() {
-                                let _ = tx_rss.try_send(CoreEvent::PoolRssSampled(samples));
-                            }
+                // O3: ~1 Hz single-pass `/proc` RSS/PSS sampling across all in-flight agents.
+                // Guarded by `rss_sampling_gate` so slow `/proc` scans never overlap.
+                if app.spinner_tick % 8 == 0
+                    && let Some(permit) = rss_sampling_gate.try_acquire()
+                    && let Some((epoch, pids)) = app.begin_pool_rss_sample()
+                {
+                    let tx_rss = core_tx.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let _permit = permit;
+                        let raw_pids: Vec<u32> = pids.iter().map(|(_, p)| *p).collect();
+                        let accounting = quel_mux::process_trees_accounting(&raw_pids);
+                        let host_pressure = quel_mux::MemoryPressure::read_host();
+                        quel_core::global_agent_scheduler().update_telemetry(
+                            host_pressure.clone(),
+                            Some(accounting.clone()),
+                            std::time::Instant::now(),
+                        );
+                        let samples: Vec<(String, u32, quel_mux::ProcessTreeMemory)> = pids
+                            .into_iter()
+                            .map(|(h, pid)| {
+                                let reading = accounting
+                                    .per_root
+                                    .get(&pid)
+                                    .copied()
+                                    .unwrap_or_else(quel_mux::ProcessTreeMemory::unknown);
+                                (h, pid, reading)
+                            })
+                            .collect();
+                        let _ = tx_rss.try_send(CoreEvent::PoolRssSampled {
+                            epoch,
+                            samples,
+                            host_pressure,
                         });
-                    }
+                    });
                 }
                 app.expire_toast_if_needed();
                 stream_dirty = false;
@@ -2407,5 +2943,47 @@ mod tests {
     #[test]
     fn renders_all_phases_without_panic() {
         run_headless_render_check().expect("headless render check should succeed");
+    }
+
+    #[test]
+    fn tui_queued_turn_is_not_hot_shows_reason_and_cancels_cleanly() {
+        let mut app = App::new_demo();
+        let (tx, mut rx) = mpsc::channel::<BackendDispatch>(16);
+        app.dispatch_tx = Some(tx);
+        app.pool = Some(pool_tracker::PoolTracker::new());
+
+        let (turn_id, cancel) = app.allocate_turn_token();
+        app.thread_runs.insert(
+            turn_id,
+            app::ThreadRunState::new("@builder · opencode [auto]".into(), None, false)
+                .with_target("direct:@builder", "@builder", None)
+                .bind_turn(turn_id, cancel.clone()),
+        );
+        app.mark_turn_queued(turn_id, "direct:@builder", 1, "slots 2/2".into());
+
+        // Queued turn must NOT be counted as Hot/running in PoolTracker.
+        assert!(!app.running_bot_handles().contains("@builder"));
+        assert_eq!(app.queued_bot_status("@builder"), Some((1, "slots 2/2")));
+        let run = app.thread_runs.get(&turn_id).unwrap();
+        let label = ui::phase1::live_phase_label(run, "");
+        assert!(
+            label.contains("Queued #1") && label.contains("slots 2/2"),
+            "unexpected queued label: {label}"
+        );
+
+        // Transitioning to admitted moves out of Queued state.
+        app.mark_turn_admitted(turn_id, "direct:@builder");
+        assert!(app.queued_bot_status("@builder").is_none());
+        assert!(app.running_bot_handles().contains("@builder"));
+
+        // Re-queue and cancel via TUI cancel path: cancels token and emits CancelTurn.
+        app.mark_turn_queued(turn_id, "direct:@builder", 2, "low RAM 400/1024 MiB".into());
+        assert!(app.cancel_thread_turn("direct:@builder"));
+        assert!(cancel.is_cancelled());
+        assert!(app.thread_runs.is_empty());
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(BackendDispatch::CancelTurn { thread_id }) if thread_id == "direct:@builder"
+        ));
     }
 }

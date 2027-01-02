@@ -138,6 +138,7 @@ pub enum BotRole {
     Reviewer,
     ResearchRea,
     GrowthBot,
+    OpsEngineer,
     Custom,
 }
 
@@ -162,6 +163,7 @@ impl BotRole {
         BotRole::Reviewer,
         BotRole::ResearchRea,
         BotRole::GrowthBot,
+        BotRole::OpsEngineer,
         BotRole::Custom,
     ];
 
@@ -171,6 +173,7 @@ impl BotRole {
             BotRole::Reviewer => "🛡",
             BotRole::ResearchRea => "🔬",
             BotRole::GrowthBot => "🎨",
+            BotRole::OpsEngineer => "⚙",
             BotRole::Custom => "🤖",
         }
     }
@@ -195,6 +198,7 @@ impl BotRole {
             BotRole::Reviewer => "Reviewer & Security",
             BotRole::ResearchRea => "Research / REA",
             BotRole::GrowthBot => "/market-yourself Growth Bot",
+            BotRole::OpsEngineer => "VPS / DevOps Engineer",
             BotRole::Custom => "Custom Specialist",
         }
     }
@@ -212,6 +216,9 @@ impl BotRole {
             }
             BotRole::GrowthBot => {
                 "Draft crisp developer-first posts from real shipped diffs. Never invent metrics. Respect daily drip cap."
+            }
+            BotRole::OpsEngineer => {
+                "Follow strict VPS protocol: dry-run -> diff -> Warden HITL approval -> execute -> health-check over SshQuelBox."
             }
             BotRole::Custom => "Follow project conventions and ask before destructive actions.",
         }
@@ -266,6 +273,18 @@ impl BotRole {
                 imagegen: true,
                 videogen: true,
                 videocreator: true,
+            },
+            BotRole::OpsEngineer => BotPowers {
+                read_repo: true,
+                edit_worktree: false,
+                run_shell: true,
+                shared_mcp: true,
+                web_trend_radar: false,
+                social_mode: SocialPublishMode::ReadOnly,
+                daily_publish_cap: 0,
+                imagegen: false,
+                videogen: false,
+                videocreator: false,
             },
             BotRole::Custom => BotPowers::default(),
         }
@@ -559,6 +578,41 @@ pub struct ChatMessage {
     pub is_user: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalExecutionState {
+    /// Execution is genuinely blocked before starting until explicit user authorization.
+    PendingApproval,
+    /// User explicitly approved the held operation.
+    Approved,
+    /// User explicitly denied the held operation; execution did not occur.
+    Denied,
+    /// Observational: provider started execution before Quel received the event (not held by UI).
+    Running,
+    /// Execution or pending approval was cancelled before or during execution.
+    Cancelled,
+    /// Provider or transport does not support pre-execution interactive approval gating.
+    Unsupported,
+}
+
+impl ApprovalExecutionState {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::PendingApproval => "pending_approval",
+            Self::Approved => "approved",
+            Self::Denied => "denied",
+            Self::Running => "running",
+            Self::Cancelled => "cancelled",
+            Self::Unsupported => "unsupported",
+        }
+    }
+
+    /// Returns `true` only when execution is genuinely blocked waiting for user authorization.
+    pub fn is_blocking_gate(self) -> bool {
+        matches!(self, Self::PendingApproval)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApprovalStatus {
     Pending,
@@ -712,7 +766,8 @@ pub const EFFORT_LEVELS: &[&str] = &["low", "medium", "high", "max"];
 
 #[derive(Debug, Clone)]
 pub struct CreateBotWizard {
-    pub step: usize, // 0..=6 (Role, Identity, Rules, Brain, Skills, Warden, Spawn)
+    /// Step index: in streamlined 3-step mode: 0 = Name, 1 = Avatar, 2 = Warden & Spawn.
+    pub step: usize,
     pub role_idx: usize,
     pub name: String,
     pub handle: String,
@@ -1020,21 +1075,32 @@ impl ScheduleWizard {
     }
 }
 
-/// Interactive `/connect` screen state (BYO Colab, VPS/Quel Box, MCP Marketplace).
+/// Interactive 4-tab `/connect` Hub (VPS Boxes, MCP & Plugins OAuth, GPU & Colab, Brains & CLIs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectTab {
     VpsQuelBox,
     McpMarketplace,
+    GpuColab,
+    BrainsClis,
 }
 
 #[derive(Debug, Clone)]
 pub struct ConnectState {
     pub tab: ConnectTab,
-    pub vps_mode: usize, // 0: Auto-Discover Tailnet, 1: Fresh cloud-init, 2: Existing user@ip
+    pub vps_mode: usize, // 0: Auto-Discover + 20 VPS Catalog, 1: Fresh cloud-init, 2: Existing user@ip
     pub vps_user_host: String,
     pub vps_hostname: String,
     pub vps_authkey: String,
     pub tailscale_peers: Vec<crate::exec::box_init::TailscalePeer>,
+    pub ssh_config_hosts: Vec<crate::exec::SshConfigHost>,
+    pub remote_boxes: Vec<crate::store::RemoteBoxRecord>,
+    pub detected_cloud_clis: Vec<String>,
+    pub vps_category_filter: Option<crate::exec::VpsProviderCategory>,
+    pub vps_catalog_cursor: usize,
+    pub gpu_tier_filter: Option<crate::exec::GpuProviderTier>,
+    pub gpu_cursor: usize,
+    pub brains_cursor: usize,
+    pub quel_ssh_pubkey: Option<String>,
     pub mcp_category_filter: Option<crate::mcp_mux::McpCatalogCategory>,
     pub mcp_search: String,
     pub mcp_search_active: bool,
@@ -1042,7 +1108,7 @@ pub struct ConnectState {
     pub connected_mcps: Vec<String>,
 }
 
-/// Interactive floating modal to really connect an MCP server (URL/Cmd + Keychain secret -> quel.db).
+/// Interactive floating modal to really connect an MCP server (1-Click Browser OAuth or Keychain -> quel.db).
 #[derive(Debug, Clone)]
 pub struct McpConnectModal {
     pub id: String,
@@ -1055,10 +1121,15 @@ pub struct McpConnectModal {
     pub secret_input: String,
     pub field_focus: usize, // 0: command_or_url, 1: secret_input
     pub already_connected: bool,
+    pub auth_kind_label: String,
+    pub supports_oauth: bool,
+    pub ram_badge: String,
+    pub oauth_or_token_url: String,
 }
 
 impl McpConnectModal {
     pub fn from_entry(entry: &crate::mcp_mux::McpCatalogEntry, already_connected: bool) -> Self {
+        let auth_kind = entry.auth_kind();
         Self {
             id: entry.id.to_string(),
             name: entry.name.to_string(),
@@ -1070,6 +1141,10 @@ impl McpConnectModal {
             secret_input: String::new(),
             field_focus: if entry.requires_secret { 1 } else { 0 },
             already_connected,
+            auth_kind_label: auth_kind.label().to_string(),
+            supports_oauth: auth_kind.supports_browser_flow(),
+            ram_badge: entry.ram_badge(None),
+            oauth_or_token_url: entry.oauth_or_token_url().to_string(),
         }
     }
 }
@@ -1083,6 +1158,15 @@ impl Default for ConnectState {
             vps_hostname: "quel-box".into(),
             vps_authkey: "tskey-auth-REPLACE_WITH_EPHEMERAL_KEY".into(),
             tailscale_peers: Vec::new(),
+            ssh_config_hosts: Vec::new(),
+            remote_boxes: Vec::new(),
+            detected_cloud_clis: Vec::new(),
+            vps_category_filter: None,
+            vps_catalog_cursor: 0,
+            gpu_tier_filter: None,
+            gpu_cursor: 0,
+            brains_cursor: 0,
+            quel_ssh_pubkey: None,
             mcp_category_filter: None,
             mcp_search: String::new(),
             mcp_search_active: false,

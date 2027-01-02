@@ -1,0 +1,14 @@
+[Slice]
+Description=Quel heavy build and test runner (low priority, preempted first on OOM)
+MemoryAccounting=yes
+CPUAccounting=yes
+IOAccounting=yes
+TasksAccounting=yes
+MemoryHigh=2560M
+MemoryMax=3072M
+MemorySwapMax=1024M
+CPUWeight=10
+IOWeight=10
+CPUQuota=150%
+TasksMax=256
+ManagedOOMMemoryPressure=kill

@@ -52,7 +52,7 @@ fn env_max_daemons() -> usize {
 /// Append a pool/daemon lifecycle message to Quel's log file. Never write to stdout/stderr:
 /// the TUI owns the alternate screen and raw prints corrupt its borders.
 pub(crate) fn pool_log(message: impl AsRef<str>) {
-    let line = message.as_ref();
+    let line = crate::context::output_compressor::redact_secrets(message.as_ref());
     #[cfg(not(test))]
     {
         use std::io::Write;
@@ -63,12 +63,25 @@ pub(crate) fn pool_log(message: impl AsRef<str>) {
             .unwrap_or_else(|| std::env::temp_dir().join("quel-state"));
         let dir = base.join("quel").join("logs");
         if std::fs::create_dir_all(&dir).is_ok() {
-            let path = dir.join("pool.log");
-            if let Ok(mut file) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
+            #[cfg(unix)]
             {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+            }
+            let path = dir.join("pool.log");
+            let mut opts = std::fs::OpenOptions::new();
+            opts.create(true).append(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            if let Ok(mut file) = opts.open(&path) {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+                }
                 let _ = writeln!(
                     file,
                     "{} {line}",
@@ -194,7 +207,7 @@ fn policy_fingerprint(policy: &WardenPolicySpec) -> String {
     use sha2::{Digest, Sha256};
     let mut clone = policy.clone();
     clone.command.clear();
-    let yaml = clone.to_yaml();
+    let yaml = format!("{}:{}", policy.run_shell, clone.to_yaml());
     format!("{:x}", Sha256::digest(yaml.as_bytes()))
 }
 
@@ -208,6 +221,62 @@ pub struct PoolKey {
 }
 
 impl PoolKey {
+    pub(super) fn scoped(mut self, sandbox: &CliSandbox) -> Self {
+        use sha2::{Digest, Sha256};
+        use std::os::unix::fs::MetadataExt;
+        let identity = self
+            .workspace_root
+            .metadata()
+            .ok()
+            .map(|m| (m.dev(), m.ino(), m.uid()));
+        let scope = format!(
+            "{}:{}:{:?}:{:?}:{:?}",
+            policy_fingerprint(&sandbox.policy),
+            self.policy_fingerprint,
+            sandbox.pool_owner,
+            identity,
+            super::custom_registry::custom_agent_config(&self.runtime_id)
+        );
+        let mut digest = Sha256::new();
+        digest.update(scope);
+        // A refreshed account or a replaced config mount must miss a live daemon
+        // even when the workspace and YAML capabilities are unchanged.
+        if let Some(profile) = runtime_descriptor(&self.runtime_id) {
+            for name in profile.allow_env.iter().copied().chain(["HOME", "PATH"]) {
+                digest.update(name.as_bytes());
+                if let Some(value) = std::env::var_os(name) {
+                    digest.update(value.as_encoded_bytes());
+                }
+                digest.update([0]);
+            }
+            for dir in profile.home_dirs {
+                let path = super::custom_registry::resolve_config_dir(dir);
+                for file in [
+                    "",
+                    "auth.json",
+                    ".credentials.json",
+                    "oauth_creds.json",
+                    "subscription_credentials.json",
+                    "settings.json",
+                    "config.toml",
+                ] {
+                    let input = if file.is_empty() {
+                        path.clone()
+                    } else {
+                        path.join(file)
+                    };
+                    let stamp = input
+                        .symlink_metadata()
+                        .ok()
+                        .map(|m| (m.dev(), m.ino(), m.uid(), m.ctime(), m.ctime_nsec()));
+                    digest.update(format!("{stamp:?}"));
+                }
+            }
+        }
+        self.policy_fingerprint = format!("{:x}", digest.finalize());
+        self
+    }
+
     /// OpenCode-compatible constructor (runtime_id = `"opencode"`).
     pub fn new(
         workspace_root: &Path,
@@ -247,6 +316,7 @@ struct PoolInner {
     entries: StdMutex<HashMap<PoolKey, Arc<DaemonSlot>>>,
     spawn_count: AtomicUsize,
     reaper_started: AtomicBool,
+    wake: tokio::sync::Notify,
     max_entries: usize,
     launchers: StdMutex<HashMap<String, LaunchFn>>,
     default_launcher: LaunchFn,
@@ -292,6 +362,7 @@ impl WorkspaceDaemonPool {
                 entries: StdMutex::new(HashMap::new()),
                 spawn_count: AtomicUsize::new(0),
                 reaper_started: AtomicBool::new(false),
+                wake: tokio::sync::Notify::new(),
                 max_entries: max_entries.max(1),
                 launchers: StdMutex::new(HashMap::new()),
                 default_launcher: launcher,
@@ -375,6 +446,8 @@ impl WorkspaceDaemonPool {
         sandbox: &CliSandbox,
         runner: &WardenRunner,
     ) -> anyhow::Result<Arc<PooledDaemon>> {
+        sandbox.verify_workspace()?;
+        let key = &key.clone().scoped(sandbox);
         let slot = {
             let mut map = self
                 .inner
@@ -414,6 +487,7 @@ impl WorkspaceDaemonPool {
         drop(guard);
 
         self.trim_to_limit(Some(key));
+        self.inner.wake.notify_one();
         self.ensure_reaper();
         Ok(daemon)
     }
@@ -436,8 +510,37 @@ impl WorkspaceDaemonPool {
         let ttl_s = env_secs(IDLE_TTL_ENV)
             .or_else(|| env_secs(LEGACY_IDLE_TTL_ENV))
             .unwrap_or(DEFAULT_IDLE_TTL_S);
+        let ttl_ms = ttl_s.saturating_mul(1000);
         loop {
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            // O2: Sleep until next TTL deadline (or indefinitely when pool is empty) for 0.0% idle CPU.
+            let next_wait: Option<Duration> = match self.inner.entries.lock() {
+                Ok(m) if m.is_empty() => None,
+                Ok(m) => {
+                    let now = now_ms();
+                    let mut min_rem = ttl_ms.clamp(500, 5_000);
+                    for slot in m.values() {
+                        if let Ok(guard) = slot.startup.try_lock()
+                            && let Some(daemon) = guard.as_ref()
+                            && daemon.active_turns() == 0
+                        {
+                            let last = daemon.last_activity_ms();
+                            let rem = last.saturating_add(ttl_ms).saturating_sub(now).max(200);
+                            min_rem = min_rem.min(rem);
+                        }
+                    }
+                    Some(Duration::from_millis(min_rem))
+                }
+                Err(_) => Some(Duration::from_secs(5)),
+            };
+            match next_wait {
+                None => self.inner.wake.notified().await,
+                Some(dur) => {
+                    tokio::select! {
+                        _ = tokio::time::sleep(dur) => {}
+                        _ = self.inner.wake.notified() => {}
+                    }
+                }
+            }
             self.trim_to_limit(None);
             let snapshot: Vec<(PoolKey, Arc<DaemonSlot>)> = match self.inner.entries.lock() {
                 Ok(m) => m.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
@@ -457,11 +560,17 @@ impl WorkspaceDaemonPool {
                     self.remove_entry(&key, &daemon);
                     continue;
                 }
-                if daemon.active_turns.load(Ordering::SeqCst) != 0 {
+                if daemon.active_turns() != 0 {
                     continue;
                 }
                 let now = now_ms();
                 let idle_ms = now.saturating_sub(daemon.last_activity_ms());
+                // Hot -> Warm/Parked transition: freeze verified idle Quel-owned daemon process
+                // group (`SIGSTOP`) + reclaim pages after 45s idle. Never parks active turns or
+                // reused PIDs.
+                if idle_ms >= 45_000 && !daemon.is_warm_frozen() {
+                    daemon.freeze_warm();
+                }
                 if !daemon.reclaim_attempted.load(Ordering::SeqCst)
                     && let Some(bytes) = global_memory_governor().reclaim_if_idle(daemon.pid, now)
                 {
@@ -597,6 +706,21 @@ impl WorkspaceDaemonPool {
     }
 }
 
+/// Authoritative lifecycle state of a Quel-owned [`PooledDaemon`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DaemonState {
+    Running,
+    WarmIdle,
+    Parked,
+    Stopped,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DaemonLifecycle {
+    active_turns: usize,
+    state: DaemonState,
+}
+
 /// A shared pooled daemon (HTTP/SSE opencode server, ACP process, or OpenAI-compatible server).
 static NEXT_DAEMON_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -609,7 +733,8 @@ pub struct PooledDaemon {
     runtime_id: String,
     http: reqwest::Client,
     alive: Arc<AtomicBool>,
-    active_turns: AtomicUsize,
+    root_start_time: Option<u64>,
+    lifecycle: StdMutex<DaemonLifecycle>,
     last_activity_ms: AtomicU64,
     created_seq: u64,
     reclaim_attempted: AtomicBool,
@@ -618,6 +743,7 @@ pub struct PooledDaemon {
     acp_bridge: StdMutex<Option<Arc<AcpBridge>>>,
     child: StdMutex<Option<tokio::process::Child>>,
     sse_task: StdMutex<Option<tokio::task::JoinHandle<()>>>,
+    pub(super) launch_state: std::sync::OnceLock<super::LaunchState>,
     policy_path: StdMutex<Option<PathBuf>>,
     stopped: AtomicBool,
 }
@@ -636,6 +762,11 @@ impl PooledDaemon {
         child: Option<tokio::process::Child>,
         sse_task: Option<tokio::task::JoinHandle<()>>,
     ) -> Arc<Self> {
+        let root_start_time = if pid != 0 {
+            quel_mux::read_pid_start_time(pid)
+        } else {
+            None
+        };
         Arc::new(Self {
             pid,
             port,
@@ -645,7 +776,11 @@ impl PooledDaemon {
             runtime_id,
             http,
             alive: Arc::new(AtomicBool::new(true)),
-            active_turns: AtomicUsize::new(0),
+            root_start_time,
+            lifecycle: StdMutex::new(DaemonLifecycle {
+                active_turns: 0,
+                state: DaemonState::WarmIdle,
+            }),
             last_activity_ms: AtomicU64::new(now_ms()),
             created_seq: NEXT_DAEMON_SEQ.fetch_add(1, Ordering::SeqCst),
             reclaim_attempted: AtomicBool::new(false),
@@ -654,6 +789,7 @@ impl PooledDaemon {
             acp_bridge: StdMutex::new(None),
             child: StdMutex::new(child),
             sse_task: StdMutex::new(sse_task),
+            launch_state: Default::default(),
             policy_path: StdMutex::new(None),
             stopped: AtomicBool::new(false),
         })
@@ -703,7 +839,35 @@ impl PooledDaemon {
     }
 
     pub fn active_turns(&self) -> usize {
-        self.active_turns.load(Ordering::SeqCst)
+        self.lifecycle.lock().map(|g| g.active_turns).unwrap_or(0)
+    }
+
+    pub fn daemon_state(&self) -> DaemonState {
+        self.lifecycle
+            .lock()
+            .map(|g| g.state)
+            .unwrap_or(DaemonState::Stopped)
+    }
+
+    /// Verify that `self.pid` still refers to the exact process instance Quel spawned
+    /// (preventing signals/reclaim on a kernel-reused PID). Returns `false` if the PID
+    /// exited, was reused, or `self.pid == 0`.
+    pub fn verify_owned_pid(&self) -> bool {
+        if self.pid == 0 {
+            return false;
+        }
+        if let Some(expected) = self.root_start_time {
+            match quel_mux::read_pid_start_time(self.pid) {
+                Some(actual) if actual == expected => true,
+                _ => {
+                    self.alive.store(false, Ordering::SeqCst);
+                    false
+                }
+            }
+        } else {
+            // Non-Linux or synthetic test daemon without recorded start_time: only trust `child` handle.
+            self.child.lock().map(|g| g.is_some()).unwrap_or(false)
+        }
     }
 
     pub fn reclaim_attempted(&self) -> bool {
@@ -740,9 +904,22 @@ impl PooledDaemon {
         self.child.lock().ok().and_then(|mut g| g.take())
     }
 
-    /// Acquire an active-turn guard. Resets idle tracking and reclaim state.
+    /// Acquire an active-turn guard atomically under `self.lifecycle`: thaws a Parked daemon
+    /// (`SIGCONT` after verifying PID ownership) and increments `active_turns` in one critical
+    /// section so `freeze_warm()` can never race and stop an active turn.
     pub fn begin_turn(self: &Arc<Self>) -> ActiveTurnGuard {
-        self.active_turns.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut lc) = self.lifecycle.lock() {
+            lc.active_turns = lc.active_turns.saturating_add(1);
+            if lc.state == DaemonState::Parked && self.verify_owned_pid() {
+                #[cfg(target_os = "linux")]
+                unsafe {
+                    let _ = libc::kill(-(self.pid as libc::pid_t), libc::SIGCONT);
+                }
+            }
+            if lc.state != DaemonState::Stopped {
+                lc.state = DaemonState::Running;
+            }
+        }
         self.touch_activity();
         self.reclaim_attempted.store(false, Ordering::SeqCst);
         global_memory_governor().turn_started(self.pid);
@@ -751,9 +928,71 @@ impl PooledDaemon {
         }
     }
 
+    pub fn is_warm_frozen(&self) -> bool {
+        self.daemon_state() == DaemonState::Parked
+    }
+
+    /// Transition a verified idle Quel-owned daemon from `WarmIdle` -> `Parked` (`SIGSTOP`).
+    /// Never freezes active turns, external `ollama` services, or reused PIDs.
+    /// Returns `true` if the daemon was parked.
+    pub fn freeze_warm(&self) -> bool {
+        if self.runtime_id.to_ascii_lowercase().contains("ollama") {
+            return false;
+        }
+        let Ok(mut lc) = self.lifecycle.lock() else {
+            return false;
+        };
+        if lc.active_turns > 0 || lc.state != DaemonState::WarmIdle {
+            return false;
+        }
+        if !self.verify_owned_pid() {
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        unsafe {
+            let _ = libc::kill(-(self.pid as libc::pid_t), libc::SIGSTOP);
+        }
+        lc.state = DaemonState::Parked;
+        true
+    }
+
+    /// Transition a `Parked` daemon back to `WarmIdle` (`SIGCONT`) after verifying PID ownership.
+    pub fn thaw_hot(&self) {
+        let Ok(mut lc) = self.lifecycle.lock() else {
+            return;
+        };
+        if lc.state == DaemonState::Parked {
+            if self.verify_owned_pid() {
+                #[cfg(target_os = "linux")]
+                unsafe {
+                    let _ = libc::kill(-(self.pid as libc::pid_t), libc::SIGCONT);
+                }
+            }
+            lc.state = if lc.active_turns > 0 {
+                DaemonState::Running
+            } else {
+                DaemonState::WarmIdle
+            };
+        }
+    }
+
     fn shutdown(&self) {
         if self.stopped.swap(true, Ordering::SeqCst) {
             return;
+        }
+        let was_parked = if let Ok(mut lc) = self.lifecycle.lock() {
+            let p = lc.state == DaemonState::Parked;
+            lc.state = DaemonState::Stopped;
+            p
+        } else {
+            false
+        };
+        let owned = self.verify_owned_pid();
+        if was_parked && owned {
+            #[cfg(target_os = "linux")]
+            unsafe {
+                let _ = libc::kill(-(self.pid as libc::pid_t), libc::SIGCONT);
+            }
         }
         self.alive.store(false, Ordering::SeqCst);
         global_memory_governor().unregister(self.pid);
@@ -762,7 +1001,7 @@ impl PooledDaemon {
         {
             handle.abort();
         }
-        if self.child.lock().map(|g| g.is_some()).unwrap_or(false) && self.pid != 0 {
+        if owned && self.child.lock().map(|g| g.is_some()).unwrap_or(false) && self.pid != 0 {
             quel_mux::kill_process_group(self.pid);
         }
         if !self.socket_path.as_os_str().is_empty() {
@@ -787,7 +1026,11 @@ impl PooledDaemon {
             runtime_id: "opencode".into(),
             http: crate::http::shared_http_client().clone(),
             alive: Arc::new(AtomicBool::new(true)),
-            active_turns: AtomicUsize::new(0),
+            root_start_time: None,
+            lifecycle: StdMutex::new(DaemonLifecycle {
+                active_turns: 0,
+                state: DaemonState::WarmIdle,
+            }),
             last_activity_ms: AtomicU64::new(now_ms()),
             created_seq: NEXT_DAEMON_SEQ.fetch_add(1, Ordering::SeqCst),
             reclaim_attempted: AtomicBool::new(false),
@@ -796,6 +1039,38 @@ impl PooledDaemon {
             acp_bridge: StdMutex::new(None),
             child: StdMutex::new(None),
             sse_task: StdMutex::new(None),
+            launch_state: Default::default(),
+            policy_path: StdMutex::new(None),
+            stopped: AtomicBool::new(false),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fake_with_start_time(pid: u32, port: u16, start_time: Option<u64>) -> Arc<Self> {
+        let (events_tx, _) = broadcast::channel(64);
+        Arc::new(Self {
+            pid,
+            port,
+            password: "test".into(),
+            socket_path: PathBuf::new(),
+            protocol: DaemonProtocol::OpenCodeHttpSse,
+            runtime_id: "opencode".into(),
+            http: crate::http::shared_http_client().clone(),
+            alive: Arc::new(AtomicBool::new(true)),
+            root_start_time: start_time,
+            lifecycle: StdMutex::new(DaemonLifecycle {
+                active_turns: 0,
+                state: DaemonState::WarmIdle,
+            }),
+            last_activity_ms: AtomicU64::new(now_ms()),
+            created_seq: NEXT_DAEMON_SEQ.fetch_add(1, Ordering::SeqCst),
+            reclaim_attempted: AtomicBool::new(false),
+            reclaim_freed_bytes: AtomicU64::new(0),
+            events_tx,
+            acp_bridge: StdMutex::new(None),
+            child: StdMutex::new(None),
+            sse_task: StdMutex::new(None),
+            launch_state: Default::default(),
             policy_path: StdMutex::new(None),
             stopped: AtomicBool::new(false),
         })
@@ -809,7 +1084,12 @@ pub struct ActiveTurnGuard {
 impl Drop for ActiveTurnGuard {
     fn drop(&mut self) {
         self.daemon.touch_activity();
-        self.daemon.active_turns.fetch_sub(1, Ordering::SeqCst);
+        if let Ok(mut lc) = self.daemon.lifecycle.lock() {
+            lc.active_turns = lc.active_turns.saturating_sub(1);
+            if lc.active_turns == 0 && lc.state == DaemonState::Running {
+                lc.state = DaemonState::WarmIdle;
+            }
+        }
         global_memory_governor().turn_finished(self.daemon.pid);
     }
 }
@@ -884,36 +1164,6 @@ fn random_password() -> String {
         .collect()
 }
 
-/// Short, private directory for the in-sandbox Unix bridge socket. Unix socket paths must stay
-/// under `SUN_LEN` (~108 bytes), so never place them under the (possibly long) workspace path.
-fn generic_pool_socket_dir() -> anyhow::Result<PathBuf> {
-    let base = dirs::runtime_dir()
-        .or_else(|| dirs::cache_dir().map(|d| d.join("quel")))
-        .unwrap_or_else(std::env::temp_dir);
-    let dir = base.join("quel-pool");
-    std::fs::create_dir_all(&dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-    }
-    Ok(std::fs::canonicalize(&dir).unwrap_or(dir))
-}
-
-/// Devin's configured hooks call `~/.local/bin/agent-status`, which writes JSON under
-/// `$XDG_STATE_HOME/agent-status`. Mount that dedicated directory read-write so pre/post-tool
-/// hooks succeed inside Warden instead of failing with a read-only filesystem exit 1.
-fn add_devin_hook_state_mount(spec: &mut WardenPolicySpec, state_root: &Path) {
-    let agent_status_dir = state_root.join("agent-status");
-    let _ = std::fs::create_dir_all(&agent_status_dir);
-    if let Some(clean) = canonicalize_mount_path(&agent_status_dir) {
-        spec.read_paths.retain(|p| p != &clean);
-        if !spec.write_paths.contains(&clean) {
-            spec.write_paths.push(clean);
-        }
-    }
-}
-
 /// `apply_runtime_profile` mounts runtime state under `$HOME/.local/share`, `$HOME/.config`,
 /// `$HOME/.cache`, and `$HOME/.local/state`. Point the sandboxed child at those same paths even
 /// when the host process launched with custom XDG_* overrides; otherwise runtimes look in an
@@ -957,6 +1207,15 @@ fn launch_generic_protocol_daemon_with_args(
     args_override: Option<Vec<String>>,
 ) -> std::pin::Pin<Box<dyn Future<Output = anyhow::Result<Arc<PooledDaemon>>> + Send>> {
     Box::pin(async move {
+        if protocol == DaemonProtocol::OpenAiCompatHttp
+            && !sandbox.policy.run_shell
+            && sandbox.policy.write_paths.is_empty()
+        {
+            anyhow::bail!(
+                "Unsupported read-only HTTP daemon launch for `{}`: requires a planning adapter or ACP permission checks",
+                key.runtime_id
+            );
+        }
         runner
             .preflight()
             .await
@@ -1005,28 +1264,9 @@ fn launch_generic_protocol_daemon_with_args(
                 }
             }
         }
-        let read_only_devin =
-            key.runtime_id == "devin" && spec.write_paths.is_empty() && !spec.run_shell;
+        let state = super::LaunchState::new(&key.runtime_id)?;
         let real_bin = std::fs::canonicalize(&bin).unwrap_or_else(|_| bin.clone());
         super::apply_runtime_profile(&key.runtime_id, &real_bin, sandbox.network_mode, &mut spec);
-        if key.runtime_id == "devin" {
-            let state_root = dirs::home_dir()
-                .map(|h| h.join(".local/state"))
-                .unwrap_or_else(|| key.workspace_root.join(".quel/state"));
-            add_devin_hook_state_mount(&mut spec, &state_root);
-        }
-        let devin_sessions_dir = if read_only_devin {
-            dirs::home_dir().map(|home| {
-                let dir = home.join(".local/state/devin/sessions");
-                let _ = std::fs::create_dir_all(&dir);
-                dir
-            })
-        } else {
-            None
-        };
-        if read_only_devin && !spec.allow_env.iter().any(|e| e == "DEVIN_SESSIONS_DIR") {
-            spec.allow_env.push("DEVIN_SESSIONS_DIR".to_string());
-        }
         for env_key in ["CARGO_BUILD_JOBS", "NODE_OPTIONS"] {
             if !spec.allow_env.iter().any(|e| e == env_key) {
                 spec.allow_env.push(env_key.to_string());
@@ -1047,17 +1287,7 @@ fn launch_generic_protocol_daemon_with_args(
             }
             // Keep the bridge socket in a short private directory and mount only that
             // directory into Warden; custom runtimes do not get OpenCode's cache mount.
-            let socket_dir = generic_pool_socket_dir()?;
-            if let Some(clean) = canonicalize_mount_path(&socket_dir) {
-                if !spec.read_paths.contains(&clean) {
-                    spec.read_paths.push(clean.clone());
-                }
-                if !spec.write_paths.contains(&clean) {
-                    spec.write_paths.push(clean);
-                }
-            }
-            let socket_path = socket_dir.join(format!("q-pool-{run_id}.sock"));
-            let _ = std::fs::remove_file(&socket_path);
+            let socket_path = state.path().join("bridge.sock");
             spec.command = vec![
                 real_bridge.to_string_lossy().into_owned(),
                 "__opencode_pool_bridge".to_string(),
@@ -1078,8 +1308,9 @@ fn launch_generic_protocol_daemon_with_args(
                 .collect();
             None
         };
-        spec.sanitize_mount_paths();
+        state.finish(&sandbox, &mut spec, &key.runtime_id)?;
         let (mut cmd, policy_path) = runner.build_run_command_presanitized(&run_id, &mut spec)?;
+
         cmd.current_dir(&key.workspace_root)
             .env("NO_PROXY", "127.0.0.1,localhost,::1")
             .env("no_proxy", "127.0.0.1,localhost,::1")
@@ -1087,9 +1318,7 @@ fn launch_generic_protocol_daemon_with_args(
             .stderr(Stdio::piped())
             .kill_on_drop(true);
         apply_home_xdg_env(&mut cmd);
-        if let Some(dir) = &devin_sessions_dir {
-            cmd.env("DEVIN_SESSIONS_DIR", dir);
-        }
+        state.configure(&mut cmd, &key.runtime_id, &sandbox.policy);
         if protocol == DaemonProtocol::AcpJsonRpc {
             // Keep stdin open via the child handle so the ACP process stays alive while idle.
             cmd.stdin(Stdio::piped());
@@ -1255,6 +1484,7 @@ fn launch_generic_protocol_daemon_with_args(
             let bridge = AcpBridge::new(stdin, stdout, events_tx, daemon.alive_flag());
             daemon.set_acp_bridge(Arc::new(bridge));
         }
+        let _ = daemon.launch_state.set(state);
         daemon.set_policy_path(policy_path);
         Ok(daemon)
     })
@@ -1386,57 +1616,58 @@ impl AcpBridge {
     }
 }
 
-fn resolve_acp_worktree_path(
-    worktree: &Path,
-    raw: &str,
-    for_write: bool,
-) -> Result<PathBuf, String> {
-    if worktree.as_os_str().is_empty() {
-        return Err("no active worktree configured".into());
-    }
-    let root = std::fs::canonicalize(worktree).map_err(|e| format!("invalid worktree: {e}"))?;
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("empty path".into());
-    }
-    let candidate = {
-        let p = Path::new(trimmed);
-        if p.is_absolute() {
-            p.to_path_buf()
-        } else {
-            root.join(p)
-        }
-    };
-    if for_write {
-        let mut ancestor = candidate.as_path();
-        let mut suffix = Vec::new();
-        while !ancestor.exists() {
-            if let Some(name) = ancestor.file_name() {
-                suffix.push(name.to_os_string());
-            } else {
-                return Err("cannot resolve write path".into());
-            }
-            ancestor = ancestor
-                .parent()
-                .ok_or_else(|| "cannot resolve write path".to_string())?;
-        }
-        let mut resolved = std::fs::canonicalize(ancestor)
-            .map_err(|e| format!("cannot canonicalize parent: {e}"))?;
-        for part in suffix.into_iter().rev() {
-            resolved.push(part);
-        }
-        if !resolved.starts_with(&root) {
-            return Err("path escapes worktree".into());
-        }
-        Ok(resolved)
+// ACP callbacks execute in the host process. Pin each directory before opening
+// the next component and check the file before truncating any existing content.
+fn open_acp_file(worktree: &Path, raw: &str, write: bool) -> std::io::Result<std::fs::File> {
+    use rustix::fs::{Mode, OFlags, mkdirat, openat};
+    use std::io::ErrorKind::PermissionDenied;
+    use std::os::unix::fs::MetadataExt;
+    let path = Path::new(raw.trim());
+    let relative = if path.is_absolute() {
+        path.strip_prefix(worktree).map_err(|_| PermissionDenied)?
     } else {
-        let resolved =
-            std::fs::canonicalize(&candidate).map_err(|e| format!("cannot read path: {e}"))?;
-        if !resolved.starts_with(&root) {
-            return Err("path escapes worktree".into());
-        }
-        Ok(resolved)
+        path
+    };
+    if worktree.as_os_str().is_empty()
+        || relative.starts_with(".quel/abilities")
+        || relative.starts_with(".git")
+    {
+        return Err(PermissionDenied.into());
     }
+    let mut dir = std::fs::File::open(worktree)?;
+    let mut components = relative.components().peekable();
+    while let Some(component) = components.next() {
+        let std::path::Component::Normal(name) = component else {
+            return Err(PermissionDenied.into());
+        };
+        if crate::security::warden::is_sensitive_filename(&name.to_string_lossy()) {
+            return Err(PermissionDenied.into());
+        }
+        let flags = OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+        if components.peek().is_some() {
+            if write
+                && let Err(e) = mkdirat(&dir, name, Mode::RWXU)
+                && e != rustix::io::Errno::EXIST
+            {
+                return Err(e.into());
+            }
+            dir = openat(&dir, name, flags | OFlags::DIRECTORY, Mode::empty())?.into();
+        } else {
+            let access = if write {
+                OFlags::WRONLY | OFlags::CREATE
+            } else {
+                OFlags::RDONLY
+            };
+            let file =
+                std::fs::File::from(openat(&dir, name, flags | access, Mode::RUSR | Mode::WUSR)?);
+            let meta = file.metadata()?;
+            if !meta.is_file() || meta.nlink() != 1 {
+                return Err(PermissionDenied.into());
+            }
+            return Ok(file);
+        }
+    }
+    Err(PermissionDenied.into())
 }
 
 fn handle_acp_client_request(
@@ -1448,8 +1679,9 @@ fn handle_acp_client_request(
     match method {
         "fs/read_text_file" => {
             let path = params.get("path").and_then(|v| v.as_str()).unwrap_or("");
-            match resolve_acp_worktree_path(&policy.worktree, path, false)
-                .and_then(|p| std::fs::read_to_string(&p).map_err(|e| format!("read failed: {e}")))
+            match open_acp_file(&policy.worktree, path, false)
+                .and_then(std::io::read_to_string)
+                .map_err(|e| format!("read failed: {e}"))
             {
                 Ok(mut content) => {
                     let line = params.get("line").and_then(|v| v.as_u64());
@@ -1491,12 +1723,14 @@ fn handle_acp_client_request(
             }
             let path = params.get("path").and_then(|v| v.as_str()).unwrap_or("");
             let content = params.get("content").and_then(|v| v.as_str()).unwrap_or("");
-            match resolve_acp_worktree_path(&policy.worktree, path, true).and_then(|p| {
-                if let Some(parent) = p.parent() {
-                    std::fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {e}"))?;
-                }
-                std::fs::write(&p, content).map_err(|e| format!("write failed: {e}"))
-            }) {
+            match open_acp_file(&policy.worktree, path, true)
+                .and_then(|mut file| {
+                    use std::io::Write;
+                    file.set_len(0)?;
+                    file.write_all(content.as_bytes())
+                })
+                .map_err(|e| format!("write failed: {e}"))
+            {
                 Ok(()) => json!({
                     "jsonrpc": "2.0",
                     "id": req_id,
@@ -1809,6 +2043,8 @@ pub async fn dispatch_acp_pooled_with_permission(
     tx: mpsc::Sender<TurnEvent>,
     cancel: CancellationToken,
 ) -> anyhow::Result<PoolDispatchOutcome> {
+    let (scoped, permission_mode) = sandbox.for_mode(permission_mode);
+    let sandbox = &scoped;
     let canonical_cwd =
         std::fs::canonicalize(&sandbox.worktree).unwrap_or_else(|_| sandbox.worktree.clone());
     if cancel.is_cancelled() {
@@ -1837,12 +2073,31 @@ pub async fn dispatch_acp_pooled_with_permission(
     let allow_write = !matches!(
         permission_mode,
         crate::models::PermissionMode::Plan | crate::models::PermissionMode::Manual
-    ) && !sandbox.policy.write_paths.is_empty();
+    ) && sandbox.policy.write_paths.contains(&canonical_cwd);
     let allow_shell = matches!(permission_mode, crate::models::PermissionMode::FullAccess)
         && sandbox.policy.run_shell;
     bridge.set_client_policy(canonical_cwd.clone(), allow_write, allow_shell);
     let _ = tx.send(TurnEvent::Spawned { pid: daemon.pid }).await;
     let _turn_guard = daemon.begin_turn();
+    // F2: Guard git hooks & config (including linked worktrees) across every pooled ACP turn.
+    struct AcpGitHookGuard {
+        worktree: PathBuf,
+        snap: crate::security::GitHookSnapshot,
+    }
+    impl Drop for AcpGitHookGuard {
+        fn drop(&mut self) {
+            let tampered = self.snap.verify_and_restore(&self.worktree);
+            if !tampered.is_empty() {
+                pool_log(format!(
+                    "[security] restored tampered git hooks/config after pooled ACP turn: {tampered:?}"
+                ));
+            }
+        }
+    }
+    let _git_hook_guard = AcpGitHookGuard {
+        worktree: canonical_cwd.clone(),
+        snap: crate::security::GitHookSnapshot::capture(&canonical_cwd),
+    };
 
     let caps = match bridge.ensure_initialized().await {
         Ok(c) => c,
@@ -1966,7 +2221,7 @@ pub async fn dispatch_acp_pooled_with_permission(
             _ = cancel.cancelled() => {
                 let _ = bridge.notify("session/cancel", json!({ "sessionId": sid }));
                 bridge.cancel_request(prompt_id);
-                let partial = full_text.trim_end().to_string();
+                let partial = crate::context::output_compressor::redact_secrets(full_text.trim_end());
                 let _ = tx.send(TurnEvent::Cancelled { partial_text: partial.clone() }).await;
                 return Ok(PoolDispatchOutcome::Done(partial));
             }
@@ -1982,6 +2237,7 @@ pub async fn dispatch_acp_pooled_with_permission(
                         }
                         let update = params.get("update").unwrap_or(&Value::Null);
                         for ev in acp_update_to_events(update, &mut tool_names) {
+                            let ev = crate::security::redact_turn_event(ev);
                             if let TurnEvent::Delta(ref d) = ev {
                                 full_text.push_str(d);
                             }
@@ -1998,7 +2254,7 @@ pub async fn dispatch_acp_pooled_with_permission(
                 match res {
                     Ok(Ok(value)) => {
                         let stop = value.get("stopReason").and_then(|v| v.as_str()).unwrap_or("");
-                        let trimmed = full_text.trim_end().to_string();
+                        let trimmed = crate::context::output_compressor::redact_secrets(full_text.trim_end());
                         if stop == "cancelled" {
                             let _ = tx.send(TurnEvent::Cancelled { partial_text: trimmed.clone() }).await;
                             return Ok(PoolDispatchOutcome::Done(trimmed));
@@ -2043,6 +2299,12 @@ pub async fn dispatch_openai_compat_pooled_with_pool(
     tx: mpsc::Sender<TurnEvent>,
     cancel: CancellationToken,
 ) -> anyhow::Result<PoolDispatchOutcome> {
+    if !sandbox.policy.run_shell && sandbox.policy.write_paths.is_empty() {
+        anyhow::bail!(
+            "Unsupported read-only HTTP daemon turn for `{}`: requires a planning adapter or ACP permission checks",
+            runtime.trim().to_ascii_lowercase()
+        );
+    }
     let canonical_cwd =
         std::fs::canonicalize(&sandbox.worktree).unwrap_or_else(|_| sandbox.worktree.clone());
     if cancel.is_cancelled() {
@@ -2065,6 +2327,25 @@ pub async fn dispatch_openai_compat_pooled_with_pool(
     };
     let _ = tx.send(TurnEvent::Spawned { pid: daemon.pid }).await;
     let _turn_guard = daemon.begin_turn();
+    // F2: Guard git hooks & config (including linked worktrees) across every pooled ACP turn.
+    struct AcpGitHookGuard {
+        worktree: PathBuf,
+        snap: crate::security::GitHookSnapshot,
+    }
+    impl Drop for AcpGitHookGuard {
+        fn drop(&mut self) {
+            let tampered = self.snap.verify_and_restore(&self.worktree);
+            if !tampered.is_empty() {
+                pool_log(format!(
+                    "[security] restored tampered git hooks/config after pooled ACP turn: {tampered:?}"
+                ));
+            }
+        }
+    }
+    let _git_hook_guard = AcpGitHookGuard {
+        worktree: canonical_cwd.clone(),
+        snap: crate::security::GitHookSnapshot::capture(&canonical_cwd),
+    };
     let client = daemon.http().clone();
     let base = daemon.base_url();
 
@@ -2168,6 +2449,7 @@ pub async fn dispatch_openai_compat_pooled_with_pool(
                             .and_then(openai_content_text)
                             && !delta.is_empty()
                         {
+                            let delta = crate::context::output_compressor::redact_secrets(&delta);
                             full_text.push_str(&delta);
                             let _ = tx.send(TurnEvent::Delta(delta)).await;
                         }
@@ -2176,7 +2458,9 @@ pub async fn dispatch_openai_compat_pooled_with_pool(
                             .and_then(|v| v.as_str())
                             && !reasoning.is_empty()
                         {
-                            let _ = tx.send(TurnEvent::Thinking(reasoning.to_string())).await;
+                            let reasoning =
+                                crate::context::output_compressor::redact_secrets(reasoning);
+                            let _ = tx.send(TurnEvent::Thinking(reasoning)).await;
                         }
                         if !content_type.contains("text/event-stream")
                             && let Some(full) = val
@@ -2184,6 +2468,7 @@ pub async fn dispatch_openai_compat_pooled_with_pool(
                                 .and_then(openai_content_text)
                             && !full.is_empty()
                         {
+                            let full = crate::context::output_compressor::redact_secrets(&full);
                             full_text.push_str(&full);
                             let _ = tx.send(TurnEvent::Delta(full)).await;
                             done = true;
@@ -2217,6 +2502,7 @@ pub async fn dispatch_openai_compat_pooled_with_pool(
                 .pointer("/choices/0/message/content")
                 .and_then(openai_content_text)
             {
+                let full = crate::context::output_compressor::redact_secrets(&full);
                 full_text.push_str(&full);
                 let _ = tx.send(TurnEvent::Delta(full)).await;
             }
@@ -2225,15 +2511,19 @@ pub async fn dispatch_openai_compat_pooled_with_pool(
                 .and_then(|v| v.get("message"))
                 .and_then(|v| v.as_str())
             {
-                anyhow::bail!("OpenAI-compatible daemon error: {err}");
+                anyhow::bail!(
+                    "OpenAI-compatible daemon error: {}",
+                    crate::context::output_compressor::redact_secrets(err)
+                );
             }
         } else if !text.trim().is_empty() {
-            full_text.push_str(text.trim());
-            let _ = tx.send(TurnEvent::Delta(text.trim().to_string())).await;
+            let safe = crate::context::output_compressor::redact_secrets(text.trim());
+            full_text.push_str(&safe);
+            let _ = tx.send(TurnEvent::Delta(safe)).await;
         }
     }
 
-    let trimmed = full_text.trim_end().to_string();
+    let trimmed = crate::context::output_compressor::redact_secrets(full_text.trim_end());
     let _ = tx
         .send(TurnEvent::ToolFinished {
             name: format!("{runtime}-pool"),
@@ -2597,7 +2887,11 @@ done
             SandboxNetworkMode::Dev,
             &sb.policy,
         );
-        let daemon = pool.get_or_start(&key, &sb, &runner).await.unwrap();
+        let scoped = sb
+            .for_mode(crate::models::PermissionMode::AutoAcceptEdits)
+            .0;
+        let key = PoolKey::for_runtime(&key.runtime_id, &ws, key.network_mode, &scoped.policy);
+        let daemon = pool.get_or_start(&key, &scoped, &runner).await.unwrap();
         assert!(daemon.is_alive());
         pool.shutdown_all().await;
         assert!(!daemon.is_alive());
@@ -2676,19 +2970,43 @@ done
         );
     }
 
+    #[tokio::test]
+    async fn runtime_scope_downgrade_never_reuses_a_writer() {
+        let ws = tmp_ws("pool-scope");
+        let (sb, runner) = test_sandbox(&ws);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let pool = WorkspaceDaemonPool::with_launcher(acp_fake_launcher(calls));
+        let key = PoolKey::for_runtime("gemini", &ws, sb.network_mode, &sb.policy);
+        let first = pool.get_or_start(&key, &sb, &runner).await.unwrap();
+        let mut restricted = sb.clone();
+        restricted.policy.run_shell = false;
+        let second = pool.get_or_start(&key, &restricted, &runner).await.unwrap();
+        assert!(!Arc::ptr_eq(&first, &second));
+        restricted.policy.write_paths.clear();
+        let third = pool.get_or_start(&key, &restricted, &runner).await.unwrap();
+        assert!(!Arc::ptr_eq(&second, &third));
+        restricted.pool_owner.push_str("-other");
+        let fourth = pool.get_or_start(&key, &restricted, &runner).await.unwrap();
+        assert!(!Arc::ptr_eq(&third, &fourth));
+        pool.shutdown_all().await;
+        std::fs::remove_dir_all(ws).unwrap();
+    }
+
     #[test]
     fn devin_policy_mounts_agent_status_state_dir_writable() {
         let ws = tmp_ws("devin-hook");
-        let state_root = ws.join("state");
+        let state = super::super::LaunchState::new("devin").unwrap();
         let mut spec = WardenPolicySpec::for_worktree(Vec::new(), ws.clone());
-        add_devin_hook_state_mount(&mut spec, &state_root);
-        let expected = std::fs::canonicalize(state_root.join("agent-status")).unwrap();
-        assert!(
-            spec.write_paths.contains(&expected),
-            "agent-status state dir must be writable: {:?}",
-            spec.write_paths
-        );
+        let sb = CliSandbox::new(ws.clone(), spec.clone());
+        state.finish(&sb, &mut spec, "devin").unwrap();
+        let expected = state.path().join("agent-status");
+        assert!(expected.is_dir() && spec.is_write_path_allowed(&expected));
         assert!(!spec.read_paths.contains(&expected));
+        assert!(
+            !spec
+                .write_paths
+                .contains(&state.path().parent().unwrap().to_owned())
+        );
         let _ = std::fs::remove_dir_all(&ws);
     }
 
@@ -2734,6 +3052,104 @@ done
         assert_eq!(requests.load(Ordering::SeqCst), 2);
         pool.shutdown_all().await;
         assert_eq!(pool.active_daemon_count(), 0);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn openai_compat_read_only_fails_closed_before_launch_and_allows_builder() {
+        let ws = tmp_ws("openai-readonly-guard");
+        let (sb, runner) = test_sandbox(&ws);
+        let (port, requests) = spawn_fake_openai_server().await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let pool = WorkspaceDaemonPool::with_launcher(openai_fake_launcher(port, calls.clone()));
+
+        for mode in [
+            crate::models::PermissionMode::Plan,
+            crate::models::PermissionMode::Manual,
+        ] {
+            let (readonly_sb, _) = sb.for_mode(mode);
+            assert!(readonly_sb.policy.write_paths.is_empty() && !readonly_sb.policy.run_shell);
+            let (tx, _rx) = mpsc::channel(16);
+            let err = dispatch_openai_compat_pooled_with_pool(
+                &pool,
+                &runner,
+                "amp",
+                "default",
+                "",
+                "probe",
+                &readonly_sb,
+                tx,
+                CancellationToken::new(),
+            )
+            .await
+            .err()
+            .expect("read-only HTTP pool path must fail closed");
+            assert!(
+                err.to_string()
+                    .contains("Unsupported read-only HTTP daemon turn"),
+                "unexpected error: {err}"
+            );
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(pool.spawn_count(), 0);
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+
+        // Direct daemon launch must also fail closed for read-only OpenAiCompatHttp.
+        let direct_pool =
+            WorkspaceDaemonPool::with_launcher(Arc::new(|key, sandbox, runner, run_id| {
+                launch_generic_protocol_daemon_with_args(
+                    key,
+                    sandbox,
+                    runner,
+                    run_id,
+                    DaemonProtocol::OpenAiCompatHttp,
+                    Some(vec!["--port".to_string(), "{port}".to_string()]),
+                )
+            }));
+        let (readonly_sb, _) = sb.for_mode(crate::models::PermissionMode::Plan);
+        let key = PoolKey::for_runtime("amp", &ws, readonly_sb.network_mode, &readonly_sb.policy);
+        let err = direct_pool
+            .get_or_start(&key, &readonly_sb, &runner)
+            .await
+            .err()
+            .expect("read-only HTTP pool path must fail closed");
+        assert!(
+            err.to_string()
+                .contains("Unsupported read-only HTTP daemon launch"),
+            "unexpected launch error: {err}"
+        );
+        assert_eq!(direct_pool.spawn_count(), 0);
+
+        // Positive control: authorized Builder (FullAccess and AutoAcceptEdits) still succeeds.
+        for mode in [
+            crate::models::PermissionMode::FullAccess,
+            crate::models::PermissionMode::AutoAcceptEdits,
+        ] {
+            let (builder_sb, _) = sb.for_mode(mode);
+            assert!(!builder_sb.policy.write_paths.is_empty());
+            let (tx, _rx) = mpsc::channel(16);
+            let out = dispatch_openai_compat_pooled_with_pool(
+                &pool,
+                &runner,
+                "amp",
+                "default",
+                "",
+                "build",
+                &builder_sb,
+                tx,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+            match out {
+                PoolDispatchOutcome::Done(text) => assert_eq!(text, "hello from http pool"),
+                PoolDispatchOutcome::Unavailable(reason) => {
+                    panic!("authorized builder unexpectedly unavailable: {reason}");
+                }
+            }
+        }
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        pool.shutdown_all().await;
         let _ = std::fs::remove_dir_all(&ws);
     }
 
@@ -2865,10 +3281,7 @@ for raw in sys.stdin:
         send({"jsonrpc": "2.0", "id": mid, "result": {}})
 "#;
         let script = write_python_script(&ws, "fake_acp_daemon.py", acp_script);
-        let runtime = format!(
-            "warden-acp-{}",
-            &uuid::Uuid::new_v4().simple().to_string()[..8]
-        );
+        let runtime = "goose".to_string();
         let _override_guard = TestBinOverrideGuard::insert(runtime.clone(), script);
         let pool = WorkspaceDaemonPool::with_launcher(Arc::new(|key, sandbox, runner, run_id| {
             launch_generic_protocol_daemon_with_args(
@@ -2921,7 +3334,11 @@ for raw in sys.stdin:
             "second turn must reuse the real ACP daemon"
         );
         let key = PoolKey::for_runtime(&runtime, &ws, SandboxNetworkMode::Dev, &policy);
-        let daemon = pool.get_or_start(&key, &sb, &runner).await.unwrap();
+        let scoped = sb
+            .for_mode(crate::models::PermissionMode::AutoAcceptEdits)
+            .0;
+        let key = PoolKey::for_runtime(&key.runtime_id, &ws, key.network_mode, &scoped.policy);
+        let daemon = pool.get_or_start(&key, &scoped, &runner).await.unwrap();
         let pid = daemon.pid;
         assert!(pid > 0);
         assert!(daemon.is_alive());
@@ -3006,10 +3423,7 @@ class Handler(BaseHTTPRequestHandler):
 ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
 "#;
         let script = write_python_script(&ws, "fake_openai_daemon.py", http_script);
-        let runtime = format!(
-            "warden-openai-{}",
-            &uuid::Uuid::new_v4().simple().to_string()[..8]
-        );
+        let runtime = "amp".to_string();
         let _override_guard = TestBinOverrideGuard::insert(runtime.clone(), script);
         let pool = WorkspaceDaemonPool::with_launcher(Arc::new(|key, sandbox, runner, run_id| {
             launch_generic_protocol_daemon_with_args(
@@ -3021,6 +3435,33 @@ ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
                 Some(vec!["--port".to_string(), "{port}".to_string()]),
             )
         }));
+
+        let (readonly_sb, _) = sb.for_mode(crate::models::PermissionMode::Plan);
+        let (tx, _rx) = mpsc::channel(16);
+        let err = dispatch_openai_compat_pooled_with_pool(
+            &pool,
+            &runner,
+            &runtime,
+            "real-model",
+            "be brief",
+            "plan probe",
+            &readonly_sb,
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .err()
+        .expect("read-only real Warden HTTP pool must fail closed");
+        assert!(
+            err.to_string()
+                .contains("Unsupported read-only HTTP daemon turn"),
+            "read-only real Warden HTTP pool must fail closed: {err}"
+        );
+        assert_eq!(
+            pool.spawn_count(),
+            0,
+            "denied read-only HTTP turn must not spawn a daemon"
+        );
 
         for turn in 0..2 {
             let (tx, mut rx) = mpsc::channel(64);
@@ -3144,6 +3585,11 @@ ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
         );
         assert!(escape.get("error").is_some());
 
+        let missing = ws.with_extension("unrelated");
+        std::os::unix::fs::symlink(&missing, ws.join("link")).unwrap();
+        assert!(open_acp_file(&ws, "link", true).is_err());
+        assert!(!missing.exists());
+        assert!(open_acp_file(&ws, ".env", true).is_err());
         // session/request_permission honors allow_write vs allow_shell.
         let shell_req = json!({
             "toolCall": { "kind": "execute", "title": "cargo test" },
@@ -3162,5 +3608,33 @@ ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
         assert_eq!(p_full["result"]["outcome"]["optionId"], "allow_once");
 
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn active_daemon_never_parked_and_pid_reuse_blocks_freeze_and_resume_race() {
+        // Active daemon must never freeze.
+        let active_d = PooledDaemon::fake_with_start_time(
+            std::process::id(),
+            0,
+            quel_mux::read_pid_start_time(std::process::id()),
+        );
+        let guard = active_d.begin_turn();
+        assert_eq!(active_d.daemon_state(), DaemonState::Running);
+        assert!(
+            !active_d.freeze_warm(),
+            "active daemon with in-flight turn must never be parked"
+        );
+        assert_eq!(active_d.daemon_state(), DaemonState::Running);
+        drop(guard);
+        assert_eq!(active_d.daemon_state(), DaemonState::WarmIdle);
+
+        // PID reuse (mismatched starttime) must refuse freeze and mark daemon dead.
+        let reused_d =
+            PooledDaemon::fake_with_start_time(std::process::id(), 0, Some(u64::MAX - 1));
+        assert!(
+            !reused_d.freeze_warm(),
+            "daemon with mismatched starttime (PID reuse) must not be signalled"
+        );
+        assert!(!reused_d.is_alive());
     }
 }

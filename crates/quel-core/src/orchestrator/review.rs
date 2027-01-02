@@ -243,16 +243,14 @@ pub fn check_prereq_verdict(
 }
 
 fn git_stdout_if_ok(project_root: &Path, args: &[&str]) -> Option<String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(project_root)
-        .args(args)
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
+    let mut args = args.to_vec();
+    if args.first() == Some(&"diff") {
+        args.splice(1..1, ["--no-ext-diff", "--no-textconv"]);
     }
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let s = super::contained_git::read(project_root, &args)
+        .ok()?
+        .trim()
+        .to_owned();
     if s.is_empty() { None } else { Some(s) }
 }
 

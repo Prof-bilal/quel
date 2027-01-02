@@ -25,12 +25,17 @@ pub use auth::agent_login::{
     open_agent_login_url, parse_agent_login_output, supported_agent_login_names,
 };
 pub use auth::{
-    CLOUD_PROVIDER_SPECS, CloudProviderId, GEMINI_401_BACKOFF_SECS, OPENROUTER_KEYCHAIN_ALIAS,
-    OpenRouterAuthOutcome, PkceChallenge, ProviderAuthKind, ProviderAuthSpec,
+    CLOUD_PROVIDER_SPECS, CloudProviderId, GEMINI_401_BACKOFF_SECS, McpOAuthOutcome,
+    OAuthAuthorizationServerMeta, OAuthProtectedResourceMeta, OAuthTokenBundle,
+    OPENROUTER_KEYCHAIN_ALIAS, OpenRouterAuthOutcome, PkceChallenge, ProviderAuthKind,
+    ProviderAuthSpec, QUEL_CIMD_CLIENT_ID, auth_server_metadata_url, build_mcp_authorize_url,
     build_openrouter_auth_url, complete_headless_openrouter_exchange,
-    detect_cloudflare_account_id_via_wrangler, is_ssh_session, is_valid_cloudflare_account_id,
-    open_provider_key_page, parse_wrangler_account_id, provider_auth_spec,
-    run_openrouter_pkce_flow, validate_and_save_provider_key,
+    detect_cloudflare_account_id_via_wrangler, detect_existing_cli_token,
+    discover_mcp_oauth_metadata, ensure_valid_mcp_token, fetch_remote_mcp_tools, is_ssh_session,
+    is_valid_cloudflare_account_id, mcp_oauth_keychain_alias, open_provider_key_page,
+    parse_wrangler_account_id, protected_resource_metadata_url, provider_auth_spec,
+    run_mcp_oauth_flow, run_openrouter_pkce_flow, validate_and_save_provider_key,
+    validate_oauth_endpoint_url,
 };
 pub use commands::{
     CommandGroup, SLASH_COMMANDS, SlashCommand, command_is_destructive, command_match_rank,
@@ -54,8 +59,14 @@ pub use exec::box_init::{
 };
 pub use exec::{
     BackendError, ExecOutput, ExecPolicy, ExecRequest, ExecutionBackend as CoreExecutionBackend,
-    OffloadPolicy, PlacementDecision, PlacementRequest, QuelBoxSpec, SshQuelBox, WardenLocal,
-    generate_oracle_cloud_init, generate_ssh_bootstrap_cmd, route_placement,
+    GPU_PROVIDER_CATALOG, GpuProviderSpec, GpuProviderTier, OffloadPolicy, PlacementDecision,
+    PlacementRequest, QuelBoxSpec, SshConfigHost, SshQuelBox, VPS_PROVIDER_CATALOG, VpsConnectPath,
+    VpsProviderCategory, VpsProviderSpec, WardenLocal, build_ollama_port_forward_args,
+    default_quel_ssh_key_path, detect_installed_cloud_clis, discover_ssh_config_hosts,
+    ensure_quel_ssh_key, ensure_quel_ssh_key_at, filter_gpu_providers, filter_vps_providers,
+    find_gpu_provider, find_vps_provider, generate_colab_gpu_bridge_notebook,
+    generate_oracle_cloud_init, generate_quel_pair_command, generate_ssh_bootstrap_cmd,
+    parse_ssh_config_str, route_placement,
 };
 pub use http::{send_with_transient_retry, shared_http_client};
 pub use lab::{
@@ -67,9 +78,13 @@ pub use lessons::{
     lookup_error_recovery, match_lessons_for_query, starter_lessons,
 };
 pub use mcp_mux::{
-    CURATED_MCP_CATALOG, CapabilityMeta, McpCatalogCategory, McpCatalogEntry, QuelMcpMux,
-    RECOMMENDED_MAX_ACTIVE_MCPS, catalog_entry_to_plugin, check_mcp_bloat_warning,
-    filter_mcp_catalog, find_mcp_catalog_entry,
+    CURATED_MCP_CATALOG, CapabilityMeta, DEFAULT_MCP_FREEZE_TTL_SECS, DEFAULT_MCP_IDLE_TTL_SECS,
+    MCP_AUTH_TOKEN_ENV, McpAuthKind, McpBrand, McpCatalogCategory, McpCatalogEntry,
+    McpCollectedCard, McpRuntimeTier, NATIVE_RUST_MCP_IDS, QuelMcpMux, RECOMMENDED_MAX_ACTIVE_MCPS,
+    catalog_entry_to_plugin, check_mcp_bloat_warning, detect_mcp_server_from_tool_name,
+    extract_mcp_cards_from_tool_calls, filter_mcp_catalog, find_mcp_catalog_entry,
+    is_native_rust_mcp, maybe_run_mcp_bridge, mcp_brand_for, native_builtin_capabilities,
+    summarize_mcp_result,
 };
 pub use models::*;
 pub use orchestrator::mission::{
@@ -77,13 +92,28 @@ pub use orchestrator::mission::{
 };
 pub use orchestrator::{
     DelegationError, DelegationHandoff, MAX_DELEGATION_DEPTH, ProjectScanSummary,
-    build_charter_status_context, build_delegation_handoff, build_kickoff_prompt,
+    VerificationVerdict, audit_research_citations, build_charter_status_context,
+    build_delegation_handoff, build_kickoff_prompt, build_ops_dry_run_plan,
     build_proactive_first_message, extract_completion_summary, extract_mentioned_bots,
     parse_ask_card_from_reply, scan_project_readonly, scan_project_readonly_light,
+    verify_coding_turn,
+};
+pub use runtime::budget_guard::{
+    BudgetGuard, BudgetVerdict, ModelCostTier, TokenUsage, build_ephemeral_subagent_capsule,
+    build_handover_note, build_rate_limit_checkpoint, estimate_cost_usd, is_rate_limit_error,
+    parse_retry_after_secs, should_trigger_handover_compaction,
+};
+pub use runtime::build_gate::{
+    BUILD_GATE_SHIM_DIR_ENV, BUILD_GATE_SOCK_ENV, BuildGateDaemon, BuildGateDecision,
+    SHIMMED_BUILD_TOOLS, default_build_gate_socket_path, default_build_shim_dir,
+    harden_docker_build_args, install_build_shims_into, maybe_run_build_gate_shim,
+    resolve_real_tool_binary,
 };
 pub use runtime::cgroup_limits::{
-    PerBotCgroupLimits, QUEL_SLICE_MEMORY_MAX_MIB, QUEL_SLICE_TASKS_MAX, QUEL_SLICE_UNIT,
-    SliceInstallReport, exit_status_looks_like_oom, install_quel_slice, install_quel_slice_into,
+    HostMemoryHealth, PerBotCgroupLimits, QUEL_AGENTS_SLICE_UNIT, QUEL_BUILDS_SLICE_UNIT,
+    QUEL_SLICE_MEMORY_MAX_MIB, QUEL_SLICE_TASKS_MAX, QUEL_SLICE_UNIT, QUEL_TUI_SLICE_UNIT,
+    QuelSliceKind, SliceInstallReport, detect_host_memory_health, enable_ksm_memory_merge,
+    exit_status_looks_like_oom, install_quel_slice, install_quel_slice_into, protect_tui_oom_score,
     quel_slice_unit_path, systemd_user_unit_dir,
 };
 pub use runtime::custom_registry::{
@@ -109,49 +139,82 @@ pub use runtime::model_sync::{
 };
 pub use runtime::opencode_pool::{
     OpencodeEventState, SseParser, dispatch_opencode_pooled, find_bridge_bin, map_opencode_event,
-    maybe_run_pool_bridge, parse_sse_text, pool_enabled, run_pool_bridge,
+    maybe_run_pool_bridge, parse_sse_text, pool_enabled, resolve_git_common_root, run_pool_bridge,
 };
 pub use runtime::pool::{
-    ActiveTurnGuard, DaemonProtocol, LaunchFn, PoolDispatchOutcome, PoolKey, PooledDaemon,
-    WorkspaceDaemonPool, daemon_pool_enabled, dispatch_acp_pooled_with_pool,
+    ActiveTurnGuard, DaemonProtocol, DaemonState, LaunchFn, PoolDispatchOutcome, PoolKey,
+    PooledDaemon, WorkspaceDaemonPool, daemon_pool_enabled, dispatch_acp_pooled_with_pool,
     dispatch_openai_compat_pooled_with_pool, global_workspace_pool,
 };
+pub use runtime::psi_guard::{
+    BUILD_PREEMPTED_EXIT_CODE, PressureLevel, PsiBuildGuard, PsiSnapshot, global_psi_guard,
+    parse_psi_str, recommended_build_jobs,
+};
+pub use runtime::scheduler::{
+    AdmissionError, AdmissionPermit, AdmissionRequest, AgentRunState, AgentScheduler,
+    LOCAL_TREE_BUDGET_MIB_ENV, MAX_ACTIVE_LOCAL_ENV, MAX_ACTIVE_REMOTE_ENV, MAX_QUEUE_LEN_ENV,
+    MIN_HEADROOM_MIB_ENV, QueueReason, QueueTicket, QueuedItemSnapshot, ResumeCapability,
+    SchedulerConfig, SchedulerSnapshot, WorkloadClass, global_agent_scheduler,
+};
 pub use runtime::slm_boost::{boost_prompt_for_model, is_small_model, should_escalate_to_frontier};
+pub use runtime::snapshots::{
+    ChangedFileKind, ChangedFileStat, DenialLoopBreaker, DiffHunk, MAX_CONSECUTIVE_DENIALS,
+    TurnFilesSummary, WorktreeConflict, capture_pre_turn_snapshot, compute_files_changed_since,
+    detect_cross_worktree_conflicts, load_file_diff_hunks, parse_unified_diff_hunks,
+    revert_single_file, undo_turn_snapshot,
+};
+pub use runtime::worktree_leases::{
+    BASE_WORKTREE_PORT, MAX_WORKTREE_SLOTS, acquire_worktree_lease, reap_orphaned_worktree_leases,
+    worktree_lease_env,
+};
 pub use runtime::{
-    CliSandbox, NativeHttpProvider, PermissionFlagStyle, PromptDelivery, RUNTIME_DESCRIPTORS,
-    RuntimeDescriptor, STANDARD_TOOL_MANIFEST, StreamMode, ToolCategory, ToolGuardDecision,
-    ToolSpec, UNSANDBOXED_BANNER, append_model_flag, append_permission_flags,
-    apply_protective_child_env, apply_runtime_sandbox_profile, build_launch_command,
-    build_live_providers, build_live_providers_with_registry, clear_runtime_mount_cache,
-    default_model_for_provider, dispatch_cli_turn, dispatch_cli_turn_with_mode,
-    dispatch_cli_turn_with_mode_and_session, dispatch_cli_turn_with_runner,
-    dispatch_cli_turn_with_runner_and_session, filter_tool_manifest_for_bot,
-    filter_tool_names_for_bot, find_in_path, format_runtime_model, guard_tool_call_for_bot,
-    is_expired_session_error, is_non_coding_bot, load_local_skill_content, models_for_provider,
-    native_http_provider_from_runtime, parse_warden_egress_blocked_line, probe_local_runtimes,
-    protective_child_env_with, resolve_non_coding_native_route,
-    resolve_non_coding_native_route_with, runtime_descriptor, safe_build_jobs, scan_local_skills,
-    strip_runtime_prefix, sync_models_for_provider, sync_models_for_provider_with_secrets,
+    ApprovalCapabilityReport, CliSandbox, NativeHttpProvider, PermissionFlagStyle, PromptDelivery,
+    ProviderApprovalCapability, RUNTIME_DESCRIPTORS, RuntimeDescriptor, STANDARD_TOOL_MANIFEST,
+    StreamMode, ToolCategory, ToolGuardDecision, ToolSpec, UNSANDBOXED_BANNER, append_model_flag,
+    append_permission_flags, apply_protective_child_env, apply_runtime_sandbox_profile,
+    approval_capability_for_runtime, build_launch_command, build_live_providers,
+    build_live_providers_with_registry, clear_runtime_mount_cache, default_model_for_provider,
+    dispatch_cli_turn, dispatch_cli_turn_with_mode, dispatch_cli_turn_with_mode_and_session,
+    dispatch_cli_turn_with_runner, dispatch_cli_turn_with_runner_and_session,
+    filter_tool_manifest_for_bot, filter_tool_names_for_bot, find_in_path, format_runtime_model,
+    guard_tool_call_for_bot, is_expired_session_error, is_non_coding_bot, load_local_skill_content,
+    models_for_provider, native_http_provider_from_runtime, parse_warden_egress_blocked_line,
+    probe_local_runtimes, protective_child_env_with, provider_approval_capability_matrix,
+    resolve_non_coding_native_route, resolve_non_coding_native_route_with, runtime_descriptor,
+    safe_build_jobs, scan_local_skills, strip_runtime_prefix, sync_models_for_provider,
+    sync_models_for_provider_with_secrets,
     tier1_http::{
         Tier1OllamaClient, stream_native_http_cancellable, stream_native_http_cancellable_with_key,
+    },
+    tier1_tools::{
+        PreExecApproval, Tier1ToolCall, Tier1ToolOutput, Tier1ToolPolicy, execute_tier1_tool,
+        execute_tier1_tool_with_store, tier1_tool_definitions,
     },
 };
 pub use scheduler::SystemdUserScheduler;
 pub use security::{
-    ApprovalRiskCard, BlastRadius, DEV_NETWORK_ALLOW_HOSTS, GitHookSnapshot, KeychainSecretStore,
-    SANDBOX_NETWORK_MODE_KV_KEY, SandboxNetworkMode, ThreadAllowRule, ThreadApprovalAllowlist,
-    WardenError, WardenExecResult, WardenPolicySpec, WardenRunner, clear_thread_approval_allowlist,
-    clear_workspace_warden_allow_hosts, command_has_shell_injection, is_valid_egress_host,
-    list_workspace_warden_allow_hosts, load_sandbox_network_mode, load_thread_approval_allowlist,
-    load_workspace_warden_allow_hosts, persist_workspace_warden_allow_host,
-    remove_workspace_warden_allow_host, safe_command_prefix, save_sandbox_network_mode,
-    save_thread_approval_allowlist, thread_approval_allowlist_kv_key, warden_allow_hosts_kv_key,
+    APPROVAL_POLICY_SCHEMA_VERSION, ApprovalGrantKind, ApprovalOperation, ApprovalRiskCard,
+    ApprovalScopeContext, BlastRadius, DEFAULT_ONCE_GRANT_TTL_SECS, DEFAULT_SCOPED_GRANT_TTL_SECS,
+    DEV_NETWORK_ALLOW_HOSTS, DurableApprovalGrant, GitHookSnapshot, GrantCheckOutcome,
+    KeychainSecretStore, SANDBOX_NETWORK_MODE_KV_KEY, SandboxNetworkMode, ThreadAllowRule,
+    ThreadApprovalAllowlist, WardenError, WardenExecResult, WardenPolicySpec, WardenRunner,
+    approval_now_unix, approval_policy_digest, claim_thread_approval_grant,
+    clear_thread_approval_allowlist, clear_workspace_warden_allow_hosts,
+    command_has_shell_injection, is_valid_egress_host, list_workspace_warden_allow_hosts,
+    load_sandbox_network_mode, load_thread_approval_allowlist, load_workspace_warden_allow_hosts,
+    normalize_approval_workspace, persist_workspace_warden_allow_host, redact_turn_event,
+    remove_workspace_warden_allow_host, safe_command_prefix, safe_git_command,
+    sanitize_tui_escapes, save_sandbox_network_mode, save_thread_approval_allowlist,
+    thread_approval_allowlist_kv_key, warden_allow_hosts_kv_key,
 };
 pub use skills::{
     CreatedSkill, SkillDraft, create_skill_on_disk, render_skill_markdown, slugify_skill_name,
 };
-pub use store::QuelStore;
 pub use store::thread_engine::ThreadExport;
+pub use store::{
+    BudgetPolicyRecord, CachedMcpTool, MissionCheckpoint, QuelStore, RemoteBoxRecord,
+    UsageLedgerEntry, WorktreeLease,
+};
 pub use studio::capture::{
     AbortFlag, CaptureApproval, CaptureDriver, CapturePlan, CaptureStep, CaptureTargetType,
     FocusRect, ManualGuidedSession, ShotEntry, ShotManifest, ShotMediaKind, driver_for,

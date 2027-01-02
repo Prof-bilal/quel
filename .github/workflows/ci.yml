@@ -21,13 +21,36 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libdbus-1-dev pkg-config ffmpeg
+          sudo apt-get install -y libdbus-1-dev pkg-config bubblewrap curl ffmpeg dbus-daemon gnome-keyring libsecret-tools libglib2.0-bin
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - &install-warden
+        name: Install Warden (MIT sandbox binary)
+        run: |
+          set -euo pipefail
+          arch="$(uname -m)"
+          case "$arch" in
+            x86_64|amd64) asset="warden-linux-amd64" sha=5d8a74766581584cfdc67ad5fabb4166136a6db4f5493f4e3e6951565d10837e ;;
+            aarch64|arm64) asset="warden-linux-arm64" sha=5c989e2c5bf2209ac2a9fe1b3c180f8dccefe8da21a88aeb9a439f126b03c9ea ;;
+            *) echo "Unsupported arch: $arch" >&2; exit 1 ;;
+          esac
+          url="https://github.com/Prof-bilal/Warden/releases/download/${WARDEN_RELEASE}/${asset}"
+          echo "Downloading $url"
+          curl -fsSL -o /tmp/warden "$url"
+          echo "$sha  /tmp/warden" | sha256sum -c -
+          chmod +x /tmp/warden
+          mkdir -p "$HOME/.local/bin"
+          mv /tmp/warden "$HOME/.local/bin/warden"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.local/bin:$PATH"
+          warden --version
+          warden doctor
       - name: Test
         run: cargo test --workspace
+      - name: Test disposable Linux keyring
+        run: cargo test --locked -p quel-core --test linux_keyring -- --ignored --exact disposable_keyring
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check
@@ -42,24 +65,6 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libdbus-1-dev pkg-config bubblewrap curl ffmpeg
-      - name: Install Warden (MIT sandbox binary)
-        run: |
-          set -euo pipefail
-          arch="$(uname -m)"
-          case "$arch" in
-            x86_64|amd64) asset="warden-linux-amd64" ;;
-            aarch64|arm64) asset="warden-linux-arm64" ;;
-            *) echo "Unsupported arch: $arch" >&2; exit 1 ;;
-          esac
-          url="https://github.com/Prof-bilal/Warden/releases/download/${WARDEN_RELEASE}/${asset}"
-          echo "Downloading $url"
-          curl -fsSL -o /tmp/warden "$url"
-          chmod +x /tmp/warden
-          mkdir -p "$HOME/.local/bin"
-          mv /tmp/warden "$HOME/.local/bin/warden"
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          export PATH="$HOME/.local/bin:$PATH"
-          warden --version
-          warden doctor
+      - *install-warden
       - name: End-to-end verify (tests + Warden safety suite)
         run: bash scripts/verify.sh

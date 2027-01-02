@@ -1,4 +1,5 @@
 pub mod agent_login;
+pub mod oauth_mcp;
 pub mod openrouter_pkce;
 
 use crate::traits::SecretStore;
@@ -9,6 +10,13 @@ use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
+pub use oauth_mcp::{
+    McpOAuthOutcome, OAuthAuthorizationServerMeta, OAuthProtectedResourceMeta, OAuthTokenBundle,
+    QUEL_CIMD_CLIENT_ID, auth_server_metadata_url, build_mcp_authorize_url,
+    detect_existing_cli_token, discover_mcp_oauth_metadata, ensure_valid_mcp_token,
+    fetch_remote_mcp_tools, mcp_oauth_keychain_alias, protected_resource_metadata_url,
+    run_mcp_oauth_flow, validate_oauth_endpoint_url,
+};
 pub use openrouter_pkce::{
     OPENROUTER_KEYCHAIN_ALIAS, OpenRouterAuthOutcome, PkceChallenge, build_openrouter_auth_url,
     complete_headless_openrouter_exchange, is_ssh_session, run_openrouter_pkce_flow,

@@ -155,17 +155,20 @@ impl Tier1OllamaClient {
                     if let Some(delta) = parsed.message.and_then(|m| m.content)
                         && !delta.is_empty()
                     {
-                        full_text.push_str(&delta);
-                        let _ = tx.send(TurnEvent::Delta(delta)).await;
+                        let safe = crate::context::output_compressor::redact_secrets(&delta);
+                        full_text.push_str(&safe);
+                        let _ = tx.send(TurnEvent::Delta(safe)).await;
                     }
                     if parsed.done == Some(true) {
+                        let safe_full =
+                            crate::context::output_compressor::redact_secrets(&full_text);
                         let _ = tx
                             .send(TurnEvent::Finished {
-                                full_text: full_text.clone(),
+                                full_text: safe_full.clone(),
                                 model: model.to_string(),
                             })
                             .await;
-                        return Ok(full_text);
+                        return Ok(safe_full);
                     }
                 }
             }
@@ -178,18 +181,20 @@ impl Tier1OllamaClient {
                 && let Some(delta) = parsed.message.and_then(|m| m.content)
                 && !delta.is_empty()
             {
-                full_text.push_str(&delta);
-                let _ = tx.send(TurnEvent::Delta(delta)).await;
+                let safe = crate::context::output_compressor::redact_secrets(&delta);
+                full_text.push_str(&safe);
+                let _ = tx.send(TurnEvent::Delta(safe)).await;
             }
         }
 
+        let safe_full = crate::context::output_compressor::redact_secrets(&full_text);
         let _ = tx
             .send(TurnEvent::Finished {
-                full_text: full_text.clone(),
+                full_text: safe_full.clone(),
                 model: model.to_string(),
             })
             .await;
-        Ok(full_text)
+        Ok(safe_full)
     }
 }
 
@@ -302,6 +307,7 @@ pub async fn stream_native_http_cancellable_with_key(
             http.post(url).bearer_auth(key).json(&json!({
                 "model": model,
                 "stream": true,
+                "stream_options": { "include_usage": true },
                 "messages": [
                     { "role": "system", "content": system_prompt },
                     { "role": "user", "content": user_prompt }
@@ -310,6 +316,7 @@ pub async fn stream_native_http_cancellable_with_key(
         }
         NativeHttpProvider::Anthropic => {
             let key = env_key(&["ANTHROPIC_API_KEY"], override_key)?;
+            // O4: Prompt caching (`cache_control: ephemeral`) cuts cached system prefix cost up to 90%.
             http.post("https://api.anthropic.com/v1/messages")
                 .header("x-api-key", key)
                 .header("anthropic-version", "2023-06-01")
@@ -317,7 +324,11 @@ pub async fn stream_native_http_cancellable_with_key(
                     "model": model,
                     "max_tokens": 4096,
                     "stream": true,
-                    "system": system_prompt,
+                    "system": [{
+                        "type": "text",
+                        "text": system_prompt,
+                        "cache_control": { "type": "ephemeral" }
+                    }],
                     "messages": [{ "role": "user", "content": user_prompt }]
                 }))
         }
@@ -484,21 +495,80 @@ pub async fn stream_native_http_cancellable_with_key(
             if data == "[DONE]" {
                 break 'stream;
             }
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(data)
-                && let Some(delta) = extract_sse_delta(&provider, &val)
-            {
-                full_text.push_str(&delta);
-                let _ = tx.send(TurnEvent::Delta(delta)).await;
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(data) {
+                if let Some(usage) = extract_sse_usage(&val, model) {
+                    let _ = tx
+                        .send(TurnEvent::Usage {
+                            input_tokens: usage.input_tokens,
+                            output_tokens: usage.output_tokens,
+                            cache_read_tokens: usage.cache_read_tokens,
+                            cache_write_tokens: usage.cache_write_tokens,
+                            cost_usd: usage.cost_usd,
+                        })
+                        .await;
+                }
+                if let Some(delta) = extract_sse_delta(&provider, &val) {
+                    let safe = crate::context::output_compressor::redact_secrets(&delta);
+                    full_text.push_str(&safe);
+                    let _ = tx.send(TurnEvent::Delta(safe)).await;
+                }
             }
         }
     }
+    let safe_full = crate::context::output_compressor::redact_secrets(&full_text);
     let _ = tx
         .send(TurnEvent::Finished {
-            full_text: full_text.clone(),
+            full_text: safe_full.clone(),
             model: model.to_string(),
         })
         .await;
-    Ok(full_text)
+    Ok(safe_full)
+}
+
+/// Extract real `TokenUsage` from OpenAI (`usage`), Anthropic (`message.usage` / `usage`),
+/// or Gemini (`usageMetadata`) SSE chunks.
+fn extract_sse_usage(
+    val: &serde_json::Value,
+    model: &str,
+) -> Option<super::budget_guard::TokenUsage> {
+    let u = val
+        .get("usage")
+        .or_else(|| val.pointer("/message/usage"))
+        .or_else(|| val.get("usageMetadata"))?;
+    let input = u
+        .get("prompt_tokens")
+        .or_else(|| u.get("input_tokens"))
+        .or_else(|| u.get("promptTokenCount"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let output = u
+        .get("completion_tokens")
+        .or_else(|| u.get("output_tokens"))
+        .or_else(|| u.get("candidatesTokenCount"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let cache_read = u
+        .get("cache_read_input_tokens")
+        .or_else(|| u.pointer("/prompt_tokens_details/cached_tokens"))
+        .or_else(|| u.get("cachedContentTokenCount"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let cache_write = u
+        .get("cache_creation_input_tokens")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    if input == 0 && output == 0 && cache_read == 0 && cache_write == 0 {
+        return None;
+    }
+    let mut usage = super::budget_guard::TokenUsage {
+        input_tokens: input,
+        output_tokens: output,
+        cache_read_tokens: cache_read,
+        cache_write_tokens: cache_write,
+        cost_usd: 0.0,
+    };
+    usage.cost_usd = super::budget_guard::estimate_cost_usd(model, &usage);
+    Some(usage)
 }
 
 #[cfg(test)]

@@ -1,4 +1,3 @@
-use crate::context::RepoSpineReader;
 use crate::models::{ApprovalItem, AskQuestionCard, Bot, BotRole, ChatMessage, KanbanTask};
 use std::path::Path;
 
@@ -19,12 +18,12 @@ pub fn scan_project_readonly_light(worktree: &str) -> ProjectScanSummary {
     scan_project_readonly_inner(worktree, false)
 }
 
-/// Perform a bounded, read-only scan of the bot's bound project directory (including RepoSpine).
+/// Perform a bounded, read-only scan of the bot's bound project directory (including public Rust functions).
 pub fn scan_project_readonly(worktree: &str) -> ProjectScanSummary {
     scan_project_readonly_inner(worktree, true)
 }
 
-fn scan_project_readonly_inner(worktree: &str, include_repospine: bool) -> ProjectScanSummary {
+fn scan_project_readonly_inner(worktree: &str, include_outline: bool) -> ProjectScanSummary {
     let path = Path::new(worktree);
     let project_name = path
         .file_name()
@@ -36,10 +35,78 @@ fn scan_project_readonly_inner(worktree: &str, include_repospine: bool) -> Proje
     let mut detected_stack = Vec::new();
     let mut readme_excerpt = None;
 
-    if let Ok(rd) = std::fs::read_dir(path) {
-        for entry in rd.flatten().take(40) {
-            let name = entry.file_name().to_string_lossy().to_string();
+    #[cfg(unix)]
+    if let Ok(confined) = crate::abilities::source::ConfinedRoot::open(path)
+        && let Ok(dir_fd) = confined.dup_dir()
+        && let Ok(rd) = rustix::fs::Dir::read_from(&dir_fd)
+    {
+        for entry in rd.take(40).flatten() {
+            let Ok(name_str) = entry.file_name().to_str() else {
+                continue;
+            };
+            if name_str == "." || name_str == ".." {
+                continue;
+            }
+            let Some(ft) = crate::abilities::source::entry_file_type_nofollow(
+                confined.dir(),
+                name_str,
+                entry.file_type(),
+            ) else {
+                continue;
+            };
+            if !matches!(
+                ft,
+                rustix::fs::FileType::RegularFile | rustix::fs::FileType::Directory
+            ) {
+                continue;
+            }
+            let name = name_str.to_string();
             // Never inspect or surface secrets
+            if crate::abilities::source::is_sensitive_name(&name) {
+                continue;
+            }
+            if !name.starts_with('.') {
+                top_entries.push(crate::context::redact_secrets(&name));
+            }
+            match name.as_str() {
+                "Cargo.toml" => detected_stack.push("Rust".into()),
+                "package.json" => detected_stack.push("Node/JS".into()),
+                "pyproject.toml" | "requirements.txt" => detected_stack.push("Python".into()),
+                "go.mod" => detected_stack.push("Go".into()),
+                "PHASES.md" => detected_stack.push("Quel Roadmap".into()),
+                _ => {}
+            }
+            if readme_excerpt.is_none()
+                && ft == rustix::fs::FileType::RegularFile
+                && (name.eq_ignore_ascii_case("README.md") || name.eq_ignore_ascii_case("README"))
+                && let Ok(bytes) = crate::abilities::source::read_file(confined.dir(), &name, 8192)
+                && let Ok(raw) = String::from_utf8(bytes)
+            {
+                let excerpt = raw
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .take(2)
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                if !excerpt.is_empty() {
+                    readme_excerpt = Some(
+                        crate::context::redact_secrets(&excerpt)
+                            .chars()
+                            .take(160)
+                            .collect(),
+                    );
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    if let Ok(rd) = std::fs::read_dir(path) {
+        for entry in rd.take(40).flatten() {
+            if !entry.file_type().is_ok_and(|t| t.is_file() || t.is_dir()) {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
             let lower = name.to_lowercase();
             if lower.starts_with(".env")
                 || lower.ends_with(".pem")
@@ -51,7 +118,7 @@ fn scan_project_readonly_inner(worktree: &str, include_repospine: bool) -> Proje
                 continue;
             }
             if !name.starts_with('.') {
-                top_entries.push(name.clone());
+                top_entries.push(crate::context::redact_secrets(&name));
             }
             match name.as_str() {
                 "Cargo.toml" => detected_stack.push("Rust".into()),
@@ -61,21 +128,6 @@ fn scan_project_readonly_inner(worktree: &str, include_repospine: bool) -> Proje
                 "PHASES.md" => detected_stack.push("Quel Roadmap".into()),
                 _ => {}
             }
-            if readme_excerpt.is_none()
-                && (name.eq_ignore_ascii_case("README.md") || name.eq_ignore_ascii_case("README"))
-                && let Ok(raw) = std::fs::read_to_string(entry.path())
-            {
-                let excerpt = raw
-                    .lines()
-                    .map(str::trim)
-                    .filter(|l| !l.is_empty())
-                    .take(2)
-                    .collect::<Vec<_>>()
-                    .join(" · ");
-                if !excerpt.is_empty() {
-                    readme_excerpt = Some(excerpt.chars().take(160).collect());
-                }
-            }
         }
     }
     top_entries.sort();
@@ -83,26 +135,12 @@ fn scan_project_readonly_inner(worktree: &str, include_repospine: bool) -> Proje
     detected_stack.sort();
     detected_stack.dedup();
 
-    let repospine_summary = if include_repospine {
-        RepoSpineReader::new(path)
-            .query_skeleton("", 10)
-            .ok()
-            .filter(|rep| !rep.symbols.is_empty())
-            .map(|rep| {
-                let items: Vec<String> = rep
-                    .symbols
-                    .iter()
-                    .take(10)
-                    .map(|s| format!("{} ({}:L{})", s.name, s.file_path, s.start_line))
-                    .collect();
-                format!("[{}] {}", rep.index_status, items.join("; "))
-            })
-    } else {
-        None
-    };
+    let repospine_summary = include_outline
+        .then(|| crate::abilities::preflight::public_outline(path))
+        .flatten();
 
     ProjectScanSummary {
-        project_name,
+        project_name: crate::context::redact_secrets(&project_name),
         root_path: worktree.to_string(),
         detected_stack,
         top_entries,
@@ -135,7 +173,7 @@ pub fn build_kickoff_prompt(
     let spine = scan
         .repospine_summary
         .as_deref()
-        .unwrap_or("(no RepoSpine symbols indexed)");
+        .unwrap_or("(no public functions detected)");
     let sibling_list: Vec<String> = siblings
         .iter()
         .filter(|b| b.handle != bot.handle)
@@ -165,6 +203,9 @@ pub fn build_kickoff_prompt(
         BotRole::Reviewer => {
             "Deliver a focused security, correctness, and boundary audit checklist PLUS the top 3 high-risk areas to inspect first."
         }
+        BotRole::OpsEngineer => {
+            "Deliver a read-only infrastructure & deployment audit PLUS a dry-run operational plan with rollback steps."
+        }
         BotRole::Custom => {
             "Deliver your first concrete, role-aligned work brief and prioritized action plan grounded strictly in this project."
         }
@@ -176,11 +217,11 @@ pub fn build_kickoff_prompt(
          STRICT MODE: Read-only / draft-only kickoff. Do NOT write source files, mutate git state, or execute external publishing/shell actions before user confirmation.\n\n\
          1. Your Charter / System Instructions:\n{}\n\n\
          2. Read-Only Project Scan:\n\
-         - Project: {} ({})\n\
+         - Project: {}\n\
          - Stack: {stack}\n\
          - Top Entries: {entries}\n\
          - README Excerpt: {readme}\n\
-         - RepoSpine Skeleton: {spine}\n\
+         - Public Rust functions: {spine}\n\
          - Sibling Bots: {}\n\
          - Org Board Tasks:\n{}\n\n\
          3. Required First Kickoff Output:\n\
@@ -195,7 +236,6 @@ pub fn build_kickoff_prompt(
         bot.role.label(),
         bot.instructions,
         scan.project_name,
-        scan.root_path,
         if sibling_list.is_empty() {
             "none".into()
         } else {
@@ -209,9 +249,11 @@ pub fn build_kickoff_prompt(
     )
 }
 
-/// Extract a trailing numbered list (2-4 options) from a bot reply into an interactive `AskQuestionCard`.
+/// Extract the last numbered option list (2-4 options) from a bot reply into an interactive
+/// `AskQuestionCard`, tolerating up to 4 trailing conversational lines (e.g. "Let me know!").
 pub fn parse_ask_card_from_reply(bot_handle: &str, text: &str) -> Option<AskQuestionCard> {
     let mut options = Vec::new();
+    let mut trailing_non_option_lines = 0usize;
     for line in text.lines().rev() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -220,22 +262,33 @@ pub fn parse_ask_card_from_reply(bot_handle: &str, text: &str) -> Option<AskQues
             }
             continue;
         }
-        let extracted = trimmed
+        // Handle plain (`1. `, `1) `) and bold-prefixed (`**1.** `, `**1)** `) numbered options.
+        let unbold = trimmed.trim_start_matches('*');
+        let extracted = unbold
             .strip_prefix("1. ")
-            .or_else(|| trimmed.strip_prefix("2. "))
-            .or_else(|| trimmed.strip_prefix("3. "))
-            .or_else(|| trimmed.strip_prefix("4. "))
-            .or_else(|| trimmed.strip_prefix("1) "))
-            .or_else(|| trimmed.strip_prefix("2) "))
-            .or_else(|| trimmed.strip_prefix("3) "))
-            .or_else(|| trimmed.strip_prefix("4) "));
+            .or_else(|| unbold.strip_prefix("2. "))
+            .or_else(|| unbold.strip_prefix("3. "))
+            .or_else(|| unbold.strip_prefix("4. "))
+            .or_else(|| unbold.strip_prefix("1) "))
+            .or_else(|| unbold.strip_prefix("2) "))
+            .or_else(|| unbold.strip_prefix("3) "))
+            .or_else(|| unbold.strip_prefix("4) "))
+            .or_else(|| unbold.strip_prefix("1.** "))
+            .or_else(|| unbold.strip_prefix("2.** "))
+            .or_else(|| unbold.strip_prefix("3.** "))
+            .or_else(|| unbold.strip_prefix("4.** "));
         if let Some(opt) = extracted {
-            let clean = opt.trim().trim_matches('*').to_string();
+            let clean = opt.trim().trim_matches('*').trim().to_string();
             if !clean.is_empty() {
                 options.push(clean);
             }
         } else if !options.is_empty() {
             break;
+        } else {
+            trailing_non_option_lines += 1;
+            if trailing_non_option_lines > 4 {
+                break;
+            }
         }
     }
     options.reverse();
@@ -308,7 +361,7 @@ pub fn build_proactive_first_message(
 
     let body = format!(
         "Hey! I'm **{} ({})** — your **{}**.\n\
-         I read my instructions and scanned **`{}`** (`{}`) [{stack_str}].\n\n\
+         I read my instructions and scanned **`{}`** [{stack_str}].\n\n\
          **Project Scan & Charter:**\n\
          • Role Charter: {charter_preview}\n\
          • Detected Files: `{files_str}`{readme_line}\n\
@@ -319,13 +372,11 @@ pub fn build_proactive_first_message(
         bot.handle,
         bot.role.label(),
         scan.project_name,
-        scan.root_path,
     );
 
     let thinking = format!(
-        "Read charter ({} chars) · Scanned {} ({} entries: {files_str}, stack: {stack_str}) · Siblings: {} · Ready inside Warden sandbox.",
+        "Read charter ({} chars) · Static inspection ({} entries: {files_str}, stack: {stack_str}) · Siblings: {} · No project code executed.",
         bot.instructions.len(),
-        scan.root_path,
         scan.top_entries.len(),
         siblings.len()
     );
@@ -386,6 +437,17 @@ pub fn build_proactive_first_message(
                 "Audit `{}` performance hotspots & dead code cleanup opportunities",
                 scan.project_name
             ),
+        ],
+        BotRole::OpsEngineer => vec![
+            format!(
+                "Run a read-only deployment & systemd/Docker health audit for `{}`",
+                scan.project_name
+            ),
+            format!(
+                "Draft a dry-run VPS deployment + rollback checklist for `{}`",
+                scan.project_name
+            ),
+            "Inspect remote Quel Box Warden status and open ports".into(),
         ],
         BotRole::Custom => vec![
             format!(
@@ -530,5 +592,18 @@ mod tests {
         assert!(msg.body.contains("Own sales, positioning"));
         assert!(msg.body.contains("@cto"));
         assert!(msg.ask_card.is_some());
+    }
+
+    #[test]
+    fn parse_ask_card_tolerates_trailing_text_and_bold_numbers() {
+        let reply = "Which framework should we use?\n\
+                     **1.** Next.js App Router\n\
+                     **2.** Astro static site\n\
+                     **3.** Plain HTML + Tailwind\n\n\
+                     Let me know which option you prefer!";
+        let card = parse_ask_card_from_reply("@builder", reply).expect("must extract card");
+        assert_eq!(card.options.len(), 3);
+        assert_eq!(card.options[0], "Next.js App Router");
+        assert_eq!(card.options[2], "Plain HTML + Tailwind");
     }
 }

@@ -175,18 +175,33 @@ pub fn render_approve(frame: &mut Frame, app: &App, area: Rect, focused: bool) {
         chunks[1],
     );
 
-    let actions = Line::from(vec![
-        Span::styled(
-            "  [y] Allow Once   ",
-            theme::emerald_style().add_modifier(Modifier::BOLD),
-        ),
-        Span::styled("  [a] Allow in This Thread   ", theme::amber_bold()),
-        Span::styled(
-            "  [n] Reject   ",
-            theme::coral_style().add_modifier(Modifier::BOLD),
-        ),
-        Span::styled("  [d] Diff", theme::muted_style()),
-    ]);
+    let has_blocking_gate = if let Some(card) = &app.pending_action_approval {
+        card.state.is_blocking_gate()
+    } else {
+        app.state
+            .approvals
+            .get(app.state.selected_approval)
+            .is_some_and(|a| a.status == ApprovalStatus::Pending)
+    };
+    let actions = if has_blocking_gate {
+        Line::from(vec![
+            Span::styled(
+                "  [y] Allow Once   ",
+                theme::emerald_style().add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("  [a] Allow in This Thread   ", theme::amber_bold()),
+            Span::styled(
+                "  [n] Reject   ",
+                theme::coral_style().add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("  [d] Diff", theme::muted_style()),
+        ])
+    } else {
+        Line::from(vec![Span::styled(
+            "  No pending execution gate — observational runs can be stopped with [Esc]",
+            theme::muted_style(),
+        )])
+    };
     frame.render_widget(
         Paragraph::new(actions).block(theme::panel_block("Decision", focused)),
         chunks[2],
@@ -276,7 +291,12 @@ pub fn render_board(frame: &mut Frame, app: &App, area: Rect, focused: bool) {
             " Unified diff",
             theme::amber_bold(),
         )));
-        let diff = git_diff_preview(&item.detail);
+        let diff = app
+            .board_preview
+            .as_ref()
+            .filter(|p| Some(p.task_id()) == item.task_id.as_deref())
+            .map(|p| p.patch())
+            .unwrap_or("Preview unavailable");
         if diff.trim().is_empty() {
             lines.push(Line::from(Span::styled(
                 "  (no diff)",
@@ -307,19 +327,6 @@ pub fn render_board(frame: &mut Frame, app: &App, area: Rect, focused: bool) {
         ))),
         chunks[2],
     );
-}
-
-fn git_diff_preview(worktree: &str) -> String {
-    if worktree.trim().is_empty() {
-        return String::new();
-    }
-    std::process::Command::new("git")
-        .args(["diff", "--", "."])
-        .current_dir(worktree)
-        .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-        .unwrap_or_default()
 }
 
 /// Phase 3.5b: Docs Vault & RepoSpine Index Status

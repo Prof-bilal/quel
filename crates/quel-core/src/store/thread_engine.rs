@@ -292,13 +292,16 @@ impl QuelStore {
             is_user: true,
         };
         self.append_message(thread_id, "direct", &msg, None)?;
-        let rows = self.load_message_rows(thread_id, false)?;
-        let seq = rows
-            .iter()
-            .rev()
-            .find(|r| !r.hidden)
-            .map(|r| r.seq)
-            .ok_or_else(|| anyhow!("pinned message missing after insert"))?;
+        // O7: Query MAX(seq) directly instead of loading and deserializing the entire thread.
+        let seq: i64 = {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            conn.query_row(
+                "SELECT MAX(seq) FROM messages WHERE thread_id = ?1 AND hidden = 0",
+                params![thread_id],
+                |r| r.get::<_, Option<i64>>(0),
+            )?
+            .ok_or_else(|| anyhow!("pinned message missing after insert"))?
+        };
         if !self.pin_thread_message(thread_id, seq, true)? {
             bail!("failed to pin constraint text");
         }

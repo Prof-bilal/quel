@@ -862,6 +862,9 @@ impl App {
     pub(super) fn handle_review_command(&mut self, target: &str) {
         self.update_active_abilities_for_turn("/review", Some("/review"));
         let proj = self.active_project_dir();
+        let Some(_permit) = self.git_permit(false) else {
+            return;
+        };
         let report = quel_core::orchestrator::run_review_preflight(&proj, target);
         let (pass, fail, blocked) = report.counts();
         self.state.status_toast = Some(format!(
@@ -872,6 +875,9 @@ impl App {
     }
 
     pub(super) fn handle_merge_command(&mut self, branch: &str) {
+        let Some(_permit) = self.git_permit(true) else {
+            return;
+        };
         let proj = self.active_project_dir();
         match quel_core::orchestrator::execute_merge(&proj, branch) {
             Ok(preview) => {
@@ -1087,6 +1093,14 @@ impl App {
         }
 
         match canonical.as_str() {
+            "/preview" | "/dev-server" => {
+                let mut rest_vec: Vec<&str> = Vec::new();
+                if let Some(a) = arg {
+                    rest_vec.push(a);
+                }
+                rest_vec.extend(parts);
+                self.handle_preview_command(&rest_vec.join(" "));
+            }
             "/agent" | "/create-bot" => {
                 self.open_wizard(arg);
                 self.state.status_toast = Some(format!("Launched interactive {canonical} wizard"));
@@ -1330,14 +1344,37 @@ impl App {
                 self.schedule_wizard = Some(ScheduleWizard::new(bot, when.as_deref()));
                 self.state.status_toast = Some("Opened Zero-RAM /schedule wizard".into());
             }
+            "/density" => {
+                match arg.map(|s| s.to_lowercase()).as_deref() {
+                    Some("compact") => self.card_density = CardDensity::Compact,
+                    Some("cards") => self.card_density = CardDensity::Cards,
+                    _ => {
+                        self.card_density = match self.card_density {
+                            CardDensity::Cards => CardDensity::Compact,
+                            CardDensity::Compact => CardDensity::Cards,
+                        };
+                    }
+                }
+                let label = match self.card_density {
+                    CardDensity::Cards => "Cards (Prompt Pill + Left-Rail + Micro-Cards)",
+                    CardDensity::Compact => "Compact (tight 80-col layout)",
+                };
+                self.state.status_toast = Some(format!("Chat density -> {label}"));
+            }
             "/connect" => {
                 self.connect.mcp_search_active = false;
                 let mut studio_hint = None;
                 match arg.map(|s| s.to_lowercase()).as_deref() {
-                    Some("vps") | Some("box") => self.connect.tab = ConnectTab::VpsQuelBox,
-                    Some("mcp") | Some("market") => {
+                    Some("vps") | Some("box") | Some("boxes") => {
+                        self.connect.tab = ConnectTab::VpsQuelBox
+                    }
+                    Some("mcp") | Some("market") | Some("plugins") => {
                         self.connect.tab = ConnectTab::McpMarketplace;
                         studio_hint = Some(quel_core::companion::mcp_connect_hint());
+                    }
+                    Some("gpu") | Some("colab") => self.connect.tab = ConnectTab::GpuColab,
+                    Some("brains") | Some("cli") | Some("clis") | Some("models") => {
+                        self.connect.tab = ConnectTab::BrainsClis
                     }
                     _ => {}
                 }
@@ -1346,7 +1383,7 @@ impl App {
                     let _ = tx.try_send(BackendDispatch::DiscoverTailscale);
                 }
                 self.state.status_toast = Some(studio_hint.unwrap_or_else(|| {
-                    "Unified /connect Wizard · [1] VPS · [2] MCP Marketplace (use `/connect mcp` for quel-studio hint)".into()
+                    "Unified /connect Hub · [1] VPS (20) · [2] MCP (OAuth) · [3] GPU (10) · [4] Brains".into()
                 }));
             }
             "/lessons" => {

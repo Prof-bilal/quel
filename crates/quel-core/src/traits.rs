@@ -67,6 +67,14 @@ pub enum TurnEvent {
     OomKilled {
         pid: u32,
     },
+    /// Real token & cost telemetry emitted by native HTTP or CLI runtimes (Phase 6 Usage Binding).
+    Usage {
+        input_tokens: u64,
+        output_tokens: u64,
+        cache_read_tokens: u64,
+        cache_write_tokens: u64,
+        cost_usd: f64,
+    },
 }
 
 /// Scheduled background job persisted in SQLite and driven by `systemd --user` timers.

@@ -10,6 +10,7 @@ use crate::traits::ScheduledJob;
 use anyhow::{Context, Result};
 use chrono::Utc;
 use rusqlite::{Connection, params};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -132,6 +133,85 @@ pub fn thread_belongs_to_bot(
     thread_id == direct || thread_id.starts_with(&format!("{direct}:"))
 }
 
+/// Persisted schema cache for one MCP tool (`mcp_tool_catalog`), allowing 0-spawn
+/// `search_tools` / `describe_tool` progressive disclosure across restarts.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CachedMcpTool {
+    pub server_id: String,
+    pub tool_name: String,
+    pub summary: String,
+    pub input_schema_json: String,
+    pub updated_at: i64,
+}
+
+/// Persisted VPS or GPU compute box discovered via `~/.ssh/config`, Tailscale, or 1-click pairing.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RemoteBoxRecord {
+    pub id: String,
+    pub name: String,
+    pub provider_id: String,
+    pub kind: String, // "vps" | "gpu"
+    pub ssh_target: String,
+    pub tailscale_ip: String,
+    pub ssh_key_path: String,
+    pub ollama_url: String,
+    pub warden_ready: bool,
+    pub last_checked_at: i64,
+}
+
+/// Persisted token/cost entry in `usage_ledger` (Phase 6 Usage Binding).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct UsageLedgerEntry {
+    pub id: String,
+    pub thread_id: String,
+    pub bot_handle: String,
+    pub provider: String,
+    pub model: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub cost_usd: f64,
+    pub created_at: i64,
+}
+
+/// Persisted per-scope token & daily USD cap (`budget_policies`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct BudgetPolicyRecord {
+    pub scope_key: String,
+    pub max_tokens_per_turn: u64,
+    pub max_tokens_per_session: u64,
+    pub max_usd_per_day: f64,
+    pub auto_compact_pct: u8,
+    pub updated_at: i64,
+}
+
+/// Persisted checkpoint for graceful 429 rate-limit pauses or handover compaction.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MissionCheckpoint {
+    pub id: String,
+    pub thread_id: String,
+    pub bot_handle: String,
+    pub reason: String,
+    pub handover_note: String,
+    pub resume_after_unix: i64,
+    pub status: String, // "paused_429" | "compacted" | "resumed"
+    pub created_at: i64,
+}
+
+/// Persisted Port / Test-DB / Docker-Compose lease for one git worktree (`worktree_leases`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorktreeLease {
+    pub worktree_path: String,
+    pub bot_handle: String,
+    pub port_slot: u16,
+    pub http_port: u16,
+    pub test_db_path: String,
+    pub compose_project_name: String,
+    pub created_at: i64,
+    pub last_used_at: i64,
+}
+
 /// Thread-safe single-writer SQLite WAL store (`$XDG_DATA_HOME/quel/quel.db`).
 #[derive(Clone)]
 pub struct QuelStore {
@@ -171,16 +251,34 @@ impl QuelStore {
              PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON;
              PRAGMA busy_timeout = 3000;
-             PRAGMA journal_size_limit = 67108864;
+             PRAGMA journal_size_limit = 8388608;
+             PRAGMA wal_autocheckpoint = 200;
              PRAGMA temp_store = MEMORY;
-             PRAGMA cache_size = -4000;",
+             PRAGMA cache_size = -2000;",
         )?;
-        conn.execute_batch(INIT_SQL)?;
-        let now = Utc::now().timestamp();
-        conn.execute(
-            "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (1, ?1)",
-            params![now],
-        )?;
+        // O6: Skip re-running 169 lines of `INIT_SQL` DDL on every open once schema v1 exists.
+        let has_v1: bool = conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'",
+                [],
+                |_| Ok(()),
+            )
+            .is_ok()
+            && conn
+                .query_row(
+                    "SELECT COALESCE(MAX(version), 0) >= 1 FROM schema_migrations",
+                    [],
+                    |r| r.get::<_, bool>(0),
+                )
+                .unwrap_or(false);
+        if !has_v1 {
+            conn.execute_batch(INIT_SQL)?;
+            let now = Utc::now().timestamp();
+            conn.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (1, ?1)",
+                params![now],
+            )?;
+        }
         Self::apply_incremental_migrations(&mut conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -430,6 +528,498 @@ impl QuelStore {
             )?;
             tx.commit()?;
         }
+
+        // O7: Partial + covering indexes for pinned counts and visible message pagination.
+        if current_version < 8 {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_messages_pinned
+                    ON messages(thread_id) WHERE pinned = 1 AND hidden = 0;
+                 CREATE INDEX IF NOT EXISTS idx_messages_thread_hidden_seq
+                    ON messages(thread_id, hidden, seq DESC);",
+            )?;
+            let now = Utc::now().timestamp();
+            tx.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (8, ?1)",
+                params![now],
+            )?;
+            tx.commit()?;
+        }
+
+        // Phase 4: Extend existing `mcp_tool_catalog` with `updated_at` + index (0-spawn
+        // progressive disclosure) and create `remote_boxes` for VPS / GPU boxes.
+        if current_version < 9 {
+            let tx = conn.transaction()?;
+            if let Err(err) = tx.execute(
+                "ALTER TABLE mcp_tool_catalog ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0",
+                [],
+            ) {
+                let msg = err.to_string().to_lowercase();
+                if !msg.contains("duplicate column name") {
+                    return Err(err.into());
+                }
+            }
+            tx.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_mcp_tool_catalog_server
+                    ON mcp_tool_catalog(server_id);
+                CREATE TABLE IF NOT EXISTS remote_boxes (
+                    id              TEXT PRIMARY KEY,
+                    name            TEXT NOT NULL,
+                    provider_id     TEXT NOT NULL DEFAULT '',
+                    kind            TEXT NOT NULL DEFAULT 'vps',
+                    ssh_target      TEXT NOT NULL DEFAULT '',
+                    tailscale_ip    TEXT NOT NULL DEFAULT '',
+                    ssh_key_path    TEXT NOT NULL DEFAULT '',
+                    ollama_url      TEXT NOT NULL DEFAULT '',
+                    warden_ready    INTEGER NOT NULL DEFAULT 0,
+                    last_checked_at INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE INDEX IF NOT EXISTS idx_remote_boxes_kind
+                    ON remote_boxes(kind, name);",
+            )?;
+            let now = Utc::now().timestamp();
+            tx.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (9, ?1)",
+                params![now],
+            )?;
+            tx.commit()?;
+        }
+
+        // Phase 6: Hard Token & Quota Binding (`usage_ledger`, `budget_policies`, `mission_checkpoints`).
+        if current_version < 10 {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS usage_ledger (
+                    id                 TEXT PRIMARY KEY,
+                    thread_id          TEXT NOT NULL,
+                    bot_handle         TEXT NOT NULL,
+                    provider           TEXT NOT NULL DEFAULT '',
+                    model              TEXT NOT NULL DEFAULT '',
+                    input_tokens       INTEGER NOT NULL DEFAULT 0,
+                    output_tokens      INTEGER NOT NULL DEFAULT 0,
+                    cache_read_tokens  INTEGER NOT NULL DEFAULT 0,
+                    cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+                    cost_usd           REAL NOT NULL DEFAULT 0.0,
+                    created_at         INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_usage_ledger_thread
+                    ON usage_ledger(thread_id, created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_usage_ledger_created
+                    ON usage_ledger(created_at DESC);
+                CREATE TABLE IF NOT EXISTS budget_policies (
+                    scope_key              TEXT PRIMARY KEY,
+                    max_tokens_per_turn    INTEGER NOT NULL DEFAULT 250000,
+                    max_tokens_per_session INTEGER NOT NULL DEFAULT 2000000,
+                    max_usd_per_day        REAL NOT NULL DEFAULT 25.0,
+                    auto_compact_pct       INTEGER NOT NULL DEFAULT 60,
+                    updated_at             INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS mission_checkpoints (
+                    id                TEXT PRIMARY KEY,
+                    thread_id         TEXT NOT NULL,
+                    bot_handle        TEXT NOT NULL,
+                    reason            TEXT NOT NULL DEFAULT '',
+                    handover_note     TEXT NOT NULL DEFAULT '',
+                    resume_after_unix INTEGER NOT NULL DEFAULT 0,
+                    status            TEXT NOT NULL DEFAULT 'paused_429',
+                    created_at        INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_mission_checkpoints_status
+                    ON mission_checkpoints(status, resume_after_unix ASC);",
+            )?;
+            let now = Utc::now().timestamp();
+            tx.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (10, ?1)",
+                params![now],
+            )?;
+            tx.commit()?;
+        }
+
+        // Phase 7: Worktree Port/DB/Compose Lease Manager (`worktree_leases`).
+        if current_version < 11 {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS worktree_leases (
+                    worktree_path        TEXT PRIMARY KEY,
+                    bot_handle           TEXT NOT NULL DEFAULT '',
+                    port_slot            INTEGER NOT NULL UNIQUE,
+                    http_port            INTEGER NOT NULL UNIQUE,
+                    test_db_path         TEXT NOT NULL DEFAULT '',
+                    compose_project_name TEXT NOT NULL DEFAULT '',
+                    created_at           INTEGER NOT NULL,
+                    last_used_at         INTEGER NOT NULL
+                );",
+            )?;
+            let now = Utc::now().timestamp();
+            tx.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (11, ?1)",
+                params![now],
+            )?;
+            tx.commit()?;
+        }
+        Ok(())
+    }
+
+    pub fn upsert_worktree_lease(&self, lease: &WorktreeLease) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "INSERT INTO worktree_leases
+                (worktree_path, bot_handle, port_slot, http_port, test_db_path, compose_project_name, created_at, last_used_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(worktree_path) DO UPDATE SET
+                bot_handle = excluded.bot_handle,
+                last_used_at = excluded.last_used_at",
+            params![
+                lease.worktree_path,
+                lease.bot_handle,
+                lease.port_slot as i64,
+                lease.http_port as i64,
+                lease.test_db_path,
+                lease.compose_project_name,
+                lease.created_at,
+                lease.last_used_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_worktree_leases(&self) -> Result<Vec<WorktreeLease>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare(
+            "SELECT worktree_path, bot_handle, port_slot, http_port, test_db_path, compose_project_name, created_at, last_used_at
+             FROM worktree_leases ORDER BY port_slot ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(WorktreeLease {
+                worktree_path: row.get(0)?,
+                bot_handle: row.get(1)?,
+                port_slot: row.get::<_, i64>(2)? as u16,
+                http_port: row.get::<_, i64>(3)? as u16,
+                test_db_path: row.get(4)?,
+                compose_project_name: row.get(5)?,
+                created_at: row.get(6)?,
+                last_used_at: row.get(7)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_worktree_lease(&self, worktree_path: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "DELETE FROM worktree_leases WHERE worktree_path = ?1",
+            params![worktree_path],
+        )?;
+        Ok(())
+    }
+
+    pub fn record_usage(&self, entry: &UsageLedgerEntry) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "INSERT INTO usage_ledger
+                (id, thread_id, bot_handle, provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                entry.id,
+                entry.thread_id,
+                entry.bot_handle,
+                entry.provider,
+                entry.model,
+                entry.input_tokens as i64,
+                entry.output_tokens as i64,
+                entry.cache_read_tokens as i64,
+                entry.cache_write_tokens as i64,
+                entry.cost_usd,
+                if entry.created_at > 0 {
+                    entry.created_at
+                } else {
+                    Utc::now().timestamp()
+                }
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn thread_usage_totals(&self, thread_id: &str) -> Result<(u64, f64)> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let (toks, usd): (i64, f64) = conn.query_row(
+            "SELECT COALESCE(SUM(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens), 0),
+                    COALESCE(SUM(cost_usd), 0.0)
+             FROM usage_ledger WHERE thread_id = ?1",
+            params![thread_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok((toks.max(0) as u64, usd))
+    }
+
+    pub fn daily_spend_usd(&self) -> Result<f64> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let since = Utc::now().timestamp() - 86_400;
+        let usd: f64 = conn.query_row(
+            "SELECT COALESCE(SUM(cost_usd), 0.0) FROM usage_ledger WHERE created_at >= ?1",
+            params![since],
+            |r| r.get(0),
+        )?;
+        Ok(usd)
+    }
+
+    pub fn upsert_budget_policy(&self, policy: &BudgetPolicyRecord) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "INSERT INTO budget_policies (scope_key, max_tokens_per_turn, max_tokens_per_session, max_usd_per_day, auto_compact_pct, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(scope_key) DO UPDATE SET
+                max_tokens_per_turn = excluded.max_tokens_per_turn,
+                max_tokens_per_session = excluded.max_tokens_per_session,
+                max_usd_per_day = excluded.max_usd_per_day,
+                auto_compact_pct = excluded.auto_compact_pct,
+                updated_at = excluded.updated_at",
+            params![
+                policy.scope_key,
+                policy.max_tokens_per_turn as i64,
+                policy.max_tokens_per_session as i64,
+                policy.max_usd_per_day,
+                policy.auto_compact_pct as i64,
+                Utc::now().timestamp(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_budget_policy(&self, scope_key: &str) -> Result<Option<BudgetPolicyRecord>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare(
+            "SELECT scope_key, max_tokens_per_turn, max_tokens_per_session, max_usd_per_day, auto_compact_pct, updated_at
+             FROM budget_policies WHERE scope_key = ?1",
+        )?;
+        let mut rows = stmt.query(params![scope_key])?;
+        if let Some(row) = rows.next()? {
+            Ok(Some(BudgetPolicyRecord {
+                scope_key: row.get(0)?,
+                max_tokens_per_turn: row.get::<_, i64>(1)?.max(0) as u64,
+                max_tokens_per_session: row.get::<_, i64>(2)?.max(0) as u64,
+                max_usd_per_day: row.get(3)?,
+                auto_compact_pct: row.get::<_, i64>(4)?.clamp(10, 95) as u8,
+                updated_at: row.get(5)?,
+            }))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn save_mission_checkpoint(&self, cp: &MissionCheckpoint) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "INSERT INTO mission_checkpoints (id, thread_id, bot_handle, reason, handover_note, resume_after_unix, status, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(id) DO UPDATE SET
+                handover_note = excluded.handover_note,
+                resume_after_unix = excluded.resume_after_unix,
+                status = excluded.status",
+            params![
+                cp.id,
+                cp.thread_id,
+                cp.bot_handle,
+                cp.reason,
+                cp.handover_note,
+                cp.resume_after_unix,
+                cp.status,
+                cp.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_pending_checkpoints(&self) -> Result<Vec<MissionCheckpoint>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare(
+            "SELECT id, thread_id, bot_handle, reason, handover_note, resume_after_unix, status, created_at
+             FROM mission_checkpoints WHERE status = 'paused_429' ORDER BY resume_after_unix ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(MissionCheckpoint {
+                id: row.get(0)?,
+                thread_id: row.get(1)?,
+                bot_handle: row.get(2)?,
+                reason: row.get(3)?,
+                handover_note: row.get(4)?,
+                resume_after_unix: row.get(5)?,
+                status: row.get(6)?,
+                created_at: row.get(7)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn mark_checkpoint_resumed(&self, id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "UPDATE mission_checkpoints SET status = 'resumed' WHERE id = ?1",
+            params![id],
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_mcp_tool_catalog(&self, tools: &[CachedMcpTool]) -> Result<()> {
+        if tools.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        for t in tools {
+            // Ensure parent row exists in `mcp_servers` to satisfy foreign key constraint.
+            let (srv_name, srv_tr, srv_cmd) = crate::mcp_mux::find_mcp_catalog_entry(&t.server_id)
+                .map(|e| (e.name, e.transport, e.command_or_url))
+                .unwrap_or((t.server_id.as_str(), "streamable_http", ""));
+            tx.execute(
+                "INSERT OR IGNORE INTO mcp_servers (id, name, transport, command_or_url, enabled)
+                 VALUES (?1, ?2, ?3, ?4, 1)",
+                params![t.server_id, srv_name, srv_tr, srv_cmd],
+            )?;
+            tx.execute(
+                "INSERT INTO mcp_tool_catalog (server_id, tool_name, description, schema_json, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(server_id, tool_name) DO UPDATE SET
+                    description = excluded.description,
+                    schema_json = excluded.schema_json,
+                    updated_at = excluded.updated_at",
+                params![
+                    t.server_id,
+                    t.tool_name,
+                    t.summary,
+                    t.input_schema_json,
+                    if t.updated_at > 0 {
+                        t.updated_at
+                    } else {
+                        Utc::now().timestamp()
+                    }
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn load_mcp_tool_catalog(&self, server_id: Option<&str>) -> Result<Vec<CachedMcpTool>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        if let Some(sid) = server_id {
+            let mut stmt = conn.prepare(
+                "SELECT server_id, tool_name, description, schema_json, updated_at
+                 FROM mcp_tool_catalog WHERE server_id = ?1 ORDER BY tool_name ASC",
+            )?;
+            let rows = stmt.query_map(params![sid], |row| {
+                Ok(CachedMcpTool {
+                    server_id: row.get(0)?,
+                    tool_name: row.get(1)?,
+                    summary: row.get(2)?,
+                    input_schema_json: row.get(3)?,
+                    updated_at: row.get(4)?,
+                })
+            })?;
+            for row in rows {
+                out.push(row?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT server_id, tool_name, description, schema_json, updated_at
+                 FROM mcp_tool_catalog ORDER BY server_id ASC, tool_name ASC",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok(CachedMcpTool {
+                    server_id: row.get(0)?,
+                    tool_name: row.get(1)?,
+                    summary: row.get(2)?,
+                    input_schema_json: row.get(3)?,
+                    updated_at: row.get(4)?,
+                })
+            })?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn delete_mcp_tool_catalog(&self, server_id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "DELETE FROM mcp_tool_catalog WHERE server_id = ?1",
+            params![server_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_remote_box(&self, record: &RemoteBoxRecord) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "INSERT INTO remote_boxes
+                (id, name, provider_id, kind, ssh_target, tailscale_ip, ssh_key_path, ollama_url, warden_ready, last_checked_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                provider_id = excluded.provider_id,
+                kind = excluded.kind,
+                ssh_target = excluded.ssh_target,
+                tailscale_ip = excluded.tailscale_ip,
+                ssh_key_path = excluded.ssh_key_path,
+                ollama_url = excluded.ollama_url,
+                warden_ready = excluded.warden_ready,
+                last_checked_at = excluded.last_checked_at",
+            params![
+                record.id,
+                record.name,
+                record.provider_id,
+                record.kind,
+                record.ssh_target,
+                record.tailscale_ip,
+                record.ssh_key_path,
+                record.ollama_url,
+                if record.warden_ready { 1i64 } else { 0i64 },
+                record.last_checked_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_remote_boxes(&self) -> Result<Vec<RemoteBoxRecord>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare(
+            "SELECT id, name, provider_id, kind, ssh_target, tailscale_ip, ssh_key_path, ollama_url, warden_ready, last_checked_at
+             FROM remote_boxes ORDER BY kind ASC, name ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(RemoteBoxRecord {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                provider_id: row.get(2)?,
+                kind: row.get(3)?,
+                ssh_target: row.get(4)?,
+                tailscale_ip: row.get(5)?,
+                ssh_key_path: row.get(6)?,
+                ollama_url: row.get(7)?,
+                warden_ready: row.get::<_, i64>(8)? != 0,
+                last_checked_at: row.get(9)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_remote_box(&self, id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute("DELETE FROM remote_boxes WHERE id = ?1", params![id])?;
         Ok(())
     }
 
@@ -513,6 +1103,45 @@ impl QuelStore {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute("DELETE FROM kv_settings WHERE key = ?1", params![key])?;
         Ok(())
+    }
+
+    /// Atomically read, transform, and conditionally persist a `kv_settings` entry inside a
+    /// `BEGIN IMMEDIATE` SQLite transaction. If `f` returns `(Some(new_val), out)`, the write
+    /// is committed before returning; if `f` returns `(None, out)`, no write occurs.
+    pub fn update_setting_atomic<T, F>(&self, key: &str, f: F) -> Result<T>
+    where
+        F: FnOnce(Option<String>) -> Result<(Option<String>, T)>,
+    {
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let current: Option<String> = {
+            let mut stmt = tx.prepare("SELECT value FROM kv_settings WHERE key = ?1")?;
+            let mut rows = stmt.query(params![key])?;
+            if let Some(row) = rows.next()? {
+                Some(row.get(0)?)
+            } else {
+                None
+            }
+        };
+        let (next_val, out) = f(current)?;
+        if let Some(val) = next_val {
+            tx.execute(
+                "INSERT INTO kv_settings (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, val],
+            )?;
+        }
+        tx.commit()?;
+        Ok(out)
+    }
+
+    /// Atomically check and (for once-only grants) consume a durable approval grant in SQLite.
+    pub fn claim_thread_approval_grant(
+        &self,
+        ctx: &crate::security::ApprovalScopeContext,
+        now_unix: i64,
+    ) -> Result<crate::security::GrantCheckOutcome> {
+        crate::security::claim_thread_approval_grant(self, ctx, now_unix)
     }
 
     /// Persist a thread-scoped Warden allowlist in `kv_settings` keyed by `thread_id`.
@@ -753,8 +1382,23 @@ impl QuelStore {
             params![thread_id, kind, now, owner],
         )?;
         let id = Uuid::now_v7().to_string();
-        let tool_calls_json =
-            serde_json::to_string(&msg.tool_calls).unwrap_or_else(|_| "[]".into());
+        // N5: Centralize secret redaction at the SQLite persistence boundary so API keys or
+        // tokens from user prompts, pooled daemons, or HTTP runtimes never land on disk.
+        let safe_body = crate::context::output_compressor::redact_secrets(&msg.body);
+        let safe_thinking = msg
+            .thinking
+            .as_deref()
+            .map(crate::context::output_compressor::redact_secrets);
+        let safe_tools: Vec<crate::models::ToolCallRecord> = msg
+            .tool_calls
+            .iter()
+            .map(|t| {
+                let mut cloned = t.clone();
+                cloned.summary = crate::context::output_compressor::redact_secrets(&cloned.summary);
+                cloned
+            })
+            .collect();
+        let tool_calls_json = serde_json::to_string(&safe_tools).unwrap_or_else(|_| "[]".into());
         let duration_ms_i64 = msg.duration_ms.map(|d| d as i64);
         let seq: i64 = tx.query_row(
             "SELECT COALESCE(MAX(seq), 0) + 1 FROM messages WHERE thread_id = ?1",
@@ -770,8 +1414,8 @@ impl QuelStore {
                 msg.sender,
                 msg.handle,
                 if msg.is_user { 1 } else { 0 },
-                msg.body,
-                msg.thinking,
+                safe_body,
+                safe_thinking,
                 tool_calls_json,
                 duration_ms_i64,
                 submission_key,
@@ -1559,17 +2203,17 @@ mod tests {
                 )
             })
             .unwrap();
-        assert_eq!(version, 7);
+        assert_eq!(version, 11);
 
-        // Index on threads(project_path) exists
+        // Index on threads(project_path) and O7 covering/partial message indexes exist
         let has_idx: bool = store
             .with_conn(|c| {
                 let cnt: i64 = c.query_row(
-                    "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_threads_project_path'",
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name IN ('idx_threads_project_path','idx_messages_pinned','idx_messages_thread_hidden_seq')",
                     [],
                     |r| r.get(0),
                 )?;
-                Ok(cnt == 1)
+                Ok(cnt == 3)
             })
             .unwrap();
         assert!(has_idx);
@@ -1627,8 +2271,103 @@ mod tests {
                 )
             })
             .unwrap();
-        assert_eq!(v2, 7);
+        assert_eq!(v2, 11);
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn usage_ledger_budget_policy_and_checkpoints_roundtrip() {
+        let store = QuelStore::open_in_memory().unwrap();
+        store
+            .record_usage(&UsageLedgerEntry {
+                id: "u1".into(),
+                thread_id: "direct:@builder".into(),
+                bot_handle: "@builder".into(),
+                provider: "anthropic".into(),
+                model: "claude-sonnet-4-6".into(),
+                input_tokens: 1000,
+                output_tokens: 500,
+                cache_read_tokens: 4000,
+                cache_write_tokens: 0,
+                cost_usd: 0.012,
+                created_at: Utc::now().timestamp(),
+            })
+            .unwrap();
+        let (toks, usd) = store.thread_usage_totals("direct:@builder").unwrap();
+        assert_eq!(toks, 5500);
+        assert!((usd - 0.012).abs() < 1e-6);
+        assert!(store.daily_spend_usd().unwrap() >= 0.012);
+
+        let pol = BudgetPolicyRecord {
+            scope_key: "global".into(),
+            max_tokens_per_turn: 120_000,
+            max_tokens_per_session: 900_000,
+            max_usd_per_day: 15.0,
+            auto_compact_pct: 60,
+            updated_at: 0,
+        };
+        store.upsert_budget_policy(&pol).unwrap();
+        let loaded = store.get_budget_policy("global").unwrap().unwrap();
+        assert_eq!(loaded.max_tokens_per_turn, 120_000);
+
+        let cp = MissionCheckpoint {
+            id: "cp-1".into(),
+            thread_id: "direct:@builder".into(),
+            bot_handle: "@builder".into(),
+            reason: "paused_429".into(),
+            handover_note: "paused mid-edit".into(),
+            resume_after_unix: 999999,
+            status: "paused_429".into(),
+            created_at: 100,
+        };
+        store.save_mission_checkpoint(&cp).unwrap();
+        assert_eq!(store.list_pending_checkpoints().unwrap().len(), 1);
+        store.mark_checkpoint_resumed("cp-1").unwrap();
+        assert!(store.list_pending_checkpoints().unwrap().is_empty());
+    }
+
+    #[test]
+    fn mcp_tool_catalog_and_remote_boxes_roundtrip() {
+        let store = QuelStore::open_in_memory().unwrap();
+        store
+            .upsert_mcp_tool_catalog(&[CachedMcpTool {
+                server_id: "github".into(),
+                tool_name: "github.list_prs".into(),
+                summary: "List open PRs".into(),
+                input_schema_json: r#"{"type":"object","properties":{"repo":{"type":"string"}}}"#
+                    .into(),
+                updated_at: 100,
+            }])
+            .unwrap();
+        let loaded = store.load_mcp_tool_catalog(Some("github")).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].tool_name, "github.list_prs");
+        store.delete_mcp_tool_catalog("github").unwrap();
+        assert!(
+            store
+                .load_mcp_tool_catalog(Some("github"))
+                .unwrap()
+                .is_empty()
+        );
+
+        let box_rec = RemoteBoxRecord {
+            id: "oracle-arm".into(),
+            name: "Oracle Free ARM".into(),
+            provider_id: "oracle-oci".into(),
+            kind: "vps".into(),
+            ssh_target: "ubuntu@100.64.0.10".into(),
+            tailscale_ip: "100.64.0.10".into(),
+            ssh_key_path: "~/.config/quel/keys/quel_ed25519".into(),
+            ollama_url: String::new(),
+            warden_ready: true,
+            last_checked_at: 200,
+        };
+        store.upsert_remote_box(&box_rec).unwrap();
+        let boxes = store.list_remote_boxes().unwrap();
+        assert_eq!(boxes.len(), 1);
+        assert_eq!(boxes[0], box_rec);
+        store.delete_remote_box("oracle-arm").unwrap();
+        assert!(store.list_remote_boxes().unwrap().is_empty());
     }
 
     #[test]

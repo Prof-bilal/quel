@@ -12,6 +12,10 @@ pub enum DelegationError {
     MaxDepthExceeded,
     #[error("Target bot `{0}` not found in workspace")]
     TargetNotFound(String),
+    #[error(
+        "Privilege escalation blocked (N6): read-only `{0}` cannot delegate to read-write/shell `{1}`"
+    )]
+    PrivilegeEscalationBlocked(String, String),
 }
 
 #[derive(Debug, Clone)]
@@ -70,6 +74,22 @@ pub fn build_delegation_handoff(
         .iter()
         .find(|b| b.handle.eq_ignore_ascii_case(to_handle))
         .ok_or_else(|| DelegationError::TargetNotFound(to_handle.to_string()))?;
+
+    // N6: Enforce least-privilege delegation — a read-only bot can NEVER delegate to a
+    // read-write or shell-enabled bot to bypass its own Warden restrictions.
+    if let Some(sender) = bots
+        .iter()
+        .find(|b| b.handle.eq_ignore_ascii_case(from_handle))
+    {
+        let sender_ro = !sender.powers.edit_worktree && !sender.powers.run_shell;
+        let target_rw = target.powers.edit_worktree || target.powers.run_shell;
+        if sender_ro && target_rw {
+            return Err(DelegationError::PrivilegeEscalationBlocked(
+                sender.handle.clone(),
+                target.handle.clone(),
+            ));
+        }
+    }
 
     let mut chain = prior_chain.to_vec();
     if chain.is_empty() {

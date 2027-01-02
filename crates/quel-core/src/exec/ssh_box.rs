@@ -60,14 +60,31 @@ impl SshQuelBox {
         )
     }
 
-    fn base_ssh_args(&self) -> Vec<String> {
-        vec![
+    /// Validate that `user_host` cannot inject SSH CLI flags (no leading `-`, whitespace, or control chars).
+    pub fn validate_user_host(&self) -> Result<(), BackendError> {
+        let h = self.user_host.trim();
+        if h.is_empty()
+            || h.starts_with('-')
+            || h.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(BackendError::SandboxUnavailable(format!(
+                "invalid SSH target `{}`: leading `-` or whitespace rejected",
+                self.user_host
+            )));
+        }
+        Ok(())
+    }
+
+    fn base_ssh_args(&self) -> Result<Vec<String>, BackendError> {
+        self.validate_user_host()?;
+        Ok(vec![
             "-o".into(),
             "BatchMode=yes".into(),
             "-o".into(),
             "ConnectTimeout=10".into(),
-            self.user_host.clone(),
-        ]
+            "--".into(),
+            self.user_host.trim().to_string(),
+        ])
     }
 }
 
@@ -78,13 +95,14 @@ impl ExecutionBackend for SshQuelBox {
     }
 
     async fn preflight(&self) -> Result<(), BackendError> {
+        self.validate_user_host()?;
         if let Ok(cache) = SSH_PREFLIGHT_CACHE.read()
             && let Some(checked_at) = cache.get(&self.user_host)
             && checked_at.elapsed() < SSH_PREFLIGHT_TTL
         {
             return Ok(());
         }
-        let mut args = self.base_ssh_args();
+        let mut args = self.base_ssh_args()?;
         args.push("warden doctor".into());
         let out = Command::new("ssh")
             .args(&args)
@@ -134,7 +152,7 @@ impl ExecutionBackend for SshQuelBox {
         policy_spec.sanitize_mount_paths();
         let policy_yaml = policy_spec.to_yaml();
         let remote_cmd = Self::build_remote_exec_command(&req.command);
-        let mut args = self.base_ssh_args();
+        let mut args = self.base_ssh_args()?;
         args.push(remote_cmd);
         let mut child = Command::new("ssh")
             .args(&args)
@@ -188,5 +206,13 @@ mod tests {
         assert!(exec.contains("mktemp /tmp/quel-policy-XXXXXX.yaml"));
         assert!(exec.contains("--policy-sha256"));
         assert!(exec.contains("sha256sum"));
+
+        // N8: SSH option injection via leading `-` is rejected and `--` separates host.
+        let evil = SshQuelBox::new("-oProxyCommand=id");
+        assert!(evil.validate_user_host().is_err());
+        assert!(evil.base_ssh_args().is_err());
+        let ok_args = box_cli.base_ssh_args().unwrap();
+        let sep_idx = ok_args.iter().position(|a| a == "--").unwrap();
+        assert_eq!(ok_args[sep_idx + 1], "ubuntu@quel-box");
     }
 }

@@ -117,6 +117,7 @@ impl WardenPolicySpec {
                 false,
             ),
             BotRole::Reviewer => (Vec::new(), false),
+            BotRole::OpsEngineer => (Vec::new(), bot.powers.run_shell),
             BotRole::CodingBuilder => {
                 if bot.powers.edit_worktree {
                     (vec![worktree], bot.powers.run_shell)
@@ -466,8 +467,9 @@ pub fn save_sandbox_network_mode(
     store.set_setting(SANDBOX_NETWORK_MODE_KV_KEY, mode.as_str())
 }
 
-/// Validate that `host` is a safe, non-wildcard, non-loopback DNS hostname (no ANSI, spaces,
-/// quotes, slashes, ports, or IPv4 loopback). Used to reject spoofed `warden_event` payloads.
+/// Validate that `host` is a safe, non-wildcard, non-loopback, non-private DNS hostname or
+/// public IPv4 literal (no ANSI, spaces, quotes, slashes, ports, loopback, RFC1918, link-local,
+/// or CGNAT literals). Used to reject spoofed `warden_event` payloads and LAN/SSRF bypasses.
 pub fn is_valid_egress_host(host: &str) -> bool {
     let h = host.trim();
     if h.is_empty() || h.len() > 253 {
@@ -477,6 +479,8 @@ pub fn is_valid_egress_host(host: &str) -> bool {
         || h.contains('/')
         || h.contains(':')
         || h.contains('@')
+        || h.contains('[')
+        || h.contains(']')
         || h.bytes()
             .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
     {
@@ -490,6 +494,25 @@ pub fn is_valid_egress_host(host: &str) -> bool {
         || lower == "169.254.169.254"
     {
         return false;
+    }
+    if let Ok(ip) = h.parse::<std::net::Ipv4Addr>() {
+        let [a, b, _, _] = ip.octets();
+        let is_cgnat = a == 100 && (b & 0xc0) == 64; // 100.64.0.0/10
+        let is_benchmark = a == 198 && (b == 18 || b == 19); // 198.18.0.0/15
+        let is_reserved = a >= 240 || a == 0;
+        if ip.is_loopback()
+            || ip.is_private()
+            || ip.is_link_local()
+            || ip.is_unspecified()
+            || ip.is_broadcast()
+            || ip.is_multicast()
+            || ip.is_documentation()
+            || is_cgnat
+            || is_benchmark
+            || is_reserved
+        {
+            return false;
+        }
     }
     if !h.contains('.') {
         return false;
@@ -594,6 +617,10 @@ impl WardenRunner {
             warden_bin: warden_bin.into(),
             policy_dir: policy_dir.into(),
         }
+    }
+
+    pub fn binary_path(&self) -> &Path {
+        &self.warden_bin
     }
 
     pub fn default_runner() -> Self {
@@ -879,6 +906,16 @@ impl WardenRunner {
         run_id: &str,
         spec: &WardenPolicySpec,
     ) -> Result<WardenExecResult, WardenError> {
+        self.run_sandboxed_cancellable(run_id, spec, &tokio_util::sync::CancellationToken::new())
+            .await
+    }
+
+    pub(crate) async fn run_sandboxed_cancellable(
+        &self,
+        run_id: &str,
+        spec: &WardenPolicySpec,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<WardenExecResult, WardenError> {
         let mut sanitized = spec.clone();
         sanitized.sanitize_mount_paths();
         sanitized.read_paths.retain(|p| p.exists());
@@ -965,6 +1002,9 @@ impl WardenRunner {
         {
             cmd.current_dir(cwd);
         }
+        if cancel.is_cancelled() {
+            return Err(WardenError::ExecFailed("cancelled".into()));
+        }
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
@@ -1005,10 +1045,17 @@ impl WardenRunner {
         let out_task = tokio::spawn(read_bounded(stdout_pipe, cap));
         let err_task = tokio::spawn(read_bounded(stderr_pipe, cap));
 
-        let status = child
-            .wait()
-            .await
-            .map_err(|e| WardenError::ExecFailed(e.to_string()))?;
+        let status = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                drop(group_guard);
+                let _ = child.kill().await;
+                out_task.abort();
+                err_task.abort();
+                return Err(WardenError::ExecFailed("cancelled".into()));
+            }
+            status = child.wait() => status.map_err(|e| WardenError::ExecFailed(e.to_string()))?,
+        };
         group_guard.disarm();
         let (out_bytes, err_bytes) = tokio::join!(out_task, err_task);
 
@@ -1162,66 +1209,376 @@ fn narrow_usr_for_deny(read_paths: &mut Vec<PathBuf>) {
     }
 }
 
-/// Snapshot & integrity guard for `.git/hooks/*`, `.git/config`, and `.husky/*` so a sandboxed
-/// agent cannot plant persistent host-side git hooks (`W-03`).
+/// Build a hardened host `git` command that disables repo-controlled hooks, fsmonitor,
+/// and external transport protocols so host-side `git` calls cannot execute untrusted repo code.
+pub fn safe_git_command() -> std::process::Command {
+    let mut cmd = std::process::Command::new("git");
+    cmd.args([
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "protocol.ext.allow=never",
+    ]);
+    cmd
+}
+
+/// Redact secret patterns from all user-visible strings inside a `TurnEvent`.
+pub fn redact_turn_event(ev: crate::traits::TurnEvent) -> crate::traits::TurnEvent {
+    use crate::context::output_compressor::redact_secrets;
+    use crate::traits::TurnEvent;
+    match ev {
+        TurnEvent::Delta(t) => TurnEvent::Delta(redact_secrets(&t)),
+        TurnEvent::Thinking(t) => TurnEvent::Thinking(redact_secrets(&t)),
+        TurnEvent::ToolStarted { name, summary } => TurnEvent::ToolStarted {
+            name,
+            summary: redact_secrets(&summary),
+        },
+        TurnEvent::ToolFinished { name, ok, summary } => TurnEvent::ToolFinished {
+            name,
+            ok,
+            summary: redact_secrets(&summary),
+        },
+        TurnEvent::Finished { full_text, model } => TurnEvent::Finished {
+            full_text: redact_secrets(&full_text),
+            model,
+        },
+        TurnEvent::Cancelled { partial_text } => TurnEvent::Cancelled {
+            partial_text: redact_secrets(&partial_text),
+        },
+        TurnEvent::Error(e) => TurnEvent::Error(redact_secrets(&e)),
+        TurnEvent::AskQuestion(mut card) => {
+            card.prompt = redact_secrets(&card.prompt);
+            card.options = card
+                .options
+                .into_iter()
+                .map(|o| redact_secrets(&o))
+                .collect();
+            TurnEvent::AskQuestion(card)
+        }
+        other => other,
+    }
+}
+
+/// Resolve the real `(gitdir, commondir)` for either a standard repo (`.git/` dir)
+/// or a linked git worktree (`.git` file containing `gitdir: <path>` + optional `commondir` file).
+fn resolve_git_dirs(worktree: &Path) -> (Option<PathBuf>, Option<PathBuf>) {
+    let dot_git = worktree.join(".git");
+    if dot_git.is_dir() {
+        let canon = std::fs::canonicalize(&dot_git).unwrap_or(dot_git);
+        return (Some(canon.clone()), Some(canon));
+    }
+    if dot_git.is_file()
+        && let Ok(raw) = std::fs::read_to_string(&dot_git)
+        && let Some(line) = raw.lines().find(|l| l.trim_start().starts_with("gitdir:"))
+    {
+        let rel = line.trim_start().trim_start_matches("gitdir:").trim();
+        if !rel.is_empty() {
+            let p = PathBuf::from(rel);
+            let resolved = if p.is_absolute() { p } else { worktree.join(p) };
+            let gitdir = std::fs::canonicalize(&resolved).unwrap_or(resolved);
+            let commondir = {
+                let cd_file = gitdir.join("commondir");
+                if cd_file.is_file()
+                    && let Ok(cd_raw) = std::fs::read_to_string(&cd_file)
+                {
+                    let cd_rel = cd_raw.trim();
+                    if !cd_rel.is_empty() {
+                        let cp = PathBuf::from(cd_rel);
+                        let joined = if cp.is_absolute() {
+                            cp
+                        } else {
+                            gitdir.join(cp)
+                        };
+                        std::fs::canonicalize(&joined).unwrap_or(joined)
+                    } else {
+                        gitdir.clone()
+                    }
+                } else {
+                    gitdir.clone()
+                }
+            };
+            return (Some(gitdir), Some(commondir));
+        }
+    }
+    (None, None)
+}
+
+/// Parse `hooksPath = <path>` inside a `[core]` section of a git config file (best-effort).
+fn parse_core_hooks_path(config_path: &Path, worktree: &Path) -> Option<PathBuf> {
+    let raw = std::fs::read_to_string(config_path).ok()?;
+    let mut in_core = false;
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.starts_with('[') && t.ends_with(']') {
+            in_core = t.eq_ignore_ascii_case("[core]");
+            continue;
+        }
+        if in_core
+            && let Some((k, v)) = t.split_once('=')
+            && k.trim().eq_ignore_ascii_case("hookspath")
+        {
+            let val = v.trim().trim_matches('"').trim_matches('\'');
+            if !val.is_empty() && val != "/dev/null" {
+                let p = PathBuf::from(val);
+                return Some(if p.is_absolute() { p } else { worktree.join(p) });
+            }
+        }
+    }
+    None
+}
+
+fn collect_git_hook_targets(worktree: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let mut hook_dirs: Vec<PathBuf> = Vec::new();
+    let mut config_files: Vec<PathBuf> = Vec::new();
+    let push_unique = |list: &mut Vec<PathBuf>, p: PathBuf| {
+        if !list.contains(&p) {
+            list.push(p);
+        }
+    };
+
+    let (gitdir, commondir) = resolve_git_dirs(worktree);
+    for gd in [&gitdir, &commondir].into_iter().flatten() {
+        push_unique(&mut hook_dirs, gd.join("hooks"));
+        let cfg = gd.join("config");
+        if let Some(hp) = parse_core_hooks_path(&cfg, worktree) {
+            push_unique(&mut hook_dirs, hp);
+        }
+        push_unique(&mut config_files, cfg);
+    }
+    push_unique(&mut hook_dirs, worktree.join(".husky"));
+    (hook_dirs, config_files)
+}
+
+/// Snapshot & integrity guard for `.git/hooks/*`, linked-worktree `commondir/hooks/*`,
+/// `core.hooksPath`, `.git/config`, and `.husky/*` so a sandboxed agent cannot plant
+/// persistent host-side git hooks (`W-03`, `F2`).
 #[derive(Debug, Clone, Default)]
 pub struct GitHookSnapshot {
-    tracked: HashMap<PathBuf, Option<Vec<u8>>>,
+    dirs: Vec<HookDirectory>,
+    missing: Vec<PathBuf>,
+    pointers: Vec<(PathBuf, Vec<u8>)>,
+}
+
+#[derive(Debug, Clone)]
+struct HookDirectory {
+    path: PathBuf,
+    handle: std::sync::Arc<std::fs::File>,
+    config_only: bool,
+    restore: bool,
+    skipped: std::collections::HashSet<std::ffi::OsString>,
+    files: HashMap<std::ffi::OsString, (Vec<u8>, std::fs::Permissions)>,
+}
+
+impl HookDirectory {
+    fn pinned(&self) -> PathBuf {
+        use std::os::fd::AsRawFd;
+        PathBuf::from(format!("/proc/self/fd/{}", self.handle.as_raw_fd()))
+    }
+    fn names(&self) -> std::io::Result<Vec<std::ffi::OsString>> {
+        if self.config_only {
+            return Ok(vec!["config".into()]);
+        }
+        // A custom hooksPath can name an ordinary source directory. Only
+        // Git's hook entry points are candidates for integrity restoration.
+        std::fs::read_dir(self.pinned())?
+            .map(|entry| entry.map(|e| e.file_name()))
+            .filter(|entry| {
+                entry.as_ref().map_or(true, |name| {
+                    matches!(
+                        name.to_str(),
+                        Some(
+                            "applypatch-msg"
+                                | "pre-applypatch"
+                                | "post-applypatch"
+                                | "pre-commit"
+                                | "pre-merge-commit"
+                                | "prepare-commit-msg"
+                                | "commit-msg"
+                                | "post-commit"
+                                | "pre-rebase"
+                                | "post-checkout"
+                                | "post-merge"
+                                | "pre-push"
+                                | "pre-receive"
+                                | "update"
+                                | "proc-receive"
+                                | "post-receive"
+                                | "post-update"
+                                | "reference-transaction"
+                                | "push-to-checkout"
+                                | "pre-auto-gc"
+                                | "post-rewrite"
+                                | "sendemail-validate"
+                                | "fsmonitor-watchman"
+                                | "p4-changelist"
+                                | "p4-prepare-changelist"
+                                | "p4-post-changelist"
+                                | "p4-pre-submit"
+                                | "post-index-change"
+                        )
+                    )
+                })
+            })
+            .collect()
+    }
+    fn capture(path: PathBuf, config_only: bool) -> Option<Self> {
+        if path.canonicalize().ok()? != path || !path.is_dir() {
+            return None;
+        }
+        let handle = std::sync::Arc::new(std::fs::File::open(&path).ok()?);
+        let mut dir = Self {
+            path,
+            handle,
+            config_only,
+            restore: config_only,
+            skipped: Default::default(),
+            files: HashMap::new(),
+        };
+        if dir.pinned().canonicalize().ok()? != dir.path {
+            return None;
+        }
+        for name in dir.names().ok()? {
+            let file = dir.pinned().join(&name);
+            if config_only && !file.try_exists().ok()? && !file.is_symlink() {
+                continue;
+            }
+            let m = file.symlink_metadata().ok()?;
+            if !m.is_file() {
+                dir.skipped.insert(name);
+                continue;
+            }
+            dir.files
+                .insert(name, (std::fs::read(file).ok()?, m.permissions()));
+        }
+        Some(dir)
+    }
 }
 
 impl GitHookSnapshot {
     pub fn capture(worktree: &Path) -> Self {
-        let mut tracked = HashMap::new();
-        for dir in [worktree.join(".git/hooks"), worktree.join(".husky")] {
-            if let Ok(entries) = std::fs::read_dir(&dir) {
-                for entry in entries.flatten() {
-                    let p = entry.path();
-                    if p.is_file() {
-                        tracked.insert(p.clone(), std::fs::read(&p).ok());
-                    }
+        let (hooks, configs) = collect_git_hook_targets(worktree);
+        let mut snapshot = Self::default();
+        let dot = worktree.join(".git");
+        if dot.is_file() {
+            let Some(admin) = configs.first().and_then(|p| p.parent()) else {
+                return snapshot;
+            };
+            if admin
+                .parent()
+                .and_then(Path::parent)
+                .and_then(Path::file_name)
+                != Some(".git".as_ref())
+                || admin.parent().and_then(Path::file_name) != Some("worktrees".as_ref())
+                || std::fs::read_to_string(admin.join("gitdir"))
+                    .ok()
+                    .as_deref()
+                    != Some(&format!("{}\n", dot.display()))
+                || std::fs::read_to_string(admin.join("commondir"))
+                    .ok()
+                    .as_deref()
+                    != Some("../..\n")
+            {
+                return snapshot;
+            }
+            for path in [dot, admin.join("gitdir"), admin.join("commondir")] {
+                if path.is_symlink() {
+                    return Self::default();
                 }
+                let Ok(bytes) = std::fs::read(&path) else {
+                    return Self::default();
+                };
+                snapshot.pointers.push((path, bytes));
+            }
+        } else if dot.is_symlink() {
+            return snapshot;
+        }
+        for path in hooks {
+            if !path.starts_with(worktree)
+                && !configs.iter().any(|c| c.with_file_name("hooks") == path)
+            {
+                continue;
+            }
+            if let Some(mut dir) = HookDirectory::capture(path.clone(), false) {
+                dir.restore = configs.iter().any(|c| c.with_file_name("hooks") == path)
+                    || (path != worktree
+                        && path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                            matches!(n, ".husky" | ".githooks") || n.ends_with("-hooks")
+                        }));
+                snapshot.dirs.push(dir);
+            } else {
+                snapshot.missing.push(path);
             }
         }
-        let git_cfg = worktree.join(".git/config");
-        if git_cfg.is_file() {
-            tracked.insert(git_cfg.clone(), std::fs::read(&git_cfg).ok());
+        for cfg in configs {
+            if let Some(dir) = HookDirectory::capture(cfg.parent().unwrap().into(), true) {
+                snapshot.dirs.push(dir);
+            }
         }
-        Self { tracked }
+        snapshot
     }
 
-    /// Check for newly added or modified hook/config files under `.git/hooks`, `.husky`, `.git/config`.
-    /// Restores modified/created hook files and returns a list of tampered paths (if any).
-    pub fn verify_and_restore(&self, worktree: &Path) -> Vec<PathBuf> {
-        let mut tampered = Vec::new();
-        for dir in [worktree.join(".git/hooks"), worktree.join(".husky")] {
-            if let Ok(entries) = std::fs::read_dir(&dir) {
-                for entry in entries.flatten() {
-                    let p = entry.path();
-                    if !p.is_file() {
+    /// Never derive restore destinations from post-turn repository metadata.
+    /// Pin parent directories and replace entries atomically, including hard links.
+    pub fn verify_and_restore(&self, _worktree: &Path) -> Vec<PathBuf> {
+        use std::io::Write;
+        let mut changed = Vec::new();
+        for path in &self.missing {
+            if path.symlink_metadata().is_ok() {
+                changed.push(path.clone());
+            }
+        }
+        for (path, bytes) in &self.pointers {
+            if path.is_symlink() || std::fs::read(path).as_ref().ok() != Some(bytes) {
+                changed.push(path.clone());
+            }
+        }
+        for dir in &self.dirs {
+            let pinned = dir.pinned();
+            if pinned.canonicalize().ok().as_ref() != Some(&dir.path)
+                || dir.path.canonicalize().ok().as_ref() != Some(&dir.path)
+            {
+                changed.push(dir.path.clone());
+                continue;
+            }
+            let Ok(mut names) = dir.names() else {
+                changed.push(dir.path.clone());
+                continue;
+            };
+            names.extend(dir.files.keys().cloned());
+            names.sort();
+            names.dedup();
+            for name in names {
+                if dir.skipped.contains(&name) {
+                    continue;
+                }
+                let file = pinned.join(&name);
+                if let Some((bytes, mode)) = dir.files.get(&name) {
+                    if file
+                        .symlink_metadata()
+                        .is_ok_and(|m| m.is_file() && m.permissions() == *mode)
+                        && std::fs::read(&file).as_ref().ok() == Some(bytes)
+                    {
                         continue;
                     }
-                    match self.tracked.get(&p) {
-                        Some(Some(orig)) if std::fs::read(&p).ok().as_ref() != Some(orig) => {
-                            let _ = std::fs::write(&p, orig);
-                            tampered.push(p);
-                        }
-                        None => {
-                            let _ = std::fs::remove_file(&p);
-                            tampered.push(p);
-                        }
-                        _ => {}
+                    changed.push(dir.path.join(name));
+                    if dir.restore
+                        && let Ok(mut tmp) = tempfile::NamedTempFile::new_in(&pinned)
+                        && tmp.write_all(bytes).is_ok()
+                        && tmp.as_file().set_permissions(mode.clone()).is_ok()
+                    {
+                        let _ = tmp.persist(file);
+                    }
+                } else if file.symlink_metadata().is_ok() {
+                    changed.push(dir.path.join(name));
+                    if dir.restore {
+                        let _ = std::fs::remove_file(file);
                     }
                 }
             }
         }
-        let git_cfg = worktree.join(".git/config");
-        if let Some(Some(orig)) = self.tracked.get(&git_cfg)
-            && std::fs::read(&git_cfg).ok().as_ref() != Some(orig)
-        {
-            let _ = std::fs::write(&git_cfg, orig);
-            tampered.push(git_cfg);
-        }
-        tampered
+        changed
     }
 }
 
@@ -1449,32 +1806,570 @@ pub(crate) fn is_sensitive_filename(name: &str) -> bool {
         || lower.starts_with("id_ed25519")
 }
 
+/// Schema version for durable typed approval grants.
+/// Legacy records (`schema_version < APPROVAL_POLICY_SCHEMA_VERSION`) are invalidated on load
+/// rather than silently acquiring new privileges without explicit scope bindings.
+pub const APPROVAL_POLICY_SCHEMA_VERSION: u32 = 2;
+
+/// Default TTL (8 hours) for explicit thread-scoped persistent approval grants.
+pub const DEFAULT_SCOPED_GRANT_TTL_SECS: i64 = 8 * 60 * 60;
+
+/// Default TTL (5 minutes) for single-use (`Once`) approval grants.
+pub const DEFAULT_ONCE_GRANT_TTL_SECS: i64 = 5 * 60;
+
+/// Current wall-clock UNIX timestamp in seconds.
+pub fn approval_now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Whether an approval grant is single-use or explicitly persisted for a narrow scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalGrantKind {
+    Once,
+    ScopedPersistent,
+}
+
+/// Typed operation identity bound into every durable approval grant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalOperation {
+    ShellCommand,
+    FileEdit,
+    EgressHost,
+    ExternalRead,
+    CreatePrivilegedBot,
+}
+
+impl ApprovalOperation {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ShellCommand => "shell_command",
+            Self::FileEdit => "file_edit",
+            Self::EgressHost => "egress_host",
+            Self::ExternalRead => "external_read",
+            Self::CreatePrivilegedBot => "create_privileged_bot",
+        }
+    }
+}
+
+/// Explicit, normalized execution context evaluated immediately before allowing an action.
+/// Never derived from LLM summaries, raw prompts, or fuzzy string matches.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalScopeContext {
+    pub operation: ApprovalOperation,
+    pub normalized_target: String,
+    pub workspace_root: String,
+    pub thread_id: String,
+    pub bot_handle: String,
+    pub permission_mode: crate::models::PermissionMode,
+    pub policy_digest: String,
+}
+
+/// Compute a deterministic SHA-256 policy digest binding effective workspace, bot role/powers,
+/// permission mode, and base network policy. Any policy or role change invalidates prior grants.
+pub fn approval_policy_digest(
+    workspace_root: &Path,
+    bot_handle: &str,
+    mode: crate::models::PermissionMode,
+    allow_edits: bool,
+    allow_shell: bool,
+    allow_hosts: &[String],
+) -> String {
+    use sha2::{Digest, Sha256};
+
+    let canon_ws =
+        std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    let mut hosts: Vec<String> = allow_hosts
+        .iter()
+        .map(|h| normalize_egress_domain(h))
+        .filter(|h| !h.is_empty())
+        .collect();
+    hosts.sort();
+    hosts.dedup();
+
+    let mut hasher = Sha256::new();
+    hasher.update(format!("v{APPROVAL_POLICY_SCHEMA_VERSION}\0").as_bytes());
+    hasher.update(canon_ws.to_string_lossy().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(
+        display_bot_handle(bot_handle)
+            .to_ascii_lowercase()
+            .as_bytes(),
+    );
+    hasher.update(b"\0");
+    hasher.update(mode.label().as_bytes());
+    hasher.update(format!("\0edits={allow_edits}\0shell={allow_shell}\0").as_bytes());
+    for h in hosts {
+        hasher.update(h.as_bytes());
+        hasher.update(b",");
+    }
+    format!("{:x}", hasher.finalize())
+}
+
+/// Durable, narrowly scoped approval grant stored in local SQLite (`kv_settings`).
+/// Never stores secrets or raw prompts; `reason` is redacted before storage.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DurableApprovalGrant {
+    pub approval_id: String,
+    pub schema_version: u32,
+    pub kind: ApprovalGrantKind,
+    pub operation: ApprovalOperation,
+    pub normalized_target: String,
+    pub workspace_root: String,
+    pub thread_id: String,
+    pub bot_handle: String,
+    pub permission_mode: crate::models::PermissionMode,
+    pub policy_version: u32,
+    pub policy_digest: String,
+    pub created_at_unix: i64,
+    pub expires_at_unix: i64,
+    pub consumed: bool,
+    pub revoked: bool,
+    pub reason: String,
+}
+
+/// Explicit outcome of checking or atomically claiming a durable approval grant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GrantCheckOutcome {
+    Authorized {
+        approval_id: String,
+        kind: ApprovalGrantKind,
+    },
+    NoMatchingGrant,
+    Expired,
+    Revoked,
+    AlreadyConsumed,
+    PolicyChanged,
+    ScopeMismatch,
+    PermissionCeilingDenied,
+}
+
+impl GrantCheckOutcome {
+    pub fn is_authorized(&self) -> bool {
+        matches!(self, Self::Authorized { .. })
+    }
+}
+
+/// Normalize a workspace root path string consistently for scope comparisons.
+pub fn normalize_approval_workspace(workspace_root: &str) -> String {
+    let trimmed = workspace_root.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    std::fs::canonicalize(trimmed)
+        .unwrap_or_else(|_| PathBuf::from(trimmed))
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn normalize_grant_target(
+    operation: ApprovalOperation,
+    kind: ApprovalGrantKind,
+    raw: &str,
+) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("approval target must not be empty".into());
+    }
+    match operation {
+        ApprovalOperation::ShellCommand => {
+            if command_has_shell_injection(trimmed) {
+                return Err(
+                    "chained or injected shell commands cannot be persisted as scoped grants"
+                        .into(),
+                );
+            }
+            match kind {
+                ApprovalGrantKind::ScopedPersistent => {
+                    safe_command_prefix(trimmed).ok_or_else(|| {
+                        "command is not eligible for persistent prefix allowlisting".to_string()
+                    })
+                }
+                ApprovalGrantKind::Once => Ok(trimmed.to_string()),
+            }
+        }
+        ApprovalOperation::EgressHost => {
+            let host = normalize_egress_domain(trimmed);
+            if host.is_empty() || !is_valid_egress_host(&host) {
+                return Err(format!("invalid egress host `{trimmed}`"));
+            }
+            Ok(host)
+        }
+        ApprovalOperation::FileEdit | ApprovalOperation::ExternalRead => {
+            Ok(std::fs::canonicalize(trimmed)
+                .unwrap_or_else(|_| PathBuf::from(trimmed))
+                .to_string_lossy()
+                .into_owned())
+        }
+        ApprovalOperation::CreatePrivilegedBot => {
+            if kind == ApprovalGrantKind::ScopedPersistent {
+                return Err("privileged bot creation can only be approved once".into());
+            }
+            Ok(display_bot_handle(trimmed).to_ascii_lowercase())
+        }
+    }
+}
+
+fn grant_target_matches(grant: &DurableApprovalGrant, requested_target: &str) -> bool {
+    let req = requested_target.trim();
+    if req.is_empty() {
+        return false;
+    }
+    match grant.operation {
+        ApprovalOperation::ShellCommand => match grant.kind {
+            ApprovalGrantKind::ScopedPersistent => {
+                command_matches_prefix(req, &grant.normalized_target)
+            }
+            ApprovalGrantKind::Once => {
+                !command_has_shell_injection(req) && req == grant.normalized_target
+            }
+        },
+        ApprovalOperation::EgressHost => host_matches_domain(req, &grant.normalized_target),
+        ApprovalOperation::FileEdit | ApprovalOperation::ExternalRead => {
+            let req_norm = std::fs::canonicalize(req)
+                .unwrap_or_else(|_| PathBuf::from(req))
+                .to_string_lossy()
+                .into_owned();
+            req_norm == grant.normalized_target
+        }
+        ApprovalOperation::CreatePrivilegedBot => {
+            display_bot_handle(req).to_ascii_lowercase() == grant.normalized_target
+        }
+    }
+}
+
+fn operation_allowed_by_permission_ceiling(
+    op: ApprovalOperation,
+    mode: crate::models::PermissionMode,
+) -> bool {
+    use crate::models::PermissionMode;
+    match op {
+        ApprovalOperation::ShellCommand | ApprovalOperation::FileEdit => {
+            !matches!(mode, PermissionMode::Plan)
+        }
+        ApprovalOperation::EgressHost
+        | ApprovalOperation::ExternalRead
+        | ApprovalOperation::CreatePrivilegedBot => true,
+    }
+}
+
+fn validate_durable_grant(grant: &DurableApprovalGrant) -> bool {
+    if grant.schema_version != APPROVAL_POLICY_SCHEMA_VERSION
+        || grant.policy_version != APPROVAL_POLICY_SCHEMA_VERSION
+    {
+        return false;
+    }
+    if grant.approval_id.trim().is_empty()
+        || grant.workspace_root.trim().is_empty()
+        || grant.thread_id.trim().is_empty()
+        || grant.bot_handle.trim().is_empty()
+        || grant.policy_digest.trim().is_empty()
+        || grant.normalized_target.trim().is_empty()
+    {
+        return false;
+    }
+    if grant.expires_at_unix <= grant.created_at_unix {
+        return false;
+    }
+    match grant.operation {
+        ApprovalOperation::ShellCommand => match grant.kind {
+            ApprovalGrantKind::ScopedPersistent => {
+                safe_command_prefix(&grant.normalized_target).as_deref()
+                    == Some(grant.normalized_target.as_str())
+            }
+            ApprovalGrantKind::Once => !command_has_shell_injection(&grant.normalized_target),
+        },
+        ApprovalOperation::EgressHost => is_valid_egress_host(&grant.normalized_target),
+        ApprovalOperation::CreatePrivilegedBot => grant.kind == ApprovalGrantKind::Once,
+        ApprovalOperation::FileEdit | ApprovalOperation::ExternalRead => true,
+    }
+}
+
 /// SQLite `kv_settings` key for a thread-scoped Warden allowlist. Never a global policy key.
 pub fn thread_approval_allowlist_kv_key(thread_id: &str) -> String {
     format!("thread_approval_allowlist:{}", thread_id.trim())
 }
 
-/// One scoped auto-approve rule for a single workspace thread.
+/// One legacy scoped auto-approve rule for a single workspace thread.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ThreadAllowRule {
     CommandPrefix { prefix: String },
     EgressDomain { domain: String },
 }
 
-/// In-memory per-thread Warden allowlist. Optionally persisted in `kv_settings` keyed by
-/// `thread_id`. Auto-cleared when the thread is reset or closed. Never mutates global policy.
+/// Per-thread durable Warden approval allowlist persisted in `kv_settings` keyed by `thread_id`.
+/// Binds every durable grant to operation, normalized target, workspace, thread, bot, permission
+/// mode, policy digest, expiry, and single-use consumption/revocation state.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadApprovalAllowlist {
+    #[serde(default)]
+    pub schema_version: u32,
     pub thread_id: String,
+    #[serde(default)]
     pub rules: Vec<ThreadAllowRule>,
+    #[serde(default)]
+    pub grants: Vec<DurableApprovalGrant>,
 }
 
 impl ThreadApprovalAllowlist {
     pub fn new(thread_id: impl Into<String>) -> Self {
         Self {
+            schema_version: APPROVAL_POLICY_SCHEMA_VERSION,
             thread_id: thread_id.into(),
             rules: Vec::new(),
+            grants: Vec::new(),
         }
+    }
+
+    /// Mint and store a narrowly scoped persistent grant for `ctx`.
+    pub fn grant_scoped(
+        &mut self,
+        ctx: &ApprovalScopeContext,
+        reason: &str,
+        ttl_secs: i64,
+        now_unix: i64,
+    ) -> std::result::Result<DurableApprovalGrant, String> {
+        self.insert_grant(
+            ApprovalGrantKind::ScopedPersistent,
+            ctx,
+            reason,
+            ttl_secs,
+            now_unix,
+        )
+    }
+
+    /// Mint and store a single-use (`Once`) grant for `ctx`.
+    pub fn grant_once(
+        &mut self,
+        ctx: &ApprovalScopeContext,
+        reason: &str,
+        ttl_secs: i64,
+        now_unix: i64,
+    ) -> std::result::Result<DurableApprovalGrant, String> {
+        self.insert_grant(ApprovalGrantKind::Once, ctx, reason, ttl_secs, now_unix)
+    }
+
+    fn insert_grant(
+        &mut self,
+        kind: ApprovalGrantKind,
+        ctx: &ApprovalScopeContext,
+        reason: &str,
+        ttl_secs: i64,
+        now_unix: i64,
+    ) -> std::result::Result<DurableApprovalGrant, String> {
+        if ctx.thread_id.trim() != self.thread_id.trim() {
+            return Err("approval grant thread_id does not match allowlist thread".into());
+        }
+        if !operation_allowed_by_permission_ceiling(ctx.operation, ctx.permission_mode) {
+            return Err(format!(
+                "{} cannot be granted in {} mode",
+                ctx.operation.label(),
+                ctx.permission_mode.label()
+            ));
+        }
+        let ws = normalize_approval_workspace(&ctx.workspace_root);
+        if ws.is_empty() {
+            return Err("approval grant requires a canonical workspace_root".into());
+        }
+        let bot = display_bot_handle(&ctx.bot_handle).to_ascii_lowercase();
+        let digest = ctx.policy_digest.trim().to_string();
+        if digest.is_empty() {
+            return Err("approval grant requires a non-empty policy_digest".into());
+        }
+        let normalized_target =
+            normalize_grant_target(ctx.operation, kind, &ctx.normalized_target)?;
+        let ttl = ttl_secs.max(1);
+        let safe_reason = crate::context::redact_secrets(reason.trim())
+            .chars()
+            .take(160)
+            .collect::<String>();
+
+        self.schema_version = APPROVAL_POLICY_SCHEMA_VERSION;
+        // Deduplicate active identical ScopedPersistent grants by refreshing expiry instead of duplicating.
+        if kind == ApprovalGrantKind::ScopedPersistent
+            && let Some(existing) = self.grants.iter_mut().find(|g| {
+                g.kind == ApprovalGrantKind::ScopedPersistent
+                    && !g.revoked
+                    && g.operation == ctx.operation
+                    && g.normalized_target == normalized_target
+                    && g.workspace_root == ws
+                    && g.thread_id == self.thread_id
+                    && g.bot_handle == bot
+                    && g.permission_mode == ctx.permission_mode
+                    && g.policy_digest == digest
+            })
+        {
+            existing.expires_at_unix = now_unix.saturating_add(ttl);
+            if !safe_reason.is_empty() {
+                existing.reason = safe_reason;
+            }
+            return Ok(existing.clone());
+        }
+
+        let grant = DurableApprovalGrant {
+            approval_id: uuid::Uuid::now_v7().to_string(),
+            schema_version: APPROVAL_POLICY_SCHEMA_VERSION,
+            kind,
+            operation: ctx.operation,
+            normalized_target,
+            workspace_root: ws,
+            thread_id: self.thread_id.clone(),
+            bot_handle: bot,
+            permission_mode: ctx.permission_mode,
+            policy_version: APPROVAL_POLICY_SCHEMA_VERSION,
+            policy_digest: digest,
+            created_at_unix: now_unix,
+            expires_at_unix: now_unix.saturating_add(ttl),
+            consumed: false,
+            revoked: false,
+            reason: safe_reason,
+        };
+        self.grants.push(grant.clone());
+        Ok(grant)
+    }
+
+    /// Evaluate whether an active, non-expired, unrevoked grant authorizes `ctx` without consuming.
+    pub fn check_grant(&self, ctx: &ApprovalScopeContext, now_unix: i64) -> GrantCheckOutcome {
+        self.evaluate_grant(ctx, now_unix).0
+    }
+
+    /// Evaluate and (for `ApprovalGrantKind::Once`) atomically mark the matching grant consumed.
+    pub fn claim_grant(&mut self, ctx: &ApprovalScopeContext, now_unix: i64) -> GrantCheckOutcome {
+        let (outcome, matched_idx) = self.evaluate_grant(ctx, now_unix);
+        if let Some(idx) = matched_idx
+            && let Some(grant) = self.grants.get_mut(idx)
+            && grant.kind == ApprovalGrantKind::Once
+        {
+            grant.consumed = true;
+        }
+        outcome
+    }
+
+    fn evaluate_grant(
+        &self,
+        ctx: &ApprovalScopeContext,
+        now_unix: i64,
+    ) -> (GrantCheckOutcome, Option<usize>) {
+        if !operation_allowed_by_permission_ceiling(ctx.operation, ctx.permission_mode) {
+            return (GrantCheckOutcome::PermissionCeilingDenied, None);
+        }
+        if ctx.thread_id.trim() != self.thread_id.trim() {
+            return (GrantCheckOutcome::ScopeMismatch, None);
+        }
+        let ws = normalize_approval_workspace(&ctx.workspace_root);
+        let bot = display_bot_handle(&ctx.bot_handle).to_ascii_lowercase();
+        let digest = ctx.policy_digest.trim();
+        if ws.is_empty() || digest.is_empty() {
+            return (GrantCheckOutcome::ScopeMismatch, None);
+        }
+
+        let mut best_denial = GrantCheckOutcome::NoMatchingGrant;
+        // Prefer ScopedPersistent before Once so persistent grants don't burn a Once token.
+        for preferred_kind in [ApprovalGrantKind::ScopedPersistent, ApprovalGrantKind::Once] {
+            for (idx, grant) in self.grants.iter().enumerate() {
+                if grant.kind != preferred_kind || grant.operation != ctx.operation {
+                    continue;
+                }
+                if !validate_durable_grant(grant) {
+                    continue;
+                }
+                if !grant_target_matches(grant, &ctx.normalized_target) {
+                    continue;
+                }
+                if grant.workspace_root != ws
+                    || grant.thread_id != self.thread_id
+                    || grant.bot_handle != bot
+                    || grant.permission_mode != ctx.permission_mode
+                {
+                    if best_denial == GrantCheckOutcome::NoMatchingGrant {
+                        best_denial = GrantCheckOutcome::ScopeMismatch;
+                    }
+                    continue;
+                }
+                if grant.policy_digest != digest {
+                    best_denial = GrantCheckOutcome::PolicyChanged;
+                    continue;
+                }
+                if grant.revoked {
+                    best_denial = GrantCheckOutcome::Revoked;
+                    continue;
+                }
+                if grant.consumed {
+                    best_denial = GrantCheckOutcome::AlreadyConsumed;
+                    continue;
+                }
+                if now_unix >= grant.expires_at_unix {
+                    best_denial = GrantCheckOutcome::Expired;
+                    continue;
+                }
+                return (
+                    GrantCheckOutcome::Authorized {
+                        approval_id: grant.approval_id.clone(),
+                        kind: grant.kind,
+                    },
+                    Some(idx),
+                );
+            }
+        }
+        (best_denial, None)
+    }
+
+    /// Revoke a specific grant by `approval_id`. Returns `true` if found and revoked.
+    pub fn revoke_grant(&mut self, approval_id: &str) -> bool {
+        if let Some(g) = self
+            .grants
+            .iter_mut()
+            .find(|g| g.approval_id == approval_id)
+        {
+            g.revoked = true;
+            return true;
+        }
+        false
+    }
+
+    /// Revoke every durable grant in this thread allowlist.
+    pub fn revoke_all(&mut self) {
+        for g in &mut self.grants {
+            g.revoked = true;
+        }
+        self.rules.clear();
+    }
+
+    /// Return active, non-expired, scope-matched egress domains for the exact workspace/bot/mode/policy.
+    pub fn active_egress_domains(
+        &self,
+        workspace_root: &str,
+        bot_handle: &str,
+        mode: crate::models::PermissionMode,
+        policy_digest: &str,
+        now_unix: i64,
+    ) -> Vec<String> {
+        let ws = normalize_approval_workspace(workspace_root);
+        let bot = display_bot_handle(bot_handle).to_ascii_lowercase();
+        let digest = policy_digest.trim();
+        let mut out = Vec::new();
+        for g in &self.grants {
+            if g.operation == ApprovalOperation::EgressHost
+                && g.kind == ApprovalGrantKind::ScopedPersistent
+                && validate_durable_grant(g)
+                && !g.revoked
+                && !g.consumed
+                && now_unix < g.expires_at_unix
+                && g.workspace_root == ws
+                && g.thread_id == self.thread_id
+                && g.bot_handle == bot
+                && g.permission_mode == mode
+                && g.policy_digest == digest
+                && !out.contains(&g.normalized_target)
+            {
+                out.push(g.normalized_target.clone());
+            }
+        }
+        out
     }
 
     pub fn add_command_prefix(&mut self, prefix: &str) -> bool {
@@ -1514,6 +2409,19 @@ impl ThreadApprovalAllowlist {
         if command_has_shell_injection(cmd) {
             return false;
         }
+        let now = approval_now_unix();
+        let grant_hit = self.grants.iter().any(|g| {
+            g.operation == ApprovalOperation::ShellCommand
+                && g.kind == ApprovalGrantKind::ScopedPersistent
+                && validate_durable_grant(g)
+                && !g.revoked
+                && !g.consumed
+                && now < g.expires_at_unix
+                && grant_target_matches(g, cmd)
+        });
+        if grant_hit {
+            return true;
+        }
         self.rules.iter().any(|rule| match rule {
             ThreadAllowRule::CommandPrefix { prefix } => command_matches_prefix(cmd, prefix),
             ThreadAllowRule::EgressDomain { .. } => false,
@@ -1525,6 +2433,19 @@ impl ThreadApprovalAllowlist {
         let host = normalize_egress_domain(domain);
         if host.is_empty() {
             return false;
+        }
+        let now = approval_now_unix();
+        let grant_hit = self.grants.iter().any(|g| {
+            g.operation == ApprovalOperation::EgressHost
+                && g.kind == ApprovalGrantKind::ScopedPersistent
+                && validate_durable_grant(g)
+                && !g.revoked
+                && !g.consumed
+                && now < g.expires_at_unix
+                && host_matches_domain(&host, &g.normalized_target)
+        });
+        if grant_hit {
+            return true;
         }
         self.rules.iter().any(|rule| match rule {
             ThreadAllowRule::EgressDomain { domain } => host_matches_domain(&host, domain),
@@ -1547,13 +2468,47 @@ pub fn command_has_shell_injection(cmd: &str) -> bool {
 }
 
 /// Extract a safe allowlist prefix (`cargo test --workspace` → `cargo test`). Returns `None`
-/// for injected or empty commands so they are never wildcard-unlocked.
+/// for injected, empty, or dangerous bare shells/interpreters/destructive commands (F5) so they
+/// can never be wildcard-unlocked for the rest of a thread.
 pub fn safe_command_prefix(cmd: &str) -> Option<String> {
     if command_has_shell_injection(cmd) {
         return None;
     }
     let mut parts = cmd.split_whitespace();
     let first = parts.next()?;
+    let first_base = Path::new(first)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(first)
+        .to_ascii_lowercase();
+    if matches!(
+        first_base.as_str(),
+        "sh" | "bash"
+            | "zsh"
+            | "fish"
+            | "dash"
+            | "python"
+            | "python3"
+            | "node"
+            | "bun"
+            | "deno"
+            | "perl"
+            | "ruby"
+            | "rm"
+            | "rmdir"
+            | "dd"
+            | "sudo"
+            | "su"
+            | "chmod"
+            | "chown"
+            | "rsync"
+            | "curl"
+            | "wget"
+            | "eval"
+            | "exec"
+    ) {
+        return None;
+    }
     if let Some(second) = parts.next()
         && !second.starts_with('-')
         && !second.contains('/')
@@ -1563,6 +2518,52 @@ pub fn safe_command_prefix(cmd: &str) -> Option<String> {
     } else {
         Some(first.to_string())
     }
+}
+
+/// Sanitize untrusted agent/tool output against terminal escape injection (N7):
+/// strips OSC 52 (clipboard hijack), OSC 8 (hyperlink spoofing), OSC 7/title, and CSI sequences.
+pub fn sanitize_tui_escapes(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b {
+            if i + 1 < bytes.len() && bytes[i + 1] == b']' {
+                // OSC sequence: skip until BEL (0x07) or ST (`ESC \`).
+                i += 2;
+                while i < bytes.len() {
+                    if bytes[i] == 0x07 {
+                        i += 1;
+                        break;
+                    }
+                    if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            if i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+                // CSI sequence: skip until final byte 0x40..=0x7e.
+                i += 2;
+                while i < bytes.len() {
+                    let b = bytes[i];
+                    i += 1;
+                    if (0x40..=0x7e).contains(&b) {
+                        break;
+                    }
+                }
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        let ch = raw[i..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 fn command_matches_prefix(cmd: &str, prefix: &str) -> bool {
@@ -1738,7 +2739,10 @@ fn classify_exec_blast_radius(cmd: &str) -> BlastRadius {
     BlastRadius::ReadOnly
 }
 
-/// Load a persisted thread allowlist from `kv_settings`. Missing/invalid data yields an empty list.
+/// Load a persisted thread allowlist from `kv_settings`.
+/// Conservative migration: malformed JSON or legacy records (`schema_version < 2`) fail closed
+/// and return an empty v2 allowlist so incomplete/unscoped legacy entries never silently grant
+/// privileges after upgrade.
 pub fn load_thread_approval_allowlist(
     store: &crate::store::QuelStore,
     thread_id: &str,
@@ -1747,8 +2751,17 @@ pub fn load_thread_approval_allowlist(
     let Ok(Some(raw)) = store.get_setting(&key) else {
         return ThreadApprovalAllowlist::new(thread_id);
     };
-    match serde_json::from_str::<ThreadApprovalAllowlist>(&raw) {
+    parse_thread_approval_allowlist(thread_id, &raw)
+}
+
+fn parse_thread_approval_allowlist(thread_id: &str, raw: &str) -> ThreadApprovalAllowlist {
+    match serde_json::from_str::<ThreadApprovalAllowlist>(raw) {
         Ok(mut list) => {
+            if list.schema_version < APPROVAL_POLICY_SCHEMA_VERSION {
+                // Conservative migration: do not upgrade untyped/unscoped legacy rules.
+                return ThreadApprovalAllowlist::new(thread_id);
+            }
+            list.schema_version = APPROVAL_POLICY_SCHEMA_VERSION;
             list.thread_id = thread_id.to_string();
             list.rules.retain(|rule| match rule {
                 ThreadAllowRule::CommandPrefix { prefix } => {
@@ -1756,6 +2769,8 @@ pub fn load_thread_approval_allowlist(
                 }
                 ThreadAllowRule::EgressDomain { domain } => is_valid_egress_host(domain),
             });
+            list.grants
+                .retain(|g| g.thread_id == thread_id && validate_durable_grant(g));
             list
         }
         Err(_) => ThreadApprovalAllowlist::new(thread_id),
@@ -1767,9 +2782,42 @@ pub fn save_thread_approval_allowlist(
     store: &crate::store::QuelStore,
     list: &ThreadApprovalAllowlist,
 ) -> Result<()> {
-    let key = thread_approval_allowlist_kv_key(&list.thread_id);
-    let serialized = serde_json::to_string(list)?;
+    let mut to_save = list.clone();
+    to_save.schema_version = APPROVAL_POLICY_SCHEMA_VERSION;
+    let key = thread_approval_allowlist_kv_key(&to_save.thread_id);
+    let serialized = serde_json::to_string(&to_save)?;
     store.set_setting(&key, &serialized)
+}
+
+/// Atomically evaluate and (for `ApprovalGrantKind::Once`) consume a durable grant inside a
+/// SQLite `BEGIN IMMEDIATE` transaction so concurrent duplicate requests cannot double-consume.
+pub fn claim_thread_approval_grant(
+    store: &crate::store::QuelStore,
+    ctx: &ApprovalScopeContext,
+    now_unix: i64,
+) -> Result<GrantCheckOutcome> {
+    let key = thread_approval_allowlist_kv_key(&ctx.thread_id);
+    store.update_setting_atomic(&key, |raw| {
+        let Some(raw) = raw else {
+            let empty = ThreadApprovalAllowlist::new(&ctx.thread_id);
+            return Ok((None, empty.check_grant(ctx, now_unix)));
+        };
+        let mut list = parse_thread_approval_allowlist(&ctx.thread_id, &raw);
+        let outcome = list.claim_grant(ctx, now_unix);
+        let should_persist = matches!(
+            outcome,
+            GrantCheckOutcome::Authorized {
+                kind: ApprovalGrantKind::Once,
+                ..
+            }
+        );
+        let next_raw = if should_persist {
+            Some(serde_json::to_string(&list)?)
+        } else {
+            None
+        };
+        Ok((next_raw, outcome))
+    })
 }
 
 /// Drop a thread allowlist from memory-facing callers and `kv_settings`.
@@ -2227,6 +3275,23 @@ mod tests {
     }
 
     #[test]
+    fn f5_prefix_hardening_and_n7_osc_escape_sanitizer() {
+        assert_eq!(
+            safe_command_prefix("cargo test --workspace"),
+            Some("cargo test".into())
+        );
+        assert_eq!(safe_command_prefix("sh -c 'id'"), None);
+        assert_eq!(safe_command_prefix("bash -lc 'rm -rf /'"), None);
+        assert_eq!(safe_command_prefix("rm -rf ./build"), None);
+        assert_eq!(safe_command_prefix("rsync -a --delete /home"), None);
+        assert_eq!(safe_command_prefix("python3 -c 'import os'"), None);
+
+        let hostile =
+            "hello \x1b]52;c;ZXZpbA==\x07world \x1b]8;;https://evil.test\x1b\\click\x1b]8;;\x1b\\!";
+        assert_eq!(sanitize_tui_escapes(hostile), "hello world click!");
+    }
+
+    #[test]
     fn thread_allowlist_matches_safe_prefixes_and_rejects_injection() {
         let mut list = ThreadApprovalAllowlist::new("direct:@builder");
         assert!(list.add_command_prefix("cargo test"));
@@ -2313,5 +3378,105 @@ mod tests {
         assert!(write_lines[1].contains("src/lib.rs"));
         assert!(write_lines[3].contains('2'));
         assert!(!write_lines.iter().any(|l| l.contains("filesystem:")));
+    }
+
+    #[test]
+    fn egress_host_validator_blocks_private_cgnat_and_link_local_ips() {
+        for blocked in [
+            "10.0.0.5",
+            "172.16.0.1",
+            "172.31.255.254",
+            "192.168.1.10",
+            "100.64.0.1",
+            "100.127.255.254",
+            "169.254.169.254",
+            "169.254.1.2",
+            "127.0.0.1",
+            "0.0.0.0",
+            "240.0.0.1",
+            "[::1]",
+            "localhost",
+            "api.localhost",
+        ] {
+            assert!(
+                !is_valid_egress_host(blocked),
+                "private/internal host `{blocked}` must be rejected"
+            );
+        }
+        assert!(is_valid_egress_host("crates.io"));
+        assert!(is_valid_egress_host("api.anthropic.com"));
+        assert!(is_valid_egress_host("1.1.1.1"));
+    }
+
+    #[test]
+    fn git_hook_snapshot_protects_linked_worktree_commondir_and_hookspath() {
+        let base = std::env::temp_dir().join(format!("quel-f2-wt-{}", uuid::Uuid::new_v4()));
+        let main_git = base.join("main/.git");
+        let wt_git = main_git.join("worktrees/bot-1");
+        let wt_dir = base.join("wt-bot-1");
+        let custom_hooks = wt_dir.join(".custom-hooks");
+        std::fs::create_dir_all(main_git.join("hooks")).unwrap();
+        std::fs::create_dir_all(&wt_git).unwrap();
+        std::fs::create_dir_all(&wt_dir).unwrap();
+        std::fs::create_dir_all(&custom_hooks).unwrap();
+
+        std::fs::write(
+            wt_dir.join(".git"),
+            format!("gitdir: {}\n", wt_git.display()),
+        )
+        .unwrap();
+        std::fs::write(wt_git.join("commondir"), "../..\n").unwrap();
+        std::fs::write(
+            main_git.join("config"),
+            "[core]\n\thooksPath = .custom-hooks\n",
+        )
+        .unwrap();
+
+        std::fs::write(
+            wt_git.join("gitdir"),
+            format!("{}/.git\n", wt_dir.display()),
+        )
+        .unwrap();
+        let snap = GitHookSnapshot::capture(&wt_dir);
+
+        let outside = base.join("unrelated");
+        std::fs::create_dir_all(outside.join("hooks")).unwrap();
+        std::fs::write(outside.join("config"), "keep").unwrap();
+        std::fs::write(outside.join("hooks/keep"), "keep").unwrap();
+        std::fs::write(
+            wt_dir.join(".git"),
+            format!("gitdir: {}\n", outside.display()),
+        )
+        .unwrap();
+        // Tamper common hooks, custom hooksPath, and common config
+        let planted_common = main_git.join("hooks/post-checkout");
+        let planted_custom = custom_hooks.join("pre-commit");
+        std::fs::write(&planted_common, "#!/bin/sh\necho pwned\n").unwrap();
+        std::fs::write(&planted_custom, "#!/bin/sh\necho pwned2\n").unwrap();
+        std::fs::write(main_git.join("config"), "[core]\n\tfsmonitor = evil\n").unwrap();
+
+        let tampered = snap.verify_and_restore(&wt_dir);
+        assert!(
+            tampered.len() >= 3,
+            "expected all 3 tampered files detected, got: {tampered:?}"
+        );
+        assert_eq!(std::fs::read(outside.join("config")).unwrap(), b"keep");
+        assert!(outside.join("hooks/keep").exists());
+        assert!(!planted_common.exists());
+        assert!(!planted_custom.exists());
+        let restored_cfg = std::fs::read_to_string(main_git.join("config")).unwrap();
+        assert!(restored_cfg.contains("hooksPath = .custom-hooks"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn redact_turn_event_scrubs_secrets_from_events() {
+        let secret = "sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let ev = redact_turn_event(crate::traits::TurnEvent::Delta(format!("token={secret}")));
+        let crate::traits::TurnEvent::Delta(clean) = ev else {
+            panic!("expected Delta");
+        };
+        assert!(!clean.contains(secret), "secret leaked: {clean}");
     }
 }

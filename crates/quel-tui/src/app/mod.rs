@@ -18,7 +18,9 @@ mod chat;
 mod commands;
 mod delegation;
 mod input;
+mod preview;
 mod wizard;
+pub use preview::PreviewServer;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MouseTextSelection {
@@ -26,19 +28,40 @@ pub struct MouseTextSelection {
     pub start_row: u16,
     pub end_col: u16,
     pub end_row: u16,
+    /// Document scroll offset (`scroll_y`) when drag started and at current drag end.
+    pub start_scroll: u16,
+    pub end_scroll: u16,
+    /// `-1` while holding at top edge (auto-scroll up), `+1` at bottom edge, `0` inside pane.
+    pub edge_scroll_dir: i8,
     pub dragging: bool,
 }
 
 impl MouseTextSelection {
-    /// Return normalized `(start, end)` in reading order `(row, col)`.
+    /// Return normalized `(start, end)` in viewport reading order `(row, col)`.
     pub fn normalized(&self) -> ((u16, u16), (u16, u16)) {
         let a = (self.start_row, self.start_col);
         let b = (self.end_row, self.end_col);
         if a <= b { (a, b) } else { (b, a) }
     }
 
+    /// Return normalized `(start, end)` in wrapped-document coordinates `(doc_line, col)`
+    /// relative to `main_y`.
+    pub fn normalized_doc(&self, main_y: u16) -> ((usize, u16), (usize, u16)) {
+        let a = (
+            self.start_scroll as usize + self.start_row.saturating_sub(main_y) as usize,
+            self.start_col,
+        );
+        let b = (
+            self.end_scroll as usize + self.end_row.saturating_sub(main_y) as usize,
+            self.end_col,
+        );
+        if a <= b { (a, b) } else { (b, a) }
+    }
+
     pub fn is_non_empty(&self) -> bool {
-        self.start_row != self.end_row || self.start_col != self.end_col
+        self.start_scroll != self.end_scroll
+            || self.start_row != self.end_row
+            || self.start_col != self.end_col
     }
 }
 
@@ -547,6 +570,7 @@ pub fn format_studio_footer_ticker(
 /// from buffers alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LiveRunPhase {
+    Queued,
     #[default]
     Starting,
     LaunchingWarden,
@@ -567,6 +591,8 @@ pub struct ThreadRunState {
     pub started_at: std::time::Instant,
     pub runtime_label: String,
     pub phase: LiveRunPhase,
+    pub queued_position: Option<usize>,
+    pub queued_reason: Option<String>,
     pub thinking_buffer: String,
     pub stream_buffer: String,
     pub tool_calls: Vec<ToolCallRecord>,
@@ -580,6 +606,9 @@ pub struct ThreadRunState {
     pub retry_request: Option<(Box<PendingExecutionApproval>, PermissionMode)>,
     /// Interactive question captured from a headless CLI `question` / `AskUserQuestion` tool call.
     pub captured_ask_card: Option<AskQuestionCard>,
+    /// Observational status for an external provider tool that has already started executing.
+    /// Never represents a pre-execution approval gate.
+    pub observational_tool: Option<ObservationalToolNotice>,
 }
 
 impl ThreadRunState {
@@ -659,6 +688,8 @@ impl ThreadRunState {
             started_at: std::time::Instant::now(),
             runtime_label,
             phase: LiveRunPhase::Starting,
+            queued_position: None,
+            queued_reason: None,
             thinking_buffer: String::new(),
             stream_buffer: String::new(),
             tool_calls: Vec::new(),
@@ -669,8 +700,19 @@ impl ThreadRunState {
             cancel: None,
             retry_request: None,
             captured_ask_card: None,
+            observational_tool: None,
         }
     }
+}
+
+/// Live observational status for a provider tool that is already executing inside Warden.
+/// Displayed as status-only with optional `[Esc] Stop` — never as an actionable Approve/Reject gate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObservationalToolNotice {
+    pub tool_name: String,
+    pub summary: String,
+    pub state: quel_core::ApprovalExecutionState,
+    pub supports_cancel: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -703,13 +745,13 @@ pub struct BtwCard {
 
 #[derive(Debug, Clone)]
 pub enum PendingActionKind {
-    FileEdit {
-        path: String,
-        diff_preview: String,
-    },
-    ShellCommand {
-        command: String,
-    },
+    /// Reserved for genuinely pre-execution-gated Quel-controlled file edits.
+    #[allow(dead_code)]
+    FileEdit { path: String, diff_preview: String },
+    /// Reserved for genuinely pre-execution-gated Quel-controlled shell commands
+    /// (never constructed from observational provider `ToolStarted` events).
+    #[allow(dead_code)]
+    ShellCommand { command: String },
     CreatePrivilegedBot {
         bot: Box<Bot>,
         warden_yaml: String,
@@ -797,6 +839,9 @@ pub struct PendingActionApproval {
     pub thread_id: String,
     pub bot_handle: String,
     pub kind: PendingActionKind,
+    /// Enforcement state of this card. Only `ApprovalExecutionState::PendingApproval`
+    /// may be enqueued as an actionable execution gate.
+    pub state: quel_core::ApprovalExecutionState,
     /// 0-based highlighted option in the 3-choice inline approval card.
     pub selected: usize,
 }
@@ -824,48 +869,6 @@ fn pending_actions_match(a: &PendingActionApproval, b: &PendingActionApproval) -
         ) => left.handle == right.handle,
         _ => false,
     }
-}
-
-pub(super) fn guarded_action_from_prompt(prompt: &str) -> Option<PendingActionKind> {
-    let low = prompt.to_ascii_lowercase();
-    let shell = [
-        "cargo test",
-        "git push",
-        "bash",
-        "run command",
-        "shell command",
-        "execute",
-    ]
-    .iter()
-    .any(|needle| low.contains(needle));
-    if shell {
-        let command = prompt
-            .lines()
-            .find(|line| {
-                let l = line.to_ascii_lowercase();
-                l.contains("cargo test")
-                    || l.contains("git push")
-                    || l.contains("bash")
-                    || l.contains("run command")
-            })
-            .unwrap_or(prompt)
-            .trim()
-            .to_string();
-        return Some(PendingActionKind::ShellCommand { command });
-    }
-    if low.contains("apply_patch") || low.contains("file edit") || low.contains("edit file") {
-        return Some(PendingActionKind::FileEdit {
-            path: prompt.trim().chars().take(80).collect(),
-            diff_preview: prompt.trim().chars().take(160).collect(),
-        });
-    }
-    None
-}
-
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct SessionAllowlist {
-    pub allow_edits: bool,
-    pub allowed_command_prefixes: Vec<String>,
 }
 
 pub fn is_dangerous_command(cmd: &str) -> bool {
@@ -946,50 +949,18 @@ pub fn risk_card_for_pending(card: &PendingActionApproval) -> ApprovalRiskCard {
 
 fn live_phase_board_label(run: &ThreadRunState) -> String {
     match run.phase {
+        LiveRunPhase::Queued => match (run.queued_position, run.queued_reason.as_deref()) {
+            (Some(pos), Some(reason)) => format!("Queued #{pos} ({reason})"),
+            (Some(pos), None) => format!("Queued #{pos}"),
+            (None, Some(reason)) => format!("Queued ({reason})"),
+            (None, None) => "Queued".into(),
+        },
         LiveRunPhase::Thinking | LiveRunPhase::Reasoning | LiveRunPhase::WaitingForModel => {
             "Thinking".into()
         }
         LiveRunPhase::Writing | LiveRunPhase::Tool => "Editing".into(),
         LiveRunPhase::AwaitingWardenApproval => "Waiting Warden approval".into(),
-        LiveRunPhase::LaunchingWarden | LiveRunPhase::Starting => "Waiting build slot 1/1".into(),
-    }
-}
-
-impl SessionAllowlist {
-    pub fn is_command_allowed(&self, cmd: &str) -> bool {
-        if is_dangerous_command(cmd) {
-            return false;
-        }
-        let trimmed = cmd.trim();
-        self.allowed_command_prefixes
-            .iter()
-            .any(|prefix| trimmed == prefix || trimmed.starts_with(&format!("{prefix} ")))
-    }
-
-    pub fn is_allowed(&self, mode: PermissionMode, kind: &PendingActionKind) -> bool {
-        if matches!(
-            kind,
-            PendingActionKind::CreatePrivilegedBot { .. }
-                | PendingActionKind::WardenEgressBlocked { .. }
-        ) {
-            return false;
-        }
-        match mode {
-            PermissionMode::Plan => false,
-            PermissionMode::FullAccess => true,
-            PermissionMode::AutoAcceptEdits => match kind {
-                PendingActionKind::FileEdit { .. } => true,
-                PendingActionKind::ShellCommand { command } => self.is_command_allowed(command),
-                PendingActionKind::CreatePrivilegedBot { .. }
-                | PendingActionKind::WardenEgressBlocked { .. } => false,
-            },
-            PermissionMode::Manual => match kind {
-                PendingActionKind::FileEdit { .. } => self.allow_edits,
-                PendingActionKind::ShellCommand { command } => self.is_command_allowed(command),
-                PendingActionKind::CreatePrivilegedBot { .. }
-                | PendingActionKind::WardenEgressBlocked { .. } => false,
-            },
-        }
+        LiveRunPhase::LaunchingWarden | LiveRunPhase::Starting => "Starting".into(),
     }
 }
 
@@ -1044,6 +1015,17 @@ pub enum BackendDispatch {
         requests: Vec<(String, u64)>,
     },
     DiscoverTailscale,
+    StartMcpOAuth {
+        server_id: String,
+        endpoint_url: Option<String>,
+        cancel: CancellationToken,
+    },
+    TestRemoteBoxWarden {
+        box_id: String,
+        ssh_target: String,
+        key_path: Option<String>,
+    },
+    EnsureQuelSshKey,
     SaveSecret {
         alias: String,
         value: String,
@@ -1402,6 +1384,52 @@ impl MissionInterviewState {
     }
 }
 
+/// Chat output density mode toggled via `/density cards|compact`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CardDensity {
+    Cards,
+    Compact,
+}
+
+/// State for the Right Diff Side Panel (slides open in place of the right `THREADS` sidebar).
+#[derive(Debug, Clone)]
+pub struct DiffSidePanelState {
+    pub worktree: std::path::PathBuf,
+    pub snapshot_ref: String,
+    pub files: Vec<quel_core::ChangedFileStat>,
+    pub selected_file_idx: usize,
+    pub hunks: Vec<quel_core::DiffHunk>,
+    pub scroll_y: u16,
+}
+
+impl DiffSidePanelState {
+    pub fn reload_selected_hunks(&mut self) {
+        self.scroll_y = 0;
+        if let Some(f) = self.files.get(self.selected_file_idx) {
+            self.hunks =
+                quel_core::load_file_diff_hunks(&self.worktree, &self.snapshot_ref, &f.path);
+        } else {
+            self.hunks.clear();
+        }
+    }
+}
+
+/// State for the Right MCP Data Inspector Side Panel.
+#[derive(Debug, Clone)]
+pub struct McpInspectorState {
+    pub cards: Vec<quel_core::McpCollectedCard>,
+    pub selected_card_idx: usize,
+    pub show_raw_json: bool,
+    pub scroll_y: u16,
+}
+
+/// Unified Right Side Panel slot (replaces `THREADS` when inspecting diffs or MCP collected data).
+#[derive(Debug, Clone)]
+pub enum RightSidePanel {
+    Diff(DiffSidePanelState),
+    McpInspector(McpInspectorState),
+}
+
 pub struct App {
     pub state: QuelState,
     pub focus: FocusPane,
@@ -1433,7 +1461,6 @@ pub struct App {
     pub active_effort: String,
     pub permission_mode: PermissionMode,
     pub sandbox_network_mode: SandboxNetworkMode,
-    pub session_allowlist: SessionAllowlist,
     pub pending_action_approval: Option<PendingActionApproval>,
     pub pending_action_queue: std::collections::VecDeque<PendingActionApproval>,
     pub pending_egress_queue: std::collections::VecDeque<PendingActionApproval>,
@@ -1447,6 +1474,7 @@ pub struct App {
     pub board_tab: BoardTab,
     pub board_cursor: usize,
     pub board_diff_open: bool,
+    pub board_preview: Option<quel_core::orchestrator::mission::RacePreview>,
     pub board_diff_scroll: u16,
     pub workspace_warden_allow_hosts: std::collections::HashMap<(String, String), Vec<String>>,
     pub synced_models: std::collections::HashMap<String, Vec<String>>,
@@ -1479,6 +1507,10 @@ pub struct App {
     pub pending_heal_patch: Option<quel_core::abilities::LessonPatch>,
     /// Prompt cache hit percentage displayed in the top status bar (`—` when `None`).
     pub cache_hit_pct: Option<u8>,
+    /// Live session token/cost counters & hard BudgetGuard (Phase 6 Usage Binding).
+    pub budget_guard: quel_core::BudgetGuard,
+    pub session_tokens_used: u64,
+    pub session_cost_usd: f64,
 
     // Multi-session concurrent background PTY playground manager (replaces blocking TTY handoff)
     pub pty_manager: crate::pty_manager::PtyManager,
@@ -1517,6 +1549,14 @@ pub struct App {
     pub native_keychain_providers: std::collections::HashSet<String>,
     pub split_pty_open: bool,
     pub active_pty_idx: usize,
+    /// Hybrid Card-Based Agent Output density (`Cards` default, toggleable via `/density`).
+    pub card_density: CardDensity,
+    /// Active Right Side Panel (Diff or MCP Inspector) replacing the right `THREADS` sidebar.
+    pub side_panel: Option<RightSidePanel>,
+    /// Deterministic end-of-turn `Files Changed` summaries keyed by `(thread_id, msg_idx)`.
+    pub turn_files_by_msg: std::collections::HashMap<(String, usize), quel_core::TurnFilesSummary>,
+    /// Pre-turn invisible WIP git snapshots keyed by `turn_id` -> `(worktree, snapshot_ref)`.
+    pub turn_snapshots_in_flight: std::collections::HashMap<u64, (std::path::PathBuf, String)>,
 
     // List cursors for screens
     pub main_scroll: u16,
@@ -1535,6 +1575,7 @@ pub struct App {
     pub pty_row_rects: std::cell::RefCell<Vec<(ratatui::layout::Rect, String)>>,
     pub thread_row_rects: std::cell::RefCell<Vec<(ratatui::layout::Rect, usize)>>,
     pub threads_sidebar_rect: std::cell::Cell<Option<ratatui::layout::Rect>>,
+    pub side_panel_rect: std::cell::Cell<Option<ratatui::layout::Rect>>,
     pub pty_panel_rect: std::cell::Cell<Option<ratatui::layout::Rect>>,
     pub btn_folder_choose: std::cell::Cell<Option<ratatui::layout::Rect>>,
     pub folder_list_rect: std::cell::Cell<Option<ratatui::layout::Rect>>,
@@ -1590,6 +1631,10 @@ pub struct App {
     pub pending_clipboard_copy: Option<String>,
     pub mouse_selection: Option<MouseTextSelection>,
     pub main_pane_rendered_lines: std::cell::RefCell<Vec<String>>,
+    /// Actual `scroll_y` used on the last chat render (tracks `auto_follow` top row).
+    pub last_chat_scroll_y: std::cell::Cell<u16>,
+    /// Full wrapped plain-text lines of the active chat pane (populated ONLY during active drag).
+    pub chat_wrapped_plain_lines: std::cell::RefCell<Vec<String>>,
 
     // Security / reliability state
     pub allow_unsandboxed: bool,
@@ -1597,6 +1642,8 @@ pub struct App {
     pub warden_ready: Option<bool>,
     /// Live `quel-mux` Hot/Warm/Cold tracker (None in --demo mode).
     pub pool: Option<PoolTracker>,
+    /// Managed host-reachable dev-server preview (`/preview`), killed cleanly on Drop.
+    pub preview_server: Option<PreviewServer>,
 }
 
 impl App {
@@ -1631,7 +1678,6 @@ impl App {
             active_effort: "high".into(),
             permission_mode: PermissionMode::AutoAcceptEdits,
             sandbox_network_mode: SandboxNetworkMode::Dev,
-            session_allowlist: SessionAllowlist::default(),
             pending_action_approval: None,
             pending_action_queue: std::collections::VecDeque::new(),
             pending_egress_queue: std::collections::VecDeque::new(),
@@ -1643,6 +1689,7 @@ impl App {
             board_tab: BoardTab::NeedsYou,
             board_cursor: 0,
             board_diff_open: false,
+            board_preview: None,
             board_diff_scroll: 0,
             workspace_warden_allow_hosts: std::collections::HashMap::new(),
             synced_models: std::collections::HashMap::new(),
@@ -1661,6 +1708,9 @@ impl App {
             unsure_mode: false,
             pending_heal_patch: None,
             cache_hit_pct: None,
+            budget_guard: quel_core::BudgetGuard::default(),
+            session_tokens_used: 0,
+            session_cost_usd: 0.0,
             pty_manager: crate::pty_manager::PtyManager::default(),
             help_open: false,
             active_modal: None,
@@ -1689,6 +1739,10 @@ impl App {
             native_keychain_providers: std::collections::HashSet::new(),
             split_pty_open: false,
             active_pty_idx: 0,
+            card_density: CardDensity::Cards,
+            side_panel: None,
+            turn_files_by_msg: std::collections::HashMap::new(),
+            turn_snapshots_in_flight: std::collections::HashMap::new(),
             main_scroll: 0,
             last_max_scroll: std::cell::Cell::new(0),
             auto_follow: true,
@@ -1703,6 +1757,7 @@ impl App {
             pty_row_rects: std::cell::RefCell::new(Vec::new()),
             thread_row_rects: std::cell::RefCell::new(Vec::new()),
             threads_sidebar_rect: std::cell::Cell::new(None),
+            side_panel_rect: std::cell::Cell::new(None),
             pty_panel_rect: std::cell::Cell::new(None),
             btn_folder_choose: std::cell::Cell::new(None),
             folder_list_rect: std::cell::Cell::new(None),
@@ -1752,9 +1807,12 @@ impl App {
             pending_clipboard_copy: None,
             mouse_selection: None,
             main_pane_rendered_lines: std::cell::RefCell::new(Vec::new()),
+            last_chat_scroll_y: std::cell::Cell::new(0),
+            chat_wrapped_plain_lines: std::cell::RefCell::new(Vec::new()),
             allow_unsandboxed: false,
             warden_ready: None,
             pool: None,
+            preview_server: None,
         }
     }
 
@@ -1764,8 +1822,17 @@ impl App {
         state.providers = build_live_providers(&state.runtimes);
         state.skills = scan_local_skills();
         let saved_mcp_ids = store.list_enabled_mcp_ids().unwrap_or_default();
+        let saved_boxes = store.list_remote_boxes().unwrap_or_default();
+        let ssh_hosts = quel_core::discover_ssh_config_hosts();
+        let detected_clis: Vec<String> = quel_core::detect_installed_cloud_clis()
+            .into_iter()
+            .map(str::to_string)
+            .collect();
         let default_connect = ConnectState {
             connected_mcps: saved_mcp_ids.clone(),
+            remote_boxes: saved_boxes,
+            ssh_config_hosts: ssh_hosts,
+            detected_cloud_clis: detected_clis,
             ..Default::default()
         };
         state.plugins = CURATED_MCP_CATALOG
@@ -1933,7 +2000,6 @@ impl App {
             active_effort: initial_effort,
             permission_mode: saved_permission_mode,
             sandbox_network_mode: saved_sandbox_mode,
-            session_allowlist: SessionAllowlist::default(),
             pending_action_approval: None,
             pending_action_queue: std::collections::VecDeque::new(),
             pending_egress_queue: std::collections::VecDeque::new(),
@@ -1945,6 +2011,7 @@ impl App {
             board_tab: BoardTab::NeedsYou,
             board_cursor: 0,
             board_diff_open: false,
+            board_preview: None,
             board_diff_scroll: 0,
             workspace_warden_allow_hosts: std::collections::HashMap::new(),
             synced_models: std::collections::HashMap::new(),
@@ -1963,6 +2030,9 @@ impl App {
             unsure_mode: false,
             pending_heal_patch: None,
             cache_hit_pct: None,
+            budget_guard: quel_core::BudgetGuard::default(),
+            session_tokens_used: 0,
+            session_cost_usd: 0.0,
             pty_manager: crate::pty_manager::PtyManager::default(),
             help_open: false,
             active_modal: None,
@@ -1991,6 +2061,10 @@ impl App {
             native_keychain_providers: std::collections::HashSet::new(),
             split_pty_open: false,
             active_pty_idx: 0,
+            card_density: CardDensity::Cards,
+            side_panel: None,
+            turn_files_by_msg: std::collections::HashMap::new(),
+            turn_snapshots_in_flight: std::collections::HashMap::new(),
             main_scroll: 0,
             last_max_scroll: std::cell::Cell::new(0),
             auto_follow: true,
@@ -2005,6 +2079,7 @@ impl App {
             pty_row_rects: std::cell::RefCell::new(Vec::new()),
             thread_row_rects: std::cell::RefCell::new(Vec::new()),
             threads_sidebar_rect: std::cell::Cell::new(None),
+            side_panel_rect: std::cell::Cell::new(None),
             pty_panel_rect: std::cell::Cell::new(None),
             btn_folder_choose: std::cell::Cell::new(None),
             folder_list_rect: std::cell::Cell::new(None),
@@ -2047,9 +2122,12 @@ impl App {
             pending_clipboard_copy: None,
             mouse_selection: None,
             main_pane_rendered_lines: std::cell::RefCell::new(Vec::new()),
+            last_chat_scroll_y: std::cell::Cell::new(0),
+            chat_wrapped_plain_lines: std::cell::RefCell::new(Vec::new()),
             allow_unsandboxed: false,
             warden_ready: None,
             pool: Some(PoolTracker::new()),
+            preview_server: None,
         }
     }
 
@@ -2255,9 +2333,13 @@ impl App {
     }
 
     /// Bot handles currently running a turn (in either their `direct:<handle>` or a shared thread).
+    /// Handles of bots with an actively running (non-queued) turn right now.
     pub fn running_bot_handles(&self) -> std::collections::HashSet<String> {
         let mut out = std::collections::HashSet::new();
         for run in self.thread_runs.values() {
+            if run.phase == LiveRunPhase::Queued {
+                continue;
+            }
             if !run.bot_handle.is_empty() {
                 out.insert(run.bot_handle.clone());
             }
@@ -2266,6 +2348,76 @@ impl App {
             }
         }
         out
+    }
+
+    /// If `handle` currently has a queued turn, return `(queue_position, reason)`.
+    pub fn queued_bot_status(&self, handle: &str) -> Option<(usize, &str)> {
+        self.thread_runs.values().find_map(|run| {
+            if run.phase == LiveRunPhase::Queued && run.bot_handle.eq_ignore_ascii_case(handle) {
+                Some((
+                    run.queued_position.unwrap_or(1),
+                    run.queued_reason.as_deref().unwrap_or("waiting for slot"),
+                ))
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Mark an in-flight turn as `Queued` with explicit position and admission reason.
+    pub fn mark_turn_queued(
+        &mut self,
+        turn_id: u64,
+        thread_id: &str,
+        position: usize,
+        reason: String,
+    ) {
+        let resolved_id = if self.thread_runs.contains_key(&turn_id) {
+            Some(turn_id)
+        } else {
+            self.latest_turn_id_for_thread(thread_id)
+        };
+        if let Some(id) = resolved_id
+            && let Some(run) = self.thread_runs.get_mut(&id)
+        {
+            run.phase = LiveRunPhase::Queued;
+            run.queued_position = Some(position);
+            run.queued_reason = Some(reason.clone());
+            self.state.status_toast = Some(format!(
+                "⏳ Queued {} (#{position} · {reason}) · Esc cancels",
+                run.bot_handle
+            ));
+        }
+    }
+
+    /// Mark a queued turn as admitted and starting execution.
+    pub fn mark_turn_admitted(&mut self, turn_id: u64, thread_id: &str) {
+        let allow_unsandboxed = self.allow_unsandboxed;
+        let resolved_id = if self.thread_runs.contains_key(&turn_id) {
+            Some(turn_id)
+        } else {
+            self.latest_turn_id_for_thread(thread_id)
+        };
+        if let Some(id) = resolved_id
+            && let Some(run) = self.thread_runs.get_mut(&id)
+        {
+            run.queued_position = None;
+            run.queued_reason = None;
+            if run.phase == LiveRunPhase::Queued {
+                run.phase = if allow_unsandboxed {
+                    LiveRunPhase::Starting
+                } else {
+                    LiveRunPhase::LaunchingWarden
+                };
+            }
+        }
+    }
+
+    /// Update cached host pressure from an off-thread sample without blocking the TUI loop.
+    pub fn update_pool_host_pressure(&mut self, pressure: quel_mux::MemoryPressure) {
+        if let Some(pool) = self.pool.as_mut() {
+            pool.update_host_pressure(pressure);
+        }
     }
 
     /// Reconcile `quel-mux` Hot/Warm/Cold tiers with real running threads and copy them (plus
@@ -2280,20 +2432,28 @@ impl App {
         changed
     }
 
-    /// Return `(bot_handle, pid)` pairs for in-flight workers so RSS sampling runs off-thread.
-    pub fn in_flight_pool_pids(&self) -> Vec<(String, u32)> {
-        self.pool
-            .as_ref()
-            .map(|p| p.in_flight_pids())
-            .unwrap_or_default()
+    /// Compact sidebar memory badge distinguishing PSS, RSS fallback, mixed, partial, and unknown.
+    pub fn bot_memory_badge(&self, handle: &str) -> Option<String> {
+        self.pool.as_ref()?.format_memory_badge(handle)
     }
 
-    /// Apply off-thread `/proc` RSS/PSS readings onto the sidebar `Bot` rows.
-    pub fn apply_pool_rss_samples(&mut self, samples: &[(String, f32)]) -> bool {
+    /// Start a new off-thread `/proc` sampling epoch, returning `(epoch, [(bot_handle, pid)])`
+    /// for every in-flight worker with a known PID.
+    pub fn begin_pool_rss_sample(&mut self) -> Option<(u64, Vec<(String, u32)>)> {
+        self.pool.as_mut().and_then(|p| p.begin_sample_batch())
+    }
+
+    /// Apply off-thread `/proc` RSS/PSS readings onto the sidebar `Bot` rows,
+    /// discarding stale epochs or mismatched PIDs.
+    pub fn apply_pool_rss_samples(
+        &mut self,
+        epoch: u64,
+        samples: &[(String, u32, quel_mux::ProcessTreeMemory)],
+    ) -> bool {
         let Some(pool) = self.pool.as_mut() else {
             return false;
         };
-        let changed = pool.apply_rss_samples(samples);
+        let changed = pool.apply_accounting_samples(epoch, samples);
         pool.apply_to_bots(&mut self.state.bots);
         changed
     }
@@ -2604,6 +2764,237 @@ impl App {
     }
 
     /// Screen that currently receives key routing (modal overlay wins over the chat canvas).
+    /// Organic thinking shimmer glyph (`· ✢ ✳ ✶`) synced to the active animation tick.
+    pub fn shimmer_glyph(&self) -> &'static str {
+        const SHIMMER: &[&str] = &["·", "✢", "✳", "✶"];
+        SHIMMER[(self.spinner_tick / 2) % SHIMMER.len()]
+    }
+
+    /// Open the Right Diff Side Panel for the latest changed-files turn in the active thread
+    /// (falling back to live `git diff HEAD` in the active worktree).
+    pub fn open_diff_side_panel(&mut self) {
+        let active_tid = self.active_chat_thread_id();
+        let latest = self
+            .turn_files_by_msg
+            .iter()
+            .filter(|((tid, _), _)| tid == &active_tid)
+            .max_by_key(|((_, idx), _)| *idx)
+            .map(|(_, s)| s.clone());
+
+        let summary = latest.unwrap_or_else(|| {
+            let wt = self.active_worktree_path();
+            quel_core::compute_files_changed_since(&wt, "HEAD")
+        });
+
+        if summary.files.is_empty() {
+            self.state.status_toast = Some("No changed files in active worktree".into());
+            return;
+        }
+        let mut diff_state = DiffSidePanelState {
+            worktree: std::path::PathBuf::from(&summary.worktree),
+            snapshot_ref: summary.snapshot_ref,
+            files: summary.files,
+            selected_file_idx: 0,
+            hunks: Vec::new(),
+            scroll_y: 0,
+        };
+        diff_state.reload_selected_hunks();
+        self.side_panel = Some(RightSidePanel::Diff(diff_state));
+        self.state.status_toast = Some(
+            "Opened Right Diff Side Panel · [Tab] next file · [r] revert · [u] undo · [Esc] close"
+                .into(),
+        );
+    }
+
+    /// Open the Right MCP Data Inspector Panel for the latest turn with MCP tool calls.
+    pub fn open_mcp_inspector_panel(&mut self) {
+        let msgs: Vec<ChatMessage> = match &self.state.screen {
+            Screen::TeamChat => self.state.team_messages.clone(),
+            Screen::DirectChat { bot_handle } => {
+                let tid = self.active_thread_key_for_bot(bot_handle);
+                self.direct_messages_for_thread(&tid).to_vec()
+            }
+            _ => self.state.team_messages.clone(),
+        };
+        let mut found_cards = Vec::new();
+        for msg in msgs.iter().rev() {
+            let cards = quel_core::extract_mcp_cards_from_tool_calls(&msg.tool_calls);
+            if !cards.is_empty() {
+                found_cards = cards;
+                break;
+            }
+        }
+        if found_cards.is_empty() {
+            self.state.status_toast = Some("No MCP collected data in this thread yet".into());
+            return;
+        }
+        self.side_panel = Some(RightSidePanel::McpInspector(McpInspectorState {
+            cards: found_cards,
+            selected_card_idx: 0,
+            show_raw_json: false,
+            scroll_y: 0,
+        }));
+        self.state.status_toast = Some(
+            "Opened MCP Data Inspector · [Tab] next · [r] raw JSON · [y] copy · [Esc] close".into(),
+        );
+    }
+
+    /// Atomically undo the latest mutating turn's file edits using its pre-turn WIP snapshot.
+    pub fn undo_latest_turn_snapshot(&mut self) {
+        let active_tid = self.active_chat_thread_id();
+        let latest = self
+            .turn_files_by_msg
+            .iter()
+            .filter(|((tid, _), _)| tid == &active_tid)
+            .max_by_key(|((_, idx), _)| *idx)
+            .map(|((tid, idx), s)| (tid.clone(), *idx, s.clone()));
+        let Some((tid, idx, summary)) = latest else {
+            self.state.status_toast = Some("No pre-turn WIP snapshot available to undo".into());
+            return;
+        };
+        let wt = std::path::PathBuf::from(&summary.worktree);
+        match quel_core::undo_turn_snapshot(&wt, &summary.snapshot_ref) {
+            Ok(msg) => {
+                self.turn_files_by_msg.remove(&(tid, idx));
+                self.side_panel = None;
+                self.state.status_toast = Some(format!("✓ {msg}"));
+            }
+            Err(e) => {
+                self.state.status_toast = Some(format!("Undo turn failed: {e}"));
+            }
+        }
+    }
+
+    pub fn active_chat_thread_id(&self) -> String {
+        match &self.state.screen {
+            Screen::DirectChat { bot_handle } => self.active_thread_key_for_bot(bot_handle),
+            _ => "team".into(),
+        }
+    }
+
+    pub fn active_worktree_path(&self) -> std::path::PathBuf {
+        self.active_project_dir()
+    }
+
+    /// Handle keyboard navigation when the Right Side Panel (Diff or MCP Inspector) is open.
+    pub fn handle_side_panel_key(&mut self, key: KeyEvent) -> bool {
+        let Some(mut panel) = self.side_panel.take() else {
+            return false;
+        };
+        match &mut panel {
+            RightSidePanel::Diff(diff) => match key.code {
+                KeyCode::Esc | KeyCode::Char('d') => {
+                    self.state.status_toast = Some("Closed Diff Side Panel".into());
+                    return true;
+                }
+                KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => {
+                    if !diff.files.is_empty() {
+                        diff.selected_file_idx = (diff.selected_file_idx + 1) % diff.files.len();
+                        diff.reload_selected_hunks();
+                    }
+                }
+                KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') => {
+                    if !diff.files.is_empty() {
+                        diff.selected_file_idx =
+                            (diff.selected_file_idx + diff.files.len() - 1) % diff.files.len();
+                        diff.reload_selected_hunks();
+                    }
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    diff.scroll_y = diff.scroll_y.saturating_add(3);
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    diff.scroll_y = diff.scroll_y.saturating_sub(3);
+                }
+                KeyCode::Char('y') => {
+                    let text: String = diff
+                        .hunks
+                        .iter()
+                        .flat_map(|h| std::iter::once(h.header.clone()).chain(h.lines.clone()))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    crate::clipboard::copy_to_clipboard(&text);
+                    self.state.status_toast = Some("Copied file diff to clipboard".into());
+                }
+                KeyCode::Char('r') => {
+                    if let Some(f) = diff.files.get(diff.selected_file_idx).cloned() {
+                        match quel_core::revert_single_file(
+                            &diff.worktree,
+                            &diff.snapshot_ref,
+                            &f.path,
+                        ) {
+                            Ok(()) => {
+                                diff.files.remove(diff.selected_file_idx);
+                                if diff.selected_file_idx >= diff.files.len()
+                                    && !diff.files.is_empty()
+                                {
+                                    diff.selected_file_idx = diff.files.len() - 1;
+                                }
+                                diff.reload_selected_hunks();
+                                self.state.status_toast = Some(format!("✓ Reverted `{}`", f.path));
+                            }
+                            Err(e) => {
+                                self.state.status_toast = Some(format!("Revert failed: {e}"));
+                            }
+                        }
+                    }
+                }
+                KeyCode::Char('u') => {
+                    match quel_core::undo_turn_snapshot(&diff.worktree, &diff.snapshot_ref) {
+                        Ok(msg) => {
+                            self.state.status_toast = Some(format!("✓ {msg}"));
+                            return true; // closes panel cleanly
+                        }
+                        Err(e) => {
+                            self.state.status_toast = Some(format!("Undo turn failed: {e}"));
+                        }
+                    }
+                }
+                _ => {
+                    self.side_panel = Some(panel);
+                    return false;
+                }
+            },
+            RightSidePanel::McpInspector(mcp) => match key.code {
+                KeyCode::Esc | KeyCode::Char('i') => {
+                    self.state.status_toast = Some("Closed MCP Data Inspector".into());
+                    return true;
+                }
+                KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => {
+                    if !mcp.cards.is_empty() {
+                        mcp.selected_card_idx = (mcp.selected_card_idx + 1) % mcp.cards.len();
+                        mcp.scroll_y = 0;
+                    }
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    mcp.scroll_y = mcp.scroll_y.saturating_add(3);
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    mcp.scroll_y = mcp.scroll_y.saturating_sub(3);
+                }
+                KeyCode::Char('r') => {
+                    mcp.show_raw_json = !mcp.show_raw_json;
+                    mcp.scroll_y = 0;
+                }
+                KeyCode::Char('y') => {
+                    if let Some(card) = mcp.cards.get(mcp.selected_card_idx) {
+                        crate::clipboard::copy_to_clipboard(&card.redacted_payload);
+                        self.state.status_toast = Some(format!(
+                            "Copied redacted {} payload to clipboard",
+                            card.display_name
+                        ));
+                    }
+                }
+                _ => {
+                    self.side_panel = Some(panel);
+                    return false;
+                }
+            },
+        }
+        self.side_panel = Some(panel);
+        true
+    }
+
     pub fn active_screen(&self) -> Screen {
         self.active_modal
             .clone()
@@ -3346,7 +3737,7 @@ impl App {
                             bot_handle: task.bot_handle.clone(),
                             kind: BoardItemKind::MergeReview,
                             task_id: Some(task.id.clone()),
-                            diff_stat: self.diff_stat_for_worktree(&task.worktree_path),
+                            diff_stat: self.board_stat(&task.id),
                             test_badge: String::new(),
                         });
                     }
@@ -3430,12 +3821,12 @@ impl App {
                         items.push(BoardItem {
                             id: task.id.clone(),
                             title: format!("{} · {}", task.bot_handle, task.title),
-                            detail: self.diff_stat_for_worktree(&task.worktree_path),
+                            detail: task.worktree_path.clone(),
                             thread_id: task.thread_id.clone(),
                             bot_handle: task.bot_handle.clone(),
                             kind: BoardItemKind::Done,
                             task_id: Some(task.id.clone()),
-                            diff_stat: self.diff_stat_for_worktree(&task.worktree_path),
+                            diff_stat: self.board_stat(&task.id),
                             test_badge: "tests ?".into(),
                         });
                     }
@@ -3460,24 +3851,65 @@ impl App {
         }
     }
 
-    fn diff_stat_for_worktree(&self, worktree: &str) -> String {
-        if worktree.trim().is_empty() {
-            return "no diff".into();
+    fn board_stat(&self, id: &str) -> String {
+        self.board_preview
+            .as_ref()
+            .filter(|p| p.task_id() == id)
+            .map(|p| format!("{} diff lines", p.patch().lines().count()))
+            .unwrap_or_default()
+    }
+
+    fn git_permit(
+        &mut self,
+        write: bool,
+    ) -> Option<quel_core::runtime::exec_gate::HeavyExecPermit> {
+        if write
+            && !matches!(
+                self.effective_permission_mode(),
+                PermissionMode::AutoAcceptEdits | PermissionMode::FullAccess
+            )
+        {
+            self.state.status_toast = Some("Git mutation requires edit permission".into());
+            return None;
         }
-        let output = std::process::Command::new("git")
-            .args(["diff", "--stat", "--", "."])
-            .current_dir(worktree)
-            .output();
-        match output {
-            Ok(out) if out.status.success() => {
-                let text = String::from_utf8_lossy(&out.stdout);
-                text.lines()
-                    .last()
-                    .map(|l| l.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "clean".into())
+        let permit = quel_core::runtime::exec_gate::global_heavy_exec_gate().try_git_permit();
+        if permit.is_none() {
+            self.state.status_toast = Some("Build slot unavailable".into());
+        }
+        permit
+    }
+
+    fn toggle_board_preview(&mut self) {
+        self.board_preview = None;
+        self.board_diff_open = !self.board_diff_open;
+        self.board_diff_scroll = 0;
+        if !self.board_diff_open {
+            return;
+        }
+        let Some(_permit) = self.git_permit(false) else {
+            return;
+        };
+        let Some(id) = self.selected_board_item().and_then(|item| item.task_id) else {
+            return;
+        };
+        let Some(runner) = self.mission_runner() else {
+            return;
+        };
+        let Ok(tasks) = runner
+            .store
+            .list_mission_tasks_for_project(&runner.project_path)
+        else {
+            return;
+        };
+        let Some(task) = tasks.iter().find(|t| t.id == id) else {
+            return;
+        };
+        match runner.preview_race(&task.mission_id, &id) {
+            Ok(p) => {
+                self.board_preview = Some(p);
+                self.state.status_toast = Some("Review diff · m to merge".into());
             }
-            _ => "diff unavailable".into(),
+            Err(e) => self.state.status_toast = Some(format!("Preview refused: {e}")),
         }
     }
 
@@ -3559,23 +3991,28 @@ impl App {
             return;
         }
         if !self.board_diff_open {
-            self.board_diff_open = true;
-            self.board_diff_scroll = 0;
-            self.state.status_toast = Some("Review unified diff · [m] again to merge".into());
+            self.toggle_board_preview();
             return;
         }
-        if let Some(task_id) = item.task_id.clone() {
-            if self.active_mission_id.is_none()
-                && let Some(store) = &self.store
-                && let Ok(Some(task)) = store
-                    .list_mission_tasks_for_project(&self.active_project_dir().to_string_lossy())
-                    .map(|tasks| tasks.into_iter().find(|t| t.id == task_id))
-            {
-                self.active_mission_id = Some(task.mission_id);
-            }
-            self.split_merge(&task_id);
-        }
         self.board_diff_open = false;
+        let Some(preview) = self
+            .board_preview
+            .take()
+            .filter(|p| Some(p.task_id()) == item.task_id.as_deref())
+        else {
+            self.state.status_toast = Some("Preview required".into());
+            return;
+        };
+        let Some(_permit) = self.git_permit(true) else {
+            return;
+        };
+        let Some(runner) = self.mission_runner() else {
+            return;
+        };
+        self.state.status_toast = Some(match runner.apply_race(preview) {
+            Ok(task) => format!("Merged winner {}", task.title),
+            Err(e) => format!("Merge refused: {e}"),
+        });
         self.sync_needs_you_osc();
     }
 
@@ -3789,7 +4226,7 @@ impl App {
         let dossier = quel_core::abilities::run_ability_preflight(&proj, ability);
         self.dispatch_mission_ability_turn(&mission, &dossier);
         self.state.status_toast = Some(format!(
-            "{} · running on active thread ({} preflight findings)",
+            "{} · static preflight ({} findings) · running on active thread",
             ability.badge(),
             dossier.static_findings.len()
         ));
@@ -3973,6 +4410,9 @@ impl App {
     }
 
     fn run_locked_mission_split(&mut self, tracks: Option<&str>) {
+        let Some(_permit) = self.git_permit(true) else {
+            return;
+        };
         let Some(id) = self.active_mission_id.clone() else {
             self.state.status_toast = Some("Lock a mission before /split".into());
             return;
@@ -4067,6 +4507,9 @@ impl App {
     }
 
     fn split_race(&mut self, goal: &str) {
+        let Some(_permit) = self.git_permit(true) else {
+            return;
+        };
         let Some(id) = self.active_mission_id.clone() else {
             self.state.status_toast = Some("Lock a mission before /split race".into());
             return;
@@ -4154,15 +4597,18 @@ impl App {
                     .collect::<Vec<_>>()
                     .join(" · ")
             };
-            let heavy = quel_core::configured_heavy_exec_slots();
+            let heavy = quel_core::global_heavy_exec_gate().status();
             self.state.status_toast = Some(format!(
-                "{summary} · max {} concurrency · HeavyExecGate slots {heavy}",
+                "{summary} · max {} concurrency · {heavy}",
                 quel_core::max_parallel_bots()
             ));
         }
     }
 
     fn split_merge(&mut self, winner: &str) {
+        let Some(_permit) = self.git_permit(true) else {
+            return;
+        };
         let Some(id) = self.active_mission_id.clone() else {
             self.state.status_toast = Some("No active mission".into());
             return;
@@ -4192,12 +4638,21 @@ impl App {
     }
 
     fn split_abort(&mut self) {
+        let permit = self.git_permit(true);
         let Some(id) = self.active_mission_id.clone() else {
             self.state.status_toast = Some("No active mission".into());
             return;
         };
         if let Some(runner) = self.mission_runner() {
-            let _ = runner.abort(&id);
+            if let Err(e) = runner.cancel(&id, permit.is_some()) {
+                self.state.status_toast = Some(format!("Cancel failed: {e}"));
+                return;
+            }
+            if let Ok(tasks) = runner.store.list_mission_tasks(&id) {
+                for task in tasks {
+                    self.cancel_thread_turn(&task.thread_id);
+                }
+            }
             self.needs_you_reason = None;
             self.sync_needs_you_osc();
             self.state.status_toast = Some("Mission aborted".into());
@@ -4496,27 +4951,166 @@ impl App {
         self.list_cursor = 0;
     }
 
+    fn bot_powers_for_handle(&self, bot_handle: &str) -> (bool, bool) {
+        self.state
+            .bots
+            .iter()
+            .find(|b| b.handle == bot_handle)
+            .map(|b| (b.powers.edit_worktree, b.powers.run_shell))
+            .unwrap_or((false, false))
+    }
+
+    pub fn approval_scope_context_for(
+        &self,
+        thread_id: &str,
+        bot_handle: &str,
+        kind: &PendingActionKind,
+    ) -> Option<quel_core::ApprovalScopeContext> {
+        let ws_path = self.active_project_dir();
+        let workspace_root = quel_core::normalize_approval_workspace(&ws_path.to_string_lossy());
+        if workspace_root.is_empty() {
+            return None;
+        }
+        let effective_mode = self.effective_permission_mode_for_bot(bot_handle);
+        let (allow_edits, allow_shell) = self.bot_powers_for_handle(bot_handle);
+        let policy_digest = quel_core::approval_policy_digest(
+            &ws_path,
+            bot_handle,
+            effective_mode,
+            allow_edits,
+            allow_shell,
+            &[],
+        );
+        let (operation, normalized_target) = match kind {
+            PendingActionKind::ShellCommand { command } => {
+                (quel_core::ApprovalOperation::ShellCommand, command.clone())
+            }
+            PendingActionKind::FileEdit { path, .. } => {
+                (quel_core::ApprovalOperation::FileEdit, path.clone())
+            }
+            PendingActionKind::WardenEgressBlocked { host, .. } => {
+                (quel_core::ApprovalOperation::EgressHost, host.clone())
+            }
+            PendingActionKind::CreatePrivilegedBot { bot, .. } => (
+                quel_core::ApprovalOperation::CreatePrivilegedBot,
+                bot.handle.clone(),
+            ),
+        };
+        Some(quel_core::ApprovalScopeContext {
+            operation,
+            normalized_target,
+            workspace_root,
+            thread_id: thread_id.to_string(),
+            bot_handle: bot_handle.to_string(),
+            permission_mode: effective_mode,
+            policy_digest,
+        })
+    }
+
+    pub fn active_thread_egress_hosts(
+        &self,
+        thread_id: &str,
+        cwd: &std::path::Path,
+        bot_handle: &str,
+        mode: PermissionMode,
+    ) -> Vec<String> {
+        let loaded_from_store;
+        let list = if let Some(cached) = self.thread_allowlists.get(thread_id) {
+            cached
+        } else if let Some(store) = &self.store {
+            loaded_from_store = store.load_thread_approval_allowlist(thread_id);
+            &loaded_from_store
+        } else {
+            return Vec::new();
+        };
+        let (allow_edits, allow_shell) = self.bot_powers_for_handle(bot_handle);
+        let digest =
+            quel_core::approval_policy_digest(cwd, bot_handle, mode, allow_edits, allow_shell, &[]);
+        list.active_egress_domains(
+            &cwd.to_string_lossy(),
+            bot_handle,
+            mode,
+            &digest,
+            quel_core::approval_now_unix(),
+        )
+    }
+
     pub fn is_action_auto_allowed_for_thread(
         &self,
         thread_id: &str,
         kind: &PendingActionKind,
     ) -> bool {
-        if self.thread_allowlist_allows(thread_id, kind) {
-            return true;
-        }
-        self.session_allowlist
-            .is_allowed(self.permission_mode, kind)
+        let bot_handle = thread_id
+            .strip_prefix("direct:")
+            .or_else(|| thread_id.strip_prefix("dm:"))
+            .map(str::to_string)
+            .or_else(|| self.resolved_active_bot())
+            .unwrap_or_else(|| "@bot".into());
+        self.is_action_auto_allowed_for_thread_for_bot(thread_id, &bot_handle, kind)
     }
 
+    pub fn is_action_auto_allowed_for_thread_for_bot(
+        &self,
+        thread_id: &str,
+        bot_handle: &str,
+        kind: &PendingActionKind,
+    ) -> bool {
+        if matches!(kind, PendingActionKind::CreatePrivilegedBot { .. }) {
+            return false;
+        }
+        let effective_mode = self.effective_permission_mode_for_bot(bot_handle);
+        let (allow_edits, allow_shell) = self.bot_powers_for_handle(bot_handle);
+        match kind {
+            PendingActionKind::FileEdit { .. } => {
+                if !allow_edits || effective_mode == PermissionMode::Plan {
+                    return false;
+                }
+                if matches!(
+                    effective_mode,
+                    PermissionMode::AutoAcceptEdits | PermissionMode::FullAccess
+                ) {
+                    return true;
+                }
+            }
+            PendingActionKind::ShellCommand { .. } => {
+                if !allow_shell || effective_mode == PermissionMode::Plan {
+                    return false;
+                }
+                if effective_mode == PermissionMode::FullAccess {
+                    return true;
+                }
+            }
+            PendingActionKind::WardenEgressBlocked { .. } => {}
+            PendingActionKind::CreatePrivilegedBot { .. } => return false,
+        }
+        self.thread_allowlist_allows_for_bot(thread_id, bot_handle, kind)
+    }
+
+    #[cfg(test)]
     fn thread_allowlist_allows(&self, thread_id: &str, kind: &PendingActionKind) -> bool {
+        let bot_handle = thread_id
+            .strip_prefix("direct:")
+            .or_else(|| thread_id.strip_prefix("dm:"))
+            .map(str::to_string)
+            .or_else(|| self.resolved_active_bot())
+            .unwrap_or_else(|| "@bot".into());
+        self.thread_allowlist_allows_for_bot(thread_id, &bot_handle, kind)
+    }
+
+    fn thread_allowlist_allows_for_bot(
+        &self,
+        thread_id: &str,
+        bot_handle: &str,
+        kind: &PendingActionKind,
+    ) -> bool {
         let Some(list) = self.thread_allowlists.get(thread_id) else {
             return false;
         };
-        match kind {
-            PendingActionKind::ShellCommand { command } => list.matches_command(command),
-            PendingActionKind::WardenEgressBlocked { host, .. } => list.matches_domain(host),
-            _ => false,
-        }
+        let Some(ctx) = self.approval_scope_context_for(thread_id, bot_handle, kind) else {
+            return false;
+        };
+        list.check_grant(&ctx, quel_core::approval_now_unix())
+            .is_authorized()
     }
 
     pub fn thread_allowlist_mut(&mut self, thread_id: &str) -> &mut ThreadApprovalAllowlist {
@@ -4531,10 +5125,13 @@ impl App {
             .or_insert_with(|| ThreadApprovalAllowlist::new(thread_id))
     }
 
-    pub fn persist_thread_allowlist(&self, thread_id: &str) {
+    pub fn persist_thread_allowlist(&self, thread_id: &str) -> Result<(), String> {
         if let (Some(store), Some(list)) = (&self.store, self.thread_allowlists.get(thread_id)) {
-            let _ = store.save_thread_approval_allowlist(list);
+            store
+                .save_thread_approval_allowlist(list)
+                .map_err(|e| e.to_string())?;
         }
+        Ok(())
     }
 
     pub fn clear_thread_allowlist(&mut self, thread_id: &str) {
@@ -4545,7 +5142,7 @@ impl App {
     }
 
     /// Request per-action approval inline in the chat stream if not auto-allowed by the active
-    /// `PermissionMode` or `SessionAllowlist`. Returns `true` if immediately allowed.
+    /// `PermissionMode` or scoped durable thread grant. Returns `true` if immediately allowed.
     pub fn request_action_approval(
         &mut self,
         thread_id: String,
@@ -4558,13 +5155,14 @@ impl App {
             let loaded = store.load_thread_approval_allowlist(&thread_id);
             self.thread_allowlists.insert(thread_id.clone(), loaded);
         }
-        if self.is_action_auto_allowed_for_thread(&thread_id, &kind) {
+        if self.is_action_auto_allowed_for_thread_for_bot(&thread_id, &bot_handle, &kind) {
             return true;
         }
         let card = PendingActionApproval {
             thread_id,
             bot_handle,
             kind,
+            state: quel_core::ApprovalExecutionState::PendingApproval,
             selected: 0,
         };
         self.enqueue_action_approval(card);
@@ -4572,6 +5170,9 @@ impl App {
     }
 
     fn enqueue_action_approval(&mut self, card: PendingActionApproval) {
+        if !card.state.is_blocking_gate() {
+            return;
+        }
         let duplicate = self
             .pending_action_approval
             .as_ref()
@@ -4601,28 +5202,6 @@ impl App {
             .pop_front()
             .or_else(|| self.pending_egress_queue.pop_front());
         self.sync_needs_you_osc();
-    }
-
-    pub(super) fn maybe_enqueue_plainchunks_manual_approval(
-        &mut self,
-        thread_id: &str,
-        bot_handle: &str,
-        runtime: &str,
-        prompt: &str,
-    ) {
-        if self.permission_mode != PermissionMode::Manual {
-            return;
-        }
-        let plain = runtime_descriptor(runtime)
-            .map(|d| d.stream_mode == StreamMode::PlainChunks)
-            .unwrap_or(false);
-        if !plain {
-            return;
-        }
-        let Some(kind) = guarded_action_from_prompt(prompt) else {
-            return;
-        };
-        let _ = self.request_action_approval(thread_id.to_string(), bot_handle.to_string(), kind);
     }
 
     /// Capture an interactive question emitted by a headless CLI (`opencode` `question`,
@@ -4683,6 +5262,7 @@ impl App {
                 project_key,
                 retry_request,
             },
+            state: quel_core::ApprovalExecutionState::PendingApproval,
             selected: 0,
         };
         if let Some(existing) = &self.pending_action_approval {
@@ -4747,7 +5327,11 @@ impl App {
     }
 
     pub fn begin_reject_with_reason(&mut self) {
-        if self.pending_action_approval.is_some() {
+        if self
+            .pending_action_approval
+            .as_ref()
+            .is_some_and(|c| c.state.is_blocking_gate())
+        {
             self.approval_reject_reason = Some(String::new());
             self.state.status_toast =
                 Some("Reject reason (optional) · Enter to send · n again to skip".into());
@@ -4828,6 +5412,14 @@ impl App {
         };
         self.approval_reject_reason = None;
         self.approval_diff_open = false;
+        if !card.state.is_blocking_gate() {
+            if choice >= 3 && self.has_running_turn_in_thread(&card.thread_id) {
+                self.cancel_thread_turn(&card.thread_id);
+            }
+            self.promote_next_action_approval();
+            self.sync_needs_you_osc();
+            return;
+        }
         if let PendingActionKind::WardenEgressBlocked {
             host,
             runtime,
@@ -4855,29 +5447,55 @@ impl App {
                 }
                 2 => {
                     let thread_id = card.thread_id.clone();
-                    let added = self
-                        .thread_allowlist_mut(&thread_id)
-                        .add_egress_domain(&host);
-                    if added {
-                        self.persist_thread_allowlist(&thread_id);
+                    let egress_kind = PendingActionKind::WardenEgressBlocked {
+                        host: host.clone(),
+                        runtime: runtime.clone(),
+                        project_key: project_key.clone(),
+                        retry_request: None,
+                    };
+                    let mut granted_id = None;
+                    if let Some(ctx) =
+                        self.approval_scope_context_for(&thread_id, &card.bot_handle, &egress_kind)
+                        && let Ok(grant) = self.thread_allowlist_mut(&thread_id).grant_scoped(
+                            &ctx,
+                            "user approved egress host for thread",
+                            quel_core::DEFAULT_SCOPED_GRANT_TTL_SECS,
+                            quel_core::approval_now_unix(),
+                        )
+                    {
+                        granted_id = Some(grant.approval_id);
                     }
-                    if self.has_running_turn_in_thread(&card.thread_id) {
-                        self.cancel_thread_turn(&card.thread_id);
-                    }
-                    if let Some((req, mode)) = retry_request {
-                        self.append_retry_placeholder(&req.thread_id, &req.bot_handle);
-                        self.dispatch_prepared_turn_with_extra_hosts(
-                            *req,
-                            mode,
-                            std::slice::from_ref(&host),
-                        );
+                    let persist_err = if granted_id.is_some() {
+                        self.persist_thread_allowlist(&thread_id).err()
+                    } else {
+                        Some("could not bind egress grant to active workspace/policy".into())
+                    };
+                    if let Some(err) = persist_err {
+                        if let Some(id) = granted_id {
+                            self.thread_allowlist_mut(&thread_id).revoke_grant(&id);
+                        }
                         self.state.status_toast = Some(format!(
-                            "Allowed `{host}` in this thread ({runtime}) — retrying turn"
+                            "Failed to persist scoped grant for `{host}` (kept blocked): {err}"
                         ));
                     } else {
-                        self.state.status_toast = Some(format!(
-                            "Allowed `{host}` in this thread only ({runtime} · {project_key})"
-                        ));
+                        if self.has_running_turn_in_thread(&card.thread_id) {
+                            self.cancel_thread_turn(&card.thread_id);
+                        }
+                        if let Some((req, mode)) = retry_request {
+                            self.append_retry_placeholder(&req.thread_id, &req.bot_handle);
+                            self.dispatch_prepared_turn_with_extra_hosts(
+                                *req,
+                                mode,
+                                std::slice::from_ref(&host),
+                            );
+                            self.state.status_toast = Some(format!(
+                                "Allowed `{host}` in this thread ({runtime} · expires in 8h) — retrying turn"
+                            ));
+                        } else {
+                            self.state.status_toast = Some(format!(
+                                "Allowed `{host}` in this thread only ({runtime} · {project_key} · expires in 8h)"
+                            ));
+                        }
                     }
                 }
                 _ => {
@@ -4978,18 +5596,41 @@ impl App {
                 }
                 PendingActionKind::ShellCommand { command } => {
                     let thread_id = card.thread_id.clone();
-                    if self
-                        .thread_allowlist_mut(&thread_id)
-                        .add_command_prefix(command)
-                    {
-                        self.persist_thread_allowlist(&thread_id);
-                        let prefix = command_prefix_for_allowlist(command).unwrap_or_default();
-                        self.state.status_toast =
-                            Some(format!("Allowlisted `{prefix}` in this thread only"));
-                    } else {
-                        self.state.status_toast = Some(
+                    let scope_ctx =
+                        self.approval_scope_context_for(&thread_id, &card.bot_handle, &card.kind);
+                    let grant_res = scope_ctx
+                        .ok_or_else(|| {
+                            "could not bind shell grant to active workspace/policy".to_string()
+                        })
+                        .and_then(|ctx| {
+                            self.thread_allowlist_mut(&thread_id).grant_scoped(
+                                &ctx,
+                                "user approved command prefix for thread",
+                                quel_core::DEFAULT_SCOPED_GRANT_TTL_SECS,
+                                quel_core::approval_now_unix(),
+                            )
+                        });
+                    match grant_res {
+                        Ok(grant) => {
+                            if let Err(err) = self.persist_thread_allowlist(&thread_id) {
+                                self.thread_allowlist_mut(&thread_id)
+                                    .revoke_grant(&grant.approval_id);
+                                self.state.status_toast = Some(format!(
+                                    "Failed to persist scoped grant (not saved): {err}"
+                                ));
+                            } else {
+                                let prefix = command_prefix_for_allowlist(command)
+                                    .unwrap_or(grant.normalized_target);
+                                self.state.status_toast = Some(format!(
+                                    "Allowlisted `{prefix}` in this thread only (expires in 8h)"
+                                ));
+                            }
+                        }
+                        Err(_) => {
+                            self.state.status_toast = Some(
                                 "Allowed once (destructive/chained commands are not wildcard-allowlisted)".into(),
                             );
+                        }
                     }
                 }
                 PendingActionKind::CreatePrivilegedBot { .. }
@@ -5222,6 +5863,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn runtime_scope_unknown_and_reviewer_never_inherit_builder_grants() {
+        let app = App::new_demo();
+        let cwd = std::env::temp_dir().join("synthetic-workspace");
+        for (handle, mode) in [
+            ("@missing-fixture", PermissionMode::FullAccess),
+            ("@reviewer", PermissionMode::FullAccess),
+            ("@builder", PermissionMode::Plan),
+        ] {
+            let (_, policy) = app.sandbox_inputs_for(handle, &cwd, "fixture", mode, &[]);
+            assert!(policy.read_paths.contains(&cwd));
+            assert!(policy.write_paths.is_empty() && !policy.run_shell);
+        }
+    }
+
+    #[test]
     fn reviewer_effective_permission_is_plan_even_with_global_full_access() {
         let mut app = App::new_demo();
         app.set_permission_mode(PermissionMode::FullAccess);
@@ -5235,6 +5891,7 @@ mod tests {
         app.active_bot = Some("@reviewer".into());
         assert_eq!(app.effective_permission_mode(), PermissionMode::Plan);
         assert_eq!(app.effective_permission_mode().badge_label(), "⏸ plan");
+        assert!(app.git_permit(true).is_none());
         app.state.screen = Screen::DirectChat {
             bot_handle: "@builder".into(),
         };
@@ -5278,9 +5935,9 @@ mod tests {
         assert_eq!(w.handle, "@growth");
         assert_eq!(w.role(), BotRole::GrowthBot);
 
-        // Advance through wizard steps and confirm spawn
+        // Advance through streamlined 3-step wizard (Name -> Avatar -> Warden) and spawn
         let before = app.state.bots.len();
-        app.wizard.as_mut().unwrap().step = 7;
+        app.wizard.as_mut().unwrap().step = 2;
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(app.state.bots.len(), before + 1);
         assert!(app.state.bots.iter().any(|b| b.handle == "@growth"));
@@ -5430,6 +6087,36 @@ mod tests {
     }
 
     #[test]
+    fn mouse_drag_at_top_edge_auto_scrolls_and_copies_scrolled_lines() {
+        let mut app = App::new();
+        app.state.screen = Screen::TeamChat;
+        let main_r = ratatui::layout::Rect::new(24, 2, 80, 5);
+        app.main_rect.set(Some(main_r));
+        app.last_max_scroll.set(10);
+        app.auto_follow = false;
+        app.main_scroll = 5;
+        app.last_chat_scroll_y.set(5);
+        *app.chat_wrapped_plain_lines.borrow_mut() =
+            (0..15).map(|i| format!("Line {i:02} content")).collect();
+
+        // Start drag at end of visible row 4 (doc line 5 + 2 = 7)
+        assert!(app.handle_mouse_click(40, 4));
+        // Drag to top edge (row == main_r.y) -> auto-scrolls up!
+        assert!(app.handle_mouse_drag(24, 2));
+        assert!(app.main_scroll < 5, "dragging at top edge must scroll up");
+        assert!(app.drag_edge_scroll_active());
+        assert!(app.tick_drag_auto_scroll());
+        // Release mouse at top edge -> copies across scrolled range
+        assert!(app.handle_mouse_up(24, 2));
+        let copied = app.pending_clipboard_copy.take().expect("copied text");
+        assert!(
+            copied.contains("Line 03"),
+            "missing scrolled line: {copied}"
+        );
+        assert!(copied.contains("Line 07"), "missing anchor line: {copied}");
+    }
+
+    #[test]
     fn mouse_drag_selection_copies_clean_main_pane_text() {
         let mut app = App::new();
         let main_r = ratatui::layout::Rect::new(24, 1, 80, 20);
@@ -5519,6 +6206,67 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(!app.connect.mcp_search_active);
         assert!(app.connect.mcp_search.is_empty());
+
+        // Press 3 -> GPU & Colab (10), f cycles tier filter; Press 4 -> Brains & CLIs
+        app.handle_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE));
+        assert_eq!(app.connect.tab, ConnectTab::GpuColab);
+        app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+        assert_eq!(
+            app.connect.gpu_tier_filter,
+            Some(quel_core::GpuProviderTier::Free)
+        );
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(app.connect.gpu_cursor, 1);
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('4'), KeyModifiers::NONE));
+        assert_eq!(app.connect.tab, ConnectTab::BrainsClis);
+    }
+
+    #[test]
+    fn phase5_density_toggle_and_mcp_inspector_side_panel_work() {
+        let mut app = App::new();
+        app.state.screen = Screen::TeamChat;
+        assert_eq!(app.card_density, CardDensity::Cards);
+
+        app.execute_slash_command("/density compact");
+        assert_eq!(app.card_density, CardDensity::Compact);
+        app.execute_slash_command("/density cards");
+        assert_eq!(app.card_density, CardDensity::Cards);
+
+        app.state.team_messages.push(ChatMessage {
+            sender: "Researcher".into(),
+            handle: "@researcher".into(),
+            timestamp: "12:00".into(),
+            body: "Checked your inbox.".into(),
+            thinking: None,
+            thinking_expanded: false,
+            tool_calls: vec![ToolCallRecord {
+                name: "mcp__gmail__search_messages".into(),
+                summary: r#"{"threads":[{"subject":"Invoice #42","from":"billing@stripe.com"}]}"#
+                    .into(),
+                ok: Some(true),
+                duration_ms: Some(120),
+            }],
+            duration_ms: Some(300),
+            ask_card: None,
+            is_user: false,
+        });
+        app.focus = FocusPane::Main;
+        app.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
+        assert!(matches!(
+            app.side_panel,
+            Some(RightSidePanel::McpInspector(_))
+        ));
+
+        // Toggle raw JSON with 'r' and close with Esc
+        app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+        if let Some(RightSidePanel::McpInspector(ref mcp)) = app.side_panel {
+            assert!(mcp.show_raw_json);
+        } else {
+            panic!("expected McpInspector panel");
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.side_panel.is_none());
     }
 
     #[test]
@@ -5579,8 +6327,8 @@ mod tests {
         let mut app = App::new();
         app.open_wizard(Some("@imagegen"));
 
-        // Step 2 (Identity): paste into name, handle, worktree
-        app.wizard.as_mut().unwrap().step = 1;
+        // Step 1 (Name / @Handle / Worktree): paste into name and worktree
+        assert_eq!(app.wizard.as_ref().unwrap().step, 0);
         app.wizard.as_mut().unwrap().field_focus = 0;
         app.wizard.as_mut().unwrap().name.clear();
         app.handle_paste("Image Director");
@@ -5592,16 +6340,6 @@ mod tests {
         assert_eq!(
             app.wizard.as_ref().unwrap().worktree,
             "/home/abullah/Projects/Axiom"
-        );
-
-        // Step 3 (Rules): Ctrl+U clears starter text, then multi-line paste preserves newlines
-        app.wizard.as_mut().unwrap().step = 2;
-        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
-        assert!(app.wizard.as_ref().unwrap().instructions.is_empty());
-        app.handle_paste("Line 1 rule\nLine 2 rule");
-        assert_eq!(
-            app.wizard.as_ref().unwrap().instructions,
-            "Line 1 rule\nLine 2 rule"
         );
     }
 
@@ -6491,7 +7229,6 @@ mod tests {
 
         // Char('1') immediately resolves option 1 from Composer.
         app.permission_mode = PermissionMode::Manual;
-        app.session_allowlist.allow_edits = false;
         assert!(!app.request_action_approval(
             "direct:@builder".into(),
             "@builder".into(),
@@ -6679,7 +7416,7 @@ mod tests {
         assert!(app.wizard.is_some());
         {
             let w = app.wizard.as_mut().unwrap();
-            w.step = 6; // 7. Avatar tab
+            w.step = 1; // 2. Avatar step
         }
         // Down selects next preset
         app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
@@ -6691,9 +7428,9 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Char('★'), KeyModifiers::NONE));
         assert_eq!(app.wizard.as_ref().unwrap().avatar, "★");
 
-        // Advance to Spawn (step 7) and confirm
+        // Advance to Warden & Spawn (step 2) and confirm
         app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
-        assert_eq!(app.wizard.as_ref().unwrap().step, 7);
+        assert_eq!(app.wizard.as_ref().unwrap().step, 2);
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         let spawned = app
             .state
@@ -6851,6 +7588,7 @@ mod tests {
             kind: PendingActionKind::ShellCommand {
                 command: "cargo test".into(),
             },
+            state: quel_core::ApprovalExecutionState::PendingApproval,
             selected: 0,
         });
         assert!(
@@ -8472,6 +9210,7 @@ mod tests {
             kind: PendingActionKind::ShellCommand {
                 command: "cargo test".into(),
             },
+            state: quel_core::ApprovalExecutionState::PendingApproval,
             selected: 0,
         });
         app.pending_egress_queue.push_back(PendingActionApproval {
@@ -8483,6 +9222,7 @@ mod tests {
                 project_key: proj,
                 retry_request: None,
             },
+            state: quel_core::ApprovalExecutionState::PendingApproval,
             selected: 0,
         });
 
@@ -8517,6 +9257,7 @@ mod tests {
             kind: PendingActionKind::ShellCommand {
                 command: "cargo test".into(),
             },
+            state: quel_core::ApprovalExecutionState::PendingApproval,
             selected: 0,
         });
         let before = app.needs_you_count();
@@ -8531,6 +9272,7 @@ mod tests {
             kind: PendingActionKind::ShellCommand {
                 command: "git status".into(),
             },
+            state: quel_core::ApprovalExecutionState::PendingApproval,
             selected: 0,
         });
         app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
@@ -8588,7 +9330,8 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
         assert!(app.board_diff_open);
         app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
-        assert!(app.needs_you_count() < with_merge);
+        // A task pointing at the project itself has no verified preview.
+        assert_eq!(app.needs_you_count(), with_merge);
     }
 
     #[test]
@@ -8619,6 +9362,7 @@ mod tests {
                     PermissionMode::Manual,
                 )),
             },
+            state: quel_core::ApprovalExecutionState::PendingApproval,
             selected: 0,
         });
         app.focus = FocusPane::Main;
@@ -8880,6 +9624,7 @@ mod tests {
             kind: PendingActionKind::ShellCommand {
                 command: String::new(),
             },
+            state: quel_core::ApprovalExecutionState::PendingApproval,
             selected: 0,
         };
         let risk = risk_card_for_pending(&card);
@@ -9399,6 +10144,435 @@ mod tests {
         );
         assert!(app.active_project_dir().join(".quel/progress.md").exists());
         assert_eq!(app.workspace_threads.len(), thread_count_before);
+    }
+
+    #[test]
+    fn observational_tool_started_never_creates_pending_approval_gate_across_all_modes() {
+        for mode in [
+            PermissionMode::Plan,
+            PermissionMode::Manual,
+            PermissionMode::AutoAcceptEdits,
+            PermissionMode::FullAccess,
+        ] {
+            let (mut app, _rx) = live_app_two_bots();
+            app.permission_mode = mode;
+            app.open_direct_chat("@bot1");
+            let tid = app.active_thread_key_for_bot("@bot1");
+            let (turn_id, cancel) = app.allocate_turn_token();
+            app.thread_runs.insert(
+                turn_id,
+                ThreadRunState::new("claude".into(), None, false)
+                    .with_target(tid.clone(), "@bot1", None)
+                    .bind_turn(turn_id, cancel),
+            );
+
+            app.record_tool_started_for_turn(turn_id, &tid, "bash".into(), "cargo test".into());
+            app.record_tool_started_for_turn(
+                turn_id,
+                &tid,
+                "edit_file".into(),
+                "src/lib.rs".into(),
+            );
+
+            assert!(
+                app.pending_action_approval.is_none(),
+                "observational ToolStarted in {mode:?} must never create a pending approval gate"
+            );
+            assert!(app.pending_action_queue.is_empty());
+            assert_eq!(app.needs_you_count(), 0);
+            let notice = app
+                .thread_runs
+                .get(&turn_id)
+                .and_then(|r| r.observational_tool.as_ref())
+                .expect("observational running status must be recorded");
+            assert_eq!(notice.state, quel_core::ApprovalExecutionState::Running);
+            assert!(notice.supports_cancel);
+
+            app.record_tool_finished_for_turn(
+                turn_id,
+                &tid,
+                "edit_file".into(),
+                true,
+                "edited".into(),
+            );
+            assert!(
+                app.thread_runs
+                    .get(&turn_id)
+                    .and_then(|r| r.observational_tool.as_ref())
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_and_stale_tool_events_do_not_resurrect_runs_or_notices() {
+        let (mut app, _rx) = live_app_two_bots();
+        app.open_direct_chat("@bot1");
+        let tid = app.active_thread_key_for_bot("@bot1");
+        let (turn_id, cancel) = app.allocate_turn_token();
+        app.thread_runs.insert(
+            turn_id,
+            ThreadRunState::new("claude".into(), None, false)
+                .with_target(tid.clone(), "@bot1", None)
+                .bind_turn(turn_id, cancel),
+        );
+
+        // Duplicate ToolStarted events deduplicate cleanly.
+        app.record_tool_started_for_turn(turn_id, &tid, "bash".into(), "echo ok".into());
+        app.record_tool_started_for_turn(turn_id, &tid, "bash".into(), "echo ok".into());
+        assert_eq!(app.thread_runs.get(&turn_id).unwrap().tool_calls.len(), 1);
+
+        // Cancel the turn; stale events arriving afterward must be ignored.
+        assert!(app.cancel_thread_turn(&tid));
+        assert!(!app.thread_runs.contains_key(&turn_id));
+        app.record_tool_started_for_turn(turn_id, &tid, "bash".into(), "late event".into());
+        app.record_tool_finished_for_turn(turn_id, &tid, "bash".into(), true, "late".into());
+        assert!(
+            !app.thread_runs.contains_key(&turn_id),
+            "stale tool event must not resurrect a cancelled turn"
+        );
+        assert!(app.pending_action_approval.is_none());
+    }
+
+    #[test]
+    fn plainchunks_manual_mode_does_not_enqueue_fake_approval_card_and_non_blocking_guard_holds() {
+        let (mut app, mut rx) = live_app_two_bots();
+        app.permission_mode = PermissionMode::Manual;
+        app.state.bots[0].runtime = "kiro".into();
+        app.state.bots[0].provider = "kiro".into();
+        app.open_direct_chat("@bot1");
+
+        app.send_chat_message("please run cargo test".into());
+        assert!(
+            app.pending_action_approval.is_none(),
+            "PlainChunks CLI in Manual mode must not enqueue a misleading pre-dispatch approval card"
+        );
+        assert!(rx.try_recv().is_ok());
+
+        // Defense-in-depth: enqueue_action_approval rejects non-blocking states.
+        app.enqueue_action_approval(PendingActionApproval {
+            thread_id: "direct:@bot1".into(),
+            bot_handle: "@bot1".into(),
+            kind: PendingActionKind::ShellCommand {
+                command: "cargo test".into(),
+            },
+            state: quel_core::ApprovalExecutionState::Running,
+            selected: 0,
+        });
+        assert!(app.pending_action_approval.is_none());
+
+        // Defense-in-depth: resolving a non-blocking card never mutates allowlists.
+        app.pending_action_approval = Some(PendingActionApproval {
+            thread_id: "direct:@bot1".into(),
+            bot_handle: "@bot1".into(),
+            kind: PendingActionKind::ShellCommand {
+                command: "cargo test".into(),
+            },
+            state: quel_core::ApprovalExecutionState::Unsupported,
+            selected: 1,
+        });
+        app.resolve_inline_action_approval(2);
+        assert!(app.pending_action_approval.is_none());
+        assert!(
+            !app.thread_allowlist_allows(
+                "direct:@bot1",
+                &PendingActionKind::ShellCommand {
+                    command: "cargo test".into(),
+                }
+            ),
+            "non-blocking card must never mutate thread allowlists"
+        );
+    }
+
+    #[test]
+    fn cancelling_observational_turn_preserves_unrelated_thread_and_restart_drops_unapproved_bot() {
+        let dir = std::env::temp_dir().join(format!("quel-restart-{}", uuid_like()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("quel.db");
+        let store = quel_core::QuelStore::open(&db_path).expect("open store");
+        let (tx, _rx) = mpsc::channel(128);
+        let mut app = App::new_live(store, tx.clone());
+        app.first_run_setup = false;
+        app.state.bots = vec![
+            test_bot("@bot1", BotRole::CodingBuilder),
+            test_bot("@bot2", BotRole::CodingBuilder),
+        ];
+
+        // Start observational running tool on @bot1 and unrelated turn + gate on @bot2.
+        app.open_direct_chat("@bot1");
+        let t1 = app.focused_thread_id().expect("focused thread for @bot1");
+        let t2 = "direct:@bot2".to_string();
+        assert_ne!(t1, t2);
+        let (id1, c1) = app.allocate_turn_token();
+        let (id2, c2) = app.allocate_turn_token();
+        app.thread_runs.insert(
+            id1,
+            ThreadRunState::new("claude".into(), None, false)
+                .with_target(t1.clone(), "@bot1", None)
+                .bind_turn(id1, c1.clone()),
+        );
+        app.thread_runs.insert(
+            id2,
+            ThreadRunState::new("claude".into(), None, false)
+                .with_target(t2.clone(), "@bot2", None)
+                .bind_turn(id2, c2.clone()),
+        );
+        app.record_tool_started_for_turn(id1, &t1, "bash".into(), "sleep 5".into());
+
+        // Queue a genuine CreatePrivilegedBot gate on @bot2 (not yet approved).
+        let priv_reply = "[[QUEL_CREATE_BOT: {\"name\":\"Unapproved\",\"handle\":\"@unapproved\",\"role\":\"CodingBuilder\",\"powers\":{\"read_repo\":true,\"edit_worktree\":true,\"run_shell\":true}}]]";
+        app.finish_stream_turn_for_turn(id2, &t2, priv_reply.into(), "claude/sonnet");
+        assert!(!app.state.bots.iter().any(|b| b.handle == "@unapproved"));
+        assert!(matches!(
+            app.pending_action_approval
+                .as_ref()
+                .map(|c| (&c.kind, c.state)),
+            Some((
+                PendingActionKind::CreatePrivilegedBot { .. },
+                quel_core::ApprovalExecutionState::PendingApproval
+            ))
+        ));
+
+        // Esc on @bot1 cancels @bot1's observational run without touching @bot2's pending gate.
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(c1.is_cancelled());
+        assert!(!c2.is_cancelled());
+        assert!(app.pending_action_approval.is_some());
+
+        // Simulate restart: reopened App has zero unapproved bot persisted and no stale gate.
+        drop(app);
+        let reopened_store = quel_core::QuelStore::open(&db_path).expect("reopen store");
+        let restarted = App::new_live(reopened_store, tx);
+        assert!(
+            !restarted
+                .state
+                .bots
+                .iter()
+                .any(|b| b.handle == "@unapproved"),
+            "unapproved privileged bot must never be persisted across restart"
+        );
+        assert!(restarted.pending_action_approval.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sandbox_inputs_for_enforces_manual_auto_and_full_access_ceilings() {
+        let app = App::new_demo();
+        let cwd = std::env::temp_dir().join("synthetic-manual-ceiling");
+
+        let (_, plan_pol) =
+            app.sandbox_inputs_for("@builder", &cwd, "claude", PermissionMode::Plan, &[]);
+        assert!(plan_pol.write_paths.is_empty() && !plan_pol.run_shell);
+
+        let (_, manual_pol) =
+            app.sandbox_inputs_for("@builder", &cwd, "claude", PermissionMode::Manual, &[]);
+        assert!(
+            manual_pol.write_paths.is_empty() && !manual_pol.run_shell,
+            "Manual mode must never silently grant write or shell powers on external CLIs"
+        );
+
+        let (_, auto_pol) = app.sandbox_inputs_for(
+            "@builder",
+            &cwd,
+            "claude",
+            PermissionMode::AutoAcceptEdits,
+            &[],
+        );
+        assert!(auto_pol.write_paths.contains(&cwd) && !auto_pol.run_shell);
+
+        let (_, full_pol) =
+            app.sandbox_inputs_for("@builder", &cwd, "claude", PermissionMode::FullAccess, &[]);
+        assert!(full_pol.write_paths.contains(&cwd) && full_pol.run_shell);
+
+        // Non-blocking card cannot enter reject-reason input mode.
+        let mut app = App::new_demo();
+        app.pending_action_approval = Some(PendingActionApproval {
+            thread_id: "direct:@builder".into(),
+            bot_handle: "@builder".into(),
+            kind: PendingActionKind::ShellCommand {
+                command: "echo test".into(),
+            },
+            state: quel_core::ApprovalExecutionState::Running,
+            selected: 0,
+        });
+        app.begin_reject_with_reason();
+        assert!(app.approval_reject_reason.is_none());
+    }
+
+    #[test]
+    fn durable_grants_survive_restart_and_compaction_without_cross_thread_or_workspace_leakage() {
+        let dir = std::env::temp_dir().join(format!("quel-durable-{}", uuid_like()));
+        let ws_a = dir.join("ws_a");
+        let ws_b = dir.join("ws_b");
+        std::fs::create_dir_all(&ws_a).unwrap();
+        std::fs::create_dir_all(&ws_b).unwrap();
+        let db_path = dir.join("quel.db");
+
+        let (tx, _rx) = mpsc::channel(128);
+        let store = quel_core::QuelStore::open(&db_path).unwrap();
+        let bot1 = test_bot("@bot1", BotRole::CodingBuilder);
+        let bot2 = test_bot("@bot2", BotRole::CodingBuilder);
+        store.save_bot(&bot1, "").unwrap();
+        store.save_bot(&bot2, "").unwrap();
+        let mut app = App::new_live(store, tx.clone());
+        app.first_run_setup = false;
+        app.permission_mode = PermissionMode::Manual;
+        app.state.projects[0].path = ws_a.to_string_lossy().into_owned();
+        app.open_direct_chat("@bot1");
+        let tid1 = app.active_thread_key_for_bot("@bot1");
+
+        // Grant `cargo test` in thread 1 via [a] (choice 2).
+        assert!(!app.request_action_approval(
+            tid1.clone(),
+            "@bot1".into(),
+            PendingActionKind::ShellCommand {
+                command: "cargo test --workspace".into(),
+            },
+        ));
+        app.resolve_inline_action_approval(2);
+        let key = quel_core::thread_approval_allowlist_kv_key(&tid1);
+        assert!(
+            app.store
+                .as_ref()
+                .unwrap()
+                .get_setting(&key)
+                .unwrap()
+                .is_some(),
+            "grant must be persisted in SQLite immediately after resolve_inline_action_approval(2); toast={:?}",
+            app.state.status_toast
+        );
+
+        // Same thread + workspace + bot + mode succeeds without duplicate prompt.
+        assert!(app.request_action_approval(
+            tid1.clone(),
+            "@bot1".into(),
+            PendingActionKind::ShellCommand {
+                command: "cargo test -p quel-core".into(),
+            },
+        ));
+
+        // Sibling thread (@bot2) MUST NOT inherit the grant (no global session_allowlist leak).
+        assert!(!app.is_action_auto_allowed_for_thread_for_bot(
+            "direct:@bot2",
+            "@bot2",
+            &PendingActionKind::ShellCommand {
+                command: "cargo test -p quel-core".into(),
+            },
+        ));
+
+        // Switching to Plan mode MUST block even the previously granted command.
+        app.permission_mode = PermissionMode::Plan;
+        assert!(!app.is_action_auto_allowed_for_thread_for_bot(
+            &tid1,
+            "@bot1",
+            &PendingActionKind::ShellCommand {
+                command: "cargo test -p quel-core".into(),
+            },
+        ));
+        app.permission_mode = PermissionMode::Manual;
+
+        // Switching active workspace to ws_b MUST NOT inherit ws_a's grant!
+        app.state.projects[0].path = ws_b.to_string_lossy().into_owned();
+        assert!(!app.is_action_auto_allowed_for_thread_for_bot(
+            &tid1,
+            "@bot1",
+            &PendingActionKind::ShellCommand {
+                command: "cargo test -p quel-core".into(),
+            },
+        ));
+        app.state.projects[0].path = ws_a.to_string_lossy().into_owned();
+
+        // Compacting the thread preserves the valid durable grant!
+        app.execute_slash_command("/thread compact 4");
+        assert!(app.is_action_auto_allowed_for_thread_for_bot(
+            &tid1,
+            "@bot1",
+            &PendingActionKind::ShellCommand {
+                command: "cargo test -p quel-core".into(),
+            },
+        ));
+
+        // Grant a thread-scoped egress host in tid1 and verify active_thread_egress_hosts isolation.
+        app.record_warden_egress_blocked(0, &tid1, "docs.rs".into());
+        app.resolve_inline_action_approval(2);
+        let key = quel_core::thread_approval_allowlist_kv_key(&tid1);
+        assert!(
+            app.store
+                .as_ref()
+                .unwrap()
+                .get_setting(&key)
+                .unwrap()
+                .is_some(),
+            "grant must be persisted in SQLite immediately after resolve_inline_action_approval(2); toast={:?}",
+            app.state.status_toast
+        );
+        let hosts_t1 =
+            app.active_thread_egress_hosts(&tid1, &ws_a, "@bot1", PermissionMode::Manual);
+        assert!(hosts_t1.contains(&"docs.rs".to_string()));
+        assert!(
+            app.active_thread_egress_hosts("direct:@bot2", &ws_a, "@bot2", PermissionMode::Manual)
+                .is_empty()
+        );
+        assert!(
+            app.active_thread_egress_hosts(&tid1, &ws_b, "@bot1", PermissionMode::Manual)
+                .is_empty()
+        );
+
+        // Simulated restart: reopened App reloads valid durable grants from SQLite!
+        drop(app);
+        let reopened = quel_core::QuelStore::open(&db_path).unwrap();
+        let mut restarted = App::new_live(reopened, tx);
+        restarted.first_run_setup = false;
+        restarted.permission_mode = PermissionMode::Manual;
+        restarted.state.projects[0].path = ws_a.to_string_lossy().into_owned();
+        restarted.state.bots = vec![
+            test_bot("@bot1", BotRole::CodingBuilder),
+            test_bot("@bot2", BotRole::CodingBuilder),
+        ];
+        // Verify persisted egress grant is loaded directly from SQLite before any in-memory lookup.
+        assert!(
+            restarted
+                .active_thread_egress_hosts(&tid1, &ws_a, "@bot1", PermissionMode::Manual)
+                .contains(&"docs.rs".to_string())
+        );
+        assert!(
+            restarted
+                .active_thread_egress_hosts("direct:@bot2", &ws_a, "@bot2", PermissionMode::Manual)
+                .is_empty()
+        );
+        assert!(
+            restarted
+                .active_thread_egress_hosts(&tid1, &ws_b, "@bot1", PermissionMode::Manual)
+                .is_empty()
+        );
+        let probe_kind = PendingActionKind::ShellCommand {
+            command: "cargo test -p quel-tui".into(),
+        };
+        let raw_after = restarted
+            .store
+            .as_ref()
+            .unwrap()
+            .get_setting(&quel_core::thread_approval_allowlist_kv_key(&tid1));
+        let loaded_after = restarted
+            .store
+            .as_ref()
+            .unwrap()
+            .load_thread_approval_allowlist(&tid1);
+        let ctx_after = restarted.approval_scope_context_for(&tid1, "@bot1", &probe_kind);
+        assert!(
+            restarted.request_action_approval(tid1.clone(), "@bot1".into(), probe_kind),
+            "restarted must authorize persisted grant; raw={raw_after:?}, loaded={loaded_after:?}, ctx={ctx_after:?}"
+        );
+        assert!(!restarted.is_action_auto_allowed_for_thread_for_bot(
+            "direct:@bot2",
+            "@bot2",
+            &PendingActionKind::ShellCommand {
+                command: "cargo test -p quel-tui".into(),
+            },
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn uuid_like() -> String {

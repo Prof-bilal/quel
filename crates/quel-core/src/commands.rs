@@ -154,7 +154,7 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         name: "/agent",
         aliases: &[],
         args_hint: "[@handle]",
-        description: "Launch the 6-step bot creation wizard",
+        description: "Launch the 3-step bot creation wizard (Name, Avatar, Warden)",
         group: CommandGroup::AgentsMedia,
         destructive: false,
         opens_modal: false,

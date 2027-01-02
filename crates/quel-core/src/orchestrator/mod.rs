@@ -1,9 +1,11 @@
+mod contained_git;
 pub mod delegation;
 pub mod merge;
 pub mod mission;
 pub mod onboarding;
 pub mod review;
 pub mod split;
+pub mod verifier;
 
 pub use merge::{MergePreview, execute_merge, preview_merge};
 pub use review::{
@@ -29,4 +31,7 @@ pub use onboarding::{
     ProjectScanSummary, build_charter_status_context, build_kickoff_prompt,
     build_proactive_first_message, parse_ask_card_from_reply, scan_project_readonly,
     scan_project_readonly_light,
+};
+pub use verifier::{
+    VerificationVerdict, audit_research_citations, build_ops_dry_run_plan, verify_coding_turn,
 };

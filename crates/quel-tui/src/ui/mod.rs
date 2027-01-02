@@ -5,6 +5,7 @@ pub mod markdown;
 pub mod phase1;
 pub mod phase3;
 pub mod phase4;
+pub mod side_panel;
 pub mod subagents;
 pub mod wizard;
 
@@ -33,9 +34,51 @@ pub fn render(frame: &mut Frame, app: &App) {
 
     let workspace = root[1];
     let show_left = app.sidebar_open && workspace.width >= 80;
-    let show_threads = app.threads_sidebar_visible(workspace.width) && workspace.width >= 100;
+    let show_side_panel = app.side_panel.is_some() && workspace.width >= 90;
+    let show_threads =
+        !show_side_panel && app.threads_sidebar_visible(workspace.width) && workspace.width >= 100;
     let left_w = App::left_sidebar_width(workspace.width);
-    let center_card = if show_left && show_threads {
+    let side_panel_w = ((workspace.width as u32 * 40) / 100).clamp(34, 68) as u16;
+    let center_card = if show_left && show_side_panel {
+        let body = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([
+                Constraint::Length(left_w),
+                Constraint::Length(1),
+                Constraint::Min(30),
+                Constraint::Length(1),
+                Constraint::Length(side_panel_w),
+            ])
+            .split(workspace);
+        app.sidebar_rect.set(Some(body[0]));
+        app.threads_sidebar_rect.set(None);
+        app.side_panel_rect.set(Some(body[4]));
+        clear_threads_hitboxes(app);
+        render_sidebar(frame, app, body[0]);
+        if let Some(panel) = &app.side_panel {
+            side_panel::render_side_panel(frame, app, panel, body[4]);
+        }
+        body[2]
+    } else if show_side_panel {
+        let body = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([
+                Constraint::Min(30),
+                Constraint::Length(1),
+                Constraint::Length(side_panel_w),
+            ])
+            .split(workspace);
+        app.sidebar_rect.set(None);
+        app.threads_sidebar_rect.set(None);
+        app.side_panel_rect.set(Some(body[2]));
+        clear_sidebar_hitboxes(app);
+        clear_threads_hitboxes(app);
+        if let Some(panel) = &app.side_panel {
+            side_panel::render_side_panel(frame, app, panel, body[2]);
+        }
+        body[0]
+    } else if show_left && show_threads {
+        app.side_panel_rect.set(None);
         let body = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([
@@ -52,6 +95,7 @@ pub fn render(frame: &mut Frame, app: &App) {
         render_threads_sidebar(frame, app, body[4]);
         body[2]
     } else if show_left {
+        app.side_panel_rect.set(None);
         let body = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([
@@ -66,6 +110,7 @@ pub fn render(frame: &mut Frame, app: &App) {
         render_sidebar(frame, app, body[0]);
         body[2]
     } else if show_threads {
+        app.side_panel_rect.set(None);
         let body = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([
@@ -82,6 +127,7 @@ pub fn render(frame: &mut Frame, app: &App) {
     } else {
         app.sidebar_rect.set(None);
         app.threads_sidebar_rect.set(None);
+        app.side_panel_rect.set(None);
         clear_sidebar_hitboxes(app);
         clear_threads_hitboxes(app);
         workspace
@@ -257,19 +303,21 @@ fn capture_main_pane_and_highlight_selection(frame: &mut Frame, app: &App, main_
     }
     let buf = frame.buffer_mut();
     let mut lines = Vec::with_capacity(main_rect.height as usize);
-    let sel_norm = app
+    let cur_scroll = app.last_chat_scroll_y.get() as usize;
+    let sel_doc = app
         .mouse_selection
         .filter(|s| s.is_non_empty())
-        .map(|s| s.normalized());
+        .map(|s| s.normalized_doc(main_rect.y));
 
     for row in main_rect.y..main_rect.y.saturating_add(main_rect.height) {
+        let doc_row = cur_scroll + row.saturating_sub(main_rect.y) as usize;
         let mut line = String::with_capacity(main_rect.width as usize);
         for col in main_rect.x..main_rect.x.saturating_add(main_rect.width) {
             if let Some(cell) = buf.cell_mut((col, row)) {
                 line.push_str(cell.symbol());
-                if let Some(((r0, c0), (r1, c1))) = sel_norm {
-                    let in_sel = (row > r0 || (row == r0 && col >= c0))
-                        && (row < r1 || (row == r1 && col <= c1));
+                if let Some(((r0, c0), (r1, c1))) = sel_doc {
+                    let in_sel = (doc_row > r0 || (doc_row == r0 && col >= c0))
+                        && (doc_row < r1 || (doc_row == r1 && col <= c1));
                     if in_sel {
                         cell.set_style(
                             Style::default()
@@ -349,6 +397,12 @@ fn render_top_bar(frame: &mut Frame, app: &App, area: Rect) {
             theme::amber_bold(),
         ));
     }
+    if let Some(prev) = &app.preview_server {
+        right_spans.push(Span::styled(
+            format!("● :{} (/preview)  ", prev.port),
+            theme::emerald_style().add_modifier(Modifier::BOLD),
+        ));
+    }
     if app.warden_ready == Some(false) {
         right_spans.push(Span::styled(
             format!("{}  ", quel_core::UNSANDBOXED_BANNER),
@@ -369,6 +423,17 @@ fn render_top_bar(frame: &mut Frame, app: &App, area: Rect) {
         right_spans.push(Span::styled(format!("{p}% cache  "), theme::muted_style()));
     } else {
         right_spans.push(Span::styled("—% cache  ", theme::muted_style()));
+    }
+    if app.session_tokens_used > 0 {
+        let tok_label = if app.session_tokens_used >= 1_000 {
+            format!("{:.1}k tok", app.session_tokens_used as f64 / 1000.0)
+        } else {
+            format!("{} tok", app.session_tokens_used)
+        };
+        right_spans.push(Span::styled(
+            format!("{tok_label} · ${:.3}  ", app.session_cost_usd),
+            theme::amber_bold(),
+        ));
     }
     if app.is_busy() {
         let (rt, elapsed) = app.active_run_summary();
@@ -630,6 +695,7 @@ fn render_bot_card(
         return;
     }
     let is_working = app.is_bot_working(handle);
+    let queued_status = app.queued_bot_status(handle);
     let is_unread = app.is_bot_unread(handle);
     let rss = bot_obj.map_or(0.0, |b| b.rss_mib);
     let provider = bot_obj
@@ -649,7 +715,9 @@ fn render_bot_card(
     } else {
         String::new()
     };
-    if is_working {
+    if let Some((pos, reason)) = queued_status {
+        meta = format!("⏳ Queued #{pos} ({reason})");
+    } else if is_working {
         meta = format!("{} Working · {meta}", app.spinner_glyph());
     } else if is_unread {
         meta = if meta.is_empty() {
@@ -657,12 +725,21 @@ fn render_bot_card(
         } else {
             format!("unread · {meta}")
         };
-    }
-    if rss > 0.0 {
+    } else if pool == PoolState::Warm {
         meta = if meta.is_empty() {
-            format!("{rss:.0} MiB")
+            "Warm idle".into()
         } else {
-            format!("{meta} · {rss:.0} MiB")
+            format!("Warm idle · {meta}")
+        };
+    }
+    let mem_badge = app
+        .bot_memory_badge(handle)
+        .or_else(|| (rss > 0.0).then(|| format!("{rss:.0} MiB")));
+    if let Some(badge) = mem_badge {
+        meta = if meta.is_empty() {
+            badge
+        } else {
+            format!("{meta} · {badge}")
         };
     }
     if meta.is_empty() {
@@ -1727,6 +1804,7 @@ pub fn bot_avatar_color(bot: &quel_core::Bot) -> ratatui::style::Color {
             quel_core::BotRole::GrowthBot => Color::Rgb(0xF4, 0x72, 0xB6),
             quel_core::BotRole::ResearchRea => theme::PROMPT_BLUE,
             quel_core::BotRole::Reviewer => theme::EMERALD,
+            quel_core::BotRole::OpsEngineer => Color::Rgb(0xA7, 0x8B, 0xFA),
             quel_core::BotRole::Custom => theme::PRIMARY,
         },
     }

@@ -1,0 +1,12 @@
+[Slice]
+Description=Quel concurrent coding/research agent pool (up to 15 agents on 8 GiB)
+MemoryAccounting=yes
+CPUAccounting=yes
+IOAccounting=yes
+TasksAccounting=yes
+MemoryHigh=2048M
+MemoryMax=2560M
+MemorySwapMax=1536M
+CPUWeight=100
+IOWeight=100
+TasksMax=512

@@ -108,6 +108,16 @@ fn scan_worktree_secrets_bundle(worktree: &Path) -> (SecretScan, Vec<PathBuf>) {
         &mut deny_masks,
         &mut budget,
     );
+    // F4: Mask `.git/config` whenever it embeds remote tokens (`https://user:token@...` or `ghp_`).
+    let git_config = root.join(".git").join("config");
+    if git_config.is_file()
+        && let Ok(raw) = std::fs::read_to_string(&git_config)
+        && git_config_has_embedded_secret(&raw)
+        && let Ok(canon) = std::fs::canonicalize(&git_config)
+    {
+        scan.extra_masks.push(canon.clone());
+        deny_masks.push(canon);
+    }
     scan.extra_masks.sort();
     scan.extra_masks.dedup();
     deny_masks.sort();
@@ -133,6 +143,31 @@ pub fn clear_secret_scan_cache() {
     if let Ok(mut cache) = SCAN_CACHE.write() {
         cache.clear();
     }
+}
+
+/// F4: Detect embedded credentials inside `.git/config` (`https://user:token@...`, `ghp_`, `oauth2:`).
+fn git_config_has_embedded_secret(raw: &str) -> bool {
+    for line in raw.lines() {
+        let lower = line.trim().to_ascii_lowercase();
+        if lower.contains("ghp_")
+            || lower.contains("gho_")
+            || lower.contains("glpat-")
+            || lower.contains("oauth2:")
+            || lower.contains("x-access-token:")
+        {
+            return true;
+        }
+        if let Some(pos) = lower.find("://") {
+            let after_scheme = &lower[pos + 3..];
+            if let Some(at) = after_scheme.find('@') {
+                let auth = &after_scheme[..at];
+                if auth.contains(':') && !auth.contains('/') {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn walk(
@@ -525,35 +560,43 @@ mod tests {
 // ---- Consolidated OS keychain secret store (moved from crate::secrets) ----
 use crate::traits::{SecretBackendKind, SecretError, SecretStore};
 use async_trait::async_trait;
-use std::sync::Arc;
 use zeroize::Zeroizing;
 
 const SERVICE_NAME: &str = "dev.quel.secrets";
 
-/// OS Keychain secret store backed by `keyring` + `zeroize::Zeroizing<String>`,
-/// with deterministic fallback to session-only RAM storage when headless / D-Bus locked.
+/// Persistent credentials are never cached. RAM storage requires explicit selection.
 pub struct KeychainSecretStore {
     backend: SecretBackendKind,
-    ram_fallback: Arc<RwLock<HashMap<String, Zeroizing<String>>>>,
+    session: RwLock<HashMap<String, Zeroizing<String>>>,
 }
 
 impl KeychainSecretStore {
     pub fn new() -> Self {
-        let probe_ok = keyring::Entry::new(SERVICE_NAME, "__quel_probe__").is_ok();
         Self {
-            backend: if probe_ok {
-                SecretBackendKind::OsKeychain
-            } else {
-                SecretBackendKind::SessionRamOnly
-            },
-            ram_fallback: Arc::new(RwLock::new(HashMap::new())),
+            backend: SecretBackendKind::OsKeychain,
+            session: RwLock::default(),
         }
+    }
+
+    // Store initialization can connect to D-Bus, so do it on the blocking pool too.
+    async fn with_entry<T: Send + 'static>(
+        alias: &str,
+        operation: impl FnOnce(keyring::Entry) -> keyring::Result<T> + Send + 'static,
+    ) -> Result<T, SecretError> {
+        let alias = alias.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let entry = keyring::Entry::new(SERVICE_NAME, &alias)
+                .map_err(|_| SecretError::Unavailable("keychain initialization failed".into()))?;
+            operation(entry).map_err(|_| SecretError::Storage("keychain operation failed".into()))
+        })
+        .await
+        .map_err(|_| SecretError::Storage("keychain worker failed".into()))?
     }
 
     pub fn session_ram_only() -> Self {
         Self {
             backend: SecretBackendKind::SessionRamOnly,
-            ram_fallback: Arc::new(RwLock::new(HashMap::new())),
+            session: RwLock::default(),
         }
     }
 }
@@ -567,67 +610,46 @@ impl Default for KeychainSecretStore {
 #[async_trait]
 impl SecretStore for KeychainSecretStore {
     async fn get(&self, alias: &str) -> Result<Option<Zeroizing<String>>, SecretError> {
-        {
-            let guard = self.ram_fallback.read().unwrap_or_else(|e| e.into_inner());
-            if let Some(cached) = guard.get(alias) {
-                return Ok(Some(cached.clone()));
-            }
+        if self.backend == SecretBackendKind::SessionRamOnly {
+            return Ok(self
+                .session
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(alias)
+                .cloned());
         }
-        if self.backend == SecretBackendKind::OsKeychain {
-            let alias_owned = alias.to_string();
-            let res = tokio::task::spawn_blocking(move || {
-                let entry = keyring::Entry::new(SERVICE_NAME, &alias_owned)
-                    .map_err(|e| SecretError::Unavailable(e.to_string()))?;
-                match entry.get_password() {
-                    Ok(pw) => Ok(Some(Zeroizing::new(pw))),
-                    Err(keyring::Error::NoEntry) => Ok(None),
-                    Err(e) => Err(SecretError::Unavailable(e.to_string())),
-                }
-            })
-            .await
-            .map_err(|e| SecretError::Storage(e.to_string()))?;
-
-            if let Ok(Some(found)) = res {
-                let mut guard = self.ram_fallback.write().unwrap_or_else(|e| e.into_inner());
-                guard.insert(alias.to_string(), found.clone());
-                return Ok(Some(found));
-            }
-        }
-        Ok(None)
+        Self::with_entry(alias, |entry| match entry.get_password() {
+            Ok(password) => Ok(Some(Zeroizing::new(password))),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(error) => Err(error),
+        })
+        .await
     }
 
     async fn set(&self, alias: &str, secret: Zeroizing<String>) -> Result<(), SecretError> {
-        // Always update in-memory zeroizing cache so immediate reads & UI status reflect it cleanly
-        {
-            let mut guard = self.ram_fallback.write().unwrap_or_else(|e| e.into_inner());
-            guard.insert(alias.to_string(), secret.clone());
+        if self.backend == SecretBackendKind::SessionRamOnly {
+            self.session
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(alias.to_owned(), secret);
+            return Ok(());
         }
-        if self.backend == SecretBackendKind::OsKeychain {
-            let alias_owned = alias.to_string();
-            let sec_clone = secret.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                if let Ok(entry) = keyring::Entry::new(SERVICE_NAME, &alias_owned) {
-                    let _ = entry.set_password(&sec_clone);
-                }
-            })
-            .await;
-        }
-        Ok(())
+        Self::with_entry(alias, move |entry| entry.set_password(&secret)).await
     }
 
     async fn delete(&self, alias: &str) -> Result<(), SecretError> {
-        if self.backend == SecretBackendKind::OsKeychain {
-            let alias_owned = alias.to_string();
-            let _ = tokio::task::spawn_blocking(move || {
-                if let Ok(entry) = keyring::Entry::new(SERVICE_NAME, &alias_owned) {
-                    let _ = entry.delete_credential();
-                }
-            })
-            .await;
+        if self.backend == SecretBackendKind::SessionRamOnly {
+            self.session
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(alias);
+            return Ok(());
         }
-        let mut guard = self.ram_fallback.write().unwrap_or_else(|e| e.into_inner());
-        guard.remove(alias);
-        Ok(())
+        Self::with_entry(alias, |entry| match entry.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(error) => Err(error),
+        })
+        .await
     }
 
     fn backend_kind(&self) -> SecretBackendKind {
