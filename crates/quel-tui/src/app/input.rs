@@ -2860,7 +2860,7 @@ impl App {
             KeyCode::Char('m') => self.merge_selected_board_worktree(),
             KeyCode::Char('x') => self.abort_selected_board_worker(),
             KeyCode::Char('d') => {
-                self.board_diff_open = !self.board_diff_open;
+                self.toggle_board_preview();
                 self.board_diff_scroll = 0;
             }
             _ => {}

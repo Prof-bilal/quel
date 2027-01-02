@@ -1,3 +1,4 @@
+mod contained_git;
 pub mod delegation;
 pub mod merge;
 pub mod mission;

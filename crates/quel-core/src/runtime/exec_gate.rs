@@ -269,6 +269,21 @@ impl HeavyExecGate {
             }
         };
 
+        Ok(self.record_permit(permit, bot_handle, command))
+    }
+
+    /// Synchronous UI callers must never wait behind an active build.
+    pub fn try_git_permit(&self) -> Option<HeavyExecPermit> {
+        let permit = self.sem.clone().try_acquire_owned().ok()?;
+        Some(self.record_permit(permit, "quel", "contained git"))
+    }
+
+    fn record_permit(
+        &self,
+        permit: OwnedSemaphorePermit,
+        bot_handle: &str,
+        command: &str,
+    ) -> HeavyExecPermit {
         let holder_id = NEXT_HOLDER_ID.fetch_add(1, Ordering::SeqCst);
         let holder = HeavyExecHolder {
             id: holder_id,
@@ -287,12 +302,12 @@ impl HeavyExecGate {
             max_slots: self.max_slots,
         };
 
-        Ok(HeavyExecPermit {
+        HeavyExecPermit {
             holder_id,
             holders: self.holders.clone(),
             _permit: permit,
             acquired,
-        })
+        }
     }
 
     fn build_waiting_snapshot(&self) -> HeavyExecWaiting {

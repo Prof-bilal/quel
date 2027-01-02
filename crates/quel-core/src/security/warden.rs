@@ -1356,93 +1356,229 @@ fn collect_git_hook_targets(worktree: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
 /// persistent host-side git hooks (`W-03`, `F2`).
 #[derive(Debug, Clone, Default)]
 pub struct GitHookSnapshot {
-    tracked: HashMap<PathBuf, Option<Vec<u8>>>,
-    hook_dirs: Vec<PathBuf>,
-    config_files: Vec<PathBuf>,
+    dirs: Vec<HookDirectory>,
+    missing: Vec<PathBuf>,
+    pointers: Vec<(PathBuf, Vec<u8>)>,
+}
+
+#[derive(Debug, Clone)]
+struct HookDirectory {
+    path: PathBuf,
+    handle: std::sync::Arc<std::fs::File>,
+    config_only: bool,
+    restore: bool,
+    skipped: std::collections::HashSet<std::ffi::OsString>,
+    files: HashMap<std::ffi::OsString, (Vec<u8>, std::fs::Permissions)>,
+}
+
+impl HookDirectory {
+    fn pinned(&self) -> PathBuf {
+        use std::os::fd::AsRawFd;
+        PathBuf::from(format!("/proc/self/fd/{}", self.handle.as_raw_fd()))
+    }
+    fn names(&self) -> std::io::Result<Vec<std::ffi::OsString>> {
+        if self.config_only {
+            return Ok(vec!["config".into()]);
+        }
+        // A custom hooksPath can name an ordinary source directory. Only
+        // Git's hook entry points are candidates for integrity restoration.
+        std::fs::read_dir(self.pinned())?
+            .map(|entry| entry.map(|e| e.file_name()))
+            .filter(|entry| {
+                entry.as_ref().map_or(true, |name| {
+                    matches!(
+                        name.to_str(),
+                        Some(
+                            "applypatch-msg"
+                                | "pre-applypatch"
+                                | "post-applypatch"
+                                | "pre-commit"
+                                | "pre-merge-commit"
+                                | "prepare-commit-msg"
+                                | "commit-msg"
+                                | "post-commit"
+                                | "pre-rebase"
+                                | "post-checkout"
+                                | "post-merge"
+                                | "pre-push"
+                                | "pre-receive"
+                                | "update"
+                                | "proc-receive"
+                                | "post-receive"
+                                | "post-update"
+                                | "reference-transaction"
+                                | "push-to-checkout"
+                                | "pre-auto-gc"
+                                | "post-rewrite"
+                                | "sendemail-validate"
+                                | "fsmonitor-watchman"
+                                | "p4-changelist"
+                                | "p4-prepare-changelist"
+                                | "p4-post-changelist"
+                                | "p4-pre-submit"
+                                | "post-index-change"
+                        )
+                    )
+                })
+            })
+            .collect()
+    }
+    fn capture(path: PathBuf, config_only: bool) -> Option<Self> {
+        if path.canonicalize().ok()? != path || !path.is_dir() {
+            return None;
+        }
+        let handle = std::sync::Arc::new(std::fs::File::open(&path).ok()?);
+        let mut dir = Self {
+            path,
+            handle,
+            config_only,
+            restore: config_only,
+            skipped: Default::default(),
+            files: HashMap::new(),
+        };
+        if dir.pinned().canonicalize().ok()? != dir.path {
+            return None;
+        }
+        for name in dir.names().ok()? {
+            let file = dir.pinned().join(&name);
+            if config_only && !file.try_exists().ok()? && !file.is_symlink() {
+                continue;
+            }
+            let m = file.symlink_metadata().ok()?;
+            if !m.is_file() {
+                dir.skipped.insert(name);
+                continue;
+            }
+            dir.files
+                .insert(name, (std::fs::read(file).ok()?, m.permissions()));
+        }
+        Some(dir)
+    }
 }
 
 impl GitHookSnapshot {
     pub fn capture(worktree: &Path) -> Self {
-        let mut tracked = HashMap::new();
-        let (hook_dirs, config_files) = collect_git_hook_targets(worktree);
-        for dir in &hook_dirs {
-            if let Ok(entries) = std::fs::read_dir(dir) {
-                for entry in entries.flatten() {
-                    let p = entry.path();
-                    if p.is_file() {
-                        tracked.insert(p.clone(), std::fs::read(&p).ok());
-                    }
+        let (hooks, configs) = collect_git_hook_targets(worktree);
+        let mut snapshot = Self::default();
+        let dot = worktree.join(".git");
+        if dot.is_file() {
+            let Some(admin) = configs.first().and_then(|p| p.parent()) else {
+                return snapshot;
+            };
+            if admin
+                .parent()
+                .and_then(Path::parent)
+                .and_then(Path::file_name)
+                != Some(".git".as_ref())
+                || admin.parent().and_then(Path::file_name) != Some("worktrees".as_ref())
+                || std::fs::read_to_string(admin.join("gitdir"))
+                    .ok()
+                    .as_deref()
+                    != Some(&format!("{}\n", dot.display()))
+                || std::fs::read_to_string(admin.join("commondir"))
+                    .ok()
+                    .as_deref()
+                    != Some("../..\n")
+            {
+                return snapshot;
+            }
+            for path in [dot, admin.join("gitdir"), admin.join("commondir")] {
+                if path.is_symlink() {
+                    return Self::default();
                 }
+                let Ok(bytes) = std::fs::read(&path) else {
+                    return Self::default();
+                };
+                snapshot.pointers.push((path, bytes));
             }
+        } else if dot.is_symlink() {
+            return snapshot;
         }
-        for cfg in &config_files {
-            if cfg.is_file() {
-                tracked.insert(cfg.clone(), std::fs::read(cfg).ok());
+        for path in hooks {
+            if !path.starts_with(worktree)
+                && !configs.iter().any(|c| c.with_file_name("hooks") == path)
+            {
+                continue;
+            }
+            if let Some(mut dir) = HookDirectory::capture(path.clone(), false) {
+                dir.restore = configs.iter().any(|c| c.with_file_name("hooks") == path)
+                    || (path != worktree
+                        && path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                            matches!(n, ".husky" | ".githooks") || n.ends_with("-hooks")
+                        }));
+                snapshot.dirs.push(dir);
             } else {
-                tracked.insert(cfg.clone(), None);
+                snapshot.missing.push(path);
             }
         }
-        Self {
-            tracked,
-            hook_dirs,
-            config_files,
+        for cfg in configs {
+            if let Some(dir) = HookDirectory::capture(cfg.parent().unwrap().into(), true) {
+                snapshot.dirs.push(dir);
+            }
         }
+        snapshot
     }
 
-    /// Check for newly added or modified hook/config files under standard & linked-worktree
-    /// git dirs, `core.hooksPath`, and `.husky`. Restores modified/created hook files and returns
-    /// a list of tampered paths (if any).
-    pub fn verify_and_restore(&self, worktree: &Path) -> Vec<PathBuf> {
-        let mut tampered = Vec::new();
-        let (live_dirs, live_cfgs) = collect_git_hook_targets(worktree);
-        let mut all_dirs = self.hook_dirs.clone();
-        for d in live_dirs {
-            if !all_dirs.contains(&d) {
-                all_dirs.push(d);
+    /// Never derive restore destinations from post-turn repository metadata.
+    /// Pin parent directories and replace entries atomically, including hard links.
+    pub fn verify_and_restore(&self, _worktree: &Path) -> Vec<PathBuf> {
+        use std::io::Write;
+        let mut changed = Vec::new();
+        for path in &self.missing {
+            if path.symlink_metadata().is_ok() {
+                changed.push(path.clone());
             }
         }
-        let mut all_cfgs = self.config_files.clone();
-        for c in live_cfgs {
-            if !all_cfgs.contains(&c) {
-                all_cfgs.push(c);
+        for (path, bytes) in &self.pointers {
+            if path.is_symlink() || std::fs::read(path).as_ref().ok() != Some(bytes) {
+                changed.push(path.clone());
             }
         }
-
-        for dir in &all_dirs {
-            if let Ok(entries) = std::fs::read_dir(dir) {
-                for entry in entries.flatten() {
-                    let p = entry.path();
-                    if !p.is_file() {
+        for dir in &self.dirs {
+            let pinned = dir.pinned();
+            if pinned.canonicalize().ok().as_ref() != Some(&dir.path)
+                || dir.path.canonicalize().ok().as_ref() != Some(&dir.path)
+            {
+                changed.push(dir.path.clone());
+                continue;
+            }
+            let Ok(mut names) = dir.names() else {
+                changed.push(dir.path.clone());
+                continue;
+            };
+            names.extend(dir.files.keys().cloned());
+            names.sort();
+            names.dedup();
+            for name in names {
+                if dir.skipped.contains(&name) {
+                    continue;
+                }
+                let file = pinned.join(&name);
+                if let Some((bytes, mode)) = dir.files.get(&name) {
+                    if file
+                        .symlink_metadata()
+                        .is_ok_and(|m| m.is_file() && m.permissions() == *mode)
+                        && std::fs::read(&file).as_ref().ok() == Some(bytes)
+                    {
                         continue;
                     }
-                    match self.tracked.get(&p) {
-                        Some(Some(orig)) if std::fs::read(&p).ok().as_ref() != Some(orig) => {
-                            let _ = std::fs::write(&p, orig);
-                            tampered.push(p);
-                        }
-                        None => {
-                            let _ = std::fs::remove_file(&p);
-                            tampered.push(p);
-                        }
-                        _ => {}
+                    changed.push(dir.path.join(name));
+                    if dir.restore
+                        && let Ok(mut tmp) = tempfile::NamedTempFile::new_in(&pinned)
+                        && tmp.write_all(bytes).is_ok()
+                        && tmp.as_file().set_permissions(mode.clone()).is_ok()
+                    {
+                        let _ = tmp.persist(file);
+                    }
+                } else if file.symlink_metadata().is_ok() {
+                    changed.push(dir.path.join(name));
+                    if dir.restore {
+                        let _ = std::fs::remove_file(file);
                     }
                 }
             }
         }
-        for cfg in &all_cfgs {
-            match self.tracked.get(cfg) {
-                Some(Some(orig)) if std::fs::read(cfg).ok().as_ref() != Some(orig) => {
-                    let _ = std::fs::write(cfg, orig);
-                    tampered.push(cfg.clone());
-                }
-                Some(None) | None if cfg.is_file() => {
-                    let _ = std::fs::remove_file(cfg);
-                    tampered.push(cfg.clone());
-                }
-                _ => {}
-            }
-        }
-        tampered
+        changed
     }
 }
 
@@ -2685,8 +2821,22 @@ mod tests {
         )
         .unwrap();
 
+        std::fs::write(
+            wt_git.join("gitdir"),
+            format!("{}/.git\n", wt_dir.display()),
+        )
+        .unwrap();
         let snap = GitHookSnapshot::capture(&wt_dir);
 
+        let outside = base.join("unrelated");
+        std::fs::create_dir_all(outside.join("hooks")).unwrap();
+        std::fs::write(outside.join("config"), "keep").unwrap();
+        std::fs::write(outside.join("hooks/keep"), "keep").unwrap();
+        std::fs::write(
+            wt_dir.join(".git"),
+            format!("gitdir: {}\n", outside.display()),
+        )
+        .unwrap();
         // Tamper common hooks, custom hooksPath, and common config
         let planted_common = main_git.join("hooks/post-checkout");
         let planted_custom = custom_hooks.join("pre-commit");
@@ -2699,6 +2849,8 @@ mod tests {
             tampered.len() >= 3,
             "expected all 3 tampered files detected, got: {tampered:?}"
         );
+        assert_eq!(std::fs::read(outside.join("config")).unwrap(), b"keep");
+        assert!(outside.join("hooks/keep").exists());
         assert!(!planted_common.exists());
         assert!(!planted_custom.exists());
         let restored_cfg = std::fs::read_to_string(main_git.join("config")).unwrap();

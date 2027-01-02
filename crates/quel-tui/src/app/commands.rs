@@ -862,6 +862,9 @@ impl App {
     pub(super) fn handle_review_command(&mut self, target: &str) {
         self.update_active_abilities_for_turn("/review", Some("/review"));
         let proj = self.active_project_dir();
+        let Some(_permit) = self.git_permit(false) else {
+            return;
+        };
         let report = quel_core::orchestrator::run_review_preflight(&proj, target);
         let (pass, fail, blocked) = report.counts();
         self.state.status_toast = Some(format!(
@@ -872,6 +875,9 @@ impl App {
     }
 
     pub(super) fn handle_merge_command(&mut self, branch: &str) {
+        let Some(_permit) = self.git_permit(true) else {
+            return;
+        };
         let proj = self.active_project_dir();
         match quel_core::orchestrator::execute_merge(&proj, branch) {
             Ok(preview) => {

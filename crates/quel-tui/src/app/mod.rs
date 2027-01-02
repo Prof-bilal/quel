@@ -1538,6 +1538,7 @@ pub struct App {
     pub board_tab: BoardTab,
     pub board_cursor: usize,
     pub board_diff_open: bool,
+    pub board_preview: Option<quel_core::orchestrator::mission::RacePreview>,
     pub board_diff_scroll: u16,
     pub workspace_warden_allow_hosts: std::collections::HashMap<(String, String), Vec<String>>,
     pub synced_models: std::collections::HashMap<String, Vec<String>>,
@@ -1753,6 +1754,7 @@ impl App {
             board_tab: BoardTab::NeedsYou,
             board_cursor: 0,
             board_diff_open: false,
+            board_preview: None,
             board_diff_scroll: 0,
             workspace_warden_allow_hosts: std::collections::HashMap::new(),
             synced_models: std::collections::HashMap::new(),
@@ -2075,6 +2077,7 @@ impl App {
             board_tab: BoardTab::NeedsYou,
             board_cursor: 0,
             board_diff_open: false,
+            board_preview: None,
             board_diff_scroll: 0,
             workspace_warden_allow_hosts: std::collections::HashMap::new(),
             synced_models: std::collections::HashMap::new(),
@@ -3800,7 +3803,7 @@ impl App {
                             bot_handle: task.bot_handle.clone(),
                             kind: BoardItemKind::MergeReview,
                             task_id: Some(task.id.clone()),
-                            diff_stat: self.diff_stat_for_worktree(&task.worktree_path),
+                            diff_stat: self.board_stat(&task.id),
                             test_badge: String::new(),
                         });
                     }
@@ -3884,12 +3887,12 @@ impl App {
                         items.push(BoardItem {
                             id: task.id.clone(),
                             title: format!("{} · {}", task.bot_handle, task.title),
-                            detail: self.diff_stat_for_worktree(&task.worktree_path),
+                            detail: task.worktree_path.clone(),
                             thread_id: task.thread_id.clone(),
                             bot_handle: task.bot_handle.clone(),
                             kind: BoardItemKind::Done,
                             task_id: Some(task.id.clone()),
-                            diff_stat: self.diff_stat_for_worktree(&task.worktree_path),
+                            diff_stat: self.board_stat(&task.id),
                             test_badge: "tests ?".into(),
                         });
                     }
@@ -3914,24 +3917,68 @@ impl App {
         }
     }
 
-    fn diff_stat_for_worktree(&self, worktree: &str) -> String {
-        if worktree.trim().is_empty() {
-            return "no diff".into();
+    fn board_stat(&self, id: &str) -> String {
+        self.board_preview
+            .as_ref()
+            .filter(|p| p.task_id() == id)
+            .map(|p| format!("{} diff lines", p.patch().lines().count()))
+            .unwrap_or_default()
+    }
+
+    fn git_permit(
+        &mut self,
+        write: bool,
+    ) -> Option<quel_core::runtime::exec_gate::HeavyExecPermit> {
+        if write
+            && !self.session_allowlist.is_allowed(
+                self.effective_permission_mode(),
+                &PendingActionKind::FileEdit {
+                    path: self.active_project_dir().display().to_string(),
+                    diff_preview: String::new(),
+                },
+            )
+        {
+            self.state.status_toast = Some("Git mutation requires edit permission".into());
+            return None;
         }
-        let output = std::process::Command::new("git")
-            .args(["diff", "--stat", "--", "."])
-            .current_dir(worktree)
-            .output();
-        match output {
-            Ok(out) if out.status.success() => {
-                let text = String::from_utf8_lossy(&out.stdout);
-                text.lines()
-                    .last()
-                    .map(|l| l.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "clean".into())
+        let permit = quel_core::runtime::exec_gate::global_heavy_exec_gate().try_git_permit();
+        if permit.is_none() {
+            self.state.status_toast = Some("Build slot unavailable".into());
+        }
+        permit
+    }
+
+    fn toggle_board_preview(&mut self) {
+        self.board_preview = None;
+        self.board_diff_open = !self.board_diff_open;
+        self.board_diff_scroll = 0;
+        if !self.board_diff_open {
+            return;
+        }
+        let Some(_permit) = self.git_permit(false) else {
+            return;
+        };
+        let Some(id) = self.selected_board_item().and_then(|item| item.task_id) else {
+            return;
+        };
+        let Some(runner) = self.mission_runner() else {
+            return;
+        };
+        let Ok(tasks) = runner
+            .store
+            .list_mission_tasks_for_project(&runner.project_path)
+        else {
+            return;
+        };
+        let Some(task) = tasks.iter().find(|t| t.id == id) else {
+            return;
+        };
+        match runner.preview_race(&task.mission_id, &id) {
+            Ok(p) => {
+                self.board_preview = Some(p);
+                self.state.status_toast = Some("Review diff · m to merge".into());
             }
-            _ => "diff unavailable".into(),
+            Err(e) => self.state.status_toast = Some(format!("Preview refused: {e}")),
         }
     }
 
@@ -4013,23 +4060,28 @@ impl App {
             return;
         }
         if !self.board_diff_open {
-            self.board_diff_open = true;
-            self.board_diff_scroll = 0;
-            self.state.status_toast = Some("Review unified diff · [m] again to merge".into());
+            self.toggle_board_preview();
             return;
         }
-        if let Some(task_id) = item.task_id.clone() {
-            if self.active_mission_id.is_none()
-                && let Some(store) = &self.store
-                && let Ok(Some(task)) = store
-                    .list_mission_tasks_for_project(&self.active_project_dir().to_string_lossy())
-                    .map(|tasks| tasks.into_iter().find(|t| t.id == task_id))
-            {
-                self.active_mission_id = Some(task.mission_id);
-            }
-            self.split_merge(&task_id);
-        }
         self.board_diff_open = false;
+        let Some(preview) = self
+            .board_preview
+            .take()
+            .filter(|p| Some(p.task_id()) == item.task_id.as_deref())
+        else {
+            self.state.status_toast = Some("Preview required".into());
+            return;
+        };
+        let Some(_permit) = self.git_permit(true) else {
+            return;
+        };
+        let Some(runner) = self.mission_runner() else {
+            return;
+        };
+        self.state.status_toast = Some(match runner.apply_race(preview) {
+            Ok(task) => format!("Merged winner {}", task.title),
+            Err(e) => format!("Merge refused: {e}"),
+        });
         self.sync_needs_you_osc();
     }
 
@@ -4427,6 +4479,9 @@ impl App {
     }
 
     fn run_locked_mission_split(&mut self, tracks: Option<&str>) {
+        let Some(_permit) = self.git_permit(true) else {
+            return;
+        };
         let Some(id) = self.active_mission_id.clone() else {
             self.state.status_toast = Some("Lock a mission before /split".into());
             return;
@@ -4521,6 +4576,9 @@ impl App {
     }
 
     fn split_race(&mut self, goal: &str) {
+        let Some(_permit) = self.git_permit(true) else {
+            return;
+        };
         let Some(id) = self.active_mission_id.clone() else {
             self.state.status_toast = Some("Lock a mission before /split race".into());
             return;
@@ -4617,6 +4675,9 @@ impl App {
     }
 
     fn split_merge(&mut self, winner: &str) {
+        let Some(_permit) = self.git_permit(true) else {
+            return;
+        };
         let Some(id) = self.active_mission_id.clone() else {
             self.state.status_toast = Some("No active mission".into());
             return;
@@ -4646,12 +4707,21 @@ impl App {
     }
 
     fn split_abort(&mut self) {
+        let permit = self.git_permit(true);
         let Some(id) = self.active_mission_id.clone() else {
             self.state.status_toast = Some("No active mission".into());
             return;
         };
         if let Some(runner) = self.mission_runner() {
-            let _ = runner.abort(&id);
+            if let Err(e) = runner.cancel(&id, permit.is_some()) {
+                self.state.status_toast = Some(format!("Cancel failed: {e}"));
+                return;
+            }
+            if let Ok(tasks) = runner.store.list_mission_tasks(&id) {
+                for task in tasks {
+                    self.cancel_thread_turn(&task.thread_id);
+                }
+            }
             self.needs_you_reason = None;
             self.sync_needs_you_osc();
             self.state.status_toast = Some("Mission aborted".into());
@@ -5704,6 +5774,7 @@ mod tests {
         app.active_bot = Some("@reviewer".into());
         assert_eq!(app.effective_permission_mode(), PermissionMode::Plan);
         assert_eq!(app.effective_permission_mode().badge_label(), "⏸ plan");
+        assert!(app.git_permit(true).is_none());
         app.state.screen = Screen::DirectChat {
             bot_handle: "@builder".into(),
         };
@@ -9138,7 +9209,8 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
         assert!(app.board_diff_open);
         app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
-        assert!(app.needs_you_count() < with_merge);
+        // A task pointing at the project itself has no verified preview.
+        assert_eq!(app.needs_you_count(), with_merge);
     }
 
     #[test]

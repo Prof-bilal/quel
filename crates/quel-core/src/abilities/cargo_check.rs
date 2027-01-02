@@ -12,7 +12,7 @@ use std::time::Duration;
 
 // CI release v0.2.0-beta.13. Never execute a project-provided PATH shim, even for doctor.
 const WARDEN_AMD64: &str = "5d8a74766581584cfdc67ad5fabb4166136a6db4f5493f4e3e6951565d10837e";
-fn pinned_runner(private: &Path) -> Result<WardenRunner> {
+pub(crate) fn pinned_runner(private: &Path) -> Result<WardenRunner> {
     let binary = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
         .filter(|p| p.is_absolute())
         .map(|p| p.join("warden"))
