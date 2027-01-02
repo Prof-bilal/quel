@@ -997,6 +997,158 @@ pub const RUNTIME_DESCRIPTORS: &[RuntimeDescriptor] = &[
     },
 ];
 
+/// Truthful classification of how a provider/runtime handles per-tool approvals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderApprovalCapability {
+    /// Execution is genuinely blocked before starting until explicit authorization.
+    GenuinelyGated,
+    /// Provider emits tool events after execution has already started inside Warden;
+    /// the UI cannot hold the tool before execution, only observe status and stop the turn.
+    Observational,
+    /// Provider or transport does not support interactive per-tool approval gating.
+    Unsupported,
+}
+
+impl ProviderApprovalCapability {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::GenuinelyGated => "genuinely_gated",
+            Self::Observational => "observational",
+            Self::Unsupported => "unsupported",
+        }
+    }
+}
+
+/// Per-provider approval enforcement capability and cancellation support.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalCapabilityReport {
+    pub runtime: String,
+    pub capability: ProviderApprovalCapability,
+    pub supports_cancel: bool,
+    pub pre_exec_policy_enforced: bool,
+    pub summary: &'static str,
+}
+
+/// Classify a runtime's approval capability honestly.
+///
+/// External CLIs and pooled daemons execute tools inside the provider process and emit
+/// `ToolStarted` / `tool_call` notifications *after* execution has begun; they are never
+/// reported as `GenuinelyGated` for interactive UI per-tool Approve/Reject cards.
+pub fn approval_capability_for_runtime(runtime: &str) -> ApprovalCapabilityReport {
+    let lower = runtime.trim().to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "tier1" | "tier1-tools" | "quel-tier1" | "quel-controlled"
+    ) {
+        return ApprovalCapabilityReport {
+            runtime: lower,
+            capability: ProviderApprovalCapability::GenuinelyGated,
+            supports_cancel: true,
+            pre_exec_policy_enforced: true,
+            summary: "Quel-controlled operation blocks before execution until explicit authorization",
+        };
+    }
+    if native_http_provider_from_runtime(&lower).is_some() {
+        return ApprovalCapabilityReport {
+            runtime: lower,
+            capability: ProviderApprovalCapability::Unsupported,
+            supports_cancel: true,
+            pre_exec_policy_enforced: true,
+            summary: "Native HTTP text stream executes no local tools; Esc stops the stream",
+        };
+    }
+    if let Some(proto) = pool::DaemonProtocol::for_runtime(&lower) {
+        match proto {
+            pool::DaemonProtocol::AcpJsonRpc => {
+                return ApprovalCapabilityReport {
+                    runtime: lower,
+                    capability: ProviderApprovalCapability::Observational,
+                    supports_cancel: true,
+                    pre_exec_policy_enforced: true,
+                    summary: "ACP enforces permission mode before tool execution; live UI tool events are observational (Esc stops)",
+                };
+            }
+            pool::DaemonProtocol::OpenCodeHttpSse => {
+                return ApprovalCapabilityReport {
+                    runtime: lower,
+                    capability: ProviderApprovalCapability::Observational,
+                    supports_cancel: true,
+                    pre_exec_policy_enforced: true,
+                    summary: "OpenCode daemon emits tool events after start inside Warden; UI is observational (Esc stops)",
+                };
+            }
+            pool::DaemonProtocol::OpenAiCompatHttp => {
+                return ApprovalCapabilityReport {
+                    runtime: lower,
+                    capability: ProviderApprovalCapability::Unsupported,
+                    supports_cancel: true,
+                    pre_exec_policy_enforced: true,
+                    summary: "OpenAI-compatible HTTP daemon lacks per-tool approval protocol; read-only turns fail closed (Esc stops)",
+                };
+            }
+        }
+    }
+    if let Some(desc) = runtime_descriptor(&lower) {
+        if !desc.dispatchable {
+            return ApprovalCapabilityReport {
+                runtime: desc.id.to_string(),
+                capability: ProviderApprovalCapability::Unsupported,
+                supports_cancel: false,
+                pre_exec_policy_enforced: false,
+                summary: "Runtime is not dispatchable in Quel",
+            };
+        }
+        return match desc.stream_mode {
+            StreamMode::JsonLines => ApprovalCapabilityReport {
+                runtime: desc.id.to_string(),
+                capability: ProviderApprovalCapability::Observational,
+                supports_cancel: true,
+                pre_exec_policy_enforced: true,
+                summary: "External CLI emits tool events after starting inside Warden; UI is observational (Esc stops)",
+            },
+            StreamMode::PlainChunks => ApprovalCapabilityReport {
+                runtime: desc.id.to_string(),
+                capability: ProviderApprovalCapability::Unsupported,
+                supports_cancel: true,
+                pre_exec_policy_enforced: true,
+                summary: "Plain-stream CLI lacks per-tool approval events; Warden sandbox and fail-closed read-only apply (Esc stops)",
+            },
+            StreamMode::None => ApprovalCapabilityReport {
+                runtime: desc.id.to_string(),
+                capability: ProviderApprovalCapability::Unsupported,
+                supports_cancel: false,
+                pre_exec_policy_enforced: false,
+                summary: "Runtime has no supported approval or streaming protocol",
+            },
+        };
+    }
+    ApprovalCapabilityReport {
+        runtime: lower,
+        capability: ProviderApprovalCapability::Unsupported,
+        supports_cancel: false,
+        pre_exec_policy_enforced: false,
+        summary: "Unknown runtime; approval gating unsupported",
+    }
+}
+
+/// Complete capability matrix across Quel-controlled tools and all registered runtimes.
+pub fn provider_approval_capability_matrix() -> Vec<ApprovalCapabilityReport> {
+    let mut rows = vec![approval_capability_for_runtime("tier1-tools")];
+    for desc in RUNTIME_DESCRIPTORS {
+        rows.push(approval_capability_for_runtime(desc.id));
+    }
+    for native in [
+        "openai/native",
+        "anthropic/native",
+        "gemini/native",
+        "openrouter/native",
+    ] {
+        rows.push(approval_capability_for_runtime(native));
+    }
+    rows
+}
+
 /// Look up a runtime descriptor by canonical ID or any registered alias (case-insensitive).
 pub fn runtime_descriptor(name_or_alias: &str) -> Option<&'static RuntimeDescriptor> {
     let lower = name_or_alias.trim().to_ascii_lowercase();

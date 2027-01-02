@@ -1146,8 +1146,10 @@ impl App {
         }
 
         // Inline per-action approval card: keyboard-first selector from Main OR Composer.
+        // Only genuinely blocking pre-execution gates bind Approve/Reject keys.
         let card_on_focused_thread = self.pending_action_approval.as_ref().is_some_and(|card| {
-            self.focused_thread_id().as_deref() == Some(card.thread_id.as_str())
+            card.state.is_blocking_gate()
+                && self.focused_thread_id().as_deref() == Some(card.thread_id.as_str())
         });
         if card_on_focused_thread && !self.slash_popup_open {
             let composer_empty = self.composer_text().trim().is_empty();

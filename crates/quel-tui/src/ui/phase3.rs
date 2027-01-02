@@ -175,18 +175,34 @@ pub fn render_approve(frame: &mut Frame, app: &App, area: Rect, focused: bool) {
         chunks[1],
     );
 
-    let actions = Line::from(vec![
-        Span::styled(
-            "  [y] Allow Once   ",
-            theme::emerald_style().add_modifier(Modifier::BOLD),
-        ),
-        Span::styled("  [a] Allow in This Thread   ", theme::amber_bold()),
-        Span::styled(
-            "  [n] Reject   ",
-            theme::coral_style().add_modifier(Modifier::BOLD),
-        ),
-        Span::styled("  [d] Diff", theme::muted_style()),
-    ]);
+    let has_blocking_gate = app
+        .pending_action_approval
+        .as_ref()
+        .is_some_and(|c| c.state.is_blocking_gate())
+        || app
+            .state
+            .approvals
+            .get(app.state.selected_approval)
+            .is_some_and(|a| a.status == ApprovalStatus::Pending);
+    let actions = if has_blocking_gate {
+        Line::from(vec![
+            Span::styled(
+                "  [y] Allow Once   ",
+                theme::emerald_style().add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("  [a] Allow in This Thread   ", theme::amber_bold()),
+            Span::styled(
+                "  [n] Reject   ",
+                theme::coral_style().add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("  [d] Diff", theme::muted_style()),
+        ])
+    } else {
+        Line::from(vec![Span::styled(
+            "  No pending execution gate — observational runs can be stopped with [Esc]",
+            theme::muted_style(),
+        )])
+    };
     frame.render_widget(
         Paragraph::new(actions).block(theme::panel_block("Decision", focused)),
         chunks[2],

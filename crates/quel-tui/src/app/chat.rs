@@ -1139,12 +1139,13 @@ impl App {
                 is_kickoff: false,
             };
 
-            self.maybe_enqueue_plainchunks_manual_approval(
-                &prepared.thread_id,
-                &prepared.bot_handle,
-                &prepared.runtime,
-                &prepared.user_prompt,
-            );
+            if effective_perm == PermissionMode::Manual {
+                let cap = quel_core::approval_capability_for_runtime(&prepared.runtime);
+                if cap.capability != quel_core::ProviderApprovalCapability::GenuinelyGated {
+                    self.state.status_toast =
+                        Some(format!("{}: {}", prepared.runtime, cap.summary));
+                }
+            }
             self.dispatch_prepared_turn(prepared, effective_perm);
             return;
         }
@@ -2035,91 +2036,50 @@ impl App {
         name: String,
         summary: String,
     ) {
-        let lower_name = name.to_lowercase();
-        let maybe_action = if [
-            "edit",
-            "write",
-            "edit_file",
-            "write_file",
-            "patch",
-            "str_replace",
-            "notebook_edit",
-            "apply_patch",
-            "file_edit",
-        ]
-        .iter()
-        .any(|n| lower_name.contains(n))
-        {
-            if summary.trim().is_empty() {
-                None
-            } else {
-                Some(PendingActionKind::FileEdit {
-                    path: summary.clone(),
-                    diff_preview: format!("~ {name} {summary}"),
-                })
-            }
-        } else if [
-            "bash",
-            "shell",
-            "run_command",
-            "exec",
-            "terminal",
-            "execute",
-            "run_shell",
-            "shell_exec",
-            "bash_tool",
-            "command",
-        ]
-        .iter()
-        .any(|n| lower_name.contains(n))
-        {
-            if summary.trim().is_empty() {
-                None
-            } else {
-                Some(PendingActionKind::ShellCommand {
-                    command: summary.clone(),
-                })
-            }
-        } else {
-            None
-        };
-        if let Some(action) = maybe_action {
-            let bot_handle = self
-                .thread_runs
-                .get(&turn_id)
-                .map(|r| r.bot_handle.clone())
-                .filter(|h| !h.is_empty())
-                .or_else(|| {
-                    thread_id
-                        .strip_prefix("direct:")
-                        .or_else(|| thread_id.strip_prefix("dm:"))
-                        .map(str::to_string)
-                })
-                .or_else(|| self.resolved_active_bot())
-                .unwrap_or_else(|| "@bot".into());
-            // F1: External CLIs emit `ToolStarted` *after* starting the tool inside Warden;
-            // the UI card is observational (clearly labeled "running in Warden · Esc stops")
-            // while Warden enforces the OS sandbox boundary and Reject sends a pivot instruction.
-            let _ = self.request_action_approval(thread_id.to_string(), bot_handle, action);
+        // Drop stale events for turns that were already completed or cancelled.
+        if turn_id != 0 && turn_id <= self.turn_seq && !self.active_turn_ids.contains(&turn_id) {
+            return;
         }
 
         let summary =
             quel_core::truncate_utf8_bytes(&summary, quel_core::MAX_CAPTURED_OUTPUT_BYTES);
+        let runtime_id = self
+            .thread_runs
+            .get(&turn_id)
+            .and_then(|r| r.retry_request.as_ref().map(|(req, _)| req.runtime.clone()))
+            .unwrap_or_else(|| self.active_provider.clone());
+        let cap = quel_core::approval_capability_for_runtime(&runtime_id);
         let run = self.thread_runs.entry(turn_id).or_insert_with(|| {
             ThreadRunState::new("agent".into(), None, false).with_target(thread_id, "", None)
         });
-        run.tool_calls.push(ToolCallRecord {
-            name,
-            summary,
-            ok: None,
-            duration_ms: None,
-        });
-        run.tool_started_at.push(std::time::Instant::now());
-        run.set_activity_phase(LiveRunPhase::Tool);
-        if run.tool_calls.len() > 24 {
-            run.tool_calls.remove(0);
-            run.tool_started_at.remove(0);
+        // Deduplicate identical in-flight observational tool notifications.
+        let is_dup = run
+            .tool_calls
+            .last()
+            .is_some_and(|tc| tc.ok.is_none() && tc.name == name && tc.summary == summary);
+        let supports_cancel = cap.supports_cancel && (run.cancel.is_some() || turn_id == 0);
+        if !summary.trim().is_empty() {
+            run.observational_tool = Some(ObservationalToolNotice {
+                tool_name: name.clone(),
+                summary: summary.clone(),
+                state: quel_core::ApprovalExecutionState::Running,
+                supports_cancel,
+            });
         }
+        if !is_dup {
+            run.tool_calls.push(ToolCallRecord {
+                name,
+                summary,
+                ok: None,
+                duration_ms: None,
+            });
+            run.tool_started_at.push(std::time::Instant::now());
+            if run.tool_calls.len() > 24 {
+                run.tool_calls.remove(0);
+                run.tool_started_at.remove(0);
+            }
+        }
+        run.set_activity_phase(LiveRunPhase::Tool);
     }
 
     #[cfg(test)]
@@ -2142,6 +2102,9 @@ impl App {
         ok: bool,
         summary: String,
     ) {
+        if turn_id != 0 && turn_id <= self.turn_seq && !self.active_turn_ids.contains(&turn_id) {
+            return;
+        }
         let summary =
             quel_core::truncate_utf8_bytes(&summary, quel_core::MAX_CAPTURED_OUTPUT_BYTES);
         let run = self.thread_runs.entry(turn_id).or_insert_with(|| {
@@ -2164,7 +2127,7 @@ impl App {
             }
         } else {
             run.tool_calls.push(ToolCallRecord {
-                name,
+                name: name.clone(),
                 summary,
                 ok: Some(ok),
                 duration_ms: Some(0),
@@ -2174,6 +2137,14 @@ impl App {
                 run.tool_calls.remove(0);
                 run.tool_started_at.remove(0);
             }
+        }
+        if run
+            .observational_tool
+            .as_ref()
+            .is_some_and(|n| n.tool_name == name)
+            || run.tool_calls.iter().all(|tc| tc.ok.is_some())
+        {
+            run.observational_tool = None;
         }
         run.refresh_phase();
     }
