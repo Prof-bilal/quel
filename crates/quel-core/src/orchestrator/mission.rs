@@ -557,17 +557,19 @@ git diff --binary --no-ext-diff --no-textconv --no-color --src-prefix=a/ --dst-p
             r#"
 git diff --no-ext-diff --no-textconv --quiet "$2" --
 git diff --cached --no-ext-diff --no-textconv --quiet "$2" --
-git apply --check --index -- "$5"
+git apply --check --index -- "$6"
+verify_link "$3" "$4" "$5"
 test "$(git -C "$3" rev-parse HEAD)" = "$4"
 test "$(git symbolic-ref HEAD)" = "$1"
 test "$(git rev-parse HEAD)" = "$2"
-git apply -- "$5"
+git apply -- "$6"
 "#,
             &[
                 &p.owner.branch,
                 &p.owner.base,
                 &winner.worktree_path,
                 &p.head,
+                &p.owner.link_ids(),
             ],
             Some(&p.patch),
         )?;
@@ -675,12 +677,6 @@ printf '%s\n%s\n' "$branch" "$base"
         );
         let owner = self.owner(t)?;
         ensure!(detached(root, Path::new(&t.worktree_path))? == owner.base);
-        let ids = owner
-            .links
-            .iter()
-            .map(|(dev, ino)| format!("{dev}:{ino}"))
-            .collect::<Vec<_>>()
-            .join(" ");
         run(
             root,
             true,
@@ -692,8 +688,7 @@ status=$(git status --porcelain --ignored --untracked-files=all --ignore-submodu
 test -z "$status"
 cd "$root"
 admin="$root/.git/worktrees/$(basename "$1")"
-actual=$(stat -c '%d:%i' -- "$1" "$admin" "$1/.git" "$admin/gitdir" "$admin/commondir")
-test "${actual//$'\n'/ }" = "$3"
+verify_link "$1" "$2" "$3"
 set -o pipefail
 registrations=$(git worktree list --porcelain | grep -Fxc "worktree $1")
 test "$registrations" = 1
@@ -701,7 +696,12 @@ current=$(tar -cf - --sort=name -- "$1" "$admin" | sha256sum)
 test "$current" = "$4"
 git worktree remove -- "$1"
 "#,
-            &[&t.worktree_path, &owner.base, &ids, owner.digest.trim_end()],
+            &[
+                &t.worktree_path,
+                &owner.base,
+                &owner.link_ids(),
+                owner.digest.trim_end(),
+            ],
             None,
         )?;
         Ok(())
@@ -720,6 +720,16 @@ struct Owner {
     base: String,
     links: Vec<(u64, u64)>,
     digest: String,
+}
+
+impl Owner {
+    fn link_ids(&self) -> String {
+        self.links
+            .iter()
+            .map(|(dev, ino)| format!("{dev}:{ino}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]

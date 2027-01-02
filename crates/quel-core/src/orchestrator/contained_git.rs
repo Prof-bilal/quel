@@ -42,6 +42,20 @@ shift 3
 git() {
  /usr/bin/git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.untrackedCache=false -c core.worktree="$PWD" -c commit.gpgSign=false -c gc.auto=0 -c submodule.recurse=false "$@"
 }
+# Check both directions of a linked worktree registration in the same
+# namespace as the mutation, including the pre-preview inode identities.
+verify_link() {
+ local admin="$root/.git/worktrees/${1##*/}" actual
+ actual=$(stat -c '%d:%i' -- "$1" "$admin" "$1/.git" "$admin/gitdir" "$admin/commondir")
+ test "${actual//$'\n'/ }" = "$3"
+ test "$(realpath -e -- "$1")" = "$1"
+ test "$(realpath -e -- "$admin")" = "$admin"
+ test ! -L "$admin/HEAD"
+ cmp -s "$1/.git" <(printf 'gitdir: %s\n' "$admin")
+ cmp -s "$admin/gitdir" <(printf '%s/.git\n' "$1")
+ cmp -s "$admin/commondir" <(printf '../..\n')
+ cmp -s "$admin/HEAD" <(printf '%s\n' "$2")
+}
 test "$(git rev-parse --show-toplevel)" = "$root"
 # Reject executable transforms before any index or checkout operation.
 if git config --name-only --get-regexp '^(filter\..*\.(clean|smudge|process)|merge\..*\.driver|core\.sshcommand)$'; then
