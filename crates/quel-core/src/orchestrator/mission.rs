@@ -362,7 +362,7 @@ impl MissionRunner {
             let task_id = QuelStore::new_mission_task_id();
             self.store
                 .set_thread_mission_task_id(&forked.id, &task_id)?;
-            let worktree = prepare_race_worktree(&self.project_path, &task_id)?;
+            let worktree = self.prepare(mission_id, &task_id)?;
             let now = Utc::now().timestamp();
             let task = MissionTask {
                 id: task_id,
@@ -426,7 +426,7 @@ impl MissionRunner {
             let task_id = QuelStore::new_mission_task_id();
             self.store
                 .set_thread_mission_task_id(&forked.id, &task_id)?;
-            let worktree = prepare_race_worktree(&self.project_path, &task_id)?;
+            let worktree = self.prepare(mission_id, &task_id)?;
             let now = Utc::now().timestamp();
             let task = MissionTask {
                 id: task_id,
@@ -458,7 +458,7 @@ impl MissionRunner {
             .ok_or_else(|| anyhow!("mission not found"))?;
         for task in self.store.list_mission_tasks(mission_id)? {
             self.store.update_mission_task_status(&task.id, "aborted")?;
-            cleanup_race_worktree(&self.project_path, &task.worktree_path);
+            let _ = self.cleanup(&task);
         }
         mission.status = "aborted".into();
         mission.updated_at = Utc::now().timestamp();
@@ -466,41 +466,75 @@ impl MissionRunner {
         Ok(())
     }
 
-    pub fn merge_race(&self, mission_id: &str, winner_task_id: &str) -> Result<MissionTask> {
+    pub fn preview_race(&self, mission: &str, pick: &str) -> Result<RacePreview> {
+        let root = Path::new(&self.project_path);
+        let task = self
+            .store
+            .list_mission_tasks(mission)?
+            .into_iter()
+            .find(|t| t.id == pick || t.title == pick)
+            .context("unknown task")?;
+        ensure!(
+            matches!(task.status.as_str(), "review" | "done"),
+            "unfinished task"
+        );
+        let owner = self.owner(&task)?;
+        let patch = run(
+            root,
+            false,
+            r#"
+test "$(git symbolic-ref HEAD)" = "$2"
+test "$(git rev-parse HEAD)" = "$3"
+cd "$1"
+test "$(git rev-parse HEAD)" = "$3"
+export GIT_INDEX_FILE=/tmp/index GIT_OBJECT_DIRECTORY=/tmp/objects GIT_ALTERNATE_OBJECT_DIRECTORIES="$root/.git/objects"
+mkdir /tmp/objects
+git read-tree "$3"
+git add -N -- .
+git diff --binary --no-ext-diff --no-textconv --no-color --src-prefix=a/ --dst-prefix=b/ "$3" --
+"#,
+            &[&task.worktree_path, &owner.branch, &owner.base],
+            None,
+        )?;
+        ensure!(patch.starts_with("diff --git "), "no valid patch");
+        Ok(RacePreview {
+            task_id: task.id,
+            mission: mission.into(),
+            owner,
+            patch,
+        })
+    }
+
+    pub fn merge_race(&self, mission: &str, pick: &str) -> Result<MissionTask> {
+        let p = self.preview_race(mission, pick)?;
+        self.apply_race(p)
+    }
+
+    pub fn apply_race(&self, p: RacePreview) -> Result<MissionTask> {
+        let mission_id = &p.mission;
         let tasks = self.store.list_mission_tasks(mission_id)?;
         let winner = tasks
             .iter()
-            .find(|t| t.id == winner_task_id || t.title == winner_task_id)
-            .cloned()
-            .ok_or_else(|| anyhow!("winner task not found"))?;
-        if winner.status != "review" && winner.status != "done" {
-            bail!(
-                "cannot merge '{}': track has not finished (status: {})",
-                winner.title,
-                winner.status
-            );
-        }
-        let root = Path::new(&self.project_path);
-        let wt = Path::new(&winner.worktree_path);
-        if root.join(".git").exists()
-            && !winner.worktree_path.trim().is_empty()
-            && wt != root
-            && wt.exists()
-        {
-            let patch = extract_worktree_patch(root, wt)?;
-            if patch.trim().is_empty() {
-                bail!(
-                    "cannot merge '{}': no commit or diff produced in worktree",
-                    winner.title
-                );
-            }
-            apply_worktree_patch(root, &patch)?;
-        } else if root.join(".git").exists() {
-            bail!(
-                "cannot merge '{}': no isolated worktree diff available",
-                winner.title
-            );
-        }
+            .find(|t| t.id == p.task_id)
+            .context("missing winner")?
+            .clone();
+        ensure!(
+            self.preview_race(mission_id, &winner.id)? == p,
+            "stale preview"
+        );
+        ensure!(self.owner(&winner)? == p.owner);
+        run(
+            Path::new(&self.project_path),
+            true,
+            r#"
+git apply --check -- "$3"
+test "$(git symbolic-ref HEAD)" = "$1"
+test "$(git rev-parse HEAD)" = "$2"
+git apply -- "$3"
+"#,
+            &[&p.owner.branch, &p.owner.base],
+            Some(&p.patch),
+        )?;
         for task in &tasks {
             let status = if task.id == winner.id {
                 "done"
@@ -509,7 +543,7 @@ impl MissionRunner {
             };
             self.store.update_mission_task_status(&task.id, status)?;
             if task.id != winner.id {
-                cleanup_race_worktree(&self.project_path, &task.worktree_path);
+                let _ = self.cleanup(task);
             }
         }
         if let Some(mut mission) = self.store.get_mission(mission_id)? {
@@ -517,111 +551,204 @@ impl MissionRunner {
             mission.updated_at = Utc::now().timestamp();
             self.store.update_mission(&mission)?;
         }
-        cleanup_race_worktree(&self.project_path, &winner.worktree_path);
+        let _ = self.cleanup(&winner);
         Ok(winner)
     }
+    fn prepare(&self, mission: &str, id: &str) -> Result<String> {
+        let root = Path::new(&self.project_path);
+        if !root.try_exists()? {
+            std::fs::create_dir(root)?;
+        }
+        identity(root)?;
+        let path = destination(root, id)?;
+        let wt = path.to_str().context("invalid path")?;
+        if root
+            .join(".git")
+            .symlink_metadata()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
+            for dir in [root.join(".quel"), root.join(".quel/race"), path.clone()] {
+                if !dir.try_exists()? {
+                    std::fs::create_dir(&dir)?;
+                }
+                identity(&dir)?;
+            }
+            return Ok(wt.into());
+        }
+        let repository = repo(root)?;
+        let out = run(
+            root,
+            true,
+            r#"
+test ! -e "$1" && test ! -L "$1" || exit 1
+branch=$(git symbolic-ref HEAD)
+base=$(git rev-parse HEAD)
+git worktree add --quiet --detach "$1" "$base"
+printf '%s\n%s\n' "$branch" "$base"
+"#,
+            &[wt],
+            None,
+        )?;
+        let (branch, base) = out
+            .trim_end()
+            .split_once('\n')
+            .context("invalid worktree result")?;
+        let mut owner = Owner {
+            mission: mission.into(),
+            root: self.project_path.clone(),
+            repository,
+            branch: branch.into(),
+            base: base.into(),
+            links: vec![],
+            digest: String::new(),
+        };
+        owner.links = links(root, &path, base)?;
+        owner.digest = digest(root, wt)?;
+        self.store
+            .set_setting(&format!("race-owner:{id}"), &serde_json::to_string(&owner)?)?;
+        Ok(wt.into())
+    }
+
+    fn owner(&self, t: &MissionTask) -> Result<Owner> {
+        let owner: Owner = serde_json::from_str(
+            &self
+                .store
+                .get_setting(&format!("race-owner:{}", t.id))?
+                .context("unowned worktree")?,
+        )?;
+        let root = Path::new(&self.project_path);
+        ensure!(
+            owner.root == self.project_path
+                && owner.mission == t.mission_id
+                && owner.repository == repo(root)?
+        );
+        let path = destination(root, &t.id)?;
+        ensure!(
+            path.to_str() == Some(&t.worktree_path)
+                && links(root, &path, &owner.base)? == owner.links,
+            "worktree changed"
+        );
+        Ok(owner)
+    }
+
+    fn cleanup(&self, t: &MissionTask) -> Result<()> {
+        let root = Path::new(&self.project_path);
+        let owner = self.owner(t)?;
+        ensure!(
+            digest(root, &t.worktree_path)? == owner.digest,
+            "worktree changed"
+        );
+        ensure!(self.owner(t)? == owner);
+        run(
+            root,
+            true,
+            r#"
+git merge-base --is-ancestor "$2" HEAD
+cd "$1"
+test "$(git rev-parse HEAD)" = "$2"
+status=$(git status --porcelain --ignored --untracked-files=all --ignore-submodules=none)
+test -z "$status"
+cd "$root"
+git worktree remove -- "$1"
+"#,
+            &[&t.worktree_path, &owner.base],
+            None,
+        )?;
+        Ok(())
+    }
 }
 
-fn extract_worktree_patch(project_root: &Path, worktree: &Path) -> Result<String> {
-    let base_head = crate::security::safe_git_command()
-        .args(["rev-parse", "HEAD"])
-        .current_dir(project_root)
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_else(|| "HEAD".into());
-    // Stage untracked files intent-to-add in the throwaway worktree so `git diff` captures them too.
-    let _ = crate::security::safe_git_command()
-        .args(["add", "-N", "."])
-        .current_dir(worktree)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
-    let diff = crate::security::safe_git_command()
-        .args(["diff", &base_head])
-        .current_dir(worktree)
-        .output()?;
-    Ok(String::from_utf8_lossy(&diff.stdout).into_owned())
+use super::contained_git::{identity, repo, run};
+use anyhow::{Context, ensure};
+
+#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct Owner {
+    mission: String,
+    root: String,
+    repository: [(u64, u64); 2],
+    branch: String,
+    base: String,
+    links: Vec<(u64, u64)>,
+    digest: String,
 }
 
-fn apply_worktree_patch(project_root: &Path, patch: &str) -> Result<()> {
-    use std::io::Write;
-    let mut child = crate::security::safe_git_command()
-        .args(["apply", "--3way", "-"])
-        .current_dir(project_root)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .spawn()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(patch.as_bytes())?;
-    }
-    let out = child.wait_with_output()?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        bail!("git apply failed: {}", stderr.trim());
-    }
-    Ok(())
+#[derive(Debug, PartialEq, Eq)]
+pub struct RacePreview {
+    task_id: String,
+    mission: String,
+    owner: Owner,
+    patch: String,
 }
-
-fn cleanup_race_worktree(project_path: &str, worktree_path: &str) {
-    let root = Path::new(project_path);
-    let dest = Path::new(worktree_path);
-    if worktree_path.trim().is_empty() || dest == root {
-        return;
+impl RacePreview {
+    pub fn task_id(&self) -> &str {
+        &self.task_id
     }
-    let race_root = root.join(".quel").join("race");
-    if !dest.starts_with(&race_root) {
-        return;
-    }
-    if root.join(".git").exists() {
-        let _ = crate::security::safe_git_command()
-            .args(["worktree", "remove", "--force", worktree_path])
-            .current_dir(root)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-        let _ = crate::security::safe_git_command()
-            .args(["worktree", "prune"])
-            .current_dir(root)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-    }
-    if dest.exists() {
-        let _ = std::fs::remove_dir_all(dest);
+    pub fn patch(&self) -> &str {
+        &self.patch
     }
 }
 
-fn prepare_race_worktree(project_path: &str, task_id: &str) -> Result<String> {
-    let root = Path::new(project_path);
-    let dest = root
-        .join(".quel")
-        .join("race")
-        .join(task_id.replace(':', "-"));
-    if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    if root.join(".git").exists() {
-        let status = crate::security::safe_git_command()
-            .args([
-                "worktree",
-                "add",
-                "--detach",
-                dest.to_str().unwrap_or("."),
-                "HEAD",
-            ])
-            .current_dir(root)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-        if status.map(|s| s.success()).unwrap_or(false) {
-            return Ok(dest.to_string_lossy().into_owned());
+fn destination(root: &Path, id: &str) -> Result<PathBuf> {
+    let uuid = id
+        .strip_prefix("mtask:")
+        .context("invalid task")?
+        .parse::<uuid::Uuid>()?;
+    let path = root.join(format!(".quel/race/mtask-{uuid}"));
+    for dir in [
+        root.join(".quel"),
+        root.join(".quel/race"),
+        root.join(".git/worktrees"),
+    ] {
+        match dir.symlink_metadata() {
+            Ok(m) => {
+                ensure!(m.is_dir());
+                identity(&dir)?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
         }
     }
-    std::fs::create_dir_all(&dest)?;
-    Ok(dest.to_string_lossy().into_owned())
+    Ok(path)
+}
+
+fn links(root: &Path, path: &Path, base: &str) -> Result<Vec<(u64, u64)>> {
+    let admin = root
+        .join(".git/worktrees")
+        .join(path.file_name().context("no name")?);
+    let dot = path.join(".git");
+    let mut ids = vec![identity(path)?, identity(&admin)?];
+    for (p, value) in [
+        (dot.clone(), format!("gitdir: {}", admin.display())),
+        (admin.join("gitdir"), dot.display().to_string()),
+        (admin.join("commondir"), "../..".into()),
+        (admin.join("HEAD"), base.into()),
+    ] {
+        ids.push(identity(&p)?);
+        ensure!(
+            p.is_file()
+                && std::fs::metadata(&p)?.len() < 8192
+                && std::fs::read_to_string(p)? == format!("{value}\n"),
+            "unexpected Git metadata"
+        );
+    }
+    Ok(ids)
+}
+
+// Include ignored files, index flags and the detached reflog. Any uncertainty
+// (including an interrupted creation without a stored digest) retains the tree.
+fn digest(root: &Path, wt: &str) -> Result<String> {
+    let value = run(
+        root,
+        false,
+        r#"
+set -o pipefail
+tar -cf - --sort=name -- "$1" "$root/.git/worktrees/$(basename "$1")" | sha256sum
+"#,
+        &[wt],
+        None,
+    )?;
+    ensure!(value.len() == 68 && value.ends_with("  -\n"));
+    Ok(value)
 }
 
 #[allow(dead_code)]
@@ -754,5 +881,80 @@ mod tests {
         let locked = runner.lock(&m.id).unwrap();
         assert!(locked.locked);
         assert!(locked.brief.contains("[MISSION_BRIEF]"));
+    }
+    #[test]
+    fn owned_race_restart_cancel_and_patch() {
+        use std::fs;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let git = |cwd: &Path, args: &[&str]| {
+            assert!(
+                crate::security::safe_git_command()
+                    .current_dir(cwd)
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        };
+        git(root, &["init", "-q"]);
+        git(root, &["config", "user.name", "Test"]);
+        git(root, &["config", "user.email", "test@example.org"]);
+        fs::write(root.join("tracked"), "base").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-qm", "base"]);
+        let store = QuelStore::open_in_memory().unwrap();
+        let start = || MissionRunner::new(store.clone(), root.to_str().unwrap(), "@bot");
+        let runner = start();
+        let mission = runner.start(MissionMode::Race, "fixture").unwrap();
+        let create = || {
+            let id = QuelStore::new_mission_task_id();
+            let worktree_path = runner.prepare(&mission.id, &id).unwrap();
+            let t = MissionTask {
+                id,
+                worktree_path,
+                mission_id: mission.id.clone(),
+                title: "fixture".into(),
+                bot_handle: "@bot".into(),
+                thread_id: String::new(),
+                file_scope: String::new(),
+                status: "review".into(),
+                race_group: String::new(),
+                created_at: 0,
+                updated_at: 0,
+            };
+            store.insert_mission_task(&t).unwrap();
+            t
+        };
+        let clean = create();
+        let pending = create();
+        let wt = Path::new(&pending.worktree_path);
+        let original = fs::read(wt.join(".git")).unwrap();
+        fs::write(wt.join(".git"), "gitdir: /invalid").unwrap();
+        assert!(runner.cleanup(&pending).is_err());
+        fs::write(wt.join(".git"), original).unwrap();
+        fs::write(wt.join("new"), "first").unwrap();
+        assert!(runner.cleanup(&pending).is_err());
+        let preview = runner.preview_race(&mission.id, &pending.id).unwrap();
+        fs::write(wt.join("new"), "second").unwrap();
+        assert!(runner.apply_race(preview).is_err());
+        assert!(!root.join("new").exists());
+        start().merge_race(&mission.id, &pending.id).unwrap();
+        assert_eq!(fs::read(root.join("new")).unwrap(), b"second");
+        assert!(wt.exists());
+        assert!(!Path::new(&clean.worktree_path).exists());
+        git(wt, &["add", "new"]);
+        git(wt, &["commit", "-qm", "unpublished"]);
+        start().abort(&mission.id).unwrap();
+        assert!(wt.join("new").exists());
+        let outside = tempfile::tempdir().unwrap();
+        fs::rename(root.join(".quel/race"), root.join(".quel/saved")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.join(".quel/race")).unwrap();
+        assert!(
+            runner
+                .prepare(&mission.id, &QuelStore::new_mission_task_id())
+                .is_err()
+        );
+        assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
     }
 }

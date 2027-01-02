@@ -13,110 +13,105 @@ pub struct MergePreview {
     pub has_conflicts: bool,
 }
 
-fn git(repo_root: &Path, args: &[&str]) -> Result<String> {
-    let out = crate::security::safe_git_command()
-        .arg("-C")
-        .arg(repo_root)
-        .args(args)
-        .output()
-        .with_context(|| format!("git {args:?}"))?;
-    if !out.status.success() {
-        anyhow::bail!(
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+use super::contained_git::{repo, run};
+
+fn oid(s: &str) -> Result<&str> {
+    anyhow::ensure!(matches!(s.len(), 40 | 64) && s.bytes().all(|c| c.is_ascii_hexdigit()));
+    Ok(s)
 }
 
-/// Validate and verify a git ref/branch name before passing it to git commands.
-/// Rejects empty refs, leading `-` (option injection), `..` (range injection), whitespace/control chars,
-/// and refs that fail `git rev-parse --verify --end-of-options <ref>`.
-fn validate_and_verify_ref(repo_root: &Path, branch: &str) -> Result<String> {
-    let target = branch.trim();
-    if target.is_empty() {
-        anyhow::bail!("Usage: /merge <branch|worktree>");
-    }
-    if target.starts_with('-')
-        || target.contains("..")
-        || target.chars().any(|c| c.is_whitespace() || c.is_control())
-    {
-        anyhow::bail!("Invalid git ref `{target}`: unsafe characters or option prefix");
-    }
-    git(
-        repo_root,
-        &["rev-parse", "--verify", "--end-of-options", target],
-    )
-    .with_context(|| format!("Unknown or invalid git ref `{target}`"))?;
-    Ok(target.to_string())
+const PREVIEW: &str = r#"
+git check-ref-format "$1"
+dest=$(git symbolic-ref HEAD)
+base=$(git rev-parse --verify HEAD)
+tip=$(git show-ref --verify --hash "$1")
+mkdir /tmp/objects
+export GIT_ALTERNATE_OBJECT_DIRECTORIES="$root/.git/objects" GIT_OBJECT_DIRECTORY=/tmp/objects
+tree=$(git merge-tree --write-tree -- "$base" "$tip")
+printf '%s\n' "$dest" "$base" "$tip" "$tree"
+git rev-list --count "$base..$tip" --
+git diff --no-ext-diff --no-textconv --stat "$base" "$tip" --
+printf '\000'
+git diff --no-ext-diff --no-textconv --name-only "$base" "$tip" --
+"#;
+
+struct Checked {
+    preview: MergePreview,
+    dest: String,
+    base: String,
+    tip: String,
+    root: [(u64, u64); 2],
 }
 
-/// Preview a branch merge using real git counts, diff stat, touched files, and conflict detection.
-pub fn preview_merge(repo_root: &Path, branch: &str) -> Result<MergePreview> {
-    let target = validate_and_verify_ref(repo_root, branch)?;
-    let range = format!("HEAD..{target}");
-    let count_raw = git(
-        repo_root,
-        &["rev-list", "--count", "--end-of-options", &range, "--"],
+fn check(root: &Path, branch: &str) -> Result<Checked> {
+    anyhow::ensure!(
+        !branch.is_empty() && !branch.starts_with('-') && !branch.chars().any(char::is_control),
+        "invalid branch"
+    );
+    let id = repo(root)?;
+    let out = run(
+        root,
+        false,
+        PREVIEW,
+        &[&format!("refs/heads/{branch}")],
+        None,
     )?;
-    let commit_count = count_raw.trim().parse::<usize>().unwrap_or(0);
-    if commit_count == 0 {
-        anyhow::bail!("Cannot merge `{target}`: 0 new commits relative to HEAD");
-    }
-    let diff_stat = git(
-        repo_root,
-        &["diff", "--stat", "--end-of-options", &range, "--"],
-    )?;
-    let files_raw = git(
-        repo_root,
-        &["diff", "--name-only", "--end-of-options", &range, "--"],
-    )?;
-    let touched_files: Vec<String> = files_raw
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(str::to_string)
-        .collect();
-    if touched_files.is_empty() {
-        anyhow::bail!("Cannot merge `{target}`: empty diff relative to HEAD");
-    }
-
-    // Dry-run conflict check using `git merge-tree --write-tree` (non-destructive).
-    let merge_tree = crate::security::safe_git_command()
-        .arg("-C")
-        .arg(repo_root)
-        .args(["merge-tree", "--write-tree", "--", "HEAD", &target])
-        .output();
-    let has_conflicts = merge_tree.ok().is_some_and(|o| !o.status.success());
-
-    Ok(MergePreview {
-        branch: target,
-        commit_count,
-        diff_stat: diff_stat.trim().to_string(),
-        touched_files,
-        has_conflicts,
+    let (header, files) = out.split_once('\0').context("missing preview")?;
+    let mut lines = header.splitn(6, '\n');
+    let dest = lines.next().context("missing HEAD")?;
+    anyhow::ensure!(dest.starts_with("refs/heads/"));
+    let base = oid(lines.next().context("missing base")?)?;
+    let tip = oid(lines.next().context("missing tip")?)?;
+    oid(lines.next().context("missing merge tree")?)?;
+    let commit_count = lines.next().context("missing count")?.parse()?;
+    anyhow::ensure!(commit_count > 0, "0 new commits");
+    let diff_stat = lines.next().context("missing stat")?.trim().to_owned();
+    anyhow::ensure!(!diff_stat.is_empty() && !files.is_empty(), "empty diff");
+    Ok(Checked {
+        dest: dest.into(),
+        base: base.into(),
+        tip: tip.into(),
+        root: id,
+        preview: MergePreview {
+            branch: branch.into(),
+            commit_count,
+            diff_stat,
+            touched_files: files.lines().map(str::to_owned).collect(),
+            has_conflicts: false,
+        },
     })
 }
 
-/// Verify commits, diffs, and conflict-free status, then merge `branch` into current HEAD.
-pub fn execute_merge(repo_root: &Path, branch: &str) -> Result<MergePreview> {
-    let status = git(repo_root, &["status", "--porcelain"])?;
-    if !status.trim().is_empty() {
-        anyhow::bail!("Working tree is dirty; commit or stash changes before /merge");
-    }
-    let preview = preview_merge(repo_root, branch)?;
-    if preview.has_conflicts {
-        anyhow::bail!(
-            "Merge conflicts detected with `{}`; resolve conflicts manually before merging",
-            preview.branch
-        );
-    }
-    git(
-        repo_root,
-        &["merge", "--no-ff", "--no-edit", "--", &preview.branch],
+pub fn preview_merge(root: &Path, branch: &str) -> Result<MergePreview> {
+    Ok(check(root, branch)?.preview)
+}
+
+fn apply(root: &Path, c: Checked) -> Result<MergePreview> {
+    anyhow::ensure!(repo(root)? == c.root);
+    run(
+        root,
+        true,
+        r#"
+status=$(git status --porcelain --untracked-files=all --ignore-submodules=none)
+test -z "$status"
+test "$(git symbolic-ref HEAD)" = "$1"
+test "$(git rev-parse --verify HEAD)" = "$2"
+test "$(git show-ref --verify --hash "$3")" = "$4"
+git merge --no-overwrite-ignore --no-ff --no-edit --no-gpg-sign -- "$4"
+"#,
+        &[
+            &c.dest,
+            &c.base,
+            &format!("refs/heads/{}", c.preview.branch),
+            &c.tip,
+        ],
+        None,
     )?;
-    Ok(preview)
+    Ok(c.preview)
+}
+
+pub fn execute_merge(root: &Path, branch: &str) -> Result<MergePreview> {
+    apply(root, check(root, branch)?)
 }
 
 #[cfg(test)]
@@ -124,6 +119,23 @@ mod tests {
     use super::*;
     use std::fs;
     use std::path::PathBuf;
+
+    fn git(repo_root: &Path, args: &[&str]) -> Result<String> {
+        let out = crate::security::safe_git_command()
+            .arg("-C")
+            .arg(repo_root)
+            .args(args)
+            .output()
+            .with_context(|| format!("git {args:?}"))?;
+        if !out.status.success() {
+            anyhow::bail!(
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
 
     fn init_temp_repo() -> PathBuf {
         let dir = std::env::temp_dir().join(format!("quel-merge-{}", uuid::Uuid::now_v7()));
@@ -190,5 +202,38 @@ mod tests {
             );
         }
         let _ = fs::remove_dir_all(&repo);
+    }
+    #[test]
+    fn containment_and_stale_preview() {
+        use std::os::unix::fs::PermissionsExt;
+        let repo = init_temp_repo();
+        let host = tempfile::tempdir().unwrap();
+        let sentinel = host.path().join("keep");
+        fs::write(&sentinel, "keep").unwrap();
+        git(&repo, &["checkout", "-qb", "topic"]).unwrap();
+        fs::write(repo.join("change"), "first").unwrap();
+        git(&repo, &["add", "."]).unwrap();
+        git(&repo, &["commit", "-qm", "first"]).unwrap();
+        git(&repo, &["checkout", "-q", "-"]).unwrap();
+        let hook = repo.join(".git/hooks/pre-merge-commit");
+        fs::write(&hook, "#!/bin/sh\\nexit 1\\n").unwrap();
+        fs::set_permissions(hook, fs::Permissions::from_mode(0o700)).unwrap();
+        git(&repo, &["config", "diff.external", "false"]).unwrap();
+        run(
+            &repo,
+            true,
+            r#"test ! -e "$1"; if echo modified > "$1"; then exit 1; fi"#,
+            &[sentinel.to_str().unwrap()],
+            None,
+        )
+        .unwrap();
+        assert_eq!(fs::read(&sentinel).unwrap(), b"keep");
+        let preview = check(&repo, "topic").unwrap();
+        git(&repo, &["branch", "-f", "topic", "HEAD"]).unwrap();
+        assert!(apply(&repo, preview).is_err());
+        assert!(!repo.join("change").exists());
+        std::os::unix::fs::symlink(&repo, host.path().join("alias")).unwrap();
+        assert!(super::repo(&host.path().join("alias")).is_err());
+        fs::remove_dir_all(repo).unwrap();
     }
 }
