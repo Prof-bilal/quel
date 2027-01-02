@@ -1890,12 +1890,23 @@ impl App {
         extra_allow_hosts: &[String],
     ) {
         let (turn_id, cancel) = self.allocate_turn_token();
+        let mut combined_hosts = self.active_thread_egress_hosts(
+            &req.thread_id,
+            &req.cwd,
+            &req.bot_handle,
+            effective_mode,
+        );
+        for h in extra_allow_hosts {
+            if !combined_hosts.iter().any(|x| x == h) {
+                combined_hosts.push(h.clone());
+            }
+        }
         let (worktree, warden_policy) = self.sandbox_inputs_for(
             &req.bot_handle,
             &req.cwd,
             &req.runtime,
             effective_mode,
-            extra_allow_hosts,
+            &combined_hosts,
         );
         let allow_unsandboxed = self.allow_unsandboxed;
         let sandbox_network_mode = self.sandbox_network_mode;

@@ -745,16 +745,13 @@ pub struct BtwCard {
 
 #[derive(Debug, Clone)]
 pub enum PendingActionKind {
-    FileEdit {
-        path: String,
-        diff_preview: String,
-    },
+    /// Reserved for genuinely pre-execution-gated Quel-controlled file edits.
+    #[allow(dead_code)]
+    FileEdit { path: String, diff_preview: String },
     /// Reserved for genuinely pre-execution-gated Quel-controlled shell commands
     /// (never constructed from observational provider `ToolStarted` events).
     #[allow(dead_code)]
-    ShellCommand {
-        command: String,
-    },
+    ShellCommand { command: String },
     CreatePrivilegedBot {
         bot: Box<Bot>,
         warden_yaml: String,
@@ -874,12 +871,6 @@ fn pending_actions_match(a: &PendingActionApproval, b: &PendingActionApproval) -
     }
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct SessionAllowlist {
-    pub allow_edits: bool,
-    pub allowed_command_prefixes: Vec<String>,
-}
-
 pub fn is_dangerous_command(cmd: &str) -> bool {
     let trimmed = cmd.trim();
     if trimmed.contains("&&")
@@ -970,44 +961,6 @@ fn live_phase_board_label(run: &ThreadRunState) -> String {
         LiveRunPhase::Writing | LiveRunPhase::Tool => "Editing".into(),
         LiveRunPhase::AwaitingWardenApproval => "Waiting Warden approval".into(),
         LiveRunPhase::LaunchingWarden | LiveRunPhase::Starting => "Starting".into(),
-    }
-}
-
-impl SessionAllowlist {
-    pub fn is_command_allowed(&self, cmd: &str) -> bool {
-        if is_dangerous_command(cmd) {
-            return false;
-        }
-        let trimmed = cmd.trim();
-        self.allowed_command_prefixes
-            .iter()
-            .any(|prefix| trimmed == prefix || trimmed.starts_with(&format!("{prefix} ")))
-    }
-
-    pub fn is_allowed(&self, mode: PermissionMode, kind: &PendingActionKind) -> bool {
-        if matches!(
-            kind,
-            PendingActionKind::CreatePrivilegedBot { .. }
-                | PendingActionKind::WardenEgressBlocked { .. }
-        ) {
-            return false;
-        }
-        match mode {
-            PermissionMode::Plan => false,
-            PermissionMode::FullAccess => true,
-            PermissionMode::AutoAcceptEdits => match kind {
-                PendingActionKind::FileEdit { .. } => true,
-                PendingActionKind::ShellCommand { command } => self.is_command_allowed(command),
-                PendingActionKind::CreatePrivilegedBot { .. }
-                | PendingActionKind::WardenEgressBlocked { .. } => false,
-            },
-            PermissionMode::Manual => match kind {
-                PendingActionKind::FileEdit { .. } => self.allow_edits,
-                PendingActionKind::ShellCommand { command } => self.is_command_allowed(command),
-                PendingActionKind::CreatePrivilegedBot { .. }
-                | PendingActionKind::WardenEgressBlocked { .. } => false,
-            },
-        }
     }
 }
 
@@ -1508,7 +1461,6 @@ pub struct App {
     pub active_effort: String,
     pub permission_mode: PermissionMode,
     pub sandbox_network_mode: SandboxNetworkMode,
-    pub session_allowlist: SessionAllowlist,
     pub pending_action_approval: Option<PendingActionApproval>,
     pub pending_action_queue: std::collections::VecDeque<PendingActionApproval>,
     pub pending_egress_queue: std::collections::VecDeque<PendingActionApproval>,
@@ -1726,7 +1678,6 @@ impl App {
             active_effort: "high".into(),
             permission_mode: PermissionMode::AutoAcceptEdits,
             sandbox_network_mode: SandboxNetworkMode::Dev,
-            session_allowlist: SessionAllowlist::default(),
             pending_action_approval: None,
             pending_action_queue: std::collections::VecDeque::new(),
             pending_egress_queue: std::collections::VecDeque::new(),
@@ -2049,7 +2000,6 @@ impl App {
             active_effort: initial_effort,
             permission_mode: saved_permission_mode,
             sandbox_network_mode: saved_sandbox_mode,
-            session_allowlist: SessionAllowlist::default(),
             pending_action_approval: None,
             pending_action_queue: std::collections::VecDeque::new(),
             pending_egress_queue: std::collections::VecDeque::new(),
@@ -3914,12 +3864,9 @@ impl App {
         write: bool,
     ) -> Option<quel_core::runtime::exec_gate::HeavyExecPermit> {
         if write
-            && !self.session_allowlist.is_allowed(
+            && !matches!(
                 self.effective_permission_mode(),
-                &PendingActionKind::FileEdit {
-                    path: self.active_project_dir().display().to_string(),
-                    diff_preview: String::new(),
-                },
+                PermissionMode::AutoAcceptEdits | PermissionMode::FullAccess
             )
         {
             self.state.status_toast = Some("Git mutation requires edit permission".into());
@@ -5004,27 +4951,166 @@ impl App {
         self.list_cursor = 0;
     }
 
+    fn bot_powers_for_handle(&self, bot_handle: &str) -> (bool, bool) {
+        self.state
+            .bots
+            .iter()
+            .find(|b| b.handle == bot_handle)
+            .map(|b| (b.powers.edit_worktree, b.powers.run_shell))
+            .unwrap_or((false, false))
+    }
+
+    pub fn approval_scope_context_for(
+        &self,
+        thread_id: &str,
+        bot_handle: &str,
+        kind: &PendingActionKind,
+    ) -> Option<quel_core::ApprovalScopeContext> {
+        let ws_path = self.active_project_dir();
+        let workspace_root = quel_core::normalize_approval_workspace(&ws_path.to_string_lossy());
+        if workspace_root.is_empty() {
+            return None;
+        }
+        let effective_mode = self.effective_permission_mode_for_bot(bot_handle);
+        let (allow_edits, allow_shell) = self.bot_powers_for_handle(bot_handle);
+        let policy_digest = quel_core::approval_policy_digest(
+            &ws_path,
+            bot_handle,
+            effective_mode,
+            allow_edits,
+            allow_shell,
+            &[],
+        );
+        let (operation, normalized_target) = match kind {
+            PendingActionKind::ShellCommand { command } => {
+                (quel_core::ApprovalOperation::ShellCommand, command.clone())
+            }
+            PendingActionKind::FileEdit { path, .. } => {
+                (quel_core::ApprovalOperation::FileEdit, path.clone())
+            }
+            PendingActionKind::WardenEgressBlocked { host, .. } => {
+                (quel_core::ApprovalOperation::EgressHost, host.clone())
+            }
+            PendingActionKind::CreatePrivilegedBot { bot, .. } => (
+                quel_core::ApprovalOperation::CreatePrivilegedBot,
+                bot.handle.clone(),
+            ),
+        };
+        Some(quel_core::ApprovalScopeContext {
+            operation,
+            normalized_target,
+            workspace_root,
+            thread_id: thread_id.to_string(),
+            bot_handle: bot_handle.to_string(),
+            permission_mode: effective_mode,
+            policy_digest,
+        })
+    }
+
+    pub fn active_thread_egress_hosts(
+        &self,
+        thread_id: &str,
+        cwd: &std::path::Path,
+        bot_handle: &str,
+        mode: PermissionMode,
+    ) -> Vec<String> {
+        let loaded_from_store;
+        let list = if let Some(cached) = self.thread_allowlists.get(thread_id) {
+            cached
+        } else if let Some(store) = &self.store {
+            loaded_from_store = store.load_thread_approval_allowlist(thread_id);
+            &loaded_from_store
+        } else {
+            return Vec::new();
+        };
+        let (allow_edits, allow_shell) = self.bot_powers_for_handle(bot_handle);
+        let digest =
+            quel_core::approval_policy_digest(cwd, bot_handle, mode, allow_edits, allow_shell, &[]);
+        list.active_egress_domains(
+            &cwd.to_string_lossy(),
+            bot_handle,
+            mode,
+            &digest,
+            quel_core::approval_now_unix(),
+        )
+    }
+
     pub fn is_action_auto_allowed_for_thread(
         &self,
         thread_id: &str,
         kind: &PendingActionKind,
     ) -> bool {
-        if self.thread_allowlist_allows(thread_id, kind) {
-            return true;
-        }
-        self.session_allowlist
-            .is_allowed(self.permission_mode, kind)
+        let bot_handle = thread_id
+            .strip_prefix("direct:")
+            .or_else(|| thread_id.strip_prefix("dm:"))
+            .map(str::to_string)
+            .or_else(|| self.resolved_active_bot())
+            .unwrap_or_else(|| "@bot".into());
+        self.is_action_auto_allowed_for_thread_for_bot(thread_id, &bot_handle, kind)
     }
 
+    pub fn is_action_auto_allowed_for_thread_for_bot(
+        &self,
+        thread_id: &str,
+        bot_handle: &str,
+        kind: &PendingActionKind,
+    ) -> bool {
+        if matches!(kind, PendingActionKind::CreatePrivilegedBot { .. }) {
+            return false;
+        }
+        let effective_mode = self.effective_permission_mode_for_bot(bot_handle);
+        let (allow_edits, allow_shell) = self.bot_powers_for_handle(bot_handle);
+        match kind {
+            PendingActionKind::FileEdit { .. } => {
+                if !allow_edits || effective_mode == PermissionMode::Plan {
+                    return false;
+                }
+                if matches!(
+                    effective_mode,
+                    PermissionMode::AutoAcceptEdits | PermissionMode::FullAccess
+                ) {
+                    return true;
+                }
+            }
+            PendingActionKind::ShellCommand { .. } => {
+                if !allow_shell || effective_mode == PermissionMode::Plan {
+                    return false;
+                }
+                if effective_mode == PermissionMode::FullAccess {
+                    return true;
+                }
+            }
+            PendingActionKind::WardenEgressBlocked { .. } => {}
+            PendingActionKind::CreatePrivilegedBot { .. } => return false,
+        }
+        self.thread_allowlist_allows_for_bot(thread_id, bot_handle, kind)
+    }
+
+    #[cfg(test)]
     fn thread_allowlist_allows(&self, thread_id: &str, kind: &PendingActionKind) -> bool {
+        let bot_handle = thread_id
+            .strip_prefix("direct:")
+            .or_else(|| thread_id.strip_prefix("dm:"))
+            .map(str::to_string)
+            .or_else(|| self.resolved_active_bot())
+            .unwrap_or_else(|| "@bot".into());
+        self.thread_allowlist_allows_for_bot(thread_id, &bot_handle, kind)
+    }
+
+    fn thread_allowlist_allows_for_bot(
+        &self,
+        thread_id: &str,
+        bot_handle: &str,
+        kind: &PendingActionKind,
+    ) -> bool {
         let Some(list) = self.thread_allowlists.get(thread_id) else {
             return false;
         };
-        match kind {
-            PendingActionKind::ShellCommand { command } => list.matches_command(command),
-            PendingActionKind::WardenEgressBlocked { host, .. } => list.matches_domain(host),
-            _ => false,
-        }
+        let Some(ctx) = self.approval_scope_context_for(thread_id, bot_handle, kind) else {
+            return false;
+        };
+        list.check_grant(&ctx, quel_core::approval_now_unix())
+            .is_authorized()
     }
 
     pub fn thread_allowlist_mut(&mut self, thread_id: &str) -> &mut ThreadApprovalAllowlist {
@@ -5039,10 +5125,13 @@ impl App {
             .or_insert_with(|| ThreadApprovalAllowlist::new(thread_id))
     }
 
-    pub fn persist_thread_allowlist(&self, thread_id: &str) {
+    pub fn persist_thread_allowlist(&self, thread_id: &str) -> Result<(), String> {
         if let (Some(store), Some(list)) = (&self.store, self.thread_allowlists.get(thread_id)) {
-            let _ = store.save_thread_approval_allowlist(list);
+            store
+                .save_thread_approval_allowlist(list)
+                .map_err(|e| e.to_string())?;
         }
+        Ok(())
     }
 
     pub fn clear_thread_allowlist(&mut self, thread_id: &str) {
@@ -5053,7 +5142,7 @@ impl App {
     }
 
     /// Request per-action approval inline in the chat stream if not auto-allowed by the active
-    /// `PermissionMode` or `SessionAllowlist`. Returns `true` if immediately allowed.
+    /// `PermissionMode` or scoped durable thread grant. Returns `true` if immediately allowed.
     pub fn request_action_approval(
         &mut self,
         thread_id: String,
@@ -5066,7 +5155,7 @@ impl App {
             let loaded = store.load_thread_approval_allowlist(&thread_id);
             self.thread_allowlists.insert(thread_id.clone(), loaded);
         }
-        if self.is_action_auto_allowed_for_thread(&thread_id, &kind) {
+        if self.is_action_auto_allowed_for_thread_for_bot(&thread_id, &bot_handle, &kind) {
             return true;
         }
         let card = PendingActionApproval {
@@ -5358,29 +5447,55 @@ impl App {
                 }
                 2 => {
                     let thread_id = card.thread_id.clone();
-                    let added = self
-                        .thread_allowlist_mut(&thread_id)
-                        .add_egress_domain(&host);
-                    if added {
-                        self.persist_thread_allowlist(&thread_id);
+                    let egress_kind = PendingActionKind::WardenEgressBlocked {
+                        host: host.clone(),
+                        runtime: runtime.clone(),
+                        project_key: project_key.clone(),
+                        retry_request: None,
+                    };
+                    let mut granted_id = None;
+                    if let Some(ctx) =
+                        self.approval_scope_context_for(&thread_id, &card.bot_handle, &egress_kind)
+                        && let Ok(grant) = self.thread_allowlist_mut(&thread_id).grant_scoped(
+                            &ctx,
+                            "user approved egress host for thread",
+                            quel_core::DEFAULT_SCOPED_GRANT_TTL_SECS,
+                            quel_core::approval_now_unix(),
+                        )
+                    {
+                        granted_id = Some(grant.approval_id);
                     }
-                    if self.has_running_turn_in_thread(&card.thread_id) {
-                        self.cancel_thread_turn(&card.thread_id);
-                    }
-                    if let Some((req, mode)) = retry_request {
-                        self.append_retry_placeholder(&req.thread_id, &req.bot_handle);
-                        self.dispatch_prepared_turn_with_extra_hosts(
-                            *req,
-                            mode,
-                            std::slice::from_ref(&host),
-                        );
+                    let persist_err = if granted_id.is_some() {
+                        self.persist_thread_allowlist(&thread_id).err()
+                    } else {
+                        Some("could not bind egress grant to active workspace/policy".into())
+                    };
+                    if let Some(err) = persist_err {
+                        if let Some(id) = granted_id {
+                            self.thread_allowlist_mut(&thread_id).revoke_grant(&id);
+                        }
                         self.state.status_toast = Some(format!(
-                            "Allowed `{host}` in this thread ({runtime}) — retrying turn"
+                            "Failed to persist scoped grant for `{host}` (kept blocked): {err}"
                         ));
                     } else {
-                        self.state.status_toast = Some(format!(
-                            "Allowed `{host}` in this thread only ({runtime} · {project_key})"
-                        ));
+                        if self.has_running_turn_in_thread(&card.thread_id) {
+                            self.cancel_thread_turn(&card.thread_id);
+                        }
+                        if let Some((req, mode)) = retry_request {
+                            self.append_retry_placeholder(&req.thread_id, &req.bot_handle);
+                            self.dispatch_prepared_turn_with_extra_hosts(
+                                *req,
+                                mode,
+                                std::slice::from_ref(&host),
+                            );
+                            self.state.status_toast = Some(format!(
+                                "Allowed `{host}` in this thread ({runtime} · expires in 8h) — retrying turn"
+                            ));
+                        } else {
+                            self.state.status_toast = Some(format!(
+                                "Allowed `{host}` in this thread only ({runtime} · {project_key} · expires in 8h)"
+                            ));
+                        }
                     }
                 }
                 _ => {
@@ -5481,18 +5596,41 @@ impl App {
                 }
                 PendingActionKind::ShellCommand { command } => {
                     let thread_id = card.thread_id.clone();
-                    if self
-                        .thread_allowlist_mut(&thread_id)
-                        .add_command_prefix(command)
-                    {
-                        self.persist_thread_allowlist(&thread_id);
-                        let prefix = command_prefix_for_allowlist(command).unwrap_or_default();
-                        self.state.status_toast =
-                            Some(format!("Allowlisted `{prefix}` in this thread only"));
-                    } else {
-                        self.state.status_toast = Some(
+                    let scope_ctx =
+                        self.approval_scope_context_for(&thread_id, &card.bot_handle, &card.kind);
+                    let grant_res = scope_ctx
+                        .ok_or_else(|| {
+                            "could not bind shell grant to active workspace/policy".to_string()
+                        })
+                        .and_then(|ctx| {
+                            self.thread_allowlist_mut(&thread_id).grant_scoped(
+                                &ctx,
+                                "user approved command prefix for thread",
+                                quel_core::DEFAULT_SCOPED_GRANT_TTL_SECS,
+                                quel_core::approval_now_unix(),
+                            )
+                        });
+                    match grant_res {
+                        Ok(grant) => {
+                            if let Err(err) = self.persist_thread_allowlist(&thread_id) {
+                                self.thread_allowlist_mut(&thread_id)
+                                    .revoke_grant(&grant.approval_id);
+                                self.state.status_toast = Some(format!(
+                                    "Failed to persist scoped grant (not saved): {err}"
+                                ));
+                            } else {
+                                let prefix = command_prefix_for_allowlist(command)
+                                    .unwrap_or(grant.normalized_target);
+                                self.state.status_toast = Some(format!(
+                                    "Allowlisted `{prefix}` in this thread only (expires in 8h)"
+                                ));
+                            }
+                        }
+                        Err(_) => {
+                            self.state.status_toast = Some(
                                 "Allowed once (destructive/chained commands are not wildcard-allowlisted)".into(),
                             );
+                        }
                     }
                 }
                 PendingActionKind::CreatePrivilegedBot { .. }
@@ -7091,7 +7229,6 @@ mod tests {
 
         // Char('1') immediately resolves option 1 from Composer.
         app.permission_mode = PermissionMode::Manual;
-        app.session_allowlist.allow_edits = false;
         assert!(!app.request_action_approval(
             "direct:@builder".into(),
             "@builder".into(),
@@ -10261,6 +10398,181 @@ mod tests {
         });
         app.begin_reject_with_reason();
         assert!(app.approval_reject_reason.is_none());
+    }
+
+    #[test]
+    fn durable_grants_survive_restart_and_compaction_without_cross_thread_or_workspace_leakage() {
+        let dir = std::env::temp_dir().join(format!("quel-durable-{}", uuid_like()));
+        let ws_a = dir.join("ws_a");
+        let ws_b = dir.join("ws_b");
+        std::fs::create_dir_all(&ws_a).unwrap();
+        std::fs::create_dir_all(&ws_b).unwrap();
+        let db_path = dir.join("quel.db");
+
+        let (tx, _rx) = mpsc::channel(128);
+        let store = quel_core::QuelStore::open(&db_path).unwrap();
+        let bot1 = test_bot("@bot1", BotRole::CodingBuilder);
+        let bot2 = test_bot("@bot2", BotRole::CodingBuilder);
+        store.save_bot(&bot1, "").unwrap();
+        store.save_bot(&bot2, "").unwrap();
+        let mut app = App::new_live(store, tx.clone());
+        app.first_run_setup = false;
+        app.permission_mode = PermissionMode::Manual;
+        app.state.projects[0].path = ws_a.to_string_lossy().into_owned();
+        app.open_direct_chat("@bot1");
+        let tid1 = app.active_thread_key_for_bot("@bot1");
+
+        // Grant `cargo test` in thread 1 via [a] (choice 2).
+        assert!(!app.request_action_approval(
+            tid1.clone(),
+            "@bot1".into(),
+            PendingActionKind::ShellCommand {
+                command: "cargo test --workspace".into(),
+            },
+        ));
+        app.resolve_inline_action_approval(2);
+        let key = quel_core::thread_approval_allowlist_kv_key(&tid1);
+        assert!(
+            app.store
+                .as_ref()
+                .unwrap()
+                .get_setting(&key)
+                .unwrap()
+                .is_some(),
+            "grant must be persisted in SQLite immediately after resolve_inline_action_approval(2); toast={:?}",
+            app.state.status_toast
+        );
+
+        // Same thread + workspace + bot + mode succeeds without duplicate prompt.
+        assert!(app.request_action_approval(
+            tid1.clone(),
+            "@bot1".into(),
+            PendingActionKind::ShellCommand {
+                command: "cargo test -p quel-core".into(),
+            },
+        ));
+
+        // Sibling thread (@bot2) MUST NOT inherit the grant (no global session_allowlist leak).
+        assert!(!app.is_action_auto_allowed_for_thread_for_bot(
+            "direct:@bot2",
+            "@bot2",
+            &PendingActionKind::ShellCommand {
+                command: "cargo test -p quel-core".into(),
+            },
+        ));
+
+        // Switching to Plan mode MUST block even the previously granted command.
+        app.permission_mode = PermissionMode::Plan;
+        assert!(!app.is_action_auto_allowed_for_thread_for_bot(
+            &tid1,
+            "@bot1",
+            &PendingActionKind::ShellCommand {
+                command: "cargo test -p quel-core".into(),
+            },
+        ));
+        app.permission_mode = PermissionMode::Manual;
+
+        // Switching active workspace to ws_b MUST NOT inherit ws_a's grant!
+        app.state.projects[0].path = ws_b.to_string_lossy().into_owned();
+        assert!(!app.is_action_auto_allowed_for_thread_for_bot(
+            &tid1,
+            "@bot1",
+            &PendingActionKind::ShellCommand {
+                command: "cargo test -p quel-core".into(),
+            },
+        ));
+        app.state.projects[0].path = ws_a.to_string_lossy().into_owned();
+
+        // Compacting the thread preserves the valid durable grant!
+        app.execute_slash_command("/thread compact 4");
+        assert!(app.is_action_auto_allowed_for_thread_for_bot(
+            &tid1,
+            "@bot1",
+            &PendingActionKind::ShellCommand {
+                command: "cargo test -p quel-core".into(),
+            },
+        ));
+
+        // Grant a thread-scoped egress host in tid1 and verify active_thread_egress_hosts isolation.
+        app.record_warden_egress_blocked(0, &tid1, "docs.rs".into());
+        app.resolve_inline_action_approval(2);
+        let key = quel_core::thread_approval_allowlist_kv_key(&tid1);
+        assert!(
+            app.store
+                .as_ref()
+                .unwrap()
+                .get_setting(&key)
+                .unwrap()
+                .is_some(),
+            "grant must be persisted in SQLite immediately after resolve_inline_action_approval(2); toast={:?}",
+            app.state.status_toast
+        );
+        let hosts_t1 =
+            app.active_thread_egress_hosts(&tid1, &ws_a, "@bot1", PermissionMode::Manual);
+        assert!(hosts_t1.contains(&"docs.rs".to_string()));
+        assert!(
+            app.active_thread_egress_hosts("direct:@bot2", &ws_a, "@bot2", PermissionMode::Manual)
+                .is_empty()
+        );
+        assert!(
+            app.active_thread_egress_hosts(&tid1, &ws_b, "@bot1", PermissionMode::Manual)
+                .is_empty()
+        );
+
+        // Simulated restart: reopened App reloads valid durable grants from SQLite!
+        drop(app);
+        let reopened = quel_core::QuelStore::open(&db_path).unwrap();
+        let mut restarted = App::new_live(reopened, tx);
+        restarted.first_run_setup = false;
+        restarted.permission_mode = PermissionMode::Manual;
+        restarted.state.projects[0].path = ws_a.to_string_lossy().into_owned();
+        restarted.state.bots = vec![
+            test_bot("@bot1", BotRole::CodingBuilder),
+            test_bot("@bot2", BotRole::CodingBuilder),
+        ];
+        // Verify persisted egress grant is loaded directly from SQLite before any in-memory lookup.
+        assert!(
+            restarted
+                .active_thread_egress_hosts(&tid1, &ws_a, "@bot1", PermissionMode::Manual)
+                .contains(&"docs.rs".to_string())
+        );
+        assert!(
+            restarted
+                .active_thread_egress_hosts("direct:@bot2", &ws_a, "@bot2", PermissionMode::Manual)
+                .is_empty()
+        );
+        assert!(
+            restarted
+                .active_thread_egress_hosts(&tid1, &ws_b, "@bot1", PermissionMode::Manual)
+                .is_empty()
+        );
+        let probe_kind = PendingActionKind::ShellCommand {
+            command: "cargo test -p quel-tui".into(),
+        };
+        let raw_after = restarted
+            .store
+            .as_ref()
+            .unwrap()
+            .get_setting(&quel_core::thread_approval_allowlist_kv_key(&tid1));
+        let loaded_after = restarted
+            .store
+            .as_ref()
+            .unwrap()
+            .load_thread_approval_allowlist(&tid1);
+        let ctx_after = restarted.approval_scope_context_for(&tid1, "@bot1", &probe_kind);
+        assert!(
+            restarted.request_action_approval(tid1.clone(), "@bot1".into(), probe_kind),
+            "restarted must authorize persisted grant; raw={raw_after:?}, loaded={loaded_after:?}, ctx={ctx_after:?}"
+        );
+        assert!(!restarted.is_action_auto_allowed_for_thread_for_bot(
+            "direct:@bot2",
+            "@bot2",
+            &PendingActionKind::ShellCommand {
+                command: "cargo test -p quel-tui".into(),
+            },
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn uuid_like() -> String {

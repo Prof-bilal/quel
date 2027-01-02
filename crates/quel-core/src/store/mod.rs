@@ -1105,6 +1105,45 @@ impl QuelStore {
         Ok(())
     }
 
+    /// Atomically read, transform, and conditionally persist a `kv_settings` entry inside a
+    /// `BEGIN IMMEDIATE` SQLite transaction. If `f` returns `(Some(new_val), out)`, the write
+    /// is committed before returning; if `f` returns `(None, out)`, no write occurs.
+    pub fn update_setting_atomic<T, F>(&self, key: &str, f: F) -> Result<T>
+    where
+        F: FnOnce(Option<String>) -> Result<(Option<String>, T)>,
+    {
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let current: Option<String> = {
+            let mut stmt = tx.prepare("SELECT value FROM kv_settings WHERE key = ?1")?;
+            let mut rows = stmt.query(params![key])?;
+            if let Some(row) = rows.next()? {
+                Some(row.get(0)?)
+            } else {
+                None
+            }
+        };
+        let (next_val, out) = f(current)?;
+        if let Some(val) = next_val {
+            tx.execute(
+                "INSERT INTO kv_settings (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, val],
+            )?;
+        }
+        tx.commit()?;
+        Ok(out)
+    }
+
+    /// Atomically check and (for once-only grants) consume a durable approval grant in SQLite.
+    pub fn claim_thread_approval_grant(
+        &self,
+        ctx: &crate::security::ApprovalScopeContext,
+        now_unix: i64,
+    ) -> Result<crate::security::GrantCheckOutcome> {
+        crate::security::claim_thread_approval_grant(self, ctx, now_unix)
+    }
+
     /// Persist a thread-scoped Warden allowlist in `kv_settings` keyed by `thread_id`.
     pub fn save_thread_approval_allowlist(
         &self,
