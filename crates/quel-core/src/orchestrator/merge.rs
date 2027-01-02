@@ -40,6 +40,7 @@ struct Checked {
     dest: String,
     base: String,
     tip: String,
+    tree: String,
     root: [(u64, u64); 2],
 }
 
@@ -62,7 +63,7 @@ fn check(root: &Path, branch: &str) -> Result<Checked> {
     anyhow::ensure!(dest.starts_with("refs/heads/"));
     let base = oid(lines.next().context("missing base")?)?;
     let tip = oid(lines.next().context("missing tip")?)?;
-    oid(lines.next().context("missing merge tree")?)?;
+    let tree = oid(lines.next().context("missing merge tree")?)?;
     let commit_count = lines.next().context("missing count")?.parse()?;
     anyhow::ensure!(commit_count > 0, "0 new commits");
     let diff_stat = lines.next().context("missing stat")?.trim().to_owned();
@@ -71,6 +72,7 @@ fn check(root: &Path, branch: &str) -> Result<Checked> {
         dest: dest.into(),
         base: base.into(),
         tip: tip.into(),
+        tree: tree.into(),
         root: id,
         preview: MergePreview {
             branch: branch.into(),
@@ -97,13 +99,16 @@ test -z "$status"
 test "$(git symbolic-ref HEAD)" = "$1"
 test "$(git rev-parse --verify HEAD)" = "$2"
 test "$(git show-ref --verify --hash "$3")" = "$4"
+if git config --get "branch.${1#refs/heads/}.mergeOptions"; then exit 1; else test "$?" = 1; fi
 git merge --no-overwrite-ignore --no-ff --no-edit --no-gpg-sign -- "$4"
+test "$(git rev-parse HEAD^{tree})" = "$5"
 "#,
         &[
             &c.dest,
             &c.base,
             &format!("refs/heads/{}", c.preview.branch),
             &c.tip,
+            &c.tree,
         ],
         None,
     )?;
@@ -228,12 +233,51 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fs::read(&sentinel).unwrap(), b"keep");
+        git(&repo, &["config", "filter.fixture.clean", "false"]).unwrap();
+        assert!(execute_merge(&repo, "topic").is_err());
+        assert!(!repo.join("change").exists());
+        git(&repo, &["config", "--unset", "filter.fixture.clean"]).unwrap();
         let preview = check(&repo, "topic").unwrap();
         git(&repo, &["branch", "-f", "topic", "HEAD"]).unwrap();
         assert!(apply(&repo, preview).is_err());
         assert!(!repo.join("change").exists());
         std::os::unix::fs::symlink(&repo, host.path().join("alias")).unwrap();
         assert!(super::repo(&host.path().join("alias")).is_err());
+        fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[test]
+    fn missing_or_wrong_warden_cannot_launch_git() {
+        use std::os::unix::fs::PermissionsExt;
+        if let Some(root) = std::env::var_os("QUEL_TEST_DENY_ROOT") {
+            let error = preview_merge(Path::new(&root), "topic").unwrap_err();
+            assert!(error.to_string().contains("verified Warden"));
+            return;
+        }
+        let repo = init_temp_repo();
+        let bin = tempfile::tempdir().unwrap();
+        for name in ["git", "warden"] {
+            let path = bin.path().join(name);
+            fs::write(
+                &path,
+                format!(
+                    "#!/bin/sh\n/usr/bin/touch {}/unexpected\n",
+                    bin.path().display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .arg("missing_or_wrong_warden_cannot_launch_git")
+                    .env("PATH", bin.path())
+                    .env("QUEL_TEST_DENY_ROOT", &repo)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            assert!(!bin.path().join("unexpected").exists());
+        }
         fs::remove_dir_all(repo).unwrap();
     }
 }

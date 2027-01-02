@@ -3929,8 +3929,16 @@ impl App {
         &mut self,
         write: bool,
     ) -> Option<quel_core::runtime::exec_gate::HeavyExecPermit> {
-        if write && self.effective_permission_mode() == PermissionMode::Plan {
-            self.state.status_toast = Some("Read-only mode".into());
+        if write
+            && !self.session_allowlist.is_allowed(
+                self.effective_permission_mode(),
+                &PendingActionKind::FileEdit {
+                    path: self.active_project_dir().display().to_string(),
+                    diff_preview: String::new(),
+                },
+            )
+        {
+            self.state.status_toast = Some("Git mutation requires edit permission".into());
             return None;
         }
         let permit = quel_core::runtime::exec_gate::global_heavy_exec_gate().try_git_permit();
@@ -4699,15 +4707,21 @@ impl App {
     }
 
     fn split_abort(&mut self) {
-        let Some(_permit) = self.git_permit(true) else {
-            return;
-        };
+        let permit = self.git_permit(true);
         let Some(id) = self.active_mission_id.clone() else {
             self.state.status_toast = Some("No active mission".into());
             return;
         };
         if let Some(runner) = self.mission_runner() {
-            let _ = runner.abort(&id);
+            if let Err(e) = runner.cancel(&id, permit.is_some()) {
+                self.state.status_toast = Some(format!("Cancel failed: {e}"));
+                return;
+            }
+            if let Ok(tasks) = runner.store.list_mission_tasks(&id) {
+                for task in tasks {
+                    self.cancel_thread_turn(&task.thread_id);
+                }
+            }
             self.needs_you_reason = None;
             self.sync_needs_you_osc();
             self.state.status_toast = Some("Mission aborted".into());
@@ -5760,6 +5774,7 @@ mod tests {
         app.active_bot = Some("@reviewer".into());
         assert_eq!(app.effective_permission_mode(), PermissionMode::Plan);
         assert_eq!(app.effective_permission_mode().badge_label(), "⏸ plan");
+        assert!(app.git_permit(true).is_none());
         app.state.screen = Screen::DirectChat {
             bot_handle: "@builder".into(),
         };

@@ -331,6 +331,7 @@ impl MissionRunner {
             .store
             .get_mission(mission_id)?
             .ok_or_else(|| anyhow!("mission not found"))?;
+        ensure!(mission.project_path == self.project_path, "wrong project");
         if !mission.locked {
             bail!("lock the mission before /split");
         }
@@ -394,6 +395,7 @@ impl MissionRunner {
             .store
             .get_mission(mission_id)?
             .ok_or_else(|| anyhow!("mission not found"))?;
+        ensure!(mission.project_path == self.project_path, "wrong project");
         if !mission.locked {
             bail!("lock the mission before /split race");
         }
@@ -452,13 +454,20 @@ impl MissionRunner {
     }
 
     pub fn abort(&self, mission_id: &str) -> Result<()> {
+        self.cancel(mission_id, true)
+    }
+
+    pub fn cancel(&self, mission_id: &str, cleanup: bool) -> Result<()> {
         let mut mission = self
             .store
             .get_mission(mission_id)?
             .ok_or_else(|| anyhow!("mission not found"))?;
+        ensure!(mission.project_path == self.project_path, "wrong project");
         for task in self.store.list_mission_tasks(mission_id)? {
             self.store.update_mission_task_status(&task.id, "aborted")?;
-            let _ = self.cleanup(&task);
+            if cleanup {
+                let _ = self.cleanup(&task);
+            }
         }
         mission.status = "aborted".into();
         mission.updated_at = Utc::now().timestamp();
@@ -468,17 +477,34 @@ impl MissionRunner {
 
     pub fn preview_race(&self, mission: &str, pick: &str) -> Result<RacePreview> {
         let root = Path::new(&self.project_path);
-        let task = self
+        let record = self
             .store
-            .list_mission_tasks(mission)?
-            .into_iter()
-            .find(|t| t.id == pick || t.title == pick)
-            .context("unknown task")?;
+            .get_mission(mission)?
+            .context("missing mission")?;
+        ensure!(
+            record.project_path == self.project_path
+                && !matches!(record.status.as_str(), "aborted" | "done"),
+            "inactive mission or wrong project"
+        );
+        let tasks = self.store.list_mission_tasks(mission)?;
+        let task = if let Some(task) = tasks.iter().find(|t| t.id == pick) {
+            task
+        } else {
+            let mut matching = tasks.iter().filter(|t| t.title == pick);
+            let task = matching.next().context("unknown task")?;
+            ensure!(matching.next().is_none(), "ambiguous task");
+            task
+        };
         ensure!(
             matches!(task.status.as_str(), "review" | "done"),
             "unfinished task"
         );
-        let owner = self.owner(&task)?;
+        let owner = self.owner(task)?;
+        let head = detached(root, Path::new(&task.worktree_path))?;
+        crate::security::WardenRunner::scan_worktree_for_secrets_with_refresh(
+            Path::new(&task.worktree_path),
+            true,
+        )?;
         let patch = run(
             root,
             false,
@@ -486,19 +512,21 @@ impl MissionRunner {
 test "$(git symbolic-ref HEAD)" = "$2"
 test "$(git rev-parse HEAD)" = "$3"
 cd "$1"
-test "$(git rev-parse HEAD)" = "$3"
+test "$(git rev-parse HEAD)" = "$4"
+git merge-base --is-ancestor "$3" "$4"
 export GIT_INDEX_FILE=/tmp/index GIT_OBJECT_DIRECTORY=/tmp/objects GIT_ALTERNATE_OBJECT_DIRECTORIES="$root/.git/objects"
 mkdir /tmp/objects
 git read-tree "$3"
 git add -N -- .
 git diff --binary --no-ext-diff --no-textconv --no-color --src-prefix=a/ --dst-prefix=b/ "$3" --
 "#,
-            &[&task.worktree_path, &owner.branch, &owner.base],
+            &[&task.worktree_path, &owner.branch, &owner.base, &head],
             None,
         )?;
         ensure!(patch.starts_with("diff --git "), "no valid patch");
         Ok(RacePreview {
-            task_id: task.id,
+            task_id: task.id.clone(),
+            head,
             mission: mission.into(),
             owner,
             patch,
@@ -527,12 +555,20 @@ git diff --binary --no-ext-diff --no-textconv --no-color --src-prefix=a/ --dst-p
             Path::new(&self.project_path),
             true,
             r#"
-git apply --check -- "$3"
+git diff --no-ext-diff --no-textconv --quiet "$2" --
+git diff --cached --no-ext-diff --no-textconv --quiet "$2" --
+git apply --check --index -- "$5"
+test "$(git -C "$3" rev-parse HEAD)" = "$4"
 test "$(git symbolic-ref HEAD)" = "$1"
 test "$(git rev-parse HEAD)" = "$2"
-git apply -- "$3"
+git apply -- "$5"
 "#,
-            &[&p.owner.branch, &p.owner.base],
+            &[
+                &p.owner.branch,
+                &p.owner.base,
+                &winner.worktree_path,
+                &p.head,
+            ],
             Some(&p.patch),
         )?;
         for task in &tasks {
@@ -602,7 +638,8 @@ printf '%s\n%s\n' "$branch" "$base"
             links: vec![],
             digest: String::new(),
         };
-        owner.links = links(root, &path, base)?;
+        ensure!(detached(root, &path)? == base);
+        owner.links = links(root, &path)?;
         owner.digest = digest(root, wt)?;
         self.store
             .set_setting(&format!("race-owner:{id}"), &serde_json::to_string(&owner)?)?;
@@ -624,8 +661,7 @@ printf '%s\n%s\n' "$branch" "$base"
         );
         let path = destination(root, &t.id)?;
         ensure!(
-            path.to_str() == Some(&t.worktree_path)
-                && links(root, &path, &owner.base)? == owner.links,
+            path.to_str() == Some(&t.worktree_path) && links(root, &path)? == owner.links,
             "worktree changed"
         );
         Ok(owner)
@@ -633,12 +669,18 @@ printf '%s\n%s\n' "$branch" "$base"
 
     fn cleanup(&self, t: &MissionTask) -> Result<()> {
         let root = Path::new(&self.project_path);
-        let owner = self.owner(t)?;
         ensure!(
-            digest(root, &t.worktree_path)? == owner.digest,
-            "worktree changed"
+            matches!(t.status.as_str(), "done" | "review" | "queued"),
+            "worker may still be active"
         );
-        ensure!(self.owner(t)? == owner);
+        let owner = self.owner(t)?;
+        ensure!(detached(root, Path::new(&t.worktree_path))? == owner.base);
+        let ids = owner
+            .links
+            .iter()
+            .map(|(dev, ino)| format!("{dev}:{ino}"))
+            .collect::<Vec<_>>()
+            .join(" ");
         run(
             root,
             true,
@@ -649,9 +691,17 @@ test "$(git rev-parse HEAD)" = "$2"
 status=$(git status --porcelain --ignored --untracked-files=all --ignore-submodules=none)
 test -z "$status"
 cd "$root"
+admin="$root/.git/worktrees/$(basename "$1")"
+actual=$(stat -c '%d:%i' -- "$1" "$admin" "$1/.git" "$admin/gitdir" "$admin/commondir")
+test "${actual//$'\n'/ }" = "$3"
+set -o pipefail
+registrations=$(git worktree list --porcelain | grep -Fxc "worktree $1")
+test "$registrations" = 1
+current=$(tar -cf - --sort=name -- "$1" "$admin" | sha256sum)
+test "$current" = "$4"
 git worktree remove -- "$1"
 "#,
-            &[&t.worktree_path, &owner.base],
+            &[&t.worktree_path, &owner.base, &ids, owner.digest.trim_end()],
             None,
         )?;
         Ok(())
@@ -674,6 +724,7 @@ struct Owner {
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct RacePreview {
+    head: String,
     task_id: String,
     mission: String,
     owner: Owner,
@@ -711,7 +762,23 @@ fn destination(root: &Path, id: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn links(root: &Path, path: &Path, base: &str) -> Result<Vec<(u64, u64)>> {
+fn detached(root: &Path, path: &Path) -> Result<String> {
+    let head = root
+        .join(".git/worktrees")
+        .join(path.file_name().context("no name")?)
+        .join("HEAD");
+    identity(&head)?;
+    ensure!(head.is_file() && head.metadata()?.len() <= 65);
+    let raw = std::fs::read_to_string(head)?;
+    let oid = raw.strip_suffix('\n').context("invalid HEAD")?;
+    ensure!(
+        matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b.is_ascii_hexdigit()),
+        "not detached"
+    );
+    Ok(oid.into())
+}
+
+fn links(root: &Path, path: &Path) -> Result<Vec<(u64, u64)>> {
     let admin = root
         .join(".git/worktrees")
         .join(path.file_name().context("no name")?);
@@ -721,7 +788,6 @@ fn links(root: &Path, path: &Path, base: &str) -> Result<Vec<(u64, u64)>> {
         (dot.clone(), format!("gitdir: {}", admin.display())),
         (admin.join("gitdir"), dot.display().to_string()),
         (admin.join("commondir"), "../..".into()),
-        (admin.join("HEAD"), base.into()),
     ] {
         ids.push(identity(&p)?);
         ensure!(
@@ -939,12 +1005,17 @@ mod tests {
         fs::write(wt.join("new"), "second").unwrap();
         assert!(runner.apply_race(preview).is_err());
         assert!(!root.join("new").exists());
+        assert!(runner.preview_race(&mission.id, "fixture").is_err());
+        fs::write(root.join("tracked"), "dirty").unwrap();
+        assert!(start().merge_race(&mission.id, &pending.id).is_err());
+        assert_eq!(fs::read(root.join("tracked")).unwrap(), b"dirty");
+        fs::write(root.join("tracked"), "base").unwrap();
+        git(wt, &["add", "new"]);
+        git(wt, &["commit", "-qm", "unpublished"]);
         start().merge_race(&mission.id, &pending.id).unwrap();
         assert_eq!(fs::read(root.join("new")).unwrap(), b"second");
         assert!(wt.exists());
         assert!(!Path::new(&clean.worktree_path).exists());
-        git(wt, &["add", "new"]);
-        git(wt, &["commit", "-qm", "unpublished"]);
         start().abort(&mission.id).unwrap();
         assert!(wt.join("new").exists());
         let outside = tempfile::tempdir().unwrap();

@@ -20,6 +20,10 @@ pub(super) fn identity(path: &Path) -> Result<(u64, u64)> {
 }
 
 pub(super) fn repo(root: &Path) -> Result<[(u64, u64); 2]> {
+    ensure!(
+        crate::security::canonicalize_mount_path(root).as_deref() == Some(root),
+        "forbidden repository mount"
+    );
     let dot = root.join(".git");
     ensure!(
         root.parent().is_some() && dot.is_dir() && !dot.join("commondir").try_exists()?,
@@ -32,11 +36,19 @@ const INIT: &str = r#"
 export HOME=/tmp GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_OPTIONAL_LOCKS=0 GIT_NO_REPLACE_OBJECTS=1 GIT_TERMINAL_PROMPT=0 GIT_ALLOW_PROTOCOL=''
 cd "$1"
 root=$1
-shift
+test "$(stat -c '%d:%i' -- .)" = "$2"
+test "$(stat -c '%d:%i' -- .git)" = "$3"
+shift 3
 git() {
  /usr/bin/git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.untrackedCache=false -c core.worktree="$PWD" -c commit.gpgSign=false -c gc.auto=0 -c submodule.recurse=false "$@"
 }
 test "$(git rev-parse --show-toplevel)" = "$root"
+# Reject executable transforms before any index or checkout operation.
+if git config --name-only --get-regexp '^(filter\..*\.(clean|smudge|process)|merge\..*\.driver|core\.sshcommand)$'; then
+ exit 1
+else
+ test "$?" = 1
+fi
 "#;
 
 pub(super) fn run(
@@ -47,6 +59,7 @@ pub(super) fn run(
     input: Option<&str>,
 ) -> Result<String> {
     let before = repo(root)?;
+    crate::security::WardenRunner::scan_worktree_for_secrets_with_refresh(root, true)?;
     let private = tempfile::Builder::new()
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in("/tmp")?;
@@ -64,13 +77,16 @@ pub(super) fn run(
     .map(Into::into)
     .collect();
     let mut command = vec![
-        "/usr/bin/sh".into(),
+        "/usr/bin/bash".into(),
         "-eu".into(),
         "-c".into(),
         format!("{INIT}\n{script}"),
         "quel-git".into(),
         root.to_str().context("invalid root")?.into(),
     ];
+    for (dev, ino) in before {
+        command.push(format!("{dev}:{ino}"));
+    }
     command.extend(args.iter().map(|s| s.to_string()));
     if let Some(patch) = input {
         let path = private.path().join("patch");
@@ -89,14 +105,14 @@ pub(super) fn run(
         allow_env: vec!["PATH".into()],
         run_shell: false,
         mask_secrets: true,
-        mask_paths: vec![],
+        mask_paths: crate::security::WardenRunner::collect_worktree_secret_masks(root),
         memory_mb: 512,
         timeout_s: 30,
         pids_max: Some(64),
         cpu_quota_pct: None,
         tmpfs_mb: Some(128),
     };
-    let (cmd, _) = runner.build_run_command_presanitized("git", &mut spec.clone())?;
+    let (cmd, _) = runner.build_run_command("git", &spec)?;
     ensure!(repo(root)? == before);
     let mut child = cmd
         .into_std()
