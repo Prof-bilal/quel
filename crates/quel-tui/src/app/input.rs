@@ -1146,8 +1146,10 @@ impl App {
         }
 
         // Inline per-action approval card: keyboard-first selector from Main OR Composer.
+        // Only genuinely blocking pre-execution gates bind Approve/Reject keys.
         let card_on_focused_thread = self.pending_action_approval.as_ref().is_some_and(|card| {
-            self.focused_thread_id().as_deref() == Some(card.thread_id.as_str())
+            card.state.is_blocking_gate()
+                && self.focused_thread_id().as_deref() == Some(card.thread_id.as_str())
         });
         if card_on_focused_thread && !self.slash_popup_open {
             let composer_empty = self.composer_text().trim().is_empty();
@@ -1979,7 +1981,11 @@ impl App {
                     }
                 }
                 KeyCode::Char('y') => {
-                    if self.pending_action_approval.is_some() {
+                    if self
+                        .pending_action_approval
+                        .as_ref()
+                        .is_some_and(|c| c.state.is_blocking_gate())
+                    {
                         self.resolve_inline_action_approval(1);
                     } else {
                         let has_pending = self
@@ -1995,7 +2001,11 @@ impl App {
                     }
                 }
                 KeyCode::Char('a') if matches!(self.state.screen, Screen::Approve) => {
-                    if self.pending_action_approval.is_some() {
+                    if self
+                        .pending_action_approval
+                        .as_ref()
+                        .is_some_and(|c| c.state.is_blocking_gate())
+                    {
                         self.resolve_inline_action_approval(2);
                     }
                 }
@@ -2006,7 +2016,11 @@ impl App {
                     self.copy_full_thread_markdown();
                 }
                 KeyCode::Char('n') => {
-                    if self.pending_action_approval.is_some() {
+                    if self
+                        .pending_action_approval
+                        .as_ref()
+                        .is_some_and(|c| c.state.is_blocking_gate())
+                    {
                         self.begin_reject_with_reason();
                     } else {
                         self.resolve_selected_approval(ApprovalStatus::Rejected);

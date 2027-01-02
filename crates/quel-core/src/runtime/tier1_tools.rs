@@ -12,7 +12,7 @@
 
 use crate::context::{RepoSpineReader, redact_secrets};
 use crate::exec::{ExecPolicy, ExecRequest, ExecutionBackend, WardenLocal};
-use crate::models::Bot;
+use crate::models::{ApprovalExecutionState, Bot, PermissionMode};
 use crate::runtime::{ToolGuardDecision, guard_tool_call_for_bot};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -28,6 +28,7 @@ pub enum PreExecApproval {
     Allow,
     AllowAndGrantReadRoot(PathBuf),
     Deny(String),
+    Cancel,
 }
 
 /// Policy governing a Tier-1 native Rust agent's 6-tool execution loop.
@@ -40,6 +41,8 @@ pub struct Tier1ToolPolicy {
     pub edit_allow_dirs: Vec<PathBuf>,
     pub allow_shell: bool,
     pub allow_edits: bool,
+    /// Effective permission mode enforced BEFORE any mutating or shell tool runs.
+    pub permission_mode: PermissionMode,
 }
 
 impl Tier1ToolPolicy {
@@ -50,7 +53,13 @@ impl Tier1ToolPolicy {
             edit_allow_dirs: Vec::new(),
             allow_shell: bot.powers.run_shell,
             allow_edits: bot.powers.edit_worktree,
+            permission_mode: PermissionMode::Manual,
         }
+    }
+
+    pub fn with_permission_mode(mut self, mode: PermissionMode) -> Self {
+        self.permission_mode = mode;
+        self
     }
 
     pub fn grant_ro_path(&mut self, path: PathBuf) {
@@ -143,6 +152,7 @@ pub struct Tier1ToolOutput {
     pub ok: bool,
     pub output: String,
     pub blocked_by_approval: bool,
+    pub approval_state: ApprovalExecutionState,
 }
 
 /// Resolve a path for reading: returns `(canon_path, is_outside_worktree)`.
@@ -216,6 +226,7 @@ where
             ok: false,
             output: format!("PermissionDenied ({tool}): {reason}"),
             blocked_by_approval: true,
+            approval_state: ApprovalExecutionState::Denied,
         };
     }
 
@@ -233,6 +244,7 @@ where
                         ok: false,
                         output: msg,
                         blocked_by_approval: false,
+                        approval_state: ApprovalExecutionState::Approved,
                     };
                 }
             };
@@ -250,6 +262,15 @@ where
                             ok: false,
                             output: format!("External read denied: {reason}"),
                             blocked_by_approval: true,
+                            approval_state: ApprovalExecutionState::Denied,
+                        };
+                    }
+                    PreExecApproval::Cancel => {
+                        return Tier1ToolOutput {
+                            ok: false,
+                            output: "External read cancelled before execution".into(),
+                            blocked_by_approval: true,
+                            approval_state: ApprovalExecutionState::Cancelled,
                         };
                     }
                 }
@@ -283,12 +304,14 @@ where
                         ok: true,
                         output: redact_secrets(&body),
                         blocked_by_approval: false,
+                        approval_state: ApprovalExecutionState::Approved,
                     }
                 }
                 Err(e) => Tier1ToolOutput {
                     ok: false,
                     output: e.to_string(),
                     blocked_by_approval: false,
+                    approval_state: ApprovalExecutionState::Approved,
                 },
             }
         }
@@ -298,6 +321,15 @@ where
                     ok: false,
                     output: "Bot lacks `edit_worktree` power".into(),
                     blocked_by_approval: true,
+                    approval_state: ApprovalExecutionState::Denied,
+                };
+            }
+            if policy.permission_mode == PermissionMode::Plan {
+                return Tier1ToolOutput {
+                    ok: false,
+                    output: "Edit denied before execution: Plan mode is read-only".into(),
+                    blocked_by_approval: true,
+                    approval_state: ApprovalExecutionState::Denied,
                 };
             }
             let raw = call
@@ -322,24 +354,38 @@ where
                         ok: false,
                         output: msg,
                         blocked_by_approval: true,
+                        approval_state: ApprovalExecutionState::Denied,
                     };
                 }
             };
             // Real F1 pre-execution approval BEFORE writing to disk!
-            if let PreExecApproval::Deny(reason) =
-                approve_fn("edit_patch", &format!("Edit {}", canon.display()))
-            {
-                return Tier1ToolOutput {
-                    ok: false,
-                    output: format!("Edit denied before execution: {reason}"),
-                    blocked_by_approval: true,
-                };
+            if policy.permission_mode == PermissionMode::Manual {
+                match approve_fn("edit_patch", &format!("Edit {}", canon.display())) {
+                    PreExecApproval::Allow | PreExecApproval::AllowAndGrantReadRoot(_) => {}
+                    PreExecApproval::Deny(reason) => {
+                        return Tier1ToolOutput {
+                            ok: false,
+                            output: format!("Edit denied before execution: {reason}"),
+                            blocked_by_approval: true,
+                            approval_state: ApprovalExecutionState::Denied,
+                        };
+                    }
+                    PreExecApproval::Cancel => {
+                        return Tier1ToolOutput {
+                            ok: false,
+                            output: "Edit cancelled before execution".into(),
+                            blocked_by_approval: true,
+                            approval_state: ApprovalExecutionState::Cancelled,
+                        };
+                    }
+                }
             }
             let Ok(existing) = std::fs::read_to_string(&canon) else {
                 return Tier1ToolOutput {
                     ok: false,
                     output: format!("Could not read UTF-8 file `{}`", canon.display()),
                     blocked_by_approval: false,
+                    approval_state: ApprovalExecutionState::Approved,
                 };
             };
             if target.is_empty() || !existing.contains(target) {
@@ -347,6 +393,7 @@ where
                     ok: false,
                     output: "Target text not found in file (0 lines applied)".into(),
                     blocked_by_approval: false,
+                    approval_state: ApprovalExecutionState::Approved,
                 };
             }
             let updated = existing.replacen(target, replacement, 1);
@@ -355,11 +402,13 @@ where
                     ok: true,
                     output: format!("Applied edit_patch to {}", canon.display()),
                     blocked_by_approval: false,
+                    approval_state: ApprovalExecutionState::Approved,
                 },
                 Err(e) => Tier1ToolOutput {
                     ok: false,
                     output: e.to_string(),
                     blocked_by_approval: false,
+                    approval_state: ApprovalExecutionState::Approved,
                 },
             }
         }
@@ -385,6 +434,7 @@ where
                 ok: true,
                 output: hits.join("\n"),
                 blocked_by_approval: false,
+                approval_state: ApprovalExecutionState::Approved,
             }
         }
         "rg_search" => {
@@ -400,6 +450,7 @@ where
                     ok: false,
                     output: "empty search query".into(),
                     blocked_by_approval: false,
+                    approval_state: ApprovalExecutionState::Approved,
                 };
             }
             let mut hits = Vec::new();
@@ -429,6 +480,7 @@ where
                 ok: true,
                 output: redact_secrets(&hits.join("\n")),
                 blocked_by_approval: false,
+                approval_state: ApprovalExecutionState::Approved,
             }
         }
         "run_shell" => {
@@ -437,6 +489,15 @@ where
                     ok: false,
                     output: "Bot lacks `run_shell` power".into(),
                     blocked_by_approval: true,
+                    approval_state: ApprovalExecutionState::Denied,
+                };
+            }
+            if policy.permission_mode == PermissionMode::Plan {
+                return Tier1ToolOutput {
+                    ok: false,
+                    output: "Shell command denied before execution: Plan mode is read-only".into(),
+                    blocked_by_approval: true,
+                    approval_state: ApprovalExecutionState::Denied,
                 };
             }
             let cmd_str = call
@@ -450,15 +511,33 @@ where
                     ok: false,
                     output: "empty shell command".into(),
                     blocked_by_approval: false,
+                    approval_state: ApprovalExecutionState::Approved,
                 };
             }
             // Real F1 pre-execution approval BEFORE invoking WardenLocal!
-            if let PreExecApproval::Deny(reason) = approve_fn("run_shell", cmd_str) {
-                return Tier1ToolOutput {
-                    ok: false,
-                    output: format!("Shell command denied before execution: {reason}"),
-                    blocked_by_approval: true,
-                };
+            if matches!(
+                policy.permission_mode,
+                PermissionMode::Manual | PermissionMode::AutoAcceptEdits
+            ) {
+                match approve_fn("run_shell", cmd_str) {
+                    PreExecApproval::Allow | PreExecApproval::AllowAndGrantReadRoot(_) => {}
+                    PreExecApproval::Deny(reason) => {
+                        return Tier1ToolOutput {
+                            ok: false,
+                            output: format!("Shell command denied before execution: {reason}"),
+                            blocked_by_approval: true,
+                            approval_state: ApprovalExecutionState::Denied,
+                        };
+                    }
+                    PreExecApproval::Cancel => {
+                        return Tier1ToolOutput {
+                            ok: false,
+                            output: "Shell command cancelled before execution".into(),
+                            blocked_by_approval: true,
+                            approval_state: ApprovalExecutionState::Cancelled,
+                        };
+                    }
+                }
             }
             let warden = WardenLocal::default_local();
             let req = ExecRequest {
@@ -476,11 +555,13 @@ where
                         out.exit_code, out.stdout, out.stderr
                     )),
                     blocked_by_approval: false,
+                    approval_state: ApprovalExecutionState::Approved,
                 },
                 Err(e) => Tier1ToolOutput {
                     ok: false,
                     output: format!("WardenLocal execution blocked/failed: {e}"),
                     blocked_by_approval: false,
+                    approval_state: ApprovalExecutionState::Approved,
                 },
             }
         }
@@ -490,6 +571,7 @@ where
                     ok: false,
                     output: "Bot lacks `read_repo` power".into(),
                     blocked_by_approval: true,
+                    approval_state: ApprovalExecutionState::Denied,
                 };
             }
             let filter = call
@@ -508,11 +590,13 @@ where
                     ok: true,
                     output: redact_secrets(&rep.format_outline()),
                     blocked_by_approval: false,
+                    approval_state: ApprovalExecutionState::Approved,
                 },
                 Err(e) => Tier1ToolOutput {
                     ok: false,
                     output: redact_secrets(&e.to_string()),
                     blocked_by_approval: false,
+                    approval_state: ApprovalExecutionState::Approved,
                 },
             }
         }
@@ -520,6 +604,7 @@ where
             ok: false,
             output: format!("unknown Tier-1 tool `{other}`"),
             blocked_by_approval: false,
+            approval_state: ApprovalExecutionState::Unsupported,
         },
     }
 }

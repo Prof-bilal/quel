@@ -578,6 +578,41 @@ pub struct ChatMessage {
     pub is_user: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalExecutionState {
+    /// Execution is genuinely blocked before starting until explicit user authorization.
+    PendingApproval,
+    /// User explicitly approved the held operation.
+    Approved,
+    /// User explicitly denied the held operation; execution did not occur.
+    Denied,
+    /// Observational: provider started execution before Quel received the event (not held by UI).
+    Running,
+    /// Execution or pending approval was cancelled before or during execution.
+    Cancelled,
+    /// Provider or transport does not support pre-execution interactive approval gating.
+    Unsupported,
+}
+
+impl ApprovalExecutionState {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::PendingApproval => "pending_approval",
+            Self::Approved => "approved",
+            Self::Denied => "denied",
+            Self::Running => "running",
+            Self::Cancelled => "cancelled",
+            Self::Unsupported => "unsupported",
+        }
+    }
+
+    /// Returns `true` only when execution is genuinely blocked waiting for user authorization.
+    pub fn is_blocking_gate(self) -> bool {
+        matches!(self, Self::PendingApproval)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApprovalStatus {
     Pending,

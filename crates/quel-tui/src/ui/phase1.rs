@@ -1238,6 +1238,12 @@ pub fn render_team_chat(frame: &mut Frame, app: &App, area: Rect, focused: bool)
         lines.push(Line::from(""));
     }
 
+    for run in app.thread_runs.values().filter(|r| r.thread_id == "team") {
+        if let Some(notice) = &run.observational_tool {
+            push_observational_tool_banner(&mut lines, notice, team_inner_w);
+        }
+    }
+
     if let Some(card) = &app.pending_action_approval
         && card.thread_id == "team"
     {
@@ -1497,6 +1503,16 @@ pub fn render_direct_chat(
         lines.push(Line::from(""));
     }
 
+    for run in app
+        .thread_runs
+        .values()
+        .filter(|r| r.thread_id == dm_thread_id)
+    {
+        if let Some(notice) = &run.observational_tool {
+            push_observational_tool_banner(&mut lines, notice, dm_inner_w);
+        }
+    }
+
     if let Some(card) = &app.pending_action_approval
         && card.thread_id == dm_thread_id
     {
@@ -1510,6 +1526,54 @@ pub fn render_direct_chat(
     render_scrolled_chat_with_hits(frame, app, lines, area, block, dm_header_hits);
 }
 
+/// Render a status-only observational banner for an already-executing provider tool.
+/// Never displays actionable Approve/Reject options; offers `[Esc] Stop` only where supported.
+fn push_observational_tool_banner<'a>(
+    lines: &mut Vec<Line<'a>>,
+    notice: &crate::app::ObservationalToolNotice,
+    width: u16,
+) {
+    use quel_core::ApprovalExecutionState;
+
+    let rule_w = width.max(1) as usize;
+    lines.push(Line::from(Span::styled(
+        "─".repeat(rule_w),
+        theme::muted_style(),
+    )));
+    let (status_prefix, hint) = match notice.state {
+        ApprovalExecutionState::Running if notice.supports_cancel => (
+            "● Running in Warden (observational — not held by UI): ",
+            "  [Esc] Stop running turn",
+        ),
+        ApprovalExecutionState::Running => (
+            "● Running (observational — not held by UI): ",
+            "  Stop unavailable for this transport",
+        ),
+        ApprovalExecutionState::Unsupported => (
+            "⚠ Approval gating unsupported: ",
+            "  Protected by Warden sandbox · no per-tool Approve/Reject gate",
+        ),
+        ApprovalExecutionState::Cancelled => ("⏹ Cancelled: ", "  Execution stopped"),
+        ApprovalExecutionState::Denied => ("✕ Denied: ", "  Execution blocked before start"),
+        ApprovalExecutionState::Approved => ("✓ Approved: ", "  Authorized to execute"),
+        ApprovalExecutionState::PendingApproval => (
+            "⏸ Pending approval: ",
+            "  Waiting for explicit authorization",
+        ),
+    };
+    lines.push(Line::from(vec![
+        Span::styled(status_prefix, theme::amber_bold()),
+        Span::styled(
+            format!("{} {}", notice.tool_name, notice.summary),
+            Style::default()
+                .fg(theme::PRIMARY)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ]));
+    lines.push(Line::from(Span::styled(hint, theme::muted_style())));
+    lines.push(Line::from(""));
+}
+
 /// Render an inline Claude Code–style per-action approval selector directly inside the chat stream.
 fn push_inline_action_approval_card<'a>(
     lines: &mut Vec<Line<'a>>,
@@ -1519,6 +1583,32 @@ fn push_inline_action_approval_card<'a>(
 ) {
     use crate::app::PendingActionKind;
     use quel_core::PermissionMode;
+
+    // Never render actionable Approve/Reject options for observational or unsupported states.
+    if !card.state.is_blocking_gate() {
+        let supports_cancel = app
+            .thread_runs
+            .values()
+            .any(|r| r.thread_id == card.thread_id && r.cancel.is_some());
+        let (tool_name, summary) = match &card.kind {
+            PendingActionKind::FileEdit { path, .. } => ("edit".to_string(), path.clone()),
+            PendingActionKind::ShellCommand { command } => ("shell".to_string(), command.clone()),
+            PendingActionKind::CreatePrivilegedBot { bot, .. } => {
+                ("create_bot".to_string(), bot.handle.clone())
+            }
+            PendingActionKind::WardenEgressBlocked { host, .. } => {
+                ("egress".to_string(), host.clone())
+            }
+        };
+        let notice = crate::app::ObservationalToolNotice {
+            tool_name,
+            summary,
+            state: card.state,
+            supports_cancel,
+        };
+        push_observational_tool_banner(lines, &notice, width);
+        return;
+    }
 
     let rule_w = width.max(1) as usize;
     lines.push(Line::from(Span::styled(
@@ -1534,26 +1624,11 @@ fn push_inline_action_approval_card<'a>(
         .add_modifier(Modifier::BOLD);
     match &card.kind {
         PendingActionKind::FileEdit { path, diff_preview } => {
-            let live_in_sandbox = app
-                .thread_runs
-                .values()
-                .any(|r| r.thread_id == card.thread_id);
-            let prefix = if live_in_sandbox {
-                "Edit file (running in Warden): "
-            } else {
-                "Edit file: "
-            };
             lines.push(Line::from(vec![
-                Span::styled(prefix, theme::muted_style()),
+                Span::styled("Edit file (held before execution): ", theme::muted_style()),
                 Span::styled(path.clone(), title_st),
                 Span::styled(meta, theme::muted_style()),
             ]));
-            if live_in_sandbox {
-                lines.push(Line::from(Span::styled(
-                    "  ℹ External CLI tool already running inside Warden (contained to worktree) · Esc stops immediately",
-                    theme::amber_bold(),
-                )));
-            }
             for dl in diff_preview.lines().take(6) {
                 let st = if dl.starts_with('+') {
                     theme::emerald_style()
@@ -1566,26 +1641,14 @@ fn push_inline_action_approval_card<'a>(
             }
         }
         PendingActionKind::ShellCommand { command } => {
-            let live_in_sandbox = app
-                .thread_runs
-                .values()
-                .any(|r| r.thread_id == card.thread_id);
-            let prefix = if live_in_sandbox {
-                "Run command (running in Warden): "
-            } else {
-                "Run command: "
-            };
             lines.push(Line::from(vec![
-                Span::styled(prefix, theme::muted_style()),
+                Span::styled(
+                    "Run command (held before execution): ",
+                    theme::muted_style(),
+                ),
                 Span::styled(command.clone(), title_st),
                 Span::styled(meta, theme::muted_style()),
             ]));
-            if live_in_sandbox {
-                lines.push(Line::from(Span::styled(
-                    "  ℹ External CLI shell already running inside Warden (contained to worktree) · Esc stops immediately",
-                    theme::amber_bold(),
-                )));
-            }
         }
         PendingActionKind::CreatePrivilegedBot {
             bot, access_tag, ..
@@ -1905,6 +1968,7 @@ mod tests {
             kind: crate::app::PendingActionKind::ShellCommand {
                 command: "cargo test".into(),
             },
+            state: quel_core::ApprovalExecutionState::PendingApproval,
             selected: 1,
         };
         for width in [0u16, 1, 10, 19, 80] {
@@ -1930,6 +1994,65 @@ mod tests {
         );
         assert!(rendered.iter().any(|l| l.contains("[y] once")));
         assert!(!rendered.iter().any(|l| l.contains('│')));
+    }
+
+    #[test]
+    fn observational_and_unsupported_cards_never_render_approve_or_reject_controls() {
+        let app = App::new_demo();
+
+        // Observational Running card with cancel supported: shows Stop, never Approve/Reject.
+        let running_notice = crate::app::ObservationalToolNotice {
+            tool_name: "bash".into(),
+            summary: "cargo test".into(),
+            state: quel_core::ApprovalExecutionState::Running,
+            supports_cancel: true,
+        };
+        let mut lines = Vec::new();
+        push_observational_tool_banner(&mut lines, &running_notice, 80);
+        let rendered: Vec<String> = lines.iter().map(line_text).collect();
+        assert!(
+            rendered
+                .iter()
+                .any(|l| l.contains("Running in Warden (observational — not held by UI)"))
+        );
+        assert!(rendered.iter().any(|l| l.contains("[Esc] Stop")));
+        assert!(rendered.iter().all(|l| !l.contains("Allow Once")));
+        assert!(rendered.iter().all(|l| !l.contains("Reject")));
+
+        // Observational Running without cancel: must NOT offer Stop.
+        let non_cancel_notice = crate::app::ObservationalToolNotice {
+            tool_name: "bash".into(),
+            summary: "cargo test".into(),
+            state: quel_core::ApprovalExecutionState::Running,
+            supports_cancel: false,
+        };
+        let mut nc_lines = Vec::new();
+        push_observational_tool_banner(&mut nc_lines, &non_cancel_notice, 80);
+        let nc_rendered: Vec<String> = nc_lines.iter().map(line_text).collect();
+        assert!(nc_rendered.iter().all(|l| !l.contains("[Esc] Stop")));
+        assert!(nc_rendered.iter().any(|l| l.contains("Stop unavailable")));
+
+        // Defense-in-depth: even if push_inline_action_approval_card receives a non-blocking
+        // Unsupported or Running card, it never renders actionable Approve/Reject options.
+        for non_blocking in [
+            quel_core::ApprovalExecutionState::Running,
+            quel_core::ApprovalExecutionState::Unsupported,
+        ] {
+            let card = crate::app::PendingActionApproval {
+                thread_id: "direct:@builder".into(),
+                bot_handle: "@builder".into(),
+                kind: crate::app::PendingActionKind::ShellCommand {
+                    command: "echo hi".into(),
+                },
+                state: non_blocking,
+                selected: 0,
+            };
+            let mut card_lines = Vec::new();
+            push_inline_action_approval_card(&mut card_lines, &app, &card, 80);
+            let card_text: Vec<String> = card_lines.iter().map(line_text).collect();
+            assert!(card_text.iter().all(|l| !l.contains("[y] Allow Once")));
+            assert!(card_text.iter().all(|l| !l.contains("[n] Reject")));
+        }
     }
 
     fn tool_call(

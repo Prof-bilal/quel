@@ -606,6 +606,9 @@ pub struct ThreadRunState {
     pub retry_request: Option<(Box<PendingExecutionApproval>, PermissionMode)>,
     /// Interactive question captured from a headless CLI `question` / `AskUserQuestion` tool call.
     pub captured_ask_card: Option<AskQuestionCard>,
+    /// Observational status for an external provider tool that has already started executing.
+    /// Never represents a pre-execution approval gate.
+    pub observational_tool: Option<ObservationalToolNotice>,
 }
 
 impl ThreadRunState {
@@ -697,8 +700,19 @@ impl ThreadRunState {
             cancel: None,
             retry_request: None,
             captured_ask_card: None,
+            observational_tool: None,
         }
     }
+}
+
+/// Live observational status for a provider tool that is already executing inside Warden.
+/// Displayed as status-only with optional `[Esc] Stop` — never as an actionable Approve/Reject gate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObservationalToolNotice {
+    pub tool_name: String,
+    pub summary: String,
+    pub state: quel_core::ApprovalExecutionState,
+    pub supports_cancel: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -735,6 +749,9 @@ pub enum PendingActionKind {
         path: String,
         diff_preview: String,
     },
+    /// Reserved for genuinely pre-execution-gated Quel-controlled shell commands
+    /// (never constructed from observational provider `ToolStarted` events).
+    #[allow(dead_code)]
     ShellCommand {
         command: String,
     },
@@ -825,6 +842,9 @@ pub struct PendingActionApproval {
     pub thread_id: String,
     pub bot_handle: String,
     pub kind: PendingActionKind,
+    /// Enforcement state of this card. Only `ApprovalExecutionState::PendingApproval`
+    /// may be enqueued as an actionable execution gate.
+    pub state: quel_core::ApprovalExecutionState,
     /// 0-based highlighted option in the 3-choice inline approval card.
     pub selected: usize,
 }
@@ -852,42 +872,6 @@ fn pending_actions_match(a: &PendingActionApproval, b: &PendingActionApproval) -
         ) => left.handle == right.handle,
         _ => false,
     }
-}
-
-pub(super) fn guarded_action_from_prompt(prompt: &str) -> Option<PendingActionKind> {
-    let low = prompt.to_ascii_lowercase();
-    let shell = [
-        "cargo test",
-        "git push",
-        "bash",
-        "run command",
-        "shell command",
-        "execute",
-    ]
-    .iter()
-    .any(|needle| low.contains(needle));
-    if shell {
-        let command = prompt
-            .lines()
-            .find(|line| {
-                let l = line.to_ascii_lowercase();
-                l.contains("cargo test")
-                    || l.contains("git push")
-                    || l.contains("bash")
-                    || l.contains("run command")
-            })
-            .unwrap_or(prompt)
-            .trim()
-            .to_string();
-        return Some(PendingActionKind::ShellCommand { command });
-    }
-    if low.contains("apply_patch") || low.contains("file edit") || low.contains("edit file") {
-        return Some(PendingActionKind::FileEdit {
-            path: prompt.trim().chars().take(80).collect(),
-            diff_preview: prompt.trim().chars().take(160).collect(),
-        });
-    }
-    None
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -5089,6 +5073,7 @@ impl App {
             thread_id,
             bot_handle,
             kind,
+            state: quel_core::ApprovalExecutionState::PendingApproval,
             selected: 0,
         };
         self.enqueue_action_approval(card);
@@ -5096,6 +5081,9 @@ impl App {
     }
 
     fn enqueue_action_approval(&mut self, card: PendingActionApproval) {
+        if !card.state.is_blocking_gate() {
+            return;
+        }
         let duplicate = self
             .pending_action_approval
             .as_ref()
@@ -5125,28 +5113,6 @@ impl App {
             .pop_front()
             .or_else(|| self.pending_egress_queue.pop_front());
         self.sync_needs_you_osc();
-    }
-
-    pub(super) fn maybe_enqueue_plainchunks_manual_approval(
-        &mut self,
-        thread_id: &str,
-        bot_handle: &str,
-        runtime: &str,
-        prompt: &str,
-    ) {
-        if self.permission_mode != PermissionMode::Manual {
-            return;
-        }
-        let plain = runtime_descriptor(runtime)
-            .map(|d| d.stream_mode == StreamMode::PlainChunks)
-            .unwrap_or(false);
-        if !plain {
-            return;
-        }
-        let Some(kind) = guarded_action_from_prompt(prompt) else {
-            return;
-        };
-        let _ = self.request_action_approval(thread_id.to_string(), bot_handle.to_string(), kind);
     }
 
     /// Capture an interactive question emitted by a headless CLI (`opencode` `question`,
@@ -5207,6 +5173,7 @@ impl App {
                 project_key,
                 retry_request,
             },
+            state: quel_core::ApprovalExecutionState::PendingApproval,
             selected: 0,
         };
         if let Some(existing) = &self.pending_action_approval {
@@ -5271,7 +5238,11 @@ impl App {
     }
 
     pub fn begin_reject_with_reason(&mut self) {
-        if self.pending_action_approval.is_some() {
+        if self
+            .pending_action_approval
+            .as_ref()
+            .is_some_and(|c| c.state.is_blocking_gate())
+        {
             self.approval_reject_reason = Some(String::new());
             self.state.status_toast =
                 Some("Reject reason (optional) · Enter to send · n again to skip".into());
@@ -5352,6 +5323,14 @@ impl App {
         };
         self.approval_reject_reason = None;
         self.approval_diff_open = false;
+        if !card.state.is_blocking_gate() {
+            if choice >= 3 && self.has_running_turn_in_thread(&card.thread_id) {
+                self.cancel_thread_turn(&card.thread_id);
+            }
+            self.promote_next_action_approval();
+            self.sync_needs_you_osc();
+            return;
+        }
         if let PendingActionKind::WardenEgressBlocked {
             host,
             runtime,
@@ -7472,6 +7451,7 @@ mod tests {
             kind: PendingActionKind::ShellCommand {
                 command: "cargo test".into(),
             },
+            state: quel_core::ApprovalExecutionState::PendingApproval,
             selected: 0,
         });
         assert!(
@@ -9093,6 +9073,7 @@ mod tests {
             kind: PendingActionKind::ShellCommand {
                 command: "cargo test".into(),
             },
+            state: quel_core::ApprovalExecutionState::PendingApproval,
             selected: 0,
         });
         app.pending_egress_queue.push_back(PendingActionApproval {
@@ -9104,6 +9085,7 @@ mod tests {
                 project_key: proj,
                 retry_request: None,
             },
+            state: quel_core::ApprovalExecutionState::PendingApproval,
             selected: 0,
         });
 
@@ -9138,6 +9120,7 @@ mod tests {
             kind: PendingActionKind::ShellCommand {
                 command: "cargo test".into(),
             },
+            state: quel_core::ApprovalExecutionState::PendingApproval,
             selected: 0,
         });
         let before = app.needs_you_count();
@@ -9152,6 +9135,7 @@ mod tests {
             kind: PendingActionKind::ShellCommand {
                 command: "git status".into(),
             },
+            state: quel_core::ApprovalExecutionState::PendingApproval,
             selected: 0,
         });
         app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
@@ -9241,6 +9225,7 @@ mod tests {
                     PermissionMode::Manual,
                 )),
             },
+            state: quel_core::ApprovalExecutionState::PendingApproval,
             selected: 0,
         });
         app.focus = FocusPane::Main;
@@ -9502,6 +9487,7 @@ mod tests {
             kind: PendingActionKind::ShellCommand {
                 command: String::new(),
             },
+            state: quel_core::ApprovalExecutionState::PendingApproval,
             selected: 0,
         };
         let risk = risk_card_for_pending(&card);
@@ -10021,6 +10007,260 @@ mod tests {
         );
         assert!(app.active_project_dir().join(".quel/progress.md").exists());
         assert_eq!(app.workspace_threads.len(), thread_count_before);
+    }
+
+    #[test]
+    fn observational_tool_started_never_creates_pending_approval_gate_across_all_modes() {
+        for mode in [
+            PermissionMode::Plan,
+            PermissionMode::Manual,
+            PermissionMode::AutoAcceptEdits,
+            PermissionMode::FullAccess,
+        ] {
+            let (mut app, _rx) = live_app_two_bots();
+            app.permission_mode = mode;
+            app.open_direct_chat("@bot1");
+            let tid = app.active_thread_key_for_bot("@bot1");
+            let (turn_id, cancel) = app.allocate_turn_token();
+            app.thread_runs.insert(
+                turn_id,
+                ThreadRunState::new("claude".into(), None, false)
+                    .with_target(tid.clone(), "@bot1", None)
+                    .bind_turn(turn_id, cancel),
+            );
+
+            app.record_tool_started_for_turn(turn_id, &tid, "bash".into(), "cargo test".into());
+            app.record_tool_started_for_turn(
+                turn_id,
+                &tid,
+                "edit_file".into(),
+                "src/lib.rs".into(),
+            );
+
+            assert!(
+                app.pending_action_approval.is_none(),
+                "observational ToolStarted in {mode:?} must never create a pending approval gate"
+            );
+            assert!(app.pending_action_queue.is_empty());
+            assert_eq!(app.needs_you_count(), 0);
+            let notice = app
+                .thread_runs
+                .get(&turn_id)
+                .and_then(|r| r.observational_tool.as_ref())
+                .expect("observational running status must be recorded");
+            assert_eq!(notice.state, quel_core::ApprovalExecutionState::Running);
+            assert!(notice.supports_cancel);
+
+            app.record_tool_finished_for_turn(
+                turn_id,
+                &tid,
+                "edit_file".into(),
+                true,
+                "edited".into(),
+            );
+            assert!(
+                app.thread_runs
+                    .get(&turn_id)
+                    .and_then(|r| r.observational_tool.as_ref())
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_and_stale_tool_events_do_not_resurrect_runs_or_notices() {
+        let (mut app, _rx) = live_app_two_bots();
+        app.open_direct_chat("@bot1");
+        let tid = app.active_thread_key_for_bot("@bot1");
+        let (turn_id, cancel) = app.allocate_turn_token();
+        app.thread_runs.insert(
+            turn_id,
+            ThreadRunState::new("claude".into(), None, false)
+                .with_target(tid.clone(), "@bot1", None)
+                .bind_turn(turn_id, cancel),
+        );
+
+        // Duplicate ToolStarted events deduplicate cleanly.
+        app.record_tool_started_for_turn(turn_id, &tid, "bash".into(), "echo ok".into());
+        app.record_tool_started_for_turn(turn_id, &tid, "bash".into(), "echo ok".into());
+        assert_eq!(app.thread_runs.get(&turn_id).unwrap().tool_calls.len(), 1);
+
+        // Cancel the turn; stale events arriving afterward must be ignored.
+        assert!(app.cancel_thread_turn(&tid));
+        assert!(!app.thread_runs.contains_key(&turn_id));
+        app.record_tool_started_for_turn(turn_id, &tid, "bash".into(), "late event".into());
+        app.record_tool_finished_for_turn(turn_id, &tid, "bash".into(), true, "late".into());
+        assert!(
+            !app.thread_runs.contains_key(&turn_id),
+            "stale tool event must not resurrect a cancelled turn"
+        );
+        assert!(app.pending_action_approval.is_none());
+    }
+
+    #[test]
+    fn plainchunks_manual_mode_does_not_enqueue_fake_approval_card_and_non_blocking_guard_holds() {
+        let (mut app, mut rx) = live_app_two_bots();
+        app.permission_mode = PermissionMode::Manual;
+        app.state.bots[0].runtime = "kiro".into();
+        app.state.bots[0].provider = "kiro".into();
+        app.open_direct_chat("@bot1");
+
+        app.send_chat_message("please run cargo test".into());
+        assert!(
+            app.pending_action_approval.is_none(),
+            "PlainChunks CLI in Manual mode must not enqueue a misleading pre-dispatch approval card"
+        );
+        assert!(rx.try_recv().is_ok());
+
+        // Defense-in-depth: enqueue_action_approval rejects non-blocking states.
+        app.enqueue_action_approval(PendingActionApproval {
+            thread_id: "direct:@bot1".into(),
+            bot_handle: "@bot1".into(),
+            kind: PendingActionKind::ShellCommand {
+                command: "cargo test".into(),
+            },
+            state: quel_core::ApprovalExecutionState::Running,
+            selected: 0,
+        });
+        assert!(app.pending_action_approval.is_none());
+
+        // Defense-in-depth: resolving a non-blocking card never mutates allowlists.
+        app.pending_action_approval = Some(PendingActionApproval {
+            thread_id: "direct:@bot1".into(),
+            bot_handle: "@bot1".into(),
+            kind: PendingActionKind::ShellCommand {
+                command: "cargo test".into(),
+            },
+            state: quel_core::ApprovalExecutionState::Unsupported,
+            selected: 1,
+        });
+        app.resolve_inline_action_approval(2);
+        assert!(app.pending_action_approval.is_none());
+        assert!(
+            !app.thread_allowlist_allows(
+                "direct:@bot1",
+                &PendingActionKind::ShellCommand {
+                    command: "cargo test".into(),
+                }
+            ),
+            "non-blocking card must never mutate thread allowlists"
+        );
+    }
+
+    #[test]
+    fn cancelling_observational_turn_preserves_unrelated_thread_and_restart_drops_unapproved_bot() {
+        let dir = std::env::temp_dir().join(format!("quel-restart-{}", uuid_like()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("quel.db");
+        let store = quel_core::QuelStore::open(&db_path).expect("open store");
+        let (tx, _rx) = mpsc::channel(128);
+        let mut app = App::new_live(store, tx.clone());
+        app.first_run_setup = false;
+        app.state.bots = vec![
+            test_bot("@bot1", BotRole::CodingBuilder),
+            test_bot("@bot2", BotRole::CodingBuilder),
+        ];
+
+        // Start observational running tool on @bot1 and unrelated turn + gate on @bot2.
+        app.open_direct_chat("@bot1");
+        let t1 = app.focused_thread_id().expect("focused thread for @bot1");
+        let t2 = "direct:@bot2".to_string();
+        assert_ne!(t1, t2);
+        let (id1, c1) = app.allocate_turn_token();
+        let (id2, c2) = app.allocate_turn_token();
+        app.thread_runs.insert(
+            id1,
+            ThreadRunState::new("claude".into(), None, false)
+                .with_target(t1.clone(), "@bot1", None)
+                .bind_turn(id1, c1.clone()),
+        );
+        app.thread_runs.insert(
+            id2,
+            ThreadRunState::new("claude".into(), None, false)
+                .with_target(t2.clone(), "@bot2", None)
+                .bind_turn(id2, c2.clone()),
+        );
+        app.record_tool_started_for_turn(id1, &t1, "bash".into(), "sleep 5".into());
+
+        // Queue a genuine CreatePrivilegedBot gate on @bot2 (not yet approved).
+        let priv_reply = "[[QUEL_CREATE_BOT: {\"name\":\"Unapproved\",\"handle\":\"@unapproved\",\"role\":\"CodingBuilder\",\"powers\":{\"read_repo\":true,\"edit_worktree\":true,\"run_shell\":true}}]]";
+        app.finish_stream_turn_for_turn(id2, &t2, priv_reply.into(), "claude/sonnet");
+        assert!(!app.state.bots.iter().any(|b| b.handle == "@unapproved"));
+        assert!(matches!(
+            app.pending_action_approval
+                .as_ref()
+                .map(|c| (&c.kind, c.state)),
+            Some((
+                PendingActionKind::CreatePrivilegedBot { .. },
+                quel_core::ApprovalExecutionState::PendingApproval
+            ))
+        ));
+
+        // Esc on @bot1 cancels @bot1's observational run without touching @bot2's pending gate.
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(c1.is_cancelled());
+        assert!(!c2.is_cancelled());
+        assert!(app.pending_action_approval.is_some());
+
+        // Simulate restart: reopened App has zero unapproved bot persisted and no stale gate.
+        drop(app);
+        let reopened_store = quel_core::QuelStore::open(&db_path).expect("reopen store");
+        let restarted = App::new_live(reopened_store, tx);
+        assert!(
+            !restarted
+                .state
+                .bots
+                .iter()
+                .any(|b| b.handle == "@unapproved"),
+            "unapproved privileged bot must never be persisted across restart"
+        );
+        assert!(restarted.pending_action_approval.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sandbox_inputs_for_enforces_manual_auto_and_full_access_ceilings() {
+        let app = App::new_demo();
+        let cwd = std::env::temp_dir().join("synthetic-manual-ceiling");
+
+        let (_, plan_pol) =
+            app.sandbox_inputs_for("@builder", &cwd, "claude", PermissionMode::Plan, &[]);
+        assert!(plan_pol.write_paths.is_empty() && !plan_pol.run_shell);
+
+        let (_, manual_pol) =
+            app.sandbox_inputs_for("@builder", &cwd, "claude", PermissionMode::Manual, &[]);
+        assert!(
+            manual_pol.write_paths.is_empty() && !manual_pol.run_shell,
+            "Manual mode must never silently grant write or shell powers on external CLIs"
+        );
+
+        let (_, auto_pol) = app.sandbox_inputs_for(
+            "@builder",
+            &cwd,
+            "claude",
+            PermissionMode::AutoAcceptEdits,
+            &[],
+        );
+        assert!(auto_pol.write_paths.contains(&cwd) && !auto_pol.run_shell);
+
+        let (_, full_pol) =
+            app.sandbox_inputs_for("@builder", &cwd, "claude", PermissionMode::FullAccess, &[]);
+        assert!(full_pol.write_paths.contains(&cwd) && full_pol.run_shell);
+
+        // Non-blocking card cannot enter reject-reason input mode.
+        let mut app = App::new_demo();
+        app.pending_action_approval = Some(PendingActionApproval {
+            thread_id: "direct:@builder".into(),
+            bot_handle: "@builder".into(),
+            kind: PendingActionKind::ShellCommand {
+                command: "echo test".into(),
+            },
+            state: quel_core::ApprovalExecutionState::Running,
+            selected: 0,
+        });
+        app.begin_reject_with_reason();
+        assert!(app.approval_reject_reason.is_none());
     }
 
     fn uuid_like() -> String {
